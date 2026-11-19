@@ -56,6 +56,11 @@ pub enum Stepping {
     Pause,
     /// Run exactly this many steps now, whatever the elapsed time.
     Steps(u32),
+    /// Run up to `steps` steps now, whatever the elapsed time, but stop
+    /// once `budget` has passed since the first began, so the frame is
+    /// drawn on time. At least one step runs. The app counts the steps
+    /// that ran in [`App::step`].
+    StepsWithin { steps: u32, budget: Duration },
 }
 
 /// A game or tool driven by the client. Per rendered frame the client calls
@@ -211,6 +216,16 @@ impl Driver {
                 }
                 1.0
             }
+            Stepping::StepsWithin { steps, budget } => {
+                let started = web_time::Instant::now();
+                for _ in 0..steps {
+                    app.step(self.input.step(), dt);
+                    if started.elapsed() >= budget {
+                        break;
+                    }
+                }
+                1.0
+            }
         };
         if let Some((gpu, scene)) = graphics {
             self.frame.reset();
@@ -231,6 +246,8 @@ mod tests {
         stepping: Stepping,
         frames: u32,
         steps: Vec<bool>,
+        /// How long each step takes.
+        step_time: Duration,
     }
 
     impl App for Probe {
@@ -244,6 +261,7 @@ mod tests {
         }
         fn step(&mut self, actions: &ActionState, _dt: f32) {
             self.steps.push(actions.pressed("go"));
+            std::thread::sleep(self.step_time);
         }
         fn draw(&mut self, _frame: &mut Frame, _alpha: f32) {}
     }
@@ -259,6 +277,7 @@ mod tests {
             stepping: Stepping::Run,
             frames: 0,
             steps: Vec::new(),
+            step_time: Duration::ZERO,
         };
         // 0.35 s at 10 Hz is three steps; the press lands in the first only.
         driver.input.key(KeyCode::Space, true);
@@ -282,5 +301,32 @@ mod tests {
         app.stepping = Stepping::Run;
         driver.advance(&mut app, None, Duration::from_millis(60));
         assert_eq!(app.steps.len(), 6);
+    }
+
+    #[test]
+    fn budgeted_steps_spread_over_frames_and_none_are_lost() {
+        let mut driver = Driver::new(&ClientConfig::default());
+        let mut app = Probe {
+            stepping: Stepping::Pause,
+            frames: 0,
+            steps: Vec::new(),
+            step_time: Duration::from_millis(2),
+        };
+        let budget = Duration::from_millis(5);
+        let mut frames = 0;
+        while app.steps.len() < 40 {
+            let before = app.steps.len();
+            app.stepping = Stepping::StepsWithin {
+                steps: 40 - before as u32,
+                budget,
+            };
+            driver.advance(&mut app, None, Duration::ZERO);
+            let ran = app.steps.len() - before;
+            // Each step takes at least 2 ms, so the third crosses 5 ms.
+            assert!((1..=3).contains(&ran), "{ran} steps in one frame");
+            frames += 1;
+        }
+        assert_eq!(app.steps.len(), 40);
+        assert!(frames >= 14, "spread over {frames} frames");
     }
 }

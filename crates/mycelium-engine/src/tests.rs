@@ -108,20 +108,23 @@ fn drawing_components_are_drawn_where_the_world_places_them() {
 
 #[cfg(feature = "editor")]
 mod editor {
+    use std::sync::mpsc::Receiver;
+
+    use base64::Engine as _;
     use mycelium_client::{ActionState, App, Binding, Ctx, Frame, KeyCode, Stepping};
     use mycelium_core::{DiskSource, Value};
-    use mycelium_editor::ToolOutcome;
+    use mycelium_editor::{Content, Event, GameMessage, Request, ToolOutcome};
     use serde_json::{Value as Json, json};
 
     use super::*;
 
-    /// The game with tool calls made from inside its frame, as the dev host's
-    /// requests are.
+    /// The game with tool calls arriving as the dev host's do.
     struct Driven {
         game: Game,
         /// File change notices, as the dev host sends them.
         changes: Vec<Vec<String>>,
         calls: Vec<(&'static str, Json)>,
+        waiting: Vec<Receiver<GameMessage>>,
         answers: Vec<ToolOutcome>,
         /// Whether `flip` was held, per step.
         flip_held: Vec<bool>,
@@ -133,13 +136,23 @@ mod editor {
         }
         fn frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
             for paths in std::mem::take(&mut self.changes) {
-                self.game.files_changed(&paths, ctx);
+                self.game.editor.inbox.push_back(Event::FilesChanged(paths));
             }
             for (tool, args) in std::mem::take(&mut self.calls) {
-                let answer = self.game.handle(tool, &args, ctx).expect("implemented");
-                self.answers.push(answer);
+                let (request, answer) = Request::local(tool, args);
+                self.game.editor.inbox.push_back(Event::Request(request));
+                self.waiting.push(answer);
             }
-            self.game.frame(ctx)
+            let stepping = self.game.frame(ctx);
+            let answers = &mut self.answers;
+            self.waiting.retain(|waiting| match waiting.try_recv() {
+                Ok(GameMessage::Response { outcome, .. }) => {
+                    answers.push(outcome);
+                    false
+                }
+                _ => true,
+            });
+            stepping
         }
         fn step(&mut self, actions: &ActionState, dt: f32) {
             self.flip_held.push(actions.held("flip"));
@@ -155,12 +168,15 @@ mod editor {
             "game.ron",
             r#"(start_scene: "room", tick_rate: 10, actions: (flip: ["Space"]))"#,
         ),
-        ("lamp.component.ron", "(fields: (on: (type: Bool)))"),
+        (
+            "lamp.component.ron",
+            "(fields: (on: (type: Bool), name: (type: Str)))",
+        ),
         ("room.prefab.ron", r#"(children: [(behaviours: ["lamp"])])"#),
         ("lamp.behaviour.nybl", LAMP),
     ];
 
-    const LAMP: &str = "components(\"lamp\")\n\npub fn on_action_pressed(me, event) {\n    if event.action == \"flip\" {\n        me.lamp.on = !me.lamp.on\n    }\n    return me\n}\n";
+    const LAMP: &str = "components(\"lamp\")\n\npub fn on_action_pressed(me, event) {\n    if event.action == \"flip\" {\n        me.lamp.on = !me.lamp.on\n        me.lamp.name = \"flipped\"\n    }\n    return me\n}\n";
 
     fn driven(game: Game) -> (Driven, Headless) {
         let client = Headless::without_gpu(&game.config);
@@ -168,6 +184,7 @@ mod editor {
             game,
             changes: Vec::new(),
             calls: Vec::new(),
+            waiting: Vec::new(),
             answers: Vec::new(),
             flip_held: Vec::new(),
         };
@@ -179,20 +196,42 @@ mod editor {
         driven(game(LAMP_GAME))
     }
 
+    /// Make a call and run frames until it is answered.
     fn call(app: &mut Driven, client: &mut Headless, tool: &'static str, args: Json) {
+        let answered = app.answers.len();
         app.calls.push((tool, args));
-        client.advance(app, Duration::from_secs(1));
-        let answer = app.answers.last().unwrap();
-        assert!(
-            matches!(answer, ToolOutcome::Ok { .. }),
-            "{tool}: {answer:?}"
-        );
+        for _ in 0..10_000 {
+            client.advance(app, Duration::from_secs(1));
+            if app.answers.len() > answered {
+                let answer = app.answers.last().unwrap();
+                assert!(
+                    matches!(answer, ToolOutcome::Ok { .. }),
+                    "{tool}: {answer:?}"
+                );
+                return;
+            }
+        }
+        panic!("{tool} was not answered");
     }
 
     fn lamp_on(app: &Driven) -> bool {
         let world = &app.game.world;
         let lamp = world.entities_with(&["lamp"]).next().unwrap();
         world.field(lamp, "lamp", "on") == Some(&Value::Bool(true))
+    }
+
+    fn answer_text(app: &Driven) -> String {
+        match app.answers.last() {
+            Some(ToolOutcome::Ok { content }) => match &content[0] {
+                Content::Text { text } => text.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn answer_json(app: &Driven) -> Json {
+        serde_json::from_str(&answer_text(app)).unwrap()
     }
 
     #[test]
@@ -218,6 +257,49 @@ mod editor {
         assert!(app.game.world.tick() > paused_at + 7, "running again");
     }
 
+    /// Steps slow enough that a frame's budget cannot hold thousands.
+    const BUSY: &str = "components(\"lamp\")\n\npub fn on_tick(me, event) {\n    let n = 0\n    for i in range(0, 200) {\n        n += i\n    }\n    me.lamp.on = n > 0\n    return me\n}\n";
+
+    #[test]
+    fn a_large_step_is_spread_over_frames_and_answered_when_done() {
+        let mut files = LAMP_GAME.to_vec();
+        files.push(("busy.behaviour.nybl", BUSY));
+        files[2] = (
+            "room.prefab.ron",
+            r#"(children: [(behaviours: ["lamp"]), (components: (lamp: ()), behaviours: ["busy"])])"#,
+        );
+        let (mut app, mut client) = driven(game(&files));
+        call(&mut app, &mut client, "pause", json!({}));
+        let from = app.game.world.tick();
+        let answered = app.answers.len();
+        app.calls.push(("step", json!({ "ticks": 3000 })));
+        app.calls.push(("scene_info", json!({})));
+        let mut frames = 0;
+        while app.answers.len() == answered {
+            client.advance(&mut app, Duration::ZERO);
+            frames += 1;
+            assert!(frames < 100_000, "never answered");
+        }
+        let reports = app.game.collected.as_ref().unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+        assert!(frames > 2, "drawn {frames} times while stepping");
+        assert_eq!(app.game.world.tick(), from + 3000, "answered when done");
+        let ToolOutcome::Ok { content } = &app.answers[answered] else {
+            panic!("{:?}", app.answers[answered]);
+        };
+        assert!(
+            matches!(&content[0], Content::Text { text } if text.contains(&format!("to tick {}", from + 3000))),
+            "{content:?}"
+        );
+        // The call made meanwhile waited for the steps.
+        client.advance(&mut app, Duration::ZERO);
+        assert_eq!(answer_json(&app)["tick"], json!(from + 3000));
+        for _ in 0..3 {
+            client.advance(&mut app, Duration::from_secs(1));
+        }
+        assert_eq!(app.game.world.tick(), from + 3000, "left paused");
+    }
+
     #[test]
     fn an_injected_tap_while_paused_reaches_the_next_step_once() {
         let (mut app, mut client) = lamp_game();
@@ -234,15 +316,34 @@ mod editor {
         assert!(!lamp_on(&app), "no step has run");
 
         let steps_before = app.flip_held.len();
-        call(&mut app, &mut client, "step", json!({}));
-        assert!(lamp_on(&app), "the tap reached the step");
-        call(&mut app, &mut client, "step", json!({ "ticks": 3 }));
+        call(&mut app, &mut client, "step", json!({ "ticks": 4 }));
         assert!(lamp_on(&app), "the tap was one press, not several");
         assert_eq!(
             app.flip_held[steps_before..],
             [true, false, false, false],
             "held for exactly one step"
         );
+
+        // The trace says the press was injected, and shows the change from
+        // an empty string.
+        call(
+            &mut app,
+            &mut client,
+            "read_trace",
+            json!({ "event": "action_pressed" }),
+        );
+        let trace = answer_json(&app);
+        let event = &trace["events"][0];
+        assert_eq!(event["input"], json!("injected"), "{trace}");
+        let changes = &event["handlers"][0]["changes"];
+        let name = changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| change["field"] == json!("name"))
+            .unwrap();
+        assert_eq!(name["old"], json!(""), "{trace}");
+        assert_eq!(name["new"], json!("flipped"), "{trace}");
 
         app.calls
             .push(("inject_input", json!({ "action": "jump" })));
@@ -253,14 +354,85 @@ mod editor {
         );
     }
 
-    fn answer_text(app: &Driven) -> String {
-        match app.answers.last() {
-            Some(ToolOutcome::Ok { content }) => match &content[0] {
-                mycelium_editor::Content::Text { text } => text.clone(),
-                other => panic!("{other:?}"),
-            },
-            other => panic!("{other:?}"),
+    #[test]
+    fn real_input_stays_blocked_until_given_back_or_resumed() {
+        let (mut app, mut client) = lamp_game();
+        call(&mut app, &mut client, "block_real_input", json!({}));
+        assert!(client.input().real_blocked());
+        call(&mut app, &mut client, "pause", json!({}));
+        call(&mut app, &mut client, "step", json!({ "ticks": 3 }));
+        assert!(client.input().real_blocked(), "stepping keeps it blocked");
+        call(&mut app, &mut client, "resume", json!({}));
+        assert!(!client.input().real_blocked(), "resume gives it back");
+
+        call(&mut app, &mut client, "block_real_input", json!({}));
+        call(
+            &mut app,
+            &mut client,
+            "block_real_input",
+            json!({ "blocked": false }),
+        );
+        assert!(!client.input().real_blocked());
+    }
+
+    #[test]
+    fn query_entities_lists_behaviours() {
+        let (mut app, mut client) = lamp_game();
+        call(&mut app, &mut client, "query_entities", json!({ "component": "lamp" }));
+        let found = answer_json(&app);
+        assert_eq!(found["entities"][0]["behaviours"], json!(["lamp"]), "{found}");
+    }
+
+    #[test]
+    fn the_status_line_shows_in_the_window_but_not_in_screenshots() {
+        let mut files = LAMP_GAME.to_vec();
+        files[0] = (
+            "game.ron",
+            r##"(start_scene: "room", tick_rate: 10, background: "#ffffff", actions: (flip: ["Space"]))"##,
+        );
+        let mut app = driven(game(&files)).0;
+        let mut client = match Headless::new(&app.game.config) {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("skipped, no GPU: {e}");
+                return;
+            }
+        };
+        // Bottom left, where the status line goes.
+        let spot = (6, 540 - 6);
+        client.advance(&mut app, Duration::ZERO);
+        let running = client.capture().unwrap();
+        assert_near(&running, spot, [255, 255, 255], "nothing drawn while running");
+
+        call(&mut app, &mut client, "pause", json!({}));
+        client.advance(&mut app, Duration::ZERO);
+        let window = client.capture().unwrap();
+        let shaded = window.pixel(spot.0, spot.1).unwrap();
+        assert!(shaded[0] < 200, "the status line shows while paused: {shaded:?}");
+
+        app.calls.push(("screenshot", json!({})));
+        let answered = app.answers.len();
+        while app.answers.len() == answered {
+            client.advance(&mut app, Duration::ZERO);
         }
+        let Some(ToolOutcome::Ok { content }) = app.answers.last() else {
+            panic!("{:?}", app.answers.last());
+        };
+        let Content::Image { data, .. } = &content[0] else {
+            panic!("{content:?}");
+        };
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let shot = image::load_from_memory(&png).unwrap().to_rgba8();
+        let pixel = shot.get_pixel(spot.0, spot.1).0;
+        assert!(
+            pixel[..3].iter().all(|c| *c > 250),
+            "the screenshot shows the game alone: {pixel:?}"
+        );
+        client.advance(&mut app, Duration::ZERO);
+        let again = client.capture().unwrap();
+        assert!(again.pixel(spot.0, spot.1).unwrap()[0] < 200, "back after the screenshot");
     }
 
     #[test]
@@ -296,7 +468,7 @@ mod editor {
             "game/lamp.behaviour.nybl".into(),
         ]);
         call(&mut app, &mut client, "reload_status", json!({}));
-        let status: Json = serde_json::from_str(&answer_text(&app)).unwrap();
+        let status = answer_json(&app);
 
         let flip = &client.input().bindings().actions["flip"];
         assert_eq!(flip, &[Binding::Key(KeyCode::KeyF)], "rebound live");
@@ -328,6 +500,14 @@ mod editor {
                     .starts_with("game/lamp.behaviour.nybl:"),
             "the broken script is failing, with file and line: {status}"
         );
+        let mentions_lamp = |status: &Json| {
+            status["recent_reports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|report| report.as_str().unwrap().contains("lamp.behaviour.nybl"))
+        };
+        assert!(mentions_lamp(&status), "the failure is reported: {status}");
 
         call(
             &mut app,
@@ -337,6 +517,14 @@ mod editor {
         );
         call(&mut app, &mut client, "step", json!({}));
         assert!(lamp_on(&app), "the last good script still runs");
+
+        // Fixed: the report of the broken version goes.
+        write("lamp.behaviour.nybl", LAMP);
+        app.changes.push(vec!["game/lamp.behaviour.nybl".into()]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        let status = answer_json(&app);
+        assert_eq!(status["failing"], json!([]), "{status}");
+        assert!(!mentions_lamp(&status), "a fixed file's reports are dropped: {status}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,10 @@ pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
 /// Set by the dev host on every process it spawns: the id the host addresses it by.
 pub const ENV_PROCESS_ID: &str = "MYCELIUM_PROCESS_ID";
 
+/// How a game's log line about a hot reload begins. The dev host keeps these
+/// lines among errors, so that a reload that fixed an error follows it.
+pub const RELOAD_LOG: &str = "reload ";
+
 /// Message from a game process to the dev host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

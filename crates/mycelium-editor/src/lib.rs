@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-pub use mycelium_protocol::{Content, Diagnostic, LogLevel, Severity, ToolOutcome};
+pub use mycelium_protocol::{
+    Content, Diagnostic, GameMessage, LogLevel, RELOAD_LOG, Severity, ToolOutcome,
+};
 use mycelium_protocol::{
-    ENGINE_VERSION, ENV_CONTROL_URL, ENV_PROCESS_ID, GameMessage, Hello, HostMessage,
-    PROTOCOL_VERSION,
+    ENGINE_VERSION, ENV_CONTROL_URL, ENV_PROCESS_ID, Hello, HostMessage, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tungstenite::{Message, WebSocket};
@@ -43,6 +44,19 @@ pub struct Request {
 }
 
 impl Request {
+    /// A request made in the game process itself rather than by the dev
+    /// host. Its answer arrives on the returned channel.
+    pub fn local(tool: impl Into<String>, args: Value) -> (Request, Receiver<GameMessage>) {
+        let (reply, answers) = mpsc::channel();
+        let request = Request {
+            tool: tool.into(),
+            args,
+            id: 0,
+            reply: Some(reply),
+        };
+        (request, answers)
+    }
+
     pub fn respond(mut self, outcome: ToolOutcome) {
         self.send(outcome);
     }

@@ -20,8 +20,9 @@ use crate::watch::{self, Stamp};
 const LOG_CAPACITY: usize = 2000;
 /// How long `start` waits for a new process to open its control channel.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a forwarded tool call may take.
-const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a forwarded tool call may take. A long `step` call, and the
+/// calls queued behind it, take as long as its steps.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Host {
     pub root: PathBuf,

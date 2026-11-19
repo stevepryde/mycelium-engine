@@ -25,6 +25,14 @@ feature in any folders you like under `game/`.
   and not a Nybl keyword: `let`, `const`, `fn`, `pub`, `return`, `if`,
   `else`, `while`, `for`, `in`, `repeat`, `break`, `continue`, `use`, `as`,
   `struct`, `enum`, `match`, `try`, `ref`, `true`, `false`, `none`.
+
+> **Warning: no file may be named after a keyword.** This holds for every
+> kind: component, event, ask, prefab, behaviour, module and test file. A
+> game of matching pairs that adds `game/match/match.component.ron` gets
+> ``game/match/match.component.ron: `match` is a reserved word in Nybl`` and no
+> `match` component. Name it `pair_match`, `matched` or the like. Common
+> traps: `match`, `for`, `in`, `repeat`, `break`, `continue`, `try`, `ref`,
+> `enum`, `struct`.
 - A name is unique per kind across the game: two `ball.prefab.ron` in
   different folders is an error. A component and a prefab may share a name.
 - Any other `.ron` or `.nybl` file is reported as an error. Files with other
@@ -367,7 +375,7 @@ fn helper(a, b) {
     for item in [1, 2, 3] { total += item }
     let text = "total {total}"      // interpolates a plain variable only
     let angle = 0.5
-    return angle.sin() * text.len()  // methods: sin cos sqrt abs floor round min max len ...
+    return angle.sin() * text.len()  // math is methods on the number: angle.sin()
 }
 ```
 
@@ -375,6 +383,71 @@ fn helper(a, b) {
 value: change a field and assign the record back through `me`, or write the
 path in full (`me.motion.velocity.x *= 1.05`). Maps are `{"key": value}`,
 read with `m["key"]`. `/` always gives a float: `3 / 2` is `1.5`.
+
+### What scripts can call
+
+Each entry below was run in this engine. Anything not listed here or in the
+host API is not there.
+
+**Numbers are methods, not functions.** `x.min(y)` works; `min(x, y)`
+fails with "Function `min` not found". Write `a.abs()`, not `abs(a)`. A
+negative literal needs brackets: `(-1.5).abs()`.
+
+| On a number `x` | Gives |
+| --- | --- |
+| `x.abs()`, `x.sqrt()`, `x.pow(y)`, `x.exp()`, `x.log()` (natural) | the usual |
+| `x.sin()`, `x.cos()`, `x.tan()` | radians in. There is no `asin`, `acos`, `atan` or `atan2`. |
+| `x.min(y)`, `x.max(y)` | the smaller, the larger; a float if either is a float |
+| `x.floor()`, `x.ceil()`, `x.round()` | an Int |
+| `x.to_int()`, `x.to_float()`, `x.to_str()` | conversions |
+| `x % y` | remainder |
+
+From `use std.math` (plain functions, only after the `use`):
+`clamp(x, low, high)`, `sign(x)` (-1, 0 or 1), `mean(list)`, `gcd(a, b)`,
+`lcm(a, b)`, `factorial(n)`, and the constants `PI`, `TAU`, `E`. Without
+the `use`, `clamp` and `PI` are not found. `use std.math as m` gives
+`m.clamp(..)`, `m.PI`.
+
+| On a string `s` | Gives |
+| --- | --- |
+| `s.len()`, `s.contains(t)`, `s.starts_with(t)`, `s.ends_with(t)`, `s.index_of(t)` | as named |
+| `s.split(sep)`, `s.replace(old, new)`, `s.upper()`, `s.lower()`, `s.trim()`, `s.slice(start, end)` | as named |
+| `s.to_int()`, `s.to_float()` | the number it spells |
+
+| On a list `l` | Gives |
+| --- | --- |
+| `l.len()`, `l.has(v)`, `l.index_of(v)`, `l.slice(start, end)`, `l.join(sep)` | as named |
+| `l.push(v)`, `l.pop()`, `l.insert(i, v)`, `l.remove(i)`, `l.sort()`, `l.reverse()`, `l.truncate(n)`, `l.clear()` | change `l` in place |
+
+| On a map `m` | Gives |
+| --- | --- |
+| `m.len()`, `m.has(key)`, `m.keys()`, `m.values()`, `m.remove(key)` | as named |
+
+On any value: `v.to_str()`, `v.type()`, `v.is_none()`, `v.is_some()`.
+
+Plain functions without a `use`: `range(n)`, `range(start, end)`,
+`range(start, end, step)` (a list, at most 10,000 values), `print(v)`,
+`panic(message)` (fails the handler), and `try_call(fn() { ... })`, which
+returns a `Result` with `r.is_ok()`, `r.is_err()`, `r.unwrap()`,
+`r.unwrap_or(v)`. `rand` is switched off: use `random()`.
+
+`use std.iter` adds `map`, `filter`, `reduce(list, initial, f)`, `sum`,
+`product`, `min_array`, `max_array`, `take`, `drop`, `zip`, `enumerate`,
+`all`, `any`, `count`, `find`, `find_index`, `flatten`, each taking the list
+first: `sum(l)`, `map(l, fn(x) { return x * 2 })`. `use std.string` adds
+`pad_left(s, width, ch)`, `pad_right`, `center`, `chars`, `reverse`,
+`join(list, sep)`.
+
+Not in Nybl, each a common first mistake:
+
+| Written | Fails because | Write |
+| --- | --- | --- |
+| `for i in 0..10` | no `..` ranges | `for i in range(0, 10)`, or `repeat 10 { }` |
+| `min(a, b)`, `abs(x)`, `sqrt(x)`, `len(l)`, `int(x)`, `str(x)` | not functions | `a.min(b)`, `x.abs()`, `x.sqrt()`, `l.len()`, `x.to_int()`, `x.to_str()` |
+| `a // b` | `//` starts a comment | `(a / b).floor()` |
+| `x ** 2` | no `**` | `x.pow(2)` or `x * x` |
+| `a and b`, `not a` | no word operators | `a && b`, `!a` |
+| `v + w`, `v * 2.0`, `v.length()` on a Vec2 | a Vec2 has fields only | work on `v.x` and `v.y`: `vec2(v.x * 2.0, v.y * 2.0)`, `(v.x * v.x + v.y * v.y).sqrt()` |
 
 ### Host API
 

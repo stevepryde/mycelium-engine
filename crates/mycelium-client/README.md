@@ -33,8 +33,10 @@ Per frame the client calls, in order:
 
 `Stepping::Run` runs the steps elapsed time calls for (at most 5 per frame;
 time owed beyond that is dropped). `Stepping::Pause` runs none and banks no
-time. `Stepping::Steps(n)` runs exactly `n`. Paused and manually stepped
-frames draw with `alpha = 1`.
+time. `Stepping::Steps(n)` runs exactly `n`. `Stepping::StepsWithin { steps,
+budget }` runs up to `steps`, stopping once `budget` has passed (at least
+one runs), so long runs spread over frames; the app counts the steps it
+got. Paused and manually stepped frames draw with `alpha = 1`.
 
 `Ctx` offers `input()` (bindings and injection), `load_texture(png_bytes)`,
 `texture_size`, `canvas`, `capture()`, `set_title(..)` (ignored headless) and
@@ -89,15 +91,17 @@ list is on `Binding::from_name`) and returns a message for each unknown name.
 `ActionState::iter()` lists every bound or injected action.
 
 Each step gets an `ActionState`; `get(name)` returns an `Action { pressed,
-released, held, value }` (unknown names read idle). `pressed` and `released`
+released, held, value, injected }` (unknown names read idle). `injected`
+says injected input alone made this step's hold or edge. `pressed` and `released`
 are edges for that step only; a tap between steps reports both. `value` is 1
 for a held button and the deflection for a stick half-axis (zero inside a
 0.2 deadzone; it holds the action from 0.5).
 
 `ctx.input().inject_press(name)` holds an action until `inject_release(name)`,
-merged with real input: the action is held while either holds it. Injected
+merged with real input: the action is held while either holds it. `inject_tap(name)` holds it for exactly the next step. Injected
 actions need not be bound. Losing window focus releases real input but keeps
-injected presses.
+injected presses. `block_real(true)` ignores real input, releasing what it
+holds, until `block_real(false)`; injected input still works.
 
 ## Example
 

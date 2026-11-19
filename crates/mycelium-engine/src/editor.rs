@@ -6,12 +6,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use mycelium_client::{Ctx, Stepping};
+use mycelium_client::{Color, Ctx, Drawable, Frame, Stepping, Vec2};
 use mycelium_core::{
     ContentSource, Diagnostic, DiagnosticKind, EntityId, FieldDef, HOST_API, HostFunction,
     RecordDef, Settings, TEST_API, TestReport, Value, World,
 };
-use mycelium_editor::{Content, EditorLink, Event, LogLevel, Request, Severity, ToolOutcome};
+use mycelium_editor::{
+    Content, EditorLink, Event, LogLevel, RELOAD_LOG, Request, Severity, ToolOutcome,
+};
 use serde_json::{Value as Json, json};
 
 use crate::{Game, title};
@@ -20,6 +22,12 @@ use crate::{Game, title};
 const SAMPLES: usize = 120;
 /// Most ticks one `step` call may ask for.
 const MAX_STEP_TICKS: u64 = 10_000;
+/// How long the steps of a `step` call may run in one frame, so that the
+/// window keeps drawing (fast-forwarded) while they run.
+const STEP_BUDGET: Duration = Duration::from_millis(12);
+/// Input action changes remembered for `read_trace` to say whether they
+/// were injected.
+const ACTION_EDGES: usize = 1024;
 /// Snapshots held at once; past this the oldest is dropped.
 const MAX_SNAPSHOTS: usize = 16;
 /// Reports other than prints kept for `reload_status`.
@@ -34,11 +42,16 @@ const TEST_STACK: usize = 64 << 20;
 pub(crate) struct Editor {
     pub(crate) link: Option<EditorLink>,
     paused: bool,
-    /// Steps to run in the current frame, then stay paused.
-    steps: u32,
-    /// Tapped actions and the tick they were pressed at. Each is released
-    /// once a step has seen it held.
-    taps: Vec<(String, u64)>,
+    /// Real input is ignored (`block_real_input`).
+    real_blocked: bool,
+    /// What the dev host sent, waiting while a `step` call runs.
+    pub(crate) inbox: VecDeque<Event>,
+    /// The `step` call running, over as many frames as it takes.
+    stepping: Option<StepRun>,
+    /// Recent input action changes: the tick whose step saw them, the
+    /// action, whether it was held then, and whether injected input alone
+    /// made the change.
+    action_edges: VecDeque<(u64, String, bool, bool)>,
     last_frame: Option<Instant>,
     frame_times: VecDeque<Duration>,
     step_times: VecDeque<Duration>,
@@ -55,8 +68,25 @@ pub(crate) struct Editor {
     last_reload: Option<Json>,
     /// Every content file whose present content is not what is running.
     failing: Vec<Diagnostic>,
-    /// The latest reports other than prints, each with its tick.
-    recent: VecDeque<(u64, Diagnostic)>,
+    /// The latest reports other than prints, each with its tick and the
+    /// number of reloads before it, less those about a file that has
+    /// loaded since.
+    recent: VecDeque<Recent>,
+}
+
+/// A `step` call in progress.
+struct StepRun {
+    request: Request,
+    from: u64,
+    ticks: u64,
+    left: u64,
+    started: Instant,
+}
+
+struct Recent {
+    tick: u64,
+    reload: u64,
+    report: Diagnostic,
 }
 
 impl Editor {
@@ -69,16 +99,91 @@ impl Editor {
 
     pub(crate) fn stepped(&mut self, took: Duration) {
         push_sample(&mut self.step_times, took);
+        if let Some(run) = &mut self.stepping {
+            run.left = run.left.saturating_sub(1);
+        }
+    }
+
+    /// Remember that `action` changed to `held` for the step at `tick`.
+    pub(crate) fn action_changed(&mut self, tick: u64, action: &str, held: bool, injected: bool) {
+        if self.action_edges.len() == ACTION_EDGES {
+            self.action_edges.pop_front();
+        }
+        self.action_edges
+            .push_back((tick, action.to_string(), held, injected));
+    }
+
+    /// The status line over the game: what the agent is doing that a
+    /// person watching would otherwise not see. Empty in a normal running
+    /// state.
+    fn status(&self) -> Vec<String> {
+        let mut status = Vec::new();
+        if let Some(run) = &self.stepping {
+            let done = run.ticks - run.left;
+            status.push(format!("Agent fast-forwarding: step {done} of {}", run.ticks));
+        } else if self.paused {
+            status.push("Paused by the agent".to_string());
+        }
+        if self.real_blocked {
+            status.push("Agent has the controls: your input is ignored".to_string());
+        }
+        match self.failing.len() {
+            0 => {}
+            1 => status.push("1 game file fails to load".to_string()),
+            n => status.push(format!("{n} game files fail to load")),
+        }
+        status
+    }
+
+    /// Draw the status line, unless a screenshot is waiting for this frame:
+    /// screenshots show the game's own picture only.
+    pub(crate) fn draw_status(&self, frame: &mut Frame) {
+        let status = self.status();
+        if status.is_empty() || !self.screenshots.is_empty() {
+            return;
+        }
+        const SIZE: f32 = 14.0;
+        const PAD: f32 = 6.0;
+        const BACK: Color = [0.0, 0.0, 0.0, 0.6];
+        const INK: Color = [1.0, 0.85, 0.4, 1.0];
+        let line = status.join("  ·  ");
+        let canvas = frame.canvas_size();
+        // Wide enough for the bundled font's average glyph.
+        let width = line.chars().count() as f32 * SIZE * 0.48 + 2.0 * PAD;
+        let height = SIZE * 1.4 + PAD;
+        let top = canvas.y - height;
+        frame.push_screen(
+            1.0e6,
+            Drawable::rect(
+                Vec2::new(width * 0.5, top + height * 0.5),
+                Vec2::new(width, height),
+                BACK,
+            ),
+        );
+        frame.push_screen(
+            1.0e6 + 1.0,
+            Drawable::text(line, Vec2::new(PAD, top + PAD * 0.5), SIZE, INK),
+        );
+    }
+
+    /// Keep a report other than a print for `reload_status`.
+    pub(crate) fn remember(&mut self, tick: u64, report: &Diagnostic) {
+        if report.kind == DiagnosticKind::Log {
+            return;
+        }
+        if self.recent.len() == RECENT_REPORTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Recent {
+            tick,
+            reload: self.reloads,
+            report: report.clone(),
+        });
     }
 
     /// Keep a report for `reload_status` and send it to the dev host's logs.
     pub(crate) fn send_report(&mut self, label: &str, tick: u64, report: Diagnostic) {
-        if report.kind != DiagnosticKind::Log {
-            if self.recent.len() == RECENT_REPORTS {
-                self.recent.pop_front();
-            }
-            self.recent.push_back((tick, report.clone()));
-        }
+        self.remember(tick, &report);
         let Some(link) = &self.link else { return };
         let severity = match report.kind {
             DiagnosticKind::Log => return link.log(LogLevel::Info, report.message),
@@ -122,25 +227,35 @@ impl Game {
             request.respond(outcome(screenshot(ctx)));
         }
         self.finish_tests();
-        let tick = self.world.tick();
-        self.editor.taps.retain(|(action, pressed_at)| {
-            let done = tick > *pressed_at;
-            if done {
-                ctx.input().inject_release(action);
-            }
-            !done
-        });
+        // A `step` call is answered in the frame after its last step, which
+        // drew the world as the steps left it.
+        if self.editor.stepping.as_ref().is_some_and(|run| run.left == 0)
+            && let Some(run) = self.editor.stepping.take()
+        {
+            let seconds = run.started.elapsed().as_secs_f64();
+            run.request.respond(ToolOutcome::Ok {
+                content: text(format!(
+                    "stepped from tick {} to tick {} in {seconds:.2} s; paused",
+                    run.from,
+                    self.world.tick()
+                )),
+            });
+        }
 
-        let events: Vec<Event> = match &self.editor.link {
-            Some(link) => link.poll().collect(),
-            None => Vec::new(),
-        };
-        for event in events {
+        if let Some(link) = &self.editor.link {
+            self.editor.inbox.extend(link.poll());
+        }
+        // Everything that arrives while a `step` call runs waits behind
+        // it, in order.
+        while self.editor.stepping.is_none()
+            && let Some(event) = self.editor.inbox.pop_front()
+        {
             match event {
                 Event::FilesChanged(paths) => self.files_changed(&paths, ctx),
                 Event::Request(request) => match request.tool.as_str() {
                     "screenshot" => self.editor.screenshots.push(request),
                     "run_tests" => self.start_tests(request),
+                    "step" => self.start_steps(request),
                     _ => {
                         if let Some(outcome) = self.handle(&request.tool, &request.args, ctx) {
                             request.respond(outcome);
@@ -151,10 +266,13 @@ impl Game {
             }
         }
 
-        match std::mem::take(&mut self.editor.steps) {
-            0 if self.editor.paused => Stepping::Pause,
-            0 => Stepping::Run,
-            n => Stepping::Steps(n),
+        match &self.editor.stepping {
+            Some(run) => Stepping::StepsWithin {
+                steps: u32::try_from(run.left).unwrap_or(u32::MAX),
+                budget: STEP_BUDGET,
+            },
+            None if self.editor.paused => Stepping::Pause,
+            None => Stepping::Run,
         }
     }
 
@@ -183,7 +301,19 @@ impl Game {
             })
             .collect();
         let failing: Vec<String> = report.failed.iter().map(|d| self.located(d)).collect();
-        let mut summary = format!("reload: {}", or_none(&reloaded));
+        self.editor.reloads += 1;
+        let number = self.editor.reloads;
+        // Reports about a file that has now loaded describe a version that
+        // no longer runs.
+        self.editor.recent.retain(|recent| {
+            let file = &recent.report.file;
+            !changed.contains(file) || report.failed.iter().any(|failed| failed.file == *file)
+        });
+        let mut summary = format!(
+            "{RELOAD_LOG}{number} at tick {}: {}",
+            self.world.tick(),
+            or_none(&reloaded)
+        );
         if !failing.is_empty() {
             summary += &format!("; failing, last good version kept: {}", failing.join("; "));
         }
@@ -193,8 +323,8 @@ impl Game {
         if let Some(link) = &self.editor.link {
             link.log(LogLevel::Info, summary);
         }
-        self.editor.reloads += 1;
         self.editor.last_reload = Some(json!({
+            "reload": number,
             "tick": self.world.tick(),
             "changed": changed.iter().map(|path| format!("{}{path}", self.label)).collect::<Vec<_>>(),
             "reloaded": reloaded,
@@ -275,9 +405,24 @@ impl Game {
             }
             "resume" => {
                 self.editor.paused = false;
-                Ok(text(format!("running from tick {}", self.world.tick())))
+                let mut note = String::new();
+                if self.editor.real_blocked {
+                    self.editor.real_blocked = false;
+                    ctx.input().block_real(false);
+                    note = "; real input works again".to_string();
+                }
+                Ok(text(format!("running from tick {}{note}", self.world.tick())))
             }
-            "step" => self.step_ticks(args),
+            "block_real_input" => {
+                let blocked = args.get("blocked").and_then(Json::as_bool).unwrap_or(true);
+                self.editor.real_blocked = blocked;
+                ctx.input().block_real(blocked);
+                Ok(text(if blocked {
+                    "real keyboard, mouse and controller input is ignored until `block_real_input` with `blocked: false` or `resume`".to_string()
+                } else {
+                    "real input works again".to_string()
+                }))
+            }
             "inject_input" => self.inject_input(args, ctx),
             "performance" => Ok(self.performance()),
             "query_entities" => query_entities(&self.world, args),
@@ -294,7 +439,7 @@ impl Game {
             "eval" => self.eval(args),
             "read_trace" => self.read_trace(args),
             "snapshot_world" => self.snapshot_world(args),
-            "restore_world" => self.restore_world(args, ctx),
+            "restore_world" => self.restore_world(args),
             "describe_game" => Ok(self.describe_game()),
             "reload_status" => Ok(self.reload_status()),
             _ => return None,
@@ -304,21 +449,28 @@ impl Game {
         Some(outcome(result))
     }
 
-    fn step_ticks(&mut self, args: &Json) -> Result<Vec<Content>, String> {
-        let ticks = match args.get("ticks") {
-            None | Some(Json::Null) => 1,
+    /// Pause, and start running the steps a `step` call asks for: within
+    /// a time budget per frame, answering once all have run.
+    fn start_steps(&mut self, request: Request) {
+        let ticks = match request.args.get("ticks") {
+            None | Some(Json::Null) => Some(1),
             Some(value) => value
                 .as_u64()
-                .filter(|n| (1..=MAX_STEP_TICKS).contains(n))
-                .ok_or_else(|| format!("`ticks` must be an integer from 1 to {MAX_STEP_TICKS}"))?,
+                .filter(|n| (1..=MAX_STEP_TICKS).contains(n)),
+        };
+        let Some(ticks) = ticks else {
+            return request.respond(ToolOutcome::Error {
+                message: format!("`ticks` must be an integer from 1 to {MAX_STEP_TICKS}"),
+            });
         };
         self.editor.paused = true;
-        let from = self.world.tick() + u64::from(self.editor.steps);
-        self.editor.steps += ticks as u32;
-        Ok(text(format!(
-            "stepping from tick {from} to tick {}, then paused",
-            from + ticks
-        )))
+        self.editor.stepping = Some(StepRun {
+            request,
+            from: self.world.tick(),
+            ticks,
+            left: ticks,
+            started: Instant::now(),
+        });
     }
 
     fn inject_input(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
@@ -335,16 +487,8 @@ impl Game {
         let state = args.get("state").and_then(Json::as_str).unwrap_or("tap");
         match state {
             "press" => input.inject_press(action),
-            "release" => {
-                input.inject_release(action);
-                self.editor.taps.retain(|(tapped, _)| tapped != action);
-            }
-            "tap" => {
-                input.inject_press(action);
-                self.editor
-                    .taps
-                    .push((action.to_string(), self.world.tick()));
-            }
+            "release" => input.inject_release(action),
+            "tap" => input.inject_tap(action),
             other => {
                 return Err(format!(
                     "`state` must be press, release or tap, not `{other}`"
@@ -469,6 +613,22 @@ impl Game {
         let total = events.len();
         let shown = &events[total.saturating_sub(limit)..];
         let mut out = json!({ "matching": total, "events": shown });
+        // Say whether an action change came from injected or real input.
+        for traced in out["events"].as_array_mut().into_iter().flatten() {
+            let held = match traced["event"].as_str() {
+                Some(mycelium_core::ACTION_PRESSED) => true,
+                Some(mycelium_core::ACTION_RELEASED) => false,
+                _ => continue,
+            };
+            let tick = traced["tick"].as_u64();
+            let action = traced["payload"]["action"].as_str();
+            let edge = self.editor.action_edges.iter().rev().find(|(t, a, h, _)| {
+                Some(*t) == tick && Some(a.as_str()) == action && *h == held
+            });
+            if let Some((.., injected)) = edge {
+                traced["input"] = json!(if *injected { "injected" } else { "real" });
+            }
+        }
         compact(&mut out);
         Ok(text(out.to_string()))
     }
@@ -495,7 +655,7 @@ impl Game {
         )))
     }
 
-    fn restore_world(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
+    fn restore_world(&mut self, args: &Json) -> Result<Vec<Content>, String> {
         let snapshots = &self.editor.snapshots;
         let held = || {
             let names: Vec<&str> = snapshots.iter().map(|(name, _)| name.as_str()).collect();
@@ -516,10 +676,6 @@ impl Game {
             )
         })?;
         let name = name.clone();
-        // Taps are timed by tick, which just moved.
-        for (action, _) in self.editor.taps.drain(..) {
-            ctx.input().inject_release(&action);
-        }
         self.drawing.remember(&self.world);
         Ok(text(format!(
             "restored snapshot `{name}`: tick {}, {} entities",
@@ -671,8 +827,14 @@ impl Game {
             .editor
             .recent
             .iter()
-            .map(|(tick, report)| {
-                format!("tick {tick}: {:?} {}", report.kind, self.located(report))
+            .map(|recent| {
+                format!(
+                    "tick {}, reload {}: {:?} {}",
+                    recent.tick,
+                    recent.reload,
+                    recent.report.kind,
+                    self.located(&recent.report)
+                )
             })
             .collect();
         json_text(&json!({
@@ -751,6 +913,7 @@ fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
                 "prefab": info.prefab,
                 "parent": info.parent,
                 "components": info.components.keys().collect::<Vec<_>>(),
+                "behaviours": info.behaviours,
             })
         })
         .collect();
@@ -886,14 +1049,16 @@ fn test_report(label: &str, report: &TestReport) -> Vec<Content> {
 }
 
 /// Drop nulls, empty strings, and empty lists and objects, inside objects:
-/// they say nothing an agent needs to read.
+/// they say nothing an agent needs to read. A change's `old` and `new` are
+/// kept whatever they hold.
 fn compact(value: &mut Json) {
     match value {
         Json::Object(map) => {
             for item in map.values_mut() {
                 compact(item);
             }
-            map.retain(|_, item| match item {
+            map.retain(|key, item| match item {
+                _ if key == "old" || key == "new" => true,
                 Json::Null => false,
                 Json::String(s) => !s.is_empty(),
                 Json::Array(items) => !items.is_empty(),

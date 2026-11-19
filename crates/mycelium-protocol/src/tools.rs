@@ -42,7 +42,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "query_entities",
-            "List entities in the live world (id, prefab, parent, component names), optionally only those with a component or built from a prefab.",
+            "List entities in the live world (id, prefab, parent, component names, behaviours), optionally only those with a component or built from a prefab.",
             json!({
                 "component": { "type": "string", "description": "Only entities with this component." },
                 "prefab": { "type": "string", "description": "Only entities built from a prefab whose name contains this text." },
@@ -81,10 +81,15 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         // Control
         tool("pause", "Pause the simulation.", json!({}), &[]),
-        tool("resume", "Resume the simulation.", json!({}), &[]),
+        tool(
+            "resume",
+            "Resume the simulation, and give real input back if `block_real_input` blocked it.",
+            json!({}),
+            &[],
+        ),
         tool(
             "step",
-            "Pause the simulation if it is running, then advance it by a number of fixed ticks.",
+            "Pause the simulation if it is running, then advance it by a number of fixed ticks, spread over frames so the window keeps drawing. Answers once every tick has run, leaving it paused. Calls made meanwhile wait behind it.",
             json!({ "ticks": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Ticks to advance (default 1)." } }),
             &[],
         ),
@@ -96,6 +101,12 @@ pub fn game_tools() -> Vec<ToolDef> {
                 "state": { "type": "string", "enum": ["press", "release", "tap"], "description": "Default tap." }
             }),
             &["action"],
+        ),
+        tool(
+            "block_real_input",
+            "Ignore the real keyboard, mouse and controllers, so only `inject_input` drives the game, until called with `blocked: false` or `resume`.",
+            json!({ "blocked": { "type": "boolean", "description": "Default true; false gives real input back." } }),
+            &[],
         ),
         tool(
             "eval",

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use mycelium_protocol::{GameMessage, HostMessage, LogLevel};
+use mycelium_protocol::{GameMessage, HostMessage, LogLevel, RELOAD_LOG};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
@@ -109,7 +109,8 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
                         LogLevel::Info => "info",
                         LogLevel::Debug => "debug",
                     };
-                    host.push_log(&id, level == LogLevel::Error, format!("[{level_name}] {message}"));
+                    let keep = level == LogLevel::Error || message.starts_with(RELOAD_LOG);
+                    host.push_log(&id, keep, format!("[{level_name}] {message}"));
                 }
                 Some(Ok(GameMessage::Diagnostic(diagnostic))) => {
                     host.push_log(&id, true, diagnostic.to_string());

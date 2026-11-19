@@ -189,6 +189,9 @@ pub struct Action {
     /// Analog strength in `0..=1`: 1 for a held button or injected press,
     /// the deflection for a stick half-axis.
     pub value: f32,
+    /// Held or tapped this step by injected input alone, real input taking
+    /// no part; on a release, last held by injected input alone.
+    pub injected: bool,
 }
 
 /// Every action's state for one fixed step. Unknown actions read as idle.
@@ -244,6 +247,10 @@ pub struct Input {
     axes: HashMap<(u32, Axis), f32>,
     injected_held: BTreeSet<String>,
     injected_since: BTreeSet<String>,
+    /// Actions held for the next step only.
+    injected_taps: BTreeSet<String>,
+    /// Real input is ignored; injected input still works.
+    real_blocked: bool,
     state: ActionState,
 }
 
@@ -266,10 +273,32 @@ impl Input {
         }
     }
 
-    /// Stop holding an injected press. A press and release before the next
-    /// step still reports `pressed` and `released` in it.
+    /// Stop holding an injected press, or cancel a tap no step has seen.
+    /// A press and release before the next step still reports `pressed` and
+    /// `released` in it.
     pub fn inject_release(&mut self, action: &str) {
         self.injected_held.remove(action);
+        self.injected_taps.remove(action);
+    }
+
+    /// Hold `action` for exactly the next step, then release it.
+    pub fn inject_tap(&mut self, action: &str) {
+        self.injected_taps.insert(action.to_owned());
+    }
+
+    /// Ignore real keyboard, mouse and controller input (releasing what it
+    /// holds now) while `blocked`; injected input works either way.
+    pub fn block_real(&mut self, blocked: bool) {
+        if blocked {
+            self.release_all();
+            self.pressed_since.clear();
+        }
+        self.real_blocked = blocked;
+    }
+
+    /// Whether real input is ignored.
+    pub fn real_blocked(&self) -> bool {
+        self.real_blocked
     }
 
     /// The state the most recent step saw.
@@ -290,7 +319,9 @@ impl Input {
     }
 
     pub(crate) fn pad_axis(&mut self, pad: u32, axis: Axis, value: f32) {
-        self.axes.insert((pad, axis), value);
+        if !self.real_blocked {
+            self.axes.insert((pad, axis), value);
+        }
     }
 
     /// Forget a disconnected controller's held buttons and axes.
@@ -308,6 +339,9 @@ impl Input {
     }
 
     fn digital(&mut self, input: Digital, down: bool) {
+        if self.real_blocked {
+            return;
+        }
         if down {
             if self.held.insert(input) {
                 self.pressed_since.insert(input);
@@ -326,6 +360,7 @@ impl Input {
             .keys()
             .chain(&self.injected_held)
             .chain(&self.injected_since)
+            .chain(&self.injected_taps)
             .cloned()
             .collect();
         let mut actions = BTreeMap::new();
@@ -335,31 +370,39 @@ impl Input {
                 .actions
                 .get(&name)
                 .map_or(&[][..], Vec::as_slice);
-            let mut value: f32 = 0.0;
-            let mut tapped = self.injected_since.contains(&name);
-            if self.injected_held.contains(&name) {
-                value = 1.0;
-            }
-            let mut held = value > 0.0;
+            let injected_held =
+                self.injected_held.contains(&name) || self.injected_taps.contains(&name);
+            let injected_tapped = self.injected_since.contains(&name);
+            let mut value: f32 = if injected_held { 1.0 } else { 0.0 };
+            let (mut real_held, mut real_tapped) = (false, false);
             for binding in bindings {
                 let (v, h, t) = self.read(*binding);
                 value = value.max(v);
-                held |= h;
-                tapped |= t;
+                real_held |= h;
+                real_tapped |= t;
             }
-            let was_held = self.state.held(&name);
+            let held = injected_held || real_held;
+            let tapped = injected_tapped || real_tapped;
+            let previous = self.state.get(&name);
+            let injected = if held || tapped {
+                !(real_held || real_tapped)
+            } else {
+                previous.injected
+            };
             actions.insert(
                 name,
                 Action {
-                    pressed: !was_held && (held || tapped),
-                    released: (was_held || tapped) && !held,
+                    pressed: !previous.held && (held || tapped),
+                    released: (previous.held || tapped) && !held,
                     held,
                     value,
+                    injected,
                 },
             );
         }
         self.pressed_since.clear();
         self.injected_since.clear();
+        self.injected_taps.clear();
         self.state = ActionState { actions };
         &self.state
     }
@@ -550,6 +593,42 @@ mod tests {
         let state = input.step();
         assert!(!state.held("left"), "D is not bound");
         assert!(state.held("menu"));
+    }
+
+    #[test]
+    fn a_tap_holds_its_action_for_exactly_one_step() {
+        let mut input = jump_on_space();
+        input.inject_tap("jump");
+        let a = input.step().get("jump");
+        assert!(a.pressed && a.held && a.injected);
+        let a = input.step().get("jump");
+        assert!(a.released && !a.held && a.injected, "released by the injection");
+        assert!(!input.step().held("jump"));
+    }
+
+    #[test]
+    fn blocked_real_input_does_not_reach_actions_but_injected_input_does() {
+        let mut input = jump_on_space();
+        input.key(KeyCode::Space, true);
+        assert!(input.step().held("jump"));
+        input.block_real(true);
+        assert!(input.step().released("jump"), "blocking lets go of real input");
+        input.key(KeyCode::Space, false);
+        input.key(KeyCode::Space, true);
+        let a = input.step().get("jump");
+        assert!(!a.held && !a.pressed, "a real press while blocked");
+
+        input.inject_press("jump");
+        let a = input.step().get("jump");
+        assert!(a.pressed && a.injected);
+        input.inject_release("jump");
+        assert!(input.step().released("jump"));
+
+        input.block_real(false);
+        input.key(KeyCode::Space, false);
+        input.key(KeyCode::Space, true);
+        let a = input.step().get("jump");
+        assert!(a.pressed && !a.injected, "real input works again");
     }
 
     #[test]

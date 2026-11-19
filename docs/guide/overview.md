@@ -62,6 +62,15 @@ them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
 The game in a window is a development build. It reads `game/` from disk and
 connects to the dev host. Only the dev host starts it.
 
+**A person may be watching, and playing, that same window while you work.**
+Their key presses reach the game as yours do. So keep pauses short and
+`resume` when you are done; check rules with game tests (`run_tests`, which
+run in worlds of their own and leave the window alone) rather than by
+pausing and stepping the live game; and take the controls with
+`block_real_input` only while you drive the game with `inject_input`. A
+line at the bottom of the window tells them when you have paused it, are
+fast-forwarding it or hold the controls (topic `workflow`).
+
 ## Rules that bite
 
 Each is explained where it belongs; these are the ones that cost the most
@@ -86,6 +95,14 @@ when missed.
   something.
 - **A file's kind comes from its name.** `ball.prefab.ron` is a prefab,
   wherever it is. Names are lower snake case and unique per kind.
+- **No file may be named after a Nybl keyword.** `match.component.ron`,
+  `for.prefab.ron` or `match.test.nybl` fail to load (`` `match` is a
+  reserved word in Nybl ``). Use `pair_match`, `matched`. The list is in
+  topic `world`.
+- **Maths is methods on numbers.** `x.min(y)`, `x.abs()`, `angle.sin()`;
+  `min(x, y)` fails with "Function `min` not found". `clamp` and `PI` need
+  `use std.math`. Loops use `range(0, n)`, not `0..n`. Topic `world`, "What
+  scripts can call", lists everything there is.
 - **y points down.** Positions are canvas units with +x right and +y down;
   "up" on screen is negative y. Rotations are radians, clockwise on screen.
   Velocities are units per second. Times are seconds. Colours are

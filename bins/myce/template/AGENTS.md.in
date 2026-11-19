@@ -25,3 +25,5 @@ revision `Cargo.lock` pins.
   `inspect_entity`, `run_tests`) after every change. A file that fails to
   load leaves the old version running.
 - Keep `Cargo.lock` committed: it pins the engine.
+- A person may be watching and playing the game window while you work.
+  Keep pauses short, `resume` when done, and check rules with `run_tests`.

@@ -12,6 +12,13 @@ processes it started when it exits. It stays up while games are built,
 started, stopped and crash, and several agent sessions may use it at once,
 all seeing the same processes.
 
+**A person may be watching and playing.** The game window is shared: the
+person who started the dev host may be watching it or playing it while you
+work, and their keyboard, mouse and controller reach the game as your
+`inject_input` does. Keep `pause` short and `resume` when done; prefer
+`run_tests` (separate headless worlds) for checking rules; use
+`block_real_input` only while you drive the game yourself.
+
 Connecting: Claude Code reads the project's `.mcp.json` (server `game`).
 Codex takes, in its `config.toml`:
 
@@ -48,19 +55,20 @@ Observe:
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
 | `screenshot` | | See the last rendered frame, as a PNG at canvas size. |
-| `query_entities` | `component`, `prefab` (substring), `limit` (default 100) | Find entities: id, prefab, parent, component names. |
+| `query_entities` | `component`, `prefab` (substring), `limit` (default 100) | Find entities: id, prefab, parent, component names, behaviours. |
 | `inspect_entity` | `entity` | Read one entity: every component and value, parent, children, behaviours, world transform. |
 | `scene_info` | | Current scene and its entity, start scene, root entity, tick, paused, every prefab. |
 | `performance` | | Tick, paused, entity count, fps, mean and max frame and step times. |
-| `read_trace` | `entity`, `event`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed. |
+| `read_trace` | `entity`, `event`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed, and whether an input action came from you or the person. |
 
 Control:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. |
-| `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps. It returns at once; the next tool call sees the steps done. |
-| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play: `press` holds an action until `release`; `tap` holds it for the next step only, even if that step comes later from `step`. An undeclared action is an error result. |
+| `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. `resume` also gives real input back. |
+| `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps, and stay paused. It answers once every step has run. |
+| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play: `press` holds an action until `release`; `tap` holds it for exactly one step, the next one, even if that step comes later from `step`. An undeclared action is an error result. |
+| `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
 | `load_scene` | `scene` | Replace the scene with a prefab now. Returns the new scene entity's id. |
 | `spawn_prefab` | `prefab`, `x`, `y` | Spawn one prefab under the scene, at `x`, `y` relative to it if given (else where the prefab puts it). Returns its id. |
@@ -80,6 +88,42 @@ Reference:
 | `reload_status` | | What the last reload loaded, the settings that need a restart, and every file that fails to load now. **Call it after every save.** |
 | `describe_game` | | Read what the loaded content declares, with each behaviour's wiring, and the host and test APIs. |
 | `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `workflow`. |
+
+### Stepping
+
+`step` with many ticks fast-forwards: the steps are spread over frames, as
+many per frame as fit in about 12 ms, so the window keeps drawing and the
+game visibly runs faster than real time. The answer comes when the last
+step has run and says how long it took:
+
+```text
+stepped from tick 462 to tick 3462 in 6.58 s; paused
+```
+
+A `screenshot` after it shows the world as the steps left it. Every call
+and file change that arrives while it runs waits and is handled after it,
+in order, so a `pause`, `resume` or `inspect_entity` made meanwhile sees
+the steps done. How fast it goes depends on the game: `performance` gives
+the time of one step; ask for fewer ticks when a step is slow, as a call
+not answered within 2 minutes is an error result (the steps still run).
+
+### Taking the controls
+
+Real input works unless you block it. To test a control without the
+person's key presses mixing in: `block_real_input`, then `inject_input`
+with `pause` and `step` as needed. Blocking lasts until
+`block_real_input` with `blocked: false`, `resume`, or a restart of the
+process; `pause` and `step` leave it as it is. While blocked, the person's
+keys do nothing. In `read_trace`, each `action_pressed` and
+`action_released` event has `input`: `injected` when only `inject_input`
+held the action, `real` otherwise.
+
+### The status line
+
+The window shows a line at its bottom edge when the game is not simply
+running: paused by you, fast-forwarding (`step 975 of 3000`), real input
+blocked, or how many game files fail to load. It is only for the person
+watching: `screenshot` never contains it.
 
 **Tools change only the running world.** What `eval`, `spawn_prefab`,
 `load_scene`, `inject_input` and `restore_world` do is never saved and is
@@ -131,13 +175,14 @@ after a save always sees that save applied.
   ],
   "last_reload": {
     "changed": ["game/game.ron", "game/paddle/paddle.behaviour.nybl"],
+    "reload": 6,
     "reloaded": ["settings `game`"],
     "settings_applied": ["title", "actions"],
     "settings_need_restart": ["canvas"],
     "tick": 4327
   },
   "recent_reports": [
-    "tick 4327: Content game/paddle/paddle.behaviour.nybl:8: Expected `)` but found `}`"
+    "tick 4327, reload 6: Content game/paddle/paddle.behaviour.nybl:8: Expected `)` but found `}`"
   ],
   "reloads": 6
 }
@@ -145,11 +190,14 @@ after a save always sees that save applied.
 
 - `failing` is every file that does not load now, each still running its
   last good version. Empty means everything on disk is loaded.
-- `last_reload` is the latest reload: the files it saw change, the
-  definitions it loaded again, and which changed `game.ron` settings it
-  applied or left for a restart.
-- `recent_reports` are the last 20 diagnostics other than prints, with
-  their tick and kind: a `Script` entry is a handler failing at run time.
+- `last_reload` is the latest reload, numbered: the files it saw change,
+  the definitions it loaded again, and which changed `game.ron` settings
+  it applied or left for a restart.
+- `recent_reports` are the last 20 diagnostics other than prints, each with
+  the tick it was made at, the number of reloads before it (`reload 0` is
+  before any) and its kind: a `Script` entry is a handler failing at run
+  time. Once a file loads again, the reports about it are dropped, so what
+  is listed is about the code that runs now. `failing` is what fails now.
 
 Then confirm the effect: `inspect_entity` for values, `screenshot` for
 looks, `describe_game` for declarations.
@@ -197,7 +245,9 @@ Every report has a kind, a file, a line and a message:
 error game/ball/ball.behaviour.nybl:17: Can't read field `x` on none
 ```
 
-`errors_only` keeps those lines and process exits. Prints show as
+`errors_only` keeps those lines, process exits and the reload lines
+(``[info] reload 7 at tick 912: behaviour `ball` ``), so an error followed by
+a reload of its file that lists nothing failing has been fixed. Prints show as
 `[info] <value>`, the dev host's own lines as `[host] ...`, and the game's
 raw output as `[stderr] ...`, which repeats each diagnostic and print with
 its kind. The engine also reports
@@ -427,7 +477,11 @@ changed two fields:
 - `cause` is the handler that sent the event: the event it was handling,
   its entity, behaviour and script line. It is absent for events from the
   engine or from tools: `tick`, input, a scene change, eval.
-- `changes` are the fields a handler changed, old to new: its own through
+- `input` on an `action_pressed` or `action_released` event: `injected`
+  when only `inject_input` held the action, `real` when the keyboard,
+  mouse or a controller did.
+- `changes` are the fields a handler changed, `old` to `new`, both always
+  present (an empty string is shown as `""`): its own through
   the returned `me`, others through `set`. `spawned`, `removed`, `sent` and
   `scene` are what it requested.
 - `failures` holds every failure inside the handler: its own error, a
@@ -473,10 +527,11 @@ changed two fields:
 - **Events dropped.** The `warning ... dropped` line names the chain: a
   handler sends an event that leads back to itself. Break the cycle or guard it with
   component state.
-- **Reproduce a bug exactly.** `pause`, `snapshot_world`, then `step` with
-  `inject_input` until it happens, reading `read_trace` as you go.
-  `restore_world` and step again to replay it; edit the script in between to
-  test a fix against the same world.
+- **Reproduce a bug exactly.** `pause`, `block_real_input`,
+  `snapshot_world`, then `step` with `inject_input` until it happens,
+  reading `read_trace` as you go. `restore_world` and step again to replay
+  it; edit the script in between to test a fix against the same world.
+  `resume` when done: it gives the person back the game and their controls.
 - **Fix a bug for good.** Write a game test that fails because of it, fix
   the script, and run the test.
 
