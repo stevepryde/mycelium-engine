@@ -24,6 +24,7 @@ const TEMPLATE: &[(&str, &str)] = &[
     (".mcp.json", include_str!("../template/mcp.json")),
     (".gitignore", include_str!("../template/gitignore")),
     ("AGENTS.md", include_str!("../template/AGENTS.md.in")),
+    ("CLAUDE.md", include_str!("../template/CLAUDE.md")),
     ("game/game.ron", include_str!("../template/game/game.ron")),
     (
         "game/main.prefab.ron",

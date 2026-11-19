@@ -95,8 +95,11 @@ The paddle game:
 )
 ```
 
-`start_scene` and `root` take effect at the next start of the game, not on
-reload.
+A saved `game.ron` applies `title`, `background`, `actions` and the three
+limits at once. `canvas`, `tick_rate`, `start_scene` and `root` apply only
+when the game starts: `reload_status` lists them under
+`settings_need_restart`, and `restart_process` applies them. A changed
+`start_scene` never switches the running scene; `load_scene` does.
 
 ## Components
 
@@ -192,9 +195,10 @@ Engine events (`builtins` adds `collision` and `timer`):
 | `action_pressed` | `action: Str` | to every entity, when an input action becomes held |
 | `action_released` | `action: Str` | to every entity, when an input action stops being held |
 
-Scripts cannot send these six. While an entity handles `removed` it still
-has its components and may make requests; it hears no other event, other
-scripts no longer see it, and it is deleted when the step ends.
+Scripts cannot send these, nor the built-in `collision` and `timer`.
+While an entity handles `removed` it still has its components and may
+make requests; it hears no other event, other scripts no longer see it,
+and it is deleted when the step ends.
 
 Delivery:
 
@@ -336,7 +340,10 @@ fn show(me) {
   `std.json` are available, and `use <name>` imports game module `<name>`.
   Nybl's own `rand` is disabled; use `random()` and its kin.
 - Limits per call: `max_script_steps` interpreter steps, 16 MiB of memory,
-  and a nesting depth of 64. Exceeding one fails the call.
+  and calls at most 12 deep, the handler counted: a handler's helper may
+  recurse 11 calls deep, and the 12th nested call fails. Exceeding one
+  fails the call (`Too much nested code across active
+  function calls`). Use loops, not recursion.
 
 ### Nybl in brief
 
@@ -366,7 +373,8 @@ fn helper(a, b) {
 
 `none` is the absent value. Records (`me.transform.position`) are copied by
 value: change a field and assign the record back through `me`, or write the
-path in full (`me.motion.velocity.x *= 1.05`). Maps are `{"key": value}`.
+path in full (`me.motion.velocity.x *= 1.05`). Maps are `{"key": value}`,
+read with `m["key"]`. `/` always gives a float: `3 / 2` is `1.5`.
 
 ### Host API
 
@@ -378,7 +386,7 @@ wrong name, field or value type fails the handler at that line.
 | `components(name, ...)` | Declares the handlers' components. Top of the script only. |
 | `time() -> Float` | Simulated seconds since the world began: `tick() / tick_rate`. |
 | `dt() -> Float` | Length of one step in seconds. |
-| `tick() -> Int` | Number of the current step, from 1. |
+| `tick() -> Int` | Number of the current step: 1 in the first step. |
 | `random() -> Float` | Next value of the seeded random stream, in `[0, 1)`. |
 | `random_range(low, high) -> Float` | Random float in `[low, high)`. |
 | `random_int(low, high) -> Int` | Random integer in `[low, high)`. |

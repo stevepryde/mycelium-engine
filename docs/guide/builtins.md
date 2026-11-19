@@ -227,7 +227,9 @@ actions: (
 - `action_held(name)` and `action_value(name)` read the state from any
   handler or answer.
 - Naming an action that `game.ron` does not declare is an error at that
-  script line. An unknown binding name is reported when the game starts.
+  script line. An unknown binding name (`GamepadSouth` instead of
+  `PadSouth`) is reported against `game.ron` when the game starts or
+  `game.ron` is saved; that binding is ignored and the rest work.
 - `inject_input` drives an action from MCP as a player would (topic
   `workflow`); `set_action` does it in a game test.
 

@@ -1,8 +1,9 @@
 # Built-in components and events
 
 The engine declares these in every game, beside `transform` and the engine
-events `tick`, `spawned`, `removed` and `scene_loaded`. A game cannot
-redeclare any of them. Use them in prefabs and in a behaviour's
+events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed` and
+`action_released`. A game cannot redeclare any of them, and scripts cannot
+send `collision` or `timer`. Use them in prefabs and in a behaviour's
 `components(..)` like any other component.
 
 Coordinates are canvas units, y down. Every field is optional in a prefab;
@@ -24,7 +25,7 @@ coordinates, unaffected by the camera.
 | `text` | `text` | `Str` | `""` | One line of text. |
 | | `size` | `Float` | `16.0` | Height in canvas units. |
 | | `align` | `Str` | `"center"` | `left`, `center` or `right` of the entity's position. |
-| `camera` | `zoom` | `Float` | `1.0` | The view is centred on this entity. With several cameras the lowest entity id is used; with none, the view is centred on the canvas. |
+| `camera` | `zoom` | `Float` | `1.0` | Above 0. The view is centred on this entity and shows `canvas / zoom` units. With several cameras the lowest entity id is used; with none, world (0, 0) is the canvas's top-left corner. |
 
 `rect`, `circle`, `sprite` and `text` also have `color: Str` (default
 `"#ffffff"`), `z: Float` (default `0.0`) and `screen: Bool` (default
@@ -122,7 +123,8 @@ None of this needs a script. A behaviour only reacts to `collision` and
 
 The ball bounces off the walls and paddles in the engine. Its script only
 serves it, speeds it up when a paddle hits it and serves it again after a
-goal. The goals are triggers that count the balls they see.
+goal. The goals are triggers that count the balls they see. The scene's
+camera centres the default 960 x 540 canvas on (0, 0).
 
 ```ron
 // ball.prefab.ron
@@ -172,7 +174,7 @@ goal. The goals are triggers that count the balls they see.
     description: "A trigger behind a paddle: it reports the ball without stopping it.",
     components: (
         transform: (),
-        collider: (size: (8.0, 600.0), trigger: true),
+        collider: (size: (8.0, 540.0), trigger: true),
         goal: (),                      // goal.component.ron: points: Int
     ),
     behaviours: ["goal"],
@@ -183,8 +185,9 @@ goal. The goals are triggers that count the balls they see.
 // court.prefab.ron: the scene
 (
     children: [
-        (prefab: "wall", components: (transform: (position: (0.0, 304.0)))),
-        (prefab: "wall", components: (transform: (position: (0.0, -304.0)))),
+        (components: (transform: (), camera: ())),
+        (prefab: "wall", components: (transform: (position: (0.0, 266.0)))),
+        (prefab: "wall", components: (transform: (position: (0.0, -266.0)))),
         (prefab: "paddle", components: (transform: (position: (-360.0, 0.0)))),
         (prefab: "paddle", components: (transform: (position: (360.0, 0.0)))),
         (prefab: "goal", components: (transform: (position: (-412.0, 0.0)))),

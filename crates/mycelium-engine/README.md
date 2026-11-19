@@ -22,7 +22,7 @@ fn main() {
 editor = ["mycelium-engine/editor"]
 
 [dependencies]
-mycelium-engine = { git = "...", rev = "..." }
+mycelium-engine.workspace = true   # the game's Cargo.toml names the engine; Cargo.lock pins it
 ```
 
 `run(content_dir)` runs a standalone process until its window closes. The
