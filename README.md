@@ -1,9 +1,10 @@
 # Mycelium Engine
 
-A game-focused Rust runtime intended to combine [SGL](https://github.com/stevepryde/sgl) for rendering, ideas and reusable components from [Mycelium Substrate](https://github.com/stevepryde/mycelium-substrate), and [Nybl](https://github.com/stevepryde/nybl-lang) for scripting. The runtime is intended to be optimised for games rather than apps. The existing Mycelium Substrate may also be useful for a multiplayer server; that integration is not decided.
+An AI-first game engine. An AI agent builds a game while it runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and data, by pointing MCP at the running game, and ships it as a standalone executable for native or web. Rendering, input and transports come from [SGL](https://github.com/stevepryde/sgl). The model borrows ideas from [Mycelium Substrate](https://github.com/stevepryde/mycelium-substrate) without depending on it.
 
-This repository is a scaffold only. None of those projects are dependencies yet.
+This repository is a scaffold plus specs. SGL and Nybl are not dependencies yet.
 
+- `specs/`: [architecture](specs/architecture.md), [world model](specs/world.md), [game projects](specs/projects.md), [authoring](specs/authoring.md), [multiplayer](specs/multiplayer.md), [roadmap](specs/roadmap.md) and [decisions](specs/decisions.md).
 - `crates/`: reusable libraries, starting with `mycelium-core`.
 - `bins/`: executables, starting with the `mycelium-engine` smoke binary.
 

@@ -1,0 +1,78 @@
+# Architecture
+
+Mycelium Engine is an AI-first game engine. An AI agent builds a game while it
+runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and
+data, and ships it as a standalone executable. Rendering, input, transports
+and deterministic helpers come from [SGL](https://github.com/stevepryde/sgl).
+
+AI coding agents author the engine and the games; the owner steers. Nothing
+may depend on a person performing a step in a GUI ([D-8](decisions.md)).
+
+Related contracts: [world model](world.md), [projects](projects.md),
+[authoring](authoring.md), [multiplayer](multiplayer.md). Order of work:
+[roadmap](roadmap.md).
+
+## Requirements
+
+- **ARCH-1** The engine is a Rust library that a game's binaries link. The
+  engine owns the loop, window, world, rendering, input, networking and script
+  hosting. The game supplies content.
+- **ARCH-2** A game is content: Nybl scripts, data (scenes, definitions,
+  settings) and assets. Only scripts contain code. Authored data is RON
+  ([D-15](decisions.md)).
+- **ARCH-3** Persistent game state must live in the engine-owned world, never
+  only inside a script instance. A script instance must be discardable and
+  reloadable at any tick boundary without losing world state
+  ([D-11](decisions.md)).
+- **ARCH-4** Scripts must run sandboxed. They reach only the engine's host API,
+  with no ambient filesystem, network or clock. Every script call must be
+  bounded, so a runaway script produces a diagnostic and not a hang.
+- **ARCH-5** Simulation must run at a fixed step and must not depend on
+  rendering, a window or wall-clock time. Rendering interpolates between
+  steps.
+- **ARCH-6** A process runs in one role: standalone, server or client
+  ([NET-2](multiplayer.md)).
+- **ARCH-7** Client and standalone must build for native desktop and for the
+  browser (`wasm32-unknown-unknown` with WebGPU), on the platforms SGL
+  supports. The server must build headless, without wgpu or winit.
+- **ARCH-8** Editor capability (control channel, hot reload, introspection)
+  must sit behind a Cargo feature. A build without it must contain no control
+  channel, no file watching and no socket other than gameplay networking.
+- **ARCH-9** Everything an agent needs to know or do to build, run, inspect,
+  test and release a game must be reachable through project files or the
+  control channel.
+- **ARCH-10** 2D on `sgl-2d` comes first. The world model must not rule out
+  3D on `sgl-3d` ([D-5](decisions.md)).
+
+## Stack
+
+- Rust 2024. `sgl-core`, `sgl-net`, `sgl-input`, `sgl-2d`, and later
+  `sgl-3d`.
+- `nybl-lang` for scripting, on its tree-walker first. Which Nybl engine runs
+  scripts stays an internal choice, changed only on a measurement of engine
+  workloads ([D-18](decisions.md)).
+- Depend on published SGL and Nybl releases. When the engine needs a change in
+  either, make it in that project; do not fork or vendor a patched copy.
+  Audio is such a change: it is added to SGL ([D-14](decisions.md)).
+
+## Planned crates
+
+Only `mycelium-core` exists. Create each of the others when code needs a home.
+
+| Crate | Owns |
+| --- | --- |
+| `mycelium-core` | World, definitions, project and bundle loading, Nybl hosting, fixed-step simulation, replication. No wgpu or winit. |
+| `mycelium-client` | Window or canvas, rendering, input, client connection. |
+| `mycelium-server` | Headless host and transport listeners. No wgpu or winit. |
+| `mycelium-editor` | In-process half of the control channel: reload, introspection, capture, input injection. |
+| `mycelium-dev` | Dev host: MCP endpoint, process supervision, build and export. Never linked by a game process. |
+| `mycelium-engine` | Facade that games depend on. Features select the role and `editor`. |
+| `myce` (binary) | The command: creates a game repository, and inside one runs that game's pinned dev host ([PROJ-10](projects.md)). |
+
+The scaffold's `bins/mycelium-engine` smoke binary becomes `myce` when the
+facade crate takes its name ([D-20](decisions.md)).
+
+## Open questions
+
+- Physics beyond `sgl-core` arcade collision.
+- AOT-compiling scripts with `nybl-compile` for release builds.
