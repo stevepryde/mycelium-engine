@@ -98,3 +98,12 @@ a new one instead of rewriting it.
 - **D-26** Wiring is read from the script, with literal event and ask names,
   not declared beside it.
   *Why:* a separate declaration can drift from the code.
+- **D-27** A handler is `on_<event>(me, event)` and returns `me`, which holds
+  the components the behaviour declares. A behaviour has no top-level state.
+  An addressed event reaches that entity only. Reads of other entities see
+  the world as of the last handler that returned.
+  *Why:* own-component access then crosses the host boundary once per call,
+  and a failed handler has nothing to roll back.
+- **D-28** The engine reads RON with its own reader.
+  *Why:* validation reports need the line of every value, which the `ron`
+  crate does not keep.

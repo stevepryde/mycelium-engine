@@ -10,6 +10,7 @@
 //! `README.md` beside this crate is the reference for file naming and
 //! formats, the handler signature, the script host API and the step order.
 
+pub mod builtins;
 mod defs;
 mod diagnostics;
 mod project;

@@ -4,6 +4,9 @@ Entities carry data, behaviours react to events, and nothing else holds
 state. The engine's own systems do the per-frame work in Rust; scripts make
 the decisions ([D-19](decisions.md)).
 
+The exact file names and formats, handler signature, script host API and step
+order are in the [core reference](../crates/mycelium-core/README.md).
+
 | Concept | What it is |
 | --- | --- |
 | Entity | An id, a set of components and an optional parent. |
@@ -51,7 +54,7 @@ the decisions ([D-19](decisions.md)).
 - **WORLD-11** Engine systems in Rust carry the per-frame load: transforms,
   drawing, cameras, movement, collision, timers, animation and input mapping.
   A behaviour should rarely need a handler that runs every tick.
-  *Why:* each script call costs about a microsecond
+  *Why:* each script call costs a few microseconds
   ([D-18](decisions.md)).
 - **WORLD-12** Scripts read input as named actions bound in RON, never raw
   keys or buttons.
@@ -114,10 +117,6 @@ the decisions ([D-19](decisions.md)).
 
 ## Open questions
 
-- Handler signature: how components arrive and how changes return.
-- Whether an entity-addressed event also reaches its ancestors.
-- How a behaviour reads other entities: queries, and what state they see
-  inside a step.
 - What a reload does when a component definition changes shape under live
   state.
 - A batch form of handler for behaviours attached to many entities.

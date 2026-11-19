@@ -154,7 +154,7 @@ impl World {
             queue: VecDeque::new(),
         };
         state.entities.insert(root, Entity::new(None));
-        Self {
+        let mut world = Self {
             defs: Definitions::engine(),
             scripts: BTreeMap::new(),
             state,
@@ -162,7 +162,9 @@ impl World {
             diagnostics: Diagnostics::default(),
             chain: Vec::new(),
             delivered: 0,
-        }
+        };
+        crate::builtins::install(&mut world);
+        world
     }
 
     /// Declare a component from Rust. Do this before loading a project, so
