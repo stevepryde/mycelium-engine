@@ -37,7 +37,8 @@ time. `Stepping::Steps(n)` runs exactly `n`. Paused and manually stepped
 frames draw with `alpha = 1`.
 
 `Ctx` offers `input()` (bindings and injection), `load_texture(png_bytes)`,
-`texture_size`, `canvas`, `capture()` and `quit()`.
+`texture_size`, `canvas`, `capture()`, `set_title(..)` (ignored headless) and
+`quit()`.
 
 ## Frame and draw list
 

@@ -87,6 +87,7 @@ pub struct Ctx<'a> {
     graphics: Option<(&'a Gpu, &'a mut Scene)>,
     input: &'a mut Input,
     quit: &'a mut bool,
+    title: &'a mut Option<String>,
 }
 
 impl Ctx<'_> {
@@ -127,6 +128,11 @@ impl Ctx<'_> {
         *self.quit = true;
     }
 
+    /// Rename the window. Headless clients ignore it.
+    pub fn set_title(&mut self, title: &str) {
+        *self.title = Some(title.to_owned());
+    }
+
     fn graphics(&mut self) -> Result<(&Gpu, &mut Scene), Error> {
         self.graphics
             .as_mut()
@@ -142,6 +148,8 @@ pub(crate) struct Driver {
     frame: Frame,
     started: bool,
     pub(crate) quit: bool,
+    /// A new window title asked for by the app, not yet applied.
+    pub(crate) title: Option<String>,
 }
 
 impl Driver {
@@ -158,6 +166,7 @@ impl Driver {
             frame: Frame::new(config.canvas),
             started: false,
             quit: false,
+            title: None,
         }
     }
 
@@ -177,6 +186,7 @@ impl Driver {
                 graphics: graphics.as_mut().map(|(gpu, scene)| (*gpu, &mut **scene)),
                 input: &mut self.input,
                 quit: &mut self.quit,
+                title: &mut self.title,
             };
             if !self.started {
                 self.started = true;

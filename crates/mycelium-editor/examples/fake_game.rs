@@ -1,5 +1,6 @@
-//! A stand-in game loop for exercising the dev host: answers `describe_game` and
-//! `screenshot`, leaves every other tool unhandled, and logs `files_changed` notices.
+//! A stand-in game loop for exercising the dev host: answers `describe_game`, `screenshot`
+//! and `scene_info` (with every changed file it has been told of), leaves every other tool
+//! unhandled, and logs `files_changed` notices.
 
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ fn main() {
         println!("no dev host; exiting");
         return;
     };
+    let mut changed: Vec<String> = Vec::new();
     loop {
         // Tick boundary.
         for event in link.poll() {
@@ -31,9 +33,15 @@ fn main() {
                             mime_type: "image/png".into(),
                         }],
                     }),
+                    "scene_info" => request.respond(ToolOutcome::Ok {
+                        content: vec![Content::Text {
+                            text: format!("changed so far: {}", changed.join(", ")),
+                        }],
+                    }),
                     _ => {} // Dropped: answers "not implemented".
                 },
                 Event::FilesChanged(paths) => {
+                    changed.extend(paths.iter().cloned());
                     link.log(
                         LogLevel::Info,
                         format!("files_changed: {}", paths.join(", ")),

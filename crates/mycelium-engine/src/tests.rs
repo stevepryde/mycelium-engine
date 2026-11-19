@@ -1,5 +1,6 @@
 //! A known world run through the real client, headless.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mycelium_client::{Capture, Headless};
@@ -14,7 +15,7 @@ fn game(files: &[(&str, &str)]) -> Game {
         .fold(MemorySource::new(), |source, (path, text)| {
             source.with(path, *text)
         });
-    let mut game = Game::new(Box::new(source), "game/".to_string(), 7);
+    let mut game = Game::new(Arc::new(source), "game/".to_string(), 7);
     game.collected = Some(Vec::new());
     game
 }
@@ -56,7 +57,10 @@ fn assert_near(capture: &Capture, (x, y): (u32, u32), expected: [u8; 3], what: &
 #[test]
 fn drawing_components_are_drawn_where_the_world_places_them() {
     let mut game = game(&[
-        ("game.ron", r#"(start_scene: "scene", tick_rate: 10)"#),
+        (
+            "game.ron",
+            r##"(start_scene: "scene", tick_rate: 10, background: "#101418")"##,
+        ),
         ("scene.prefab.ron", DRAW_SCENE),
         ("mover.behaviour.nybl", MOVER),
     ]);
@@ -104,8 +108,8 @@ fn drawing_components_are_drawn_where_the_world_places_them() {
 
 #[cfg(feature = "editor")]
 mod editor {
-    use mycelium_client::{ActionState, App, Ctx, Frame, Stepping};
-    use mycelium_core::Value;
+    use mycelium_client::{ActionState, App, Binding, Ctx, Frame, KeyCode, Stepping};
+    use mycelium_core::{DiskSource, Value};
     use mycelium_editor::ToolOutcome;
     use serde_json::{Value as Json, json};
 
@@ -115,6 +119,8 @@ mod editor {
     /// requests are.
     struct Driven {
         game: Game,
+        /// File change notices, as the dev host sends them.
+        changes: Vec<Vec<String>>,
         calls: Vec<(&'static str, Json)>,
         answers: Vec<ToolOutcome>,
         /// Whether `flip` was held, per step.
@@ -126,6 +132,9 @@ mod editor {
             self.game.init(ctx);
         }
         fn frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
+            for paths in std::mem::take(&mut self.changes) {
+                self.game.files_changed(&paths, ctx);
+            }
             for (tool, args) in std::mem::take(&mut self.calls) {
                 let answer = self.game.handle(tool, &args, ctx).expect("implemented");
                 self.answers.push(answer);
@@ -141,26 +150,33 @@ mod editor {
         }
     }
 
-    /// A lamp that toggles on the `flip` action.
-    fn lamp_game() -> (Driven, Headless) {
-        let game = game(&[
-            ("game.ron", r#"(start_scene: "room", tick_rate: 10)"#),
-            ("flip.event.ron", "()"),
-            ("lamp.component.ron", "(fields: (on: (type: Bool)))"),
-            ("room.prefab.ron", r#"(children: [(behaviours: ["lamp"])])"#),
-            (
-                "lamp.behaviour.nybl",
-                "components(\"lamp\")\n\npub fn on_flip(me, event) {\n    me.lamp.on = !me.lamp.on\n    return me\n}\n",
-            ),
-        ]);
+    const LAMP_GAME: &[(&str, &str)] = &[
+        (
+            "game.ron",
+            r#"(start_scene: "room", tick_rate: 10, actions: (flip: ["Space"]))"#,
+        ),
+        ("lamp.component.ron", "(fields: (on: (type: Bool)))"),
+        ("room.prefab.ron", r#"(children: [(behaviours: ["lamp"])])"#),
+        ("lamp.behaviour.nybl", LAMP),
+    ];
+
+    const LAMP: &str = "components(\"lamp\")\n\npub fn on_action_pressed(me, event) {\n    if event.action == \"flip\" {\n        me.lamp.on = !me.lamp.on\n    }\n    return me\n}\n";
+
+    fn driven(game: Game) -> (Driven, Headless) {
         let client = Headless::without_gpu(&game.config);
         let driven = Driven {
             game,
+            changes: Vec::new(),
             calls: Vec::new(),
             answers: Vec::new(),
             flip_held: Vec::new(),
         };
         (driven, client)
+    }
+
+    /// A lamp that toggles on the `flip` action.
+    fn lamp_game() -> (Driven, Headless) {
+        driven(game(LAMP_GAME))
     }
 
     fn call(app: &mut Driven, client: &mut Headless, tool: &'static str, args: Json) {
@@ -235,5 +251,86 @@ mod editor {
             matches!(app.answers.last(), Some(ToolOutcome::Error { .. })),
             "an undeclared action is refused"
         );
+    }
+
+    fn answer_text(app: &Driven) -> String {
+        match app.answers.last() {
+            Some(ToolOutcome::Ok { content }) => match &content[0] {
+                mycelium_editor::Content::Text { text } => text.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reload_applies_game_ron_live_and_keeps_the_last_good_script() {
+        let dir =
+            std::env::temp_dir().join(format!("mycelium-engine-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        for (path, text) in LAMP_GAME {
+            write(path, text);
+        }
+        let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7);
+        game.collected = Some(Vec::new());
+        let (mut app, mut client) = driven(game);
+        call(&mut app, &mut client, "pause", json!({}));
+
+        // Rebound to F with no script change, and a binding name that does
+        // not exist; a new background; a canvas the window cannot take live.
+        write(
+            "game.ron",
+            r##"(start_scene: "room", tick_rate: 10, background: "#203040", canvas: (320, 200),
+                actions: (flip: ["KeyF", "KeyNope"]))"##,
+        );
+        // A script that does not parse: the lamp keeps the version that did.
+        write(
+            "lamp.behaviour.nybl",
+            "components(\"lamp\")\n\npub fn on_action_pressed(me, event) {\n    me.lamp.on = \n",
+        );
+        app.changes.push(vec![
+            "game/game.ron".into(),
+            "game/lamp.behaviour.nybl".into(),
+        ]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        let status: Json = serde_json::from_str(&answer_text(&app)).unwrap();
+
+        let flip = &client.input().bindings().actions["flip"];
+        assert_eq!(flip, &[Binding::Key(KeyCode::KeyF)], "rebound live");
+        let reports = app.game.collected.as_ref().unwrap();
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.file == "game.ron" && r.message.contains("KeyNope")),
+            "the unknown binding is reported: {reports:?}"
+        );
+        let last = &status["last_reload"];
+        assert_eq!(
+            last["settings_applied"],
+            json!(["actions", "background"]),
+            "{status}"
+        );
+        assert_eq!(last["settings_need_restart"], json!(["canvas"]), "{status}");
+        let failing = status["failing"].as_array().unwrap();
+        assert!(
+            failing.len() == 1
+                && failing[0]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("game/lamp.behaviour.nybl:"),
+            "the broken script is failing, with file and line: {status}"
+        );
+
+        call(
+            &mut app,
+            &mut client,
+            "inject_input",
+            json!({ "action": "flip", "state": "tap" }),
+        );
+        call(&mut app, &mut client, "step", json!({}));
+        assert!(lamp_on(&app), "the last good script still runs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

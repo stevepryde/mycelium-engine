@@ -1,21 +1,34 @@
-//! Editor builds only: the control channel to the dev host and the
-//! game-side tools it forwards (`mycelium_protocol::game_tools`).
+//! Editor builds only: the control channel to the dev host, hot reload,
+//! and the game-side tools it forwards (`mycelium_protocol::game_tools`).
 
 use std::collections::VecDeque;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use mycelium_client::{Ctx, Stepping};
-use mycelium_core::{Diagnostic, DiagnosticKind, EntityId, Value, World};
-use mycelium_editor::{Content, EditorLink, Event, LogLevel, Severity, ToolOutcome};
+use mycelium_core::{
+    ContentSource, Diagnostic, DiagnosticKind, EntityId, FieldDef, HOST_API, HostFunction,
+    RecordDef, Settings, TEST_API, TestReport, Value, World,
+};
+use mycelium_editor::{Content, EditorLink, Event, LogLevel, Request, Severity, ToolOutcome};
 use serde_json::{Value as Json, json};
 
-use crate::{Game, seams};
+use crate::{Game, title};
 
 /// Frames and steps the performance figures cover.
 const SAMPLES: usize = 120;
 /// Most ticks one `step` call may ask for.
 const MAX_STEP_TICKS: u64 = 10_000;
+/// Snapshots held at once; past this the oldest is dropped.
+const MAX_SNAPSHOTS: usize = 16;
+/// Reports other than prints kept for `reload_status`.
+const RECENT_REPORTS: usize = 20;
+/// Trace events `read_trace` returns when not given a limit.
+const TRACE_LIMIT: usize = 20;
+/// Stack of the thread game tests run on. Deep script nesting overflows a
+/// spawned thread's 2 MiB in an unoptimised build.
+const TEST_STACK: usize = 64 << 20;
 
 #[derive(Default)]
 pub(crate) struct Editor {
@@ -29,19 +42,49 @@ pub(crate) struct Editor {
     last_frame: Option<Instant>,
     frame_times: VecDeque<Duration>,
     step_times: VecDeque<Duration>,
+    /// Screenshots asked for, answered once the frame drawn after the
+    /// request (and after any reload that came before it) exists.
+    screenshots: Vec<Request>,
+    /// Game test runs in progress, each on its own thread.
+    tests: Vec<(Request, JoinHandle<TestReport>)>,
+    /// Named snapshots, oldest first.
+    snapshots: VecDeque<(String, String)>,
+    snapshots_taken: u64,
+    reloads: u64,
+    /// What the latest reload changed and did.
+    last_reload: Option<Json>,
+    /// Every content file whose present content is not what is running.
+    failing: Vec<Diagnostic>,
+    /// The latest reports other than prints, each with its tick.
+    recent: VecDeque<(u64, Diagnostic)>,
 }
 
 impl Editor {
+    /// Learn which content files failed to load at start.
+    pub(crate) fn started(&mut self, world: &mut World, source: &dyn ContentSource) {
+        // A reload of nothing tries only the files that failed, reports
+        // nothing that was reported already, and lists every failure.
+        self.failing = world.reload(source, &[]).failed;
+    }
+
     pub(crate) fn stepped(&mut self, took: Duration) {
         push_sample(&mut self.step_times, took);
     }
 
-    /// Send a report to the dev host's logs.
-    pub(crate) fn send_report(&self, label: &str, report: Diagnostic) {
+    /// Keep a report for `reload_status` and send it to the dev host's logs.
+    pub(crate) fn send_report(&mut self, label: &str, tick: u64, report: Diagnostic) {
+        if report.kind != DiagnosticKind::Log {
+            if self.recent.len() == RECENT_REPORTS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((tick, report.clone()));
+        }
         let Some(link) = &self.link else { return };
         let severity = match report.kind {
             DiagnosticKind::Log => return link.log(LogLevel::Info, report.message),
-            DiagnosticKind::EventDropped => Severity::Warning,
+            DiagnosticKind::EventDropped | DiagnosticKind::Wiring | DiagnosticKind::Input => {
+                Severity::Warning
+            }
             DiagnosticKind::Content | DiagnosticKind::Script => Severity::Error,
         };
         link.diagnostic(mycelium_editor::Diagnostic {
@@ -62,13 +105,23 @@ fn push_sample(samples: &mut VecDeque<Duration>, sample: Duration) {
 }
 
 impl Game {
-    /// Per frame, stepping or not: answer the dev host and decide whether
-    /// the simulation runs.
+    /// Per frame, stepping or not: answer the dev host, apply file changes
+    /// and decide whether the simulation runs.
+    ///
+    /// The dev host sends a change notice before any tool call made after
+    /// the change, on the same channel, so a reload is applied here before
+    /// the tools that follow it are answered.
     pub(crate) fn editor_frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
         let now = Instant::now();
         if let Some(last) = self.editor.last_frame.replace(now) {
             push_sample(&mut self.editor.frame_times, now - last);
         }
+        // Called from here, capture reads the previous frame: the one drawn
+        // after these requests arrived.
+        for request in std::mem::take(&mut self.editor.screenshots) {
+            request.respond(outcome(screenshot(ctx)));
+        }
+        self.finish_tests();
         let tick = self.world.tick();
         self.editor.taps.retain(|(action, pressed_at)| {
             let done = tick > *pressed_at;
@@ -84,23 +137,17 @@ impl Game {
         };
         for event in events {
             match event {
-                Event::Request(request) => {
-                    if let Some(outcome) = self.handle(&request.tool, &request.args, ctx) {
-                        request.respond(outcome);
+                Event::FilesChanged(paths) => self.files_changed(&paths, ctx),
+                Event::Request(request) => match request.tool.as_str() {
+                    "screenshot" => self.editor.screenshots.push(request),
+                    "run_tests" => self.start_tests(request),
+                    _ => {
+                        if let Some(outcome) = self.handle(&request.tool, &request.args, ctx) {
+                            request.respond(outcome);
+                        }
+                        // Dropped unanswered: "not implemented".
                     }
-                    // Dropped unanswered: "not implemented".
-                }
-                Event::FilesChanged(paths) => {
-                    let changed: Vec<String> = paths
-                        .iter()
-                        .filter_map(|path| path.strip_prefix(&self.label))
-                        .map(str::to_string)
-                        .collect();
-                    if !changed.is_empty() {
-                        self.drawing.forget_textures(&changed);
-                        seams::reload(&mut self.world, self.source.as_ref(), &changed);
-                    }
-                }
+                },
             }
         }
 
@@ -109,6 +156,113 @@ impl Game {
             0 => Stepping::Run,
             n => Stepping::Steps(n),
         }
+    }
+
+    /// Reload what changed under the content directory. `paths` are
+    /// project paths (`game/...`); others are ignored.
+    pub(crate) fn files_changed(&mut self, paths: &[String], ctx: &mut Ctx<'_>) {
+        let changed: Vec<String> = paths
+            .iter()
+            .filter_map(|path| path.strip_prefix(&self.label))
+            .map(str::to_string)
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        self.drawing.forget_textures(&changed);
+        let before = self.world.definitions().settings.clone();
+        let report = self.world.reload(self.source.as_ref(), &changed);
+        let (applied, restart) = self.settings_changed(&before, ctx);
+
+        let reloaded: Vec<String> = report
+            .reloaded
+            .iter()
+            .map(|r| {
+                let removed = if r.removed { " (removed)" } else { "" };
+                format!("{:?} `{}`{removed}", r.kind, r.name).to_lowercase()
+            })
+            .collect();
+        let failing: Vec<String> = report.failed.iter().map(|d| self.located(d)).collect();
+        let mut summary = format!("reload: {}", or_none(&reloaded));
+        if !failing.is_empty() {
+            summary += &format!("; failing, last good version kept: {}", failing.join("; "));
+        }
+        if !restart.is_empty() {
+            summary += &format!("; needs a restart: {}", restart.join(", "));
+        }
+        if let Some(link) = &self.editor.link {
+            link.log(LogLevel::Info, summary);
+        }
+        self.editor.reloads += 1;
+        self.editor.last_reload = Some(json!({
+            "tick": self.world.tick(),
+            "changed": changed.iter().map(|path| format!("{}{path}", self.label)).collect::<Vec<_>>(),
+            "reloaded": reloaded,
+            "settings_applied": applied,
+            "settings_need_restart": restart,
+        }));
+        self.editor.failing = report.failed;
+        // Reports from the reload, so tools answered next see them.
+        self.flush();
+    }
+
+    /// Apply what changed in `game.ron` that the client can take live, and
+    /// name what takes a restart.
+    fn settings_changed(
+        &mut self,
+        before: &Settings,
+        ctx: &mut Ctx<'_>,
+    ) -> (Vec<&'static str>, Vec<&'static str>) {
+        let after = self.world.definitions().settings.clone();
+        let mut applied = Vec::new();
+        let mut restart = Vec::new();
+        if before.actions != after.actions || before.background != after.background {
+            self.present(&after);
+            ctx.input().set_bindings(self.bindings.clone());
+        }
+        if before.title != after.title {
+            ctx.set_title(title(&after));
+        }
+        let live = [
+            ("title", before.title != after.title),
+            ("actions", before.actions != after.actions),
+            ("background", before.background != after.background),
+            (
+                "max_event_chain",
+                before.max_event_chain != after.max_event_chain,
+            ),
+            (
+                "max_events_per_step",
+                before.max_events_per_step != after.max_events_per_step,
+            ),
+            (
+                "max_script_steps",
+                before.max_script_steps != after.max_script_steps,
+            ),
+        ];
+        applied.extend(
+            live.iter()
+                .filter(|(_, changed)| *changed)
+                .map(|(name, _)| *name),
+        );
+        let later = [
+            ("canvas", before.canvas != after.canvas),
+            ("tick_rate", before.tick_rate != after.tick_rate),
+            ("start_scene", before.start_scene != after.start_scene),
+            ("root", before.root != after.root),
+        ];
+        restart.extend(
+            later
+                .iter()
+                .filter(|(_, changed)| *changed)
+                .map(|(name, _)| *name),
+        );
+        (applied, restart)
+    }
+
+    /// A report as `game/file:line: message`.
+    fn located(&self, report: &Diagnostic) -> String {
+        located(&self.label, report)
     }
 
     /// Answer one game-side tool, or `None` for a tool this build does not
@@ -143,14 +297,17 @@ impl Game {
                 )))
             }),
             "spawn_prefab" => self.spawn_prefab(args),
+            "eval" => self.eval(args),
+            "read_trace" => self.read_trace(args),
+            "snapshot_world" => self.snapshot_world(args),
+            "restore_world" => self.restore_world(args, ctx),
+            "describe_game" => Ok(self.describe_game()),
+            "reload_status" => Ok(self.reload_status()),
             _ => return None,
         };
         // A tool may have made reports (a scene that failed to build).
         self.flush();
-        Some(match result {
-            Ok(content) => ToolOutcome::Ok { content },
-            Err(message) => ToolOutcome::Error { message },
-        })
+        Some(outcome(result))
     }
 
     fn step_ticks(&mut self, args: &Json) -> Result<Vec<Content>, String> {
@@ -172,8 +329,9 @@ impl Game {
 
     fn inject_input(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
         let action = string_arg(args, "action")?;
-        if !self.bindings.actions.contains_key(action) {
-            let known: Vec<&str> = self.bindings.actions.keys().map(String::as_str).collect();
+        let declared = &self.world.definitions().settings.actions;
+        if !declared.contains_key(action) {
+            let known: Vec<&str> = declared.keys().map(String::as_str).collect();
             return Err(format!(
                 "unknown action `{action}`; the game declares: {}",
                 known.join(", ")
@@ -268,6 +426,307 @@ impl Game {
             "spawned `{prefab}` as entity {id} under entity {parent}"
         )))
     }
+
+    fn eval(&mut self, args: &Json) -> Result<Vec<Content>, String> {
+        let code = string_arg(args, "code")?;
+        match self.world.eval(code) {
+            Ok(done) => Ok(json_text(
+                &json!({ "value": done.value, "output": done.output }),
+            )),
+            Err(failed) => {
+                let line = failed
+                    .line
+                    .map(|l| format!(" at line {l}"))
+                    .unwrap_or_default();
+                let mut message = format!("eval failed{line}, nothing changed: {}", failed.message);
+                if !failed.output.is_empty() {
+                    message += &format!("\nprinted: {}", failed.output.join("\n"));
+                }
+                Err(message)
+            }
+        }
+    }
+
+    fn read_trace(&self, args: &Json) -> Result<Vec<Content>, String> {
+        let entity = match args.get("entity") {
+            None | Some(Json::Null) => None,
+            Some(_) => Some(entity_arg(args)?),
+        };
+        let event = args.get("event").and_then(Json::as_str);
+        let limit = args
+            .get("limit")
+            .and_then(Json::as_u64)
+            .map_or(TRACE_LIMIT, |n| n.max(1) as usize);
+        let mut events = self.world.trace(entity, event);
+        if let Some(changed) = args.get("changed").and_then(Json::as_str) {
+            let (component, field) = match changed.split_once('.') {
+                Some((component, field)) => (component, Some(field)),
+                None => (changed, None),
+            };
+            for traced in &mut events {
+                traced.handlers.retain(|handler| {
+                    handler.changes.iter().any(|change| {
+                        change.component == component && field.is_none_or(|f| change.field == f)
+                    })
+                });
+            }
+            events.retain(|traced| !traced.handlers.is_empty());
+        }
+        let total = events.len();
+        let shown = &events[total.saturating_sub(limit)..];
+        let mut out = json!({ "matching": total, "events": shown });
+        compact(&mut out);
+        Ok(text(out.to_string()))
+    }
+
+    fn snapshot_world(&mut self, args: &Json) -> Result<Vec<Content>, String> {
+        self.editor.snapshots_taken += 1;
+        let name = match args.get("name").and_then(Json::as_str) {
+            Some(name) => name.to_string(),
+            None => format!("s{}", self.editor.snapshots_taken),
+        };
+        let snapshot = self.world.snapshot();
+        let snapshots = &mut self.editor.snapshots;
+        snapshots.retain(|(held, _)| *held != name);
+        snapshots.push_back((name.clone(), snapshot));
+        if snapshots.len() > MAX_SNAPSHOTS {
+            snapshots.pop_front();
+        }
+        let held: Vec<&str> = snapshots.iter().map(|(name, _)| name.as_str()).collect();
+        Ok(text(format!(
+            "saved snapshot `{name}` at tick {} ({} entities). Held, oldest first: {}",
+            self.world.tick(),
+            self.world.entities().count(),
+            held.join(", ")
+        )))
+    }
+
+    fn restore_world(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
+        let snapshots = &self.editor.snapshots;
+        let held = || {
+            let names: Vec<&str> = snapshots.iter().map(|(name, _)| name.as_str()).collect();
+            or_none(&names)
+        };
+        let (name, snapshot) = match args.get("snapshot").and_then(Json::as_str) {
+            Some(name) => snapshots
+                .iter()
+                .find(|(held, _)| held == name)
+                .ok_or_else(|| format!("no snapshot `{name}`; held: {}", held()))?,
+            None => snapshots
+                .back()
+                .ok_or("no snapshot taken yet; call snapshot_world first")?,
+        };
+        self.world.restore(snapshot).map_err(|why| {
+            format!(
+                "snapshot `{name}` no longer fits what is loaded; the world is unchanged: {why}"
+            )
+        })?;
+        let name = name.clone();
+        // Taps are timed by tick, which just moved.
+        for (action, _) in self.editor.taps.drain(..) {
+            ctx.input().inject_release(&action);
+        }
+        self.drawing.remember(&self.world);
+        Ok(text(format!(
+            "restored snapshot `{name}`: tick {}, {} entities",
+            self.world.tick(),
+            self.world.entities().count()
+        )))
+    }
+
+    fn describe_game(&self) -> Vec<Content> {
+        let defs = self.world.definitions();
+        let wiring = self.world.wiring();
+        let label = &self.label;
+        let record = |def: &RecordDef| {
+            let mut out = json!({
+                "description": def.description,
+                "fields": fields(&def.fields),
+            });
+            match &def.file {
+                Some(file) => out["file"] = json!(format!("{label}{file}")),
+                None => out["engine"] = json!(true),
+            }
+            out
+        };
+        let components: serde_json::Map<String, Json> = defs
+            .components
+            .iter()
+            .map(|(name, def)| (name.clone(), record(def)))
+            .collect();
+        let events: serde_json::Map<String, Json> = defs
+            .events
+            .iter()
+            .map(|(name, def)| {
+                let mut out = record(def);
+                if let Some(wired) = wiring.events.get(name) {
+                    out["handled_by"] = json!(wired.handled_by);
+                    out["sent_by"] = json!(wired.sent_by);
+                }
+                (name.clone(), out)
+            })
+            .collect();
+        let asks: serde_json::Map<String, Json> = defs
+            .asks
+            .iter()
+            .map(|(name, def)| {
+                let mut out = record(&def.params);
+                out["answer"] = json!(format!("{} = {}", def.answer, value_text(&def.default)));
+                if let Some(wired) = wiring.asks.get(name) {
+                    out["answered_by"] = json!(wired.answered_by);
+                    out["put_by"] = json!(wired.put_by);
+                }
+                (name.clone(), out)
+            })
+            .collect();
+        let behaviours: serde_json::Map<String, Json> = defs
+            .behaviours
+            .iter()
+            .map(|(name, def)| {
+                // Each handled event, with what its handler may send.
+                let handles: Vec<String> = def
+                    .events
+                    .iter()
+                    .map(|event| match def.sends.get(event) {
+                        Some(sent) if !sent.is_empty() => {
+                            let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+                            format!("{event} -> sends {}", sent.join(", "))
+                        }
+                        _ => event.clone(),
+                    })
+                    .collect();
+                let out = json!({
+                    "file": format!("{label}{}", def.file),
+                    "components": def.components,
+                    "handles": handles,
+                    "answers": def.answers,
+                    "puts": def.puts,
+                    "modules": def.modules,
+                });
+                (name.clone(), out)
+            })
+            .collect();
+        let modules: serde_json::Map<String, Json> = defs
+            .modules
+            .iter()
+            .map(|(name, def)| {
+                let out = json!({ "file": format!("{label}{}", def.file), "imports": def.imports });
+                (name.clone(), out)
+            })
+            .collect();
+        let prefabs: serde_json::Map<String, Json> = defs
+            .prefabs
+            .iter()
+            .map(|(name, def)| {
+                let out = json!({ "description": def.description, "file": format!("{label}{}", def.file) });
+                (name.clone(), out)
+            })
+            .collect();
+        let cycles: Vec<String> = wiring
+            .cycles
+            .iter()
+            .map(|cycle| {
+                let mut steps: Vec<String> = cycle
+                    .steps
+                    .iter()
+                    .map(|step| format!("{} ({})", step.event, step.behaviour))
+                    .collect();
+                steps.extend(cycle.steps.first().map(|step| step.event.clone()));
+                steps.join(" -> ")
+            })
+            .collect();
+        let api = |functions: &[HostFunction]| -> Vec<String> {
+            functions
+                .iter()
+                .map(|f| format!("{}: {}", f.signature, f.description))
+                .collect()
+        };
+        let settings = &defs.settings;
+        let mut out = json!({
+            "settings": {
+                "title": settings.title,
+                "start_scene": settings.start_scene,
+                "root": settings.root,
+                "tick_rate": settings.tick_rate,
+                "canvas": [settings.canvas.0, settings.canvas.1],
+                "background": settings.background,
+            },
+            "actions": settings.actions,
+            "components": components,
+            "events": events,
+            "asks": asks,
+            "prefabs": prefabs,
+            "behaviours": behaviours,
+            "modules": modules,
+            "event_cycles": cycles,
+            "host_api": api(HOST_API),
+            "test_api": api(TEST_API),
+        });
+        compact(&mut out);
+        text(out.to_string())
+    }
+
+    fn reload_status(&self) -> Vec<Content> {
+        let failing: Vec<String> = self
+            .editor
+            .failing
+            .iter()
+            .map(|d| self.located(d))
+            .collect();
+        let recent: Vec<String> = self
+            .editor
+            .recent
+            .iter()
+            .map(|(tick, report)| {
+                format!("tick {tick}: {:?} {}", report.kind, self.located(report))
+            })
+            .collect();
+        json_text(&json!({
+            "reloads": self.editor.reloads,
+            "last_reload": self.editor.last_reload,
+            "failing": failing,
+            "recent_reports": recent,
+        }))
+    }
+
+    /// Run the game's tests on a thread of their own; the answer goes back
+    /// from a later frame, when they are done.
+    fn start_tests(&mut self, request: Request) {
+        let filter = request
+            .args
+            .get("filter")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        let source = self.source.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mycelium-tests".into())
+            .stack_size(TEST_STACK)
+            .spawn(move || mycelium_core::run_tests(source.as_ref(), filter.as_deref()));
+        match spawned {
+            Ok(running) => self.editor.tests.push((request, running)),
+            Err(e) => request.respond(ToolOutcome::Error {
+                message: format!("cannot start the test thread: {e}"),
+            }),
+        }
+    }
+
+    fn finish_tests(&mut self) {
+        let (done, running) = std::mem::take(&mut self.editor.tests)
+            .into_iter()
+            .partition(|(_, run)| run.is_finished());
+        self.editor.tests = running;
+        for (request, run) in done {
+            let outcome = match run.join() {
+                Ok(report) => ToolOutcome::Ok {
+                    content: test_report(&self.label, &report),
+                },
+                Err(_) => ToolOutcome::Error {
+                    message: "the test run panicked".into(),
+                },
+            };
+            request.respond(outcome);
+        }
+    }
 }
 
 fn screenshot(ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
@@ -307,11 +766,7 @@ fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
 }
 
 fn inspect_entity(world: &World, args: &Json) -> Result<Vec<Content>, String> {
-    let id = args
-        .get("entity")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        .map(EntityId)
-        .ok_or("`entity` must be an entity id")?;
+    let id = entity_arg(args)?;
     let info = world
         .entity_info(id)
         .ok_or_else(|| format!("no entity {id}"))?;
@@ -341,4 +796,118 @@ fn json_text(value: &Json) -> Vec<Content> {
 
 fn round(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
+}
+
+fn entity_arg(args: &Json) -> Result<EntityId, String> {
+    args.get("entity")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .map(EntityId)
+        .ok_or_else(|| "`entity` must be an entity id".to_string())
+}
+
+fn outcome(result: Result<Vec<Content>, String>) -> ToolOutcome {
+    match result {
+        Ok(content) => ToolOutcome::Ok { content },
+        Err(message) => ToolOutcome::Error { message },
+    }
+}
+
+/// A report as `game/file:line: message`, or just the message.
+fn located(label: &str, report: &Diagnostic) -> String {
+    match (report.file.as_str(), report.line) {
+        ("", _) => report.message.clone(),
+        (file, Some(line)) => format!("{label}{file}:{line}: {}", report.message),
+        (file, None) => format!("{label}{file}: {}", report.message),
+    }
+}
+
+fn or_none<T: AsRef<str>>(items: &[T]) -> String {
+    if items.is_empty() {
+        return "none".into();
+    }
+    items
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Declared fields as `name: "Type = default"`.
+fn fields(fields: &[FieldDef]) -> Json {
+    let fields: serde_json::Map<String, Json> = fields
+        .iter()
+        .map(|field| {
+            let text = format!("{} = {}", field.ty, value_text(&field.default));
+            (field.name.clone(), json!(text))
+        })
+        .collect();
+    Json::Object(fields)
+}
+
+/// A value as it is written in RON.
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::Vec2(x, y) => format!("({x:?}, {y:?})"),
+        Value::Float(x) => format!("{x:?}"),
+        Value::Entity(None) => "None".into(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn test_report(label: &str, report: &TestReport) -> Vec<Content> {
+    let failed = report.tests.iter().filter(|test| !test.passed).count();
+    let tests: Vec<Json> = report
+        .tests
+        .iter()
+        .map(|test| {
+            let mut out = json!({
+                "name": test.name,
+                "passed": test.passed,
+                "at": format!("{label}{}:{}", test.file, test.line),
+                "diagnostics": test.diagnostics.iter().map(|d| located(label, d)).collect::<Vec<_>>(),
+            });
+            if let Some(failure) = &test.failure {
+                let line = failure.line.map(|l| format!(":{l}")).unwrap_or_default();
+                out["failure"] = json!({
+                    "at": format!("{label}{}{line}", failure.file),
+                    "message": failure.message,
+                    "expected": failure.expected,
+                    "actual": failure.actual,
+                });
+            }
+            out
+        })
+        .collect();
+    let mut out = json!({
+        "passed": report.tests.len() - failed,
+        "failed": failed,
+        "tests": tests,
+        "problems": report.problems.iter().map(|d| located(label, d)).collect::<Vec<_>>(),
+        "content": report.content.iter().map(|d| located(label, d)).collect::<Vec<_>>(),
+    });
+    compact(&mut out);
+    vec![Content::Text {
+        text: serde_json::to_string_pretty(&out).unwrap_or_default(),
+    }]
+}
+
+/// Drop nulls, empty strings, and empty lists and objects, inside objects:
+/// they say nothing an agent needs to read.
+fn compact(value: &mut Json) {
+    match value {
+        Json::Object(map) => {
+            for item in map.values_mut() {
+                compact(item);
+            }
+            map.retain(|_, item| match item {
+                Json::Null => false,
+                Json::String(s) => !s.is_empty(),
+                Json::Array(items) => !items.is_empty(),
+                Json::Object(items) => !items.is_empty(),
+                _ => true,
+            });
+        }
+        Json::Array(items) => items.iter_mut().for_each(compact),
+        _ => {}
+    }
 }

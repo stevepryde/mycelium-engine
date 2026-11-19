@@ -13,12 +13,15 @@
 mod draw;
 #[cfg(feature = "editor")]
 mod editor;
-mod seams;
 #[cfg(test)]
 mod tests;
 
-use mycelium_client::{ActionState, App, Bindings, ClientConfig, Ctx, Frame, Stepping};
-use mycelium_core::{ContentSource, Diagnostic, DiagnosticKind, World};
+use std::sync::Arc;
+
+use mycelium_client::{
+    ActionState, App, Bindings, ClientConfig, Color, Ctx, Drawable, Frame, Stepping,
+};
+use mycelium_core::{ContentSource, Diagnostic, DiagnosticKind, Settings, World};
 
 pub use mycelium_client::Error;
 
@@ -31,7 +34,7 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
     let label = content_label(content_dir);
     let source = mycelium_core::DiskSource::new(content_dir);
     #[allow(unused_mut)]
-    let mut game = Game::new(Box::new(source), label, seed());
+    let mut game = Game::new(Arc::new(source), label, seed());
     #[cfg(feature = "editor")]
     {
         let link = mycelium_editor::EditorLink::connect("standalone", &game.config.title);
@@ -57,15 +60,21 @@ fn seed() -> u64 {
         .map_or(0, |elapsed| elapsed.as_nanos() as u64)
 }
 
+/// Content as the engine holds it: shared with the thread that runs game
+/// tests in editor builds.
+pub(crate) type Source = Arc<dyn ContentSource + Send + Sync>;
+
 /// The engine's [`App`]: the world, how it is drawn, and in editor builds
 /// the control channel.
 pub(crate) struct Game {
     world: World,
-    source: Box<dyn ContentSource>,
+    source: Source,
     /// Prefix that turns a content path into a project path: `game/`.
     label: String,
     config: ClientConfig,
     bindings: Bindings,
+    /// The canvas background from `game.ron`.
+    background: Color,
     drawing: draw::Drawing,
     /// Reports made by the engine itself, waiting for [`Game::flush`].
     reports: Vec<Diagnostic>,
@@ -77,55 +86,55 @@ pub(crate) struct Game {
 
 impl Game {
     /// Load the content into a new world.
-    pub(crate) fn new(source: Box<dyn ContentSource>, label: String, seed: u64) -> Self {
+    pub(crate) fn new(source: Source, label: String, seed: u64) -> Self {
         let mut world = World::new(seed);
         world.load_project(source.as_ref());
-        let settings = &world.definitions().settings;
-        let presentation = seams::presentation(settings);
-        let mut reports = Vec::new();
-        let mut report = |message: String| {
-            reports.push(Diagnostic {
+        // Editor builds keep the trace for `read_trace`.
+        #[cfg(feature = "editor")]
+        world.set_tracing(true);
+        let settings = world.definitions().settings.clone();
+        let config = ClientConfig {
+            title: title(&settings).to_string(),
+            canvas: settings.canvas,
+            tick_hz: settings.tick_rate as f32,
+            ..ClientConfig::default()
+        };
+        let mut game = Self {
+            world,
+            source,
+            label,
+            config,
+            bindings: Bindings::default(),
+            background: [0.0, 0.0, 0.0, 1.0],
+            drawing: draw::Drawing::default(),
+            reports: Vec::new(),
+            collected: None,
+            #[cfg(feature = "editor")]
+            editor: editor::Editor::default(),
+        };
+        game.present(&settings);
+        let [r, g, b, _] = game.background;
+        game.config.clear_color = [r, g, b];
+        #[cfg(feature = "editor")]
+        game.editor.started(&mut game.world, game.source.as_ref());
+        game
+    }
+
+    /// Take the bindings and background from `settings`, reporting binding
+    /// names the client does not know.
+    fn present(&mut self, settings: &Settings) {
+        let (bindings, unknown) = Bindings::from_names(&settings.actions);
+        self.bindings = bindings;
+        for message in unknown {
+            self.reports.push(Diagnostic {
                 kind: DiagnosticKind::Content,
                 file: "game.ron".to_string(),
                 line: None,
                 message,
             });
-        };
-        let clear_color = match draw::parse_color(&presentation.background) {
-            Some([r, g, b, _]) => [r, g, b],
-            None => {
-                report(format!(
-                    "background `{}` is not #rrggbb",
-                    presentation.background
-                ));
-                [0.0; 3]
-            }
-        };
-        let (bindings, unknown) = Bindings::from_names(&presentation.actions);
-        unknown.into_iter().for_each(&mut report);
-        let config = ClientConfig {
-            title: if settings.title.is_empty() {
-                "Mycelium".to_string()
-            } else {
-                settings.title.clone()
-            },
-            canvas: presentation.canvas,
-            tick_hz: settings.tick_rate as f32,
-            clear_color,
-            ..ClientConfig::default()
-        };
-        Self {
-            world,
-            source,
-            label,
-            config,
-            bindings,
-            drawing: draw::Drawing::default(),
-            reports,
-            collected: None,
-            #[cfg(feature = "editor")]
-            editor: editor::Editor::default(),
         }
+        // Core accepts only `#rrggbb`, so this parses.
+        self.background = draw::parse_color(&settings.background).unwrap_or([0.0, 0.0, 0.0, 1.0]);
     }
 
     /// Print every report made since the last flush to stderr and, in
@@ -146,7 +155,8 @@ impl Game {
             };
             eprintln!("{:?}{file}: {}", report.kind, report.message);
             #[cfg(feature = "editor")]
-            self.editor.send_report(&self.label, report);
+            self.editor
+                .send_report(&self.label, self.world.tick(), report);
         }
     }
 }
@@ -171,7 +181,19 @@ impl App for Game {
     fn step(&mut self, actions: &ActionState, _dt: f32) {
         #[cfg(feature = "editor")]
         let started = std::time::Instant::now();
-        seams::feed_actions(&mut self.world, actions);
+        let declared: Vec<String> = self
+            .world
+            .definitions()
+            .settings
+            .actions
+            .keys()
+            .cloned()
+            .collect();
+        for name in declared {
+            let action = actions.get(&name);
+            self.world
+                .set_action(&name, action.held, f64::from(action.value));
+        }
         self.drawing.remember(&self.world);
         self.world.step();
         #[cfg(feature = "editor")]
@@ -182,5 +204,19 @@ impl App for Game {
     fn draw(&mut self, frame: &mut Frame, alpha: f32) {
         self.drawing
             .draw(&self.world, frame, alpha, &mut self.reports);
+        // The background, under everything in view: drawn rather than set
+        // as the clear colour so that a reloaded `game.ron` shows at once.
+        let view = frame.canvas_size() / frame.camera.zoom;
+        let center = frame.camera.center;
+        frame.push(f32::MIN, Drawable::rect(center, view, self.background));
+    }
+}
+
+/// The window title `settings` asks for.
+fn title(settings: &Settings) -> &str {
+    if settings.title.is_empty() {
+        "Mycelium"
+    } else {
+        &settings.title
     }
 }

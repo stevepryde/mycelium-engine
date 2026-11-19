@@ -135,6 +135,28 @@ async fn agent_drives_a_game_process_through_mcp() {
     let unhandled = call(&a, "pause", json!({})).await;
     assert!(is_error(&unhandled) && text(&unhandled).contains("not implemented"));
 
+    // A tool called right after an edit, with no wait, reaches the game behind the
+    // notice of that edit, whatever the file watcher's timing.
+    std::fs::write(project.path().join("game/edited.ron"), "()").unwrap();
+    let seen = call(&b, "scene_info", json!({})).await;
+    assert!(text(&seen).contains("game/edited.ron"), "{}", text(&seen));
+    std::fs::write(project.path().join("game/edited.ron"), "(changed: true)").unwrap();
+    let seen = call(&a, "scene_info", json!({})).await;
+    assert_eq!(
+        text(&seen).matches("game/edited.ron").count(),
+        2,
+        "the second edit too: {}",
+        text(&seen)
+    );
+
+    // The guides are served by topic.
+    let guide = call(&a, "read_guide", json!({ "topic": "workflow" })).await;
+    assert!(
+        !is_error(&guide) && text(&guide).starts_with('#'),
+        "{}",
+        text(&guide)
+    );
+
     // A file written under game/ reaches the game as files_changed, which it logs back.
     std::fs::write(project.path().join("game/ball.ron"), "(speed: 3.0)").unwrap();
     let logged = eventually(|| async {

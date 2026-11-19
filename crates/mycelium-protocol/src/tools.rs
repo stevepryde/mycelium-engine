@@ -1,8 +1,5 @@
 //! Catalogue of game-side MCP tools: implemented inside a game process and forwarded to it by
 //! the dev host. Declared here so the dev host can list them with no game running.
-//!
-//! Names and parameters are provisional and expected to change as the game-side handlers
-//! are written.
 
 use serde_json::{Value, json};
 
@@ -39,7 +36,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         // Observe
         tool(
             "screenshot",
-            "Capture the current frame of the game window as a PNG image.",
+            "Capture the game's canvas as a PNG image, drawn after every edit and call made before this one.",
             json!({}),
             &[],
         ),
@@ -55,26 +52,31 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "inspect_entity",
-            "Read one entity: its components and their values, its parent and children, and its world transform.",
+            "Read one entity: its components and their values, its parent, children and behaviours, and its world transform.",
             json!({ "entity": { "type": "integer", "minimum": 1, "description": "Entity id." } }),
             &["entity"],
         ),
         tool(
             "scene_info",
-            "Read the loaded scene and the scenes the game declares.",
+            "Read the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
             json!({}),
             &[],
         ),
         tool(
             "performance",
-            "Read recent performance figures: tick and frame times, entity count.",
+            "Read recent performance figures: tick, fps, frame and step times, entity count.",
             json!({}),
             &[],
         ),
         tool(
             "read_trace",
-            "Read the recent trace of events, the handlers that ran and what they changed.",
-            json!({ "limit": { "type": "integer", "minimum": 1, "description": "Most recent entries to return (default 100)." } }),
+            "Read the recent events, oldest first: each with its cause, the handlers that ran for it, the fields each changed (old to new), and what each spawned, removed or sent. Use it to find which handler changed a field.",
+            json!({
+                "entity": { "type": "integer", "minimum": 1, "description": "Only events sent to this entity or with a handler that touched it, and only those handlers." },
+                "event": { "type": "string", "description": "Only events of this name." },
+                "changed": { "type": "string", "description": "Only handlers that changed this component, or `component.field`." },
+                "limit": { "type": "integer", "minimum": 1, "description": "How many of the most recent matching events to return (default 20)." }
+            }),
             &[],
         ),
         // Control
@@ -97,8 +99,8 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "eval",
-            "Evaluate Nybl source against the live world and return its result. Changes made this way are not saved (AUTH-1).",
-            json!({ "code": { "type": "string" } }),
+            "Evaluate a Nybl snippet against the live world, with the behaviour host API but no `me`. Returns its last expression's value as JSON and what it printed. Its requests (set, spawn, send, ...) are carried out when it ends; a snippet that fails changes nothing. Changes made this way are not saved to files.",
+            json!({ "code": { "type": "string", "description": "Nybl source, e.g. `get(root(), \"score\")`." } }),
             &["code"],
         ),
         tool(
@@ -120,26 +122,32 @@ pub fn game_tools() -> Vec<ToolDef> {
         // Isolate
         tool(
             "snapshot_world",
-            "Save the live world state in memory and return a snapshot id.",
-            json!({}),
+            "Save the whole world state in the game process under a name; several are kept (the oldest beyond 16 are dropped). Lost when the process exits.",
+            json!({ "name": { "type": "string", "description": "Snapshot name; default s1, s2, ... A name in use is replaced." } }),
             &[],
         ),
         tool(
             "restore_world",
-            "Restore the world to a snapshot taken with snapshot_world.",
-            json!({ "snapshot": { "type": "string" } }),
-            &["snapshot"],
+            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions.",
+            json!({ "snapshot": { "type": "string", "description": "Snapshot name; default the latest." } }),
+            &[],
         ),
         tool(
             "run_tests",
-            "Run the game's tests headless and report the results.",
-            json!({ "filter": { "type": "string", "description": "Only tests whose name contains this text." } }),
+            "Run the game's tests (`<name>.test.nybl`) headless, each in a fresh world from the content on disk, and report each test with file, line, and for a failure the message, expected and actual.",
+            json!({ "filter": { "type": "string", "description": "Only tests whose name (`file::test_fn`) contains this text." } }),
             &[],
         ),
         // Reference
         tool(
             "describe_game",
-            "Read the declared components, events, input actions and host API of the running game.",
+            "Read what the running game declares: settings, input actions, components and events (fields, types, defaults), asks, prefabs, behaviours with their wiring (handled events, what each handler sends, asks answered and put), modules, event cycles, and the script host API and test API.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "reload_status",
+            "Check a file edit: what the last hot reload loaded, which game.ron settings it applied or need a restart, every content file that currently fails to load (file:line: why; its last good version keeps running), and the latest runtime errors and warnings.",
             json!({}),
             &[],
         ),

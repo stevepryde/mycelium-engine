@@ -148,6 +148,9 @@ impl<A: App> Runner<A> {
             Some((&graphics.context, &mut graphics.scene)),
             elapsed,
         );
+        if let (Some(title), Some(window)) = (self.driver.title.take(), &self.window) {
+            window.set_title(&title);
+        }
         let surface = graphics.context.acquire();
         graphics
             .scene

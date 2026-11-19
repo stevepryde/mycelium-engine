@@ -1,54 +1,89 @@
-//! Watches `game/` and sends debounced `files_changed` to every connected process.
+//! Change detection under `game/`.
+//!
+//! What has changed is decided by comparing each file's modification time
+//! and size with what was last sent, never by the watcher's events alone. The
+//! watcher only says when to look; [`Host::sync_files`] also looks before
+//! every forwarded tool call, so a call made right after an edit reaches the
+//! game behind the notice of that edit.
 
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use mycelium_protocol::HostMessage;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use crate::host::Host;
 
-/// Changes closer together than this are sent as one notice.
+/// Changes closer together than this are looked at once.
 const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// What a file looked like when it was last seen: modification time and size.
+pub type Stamp = (Option<SystemTime>, u64);
 
 /// Start watching `<root>/game`. The returned watcher must be kept alive.
 pub fn watch(host: Arc<Host>) -> notify::Result<RecommendedWatcher> {
-    let root = host.root.clone();
-    let (tx, mut rx) = mpsc::unbounded_channel::<PathBuf>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event
             && !matches!(event.kind, EventKind::Access(_))
         {
-            for path in event.paths {
-                let _ = tx.send(path);
-            }
+            let _ = tx.send(());
         }
     })?;
-    watcher.watch(&root.join("game"), RecursiveMode::Recursive)?;
+    watcher.watch(&host.root.join("game"), RecursiveMode::Recursive)?;
 
     tokio::spawn(async move {
-        while let Some(first) = rx.recv().await {
-            let mut paths = BTreeSet::new();
-            paths.insert(relative(&root, &first));
-            while let Ok(Some(path)) = tokio::time::timeout(DEBOUNCE, rx.recv()).await {
-                paths.insert(relative(&root, &path));
-            }
-            host.broadcast(HostMessage::FilesChanged {
-                paths: paths.into_iter().collect(),
-            });
+        while rx.recv().await.is_some() {
+            while let Ok(Some(())) = tokio::time::timeout(DEBOUNCE, rx.recv()).await {}
+            host.sync_files();
         }
     });
     Ok(watcher)
 }
 
-/// `path` relative to the project root with `/` separators.
-fn relative(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+/// Every file under `<root>/game`, by path relative to `root` with `/`
+/// separators. Names starting with `.` are skipped, as the engine skips
+/// them.
+pub fn scan(root: &Path) -> BTreeMap<String, Stamp> {
+    let mut files = BTreeMap::new();
+    walk(&root.join("game"), "game/", &mut files);
+    files
+}
+
+fn walk(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Stamp>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let path = format!("{prefix}{name}");
+        if meta.is_dir() {
+            walk(&entry.path(), &format!("{path}/"), files);
+        } else {
+            files.insert(path, (meta.modified().ok(), meta.len()));
+        }
+    }
+}
+
+/// The paths that differ between two scans: created, modified or deleted.
+pub fn changed(before: &BTreeMap<String, Stamp>, now: &BTreeMap<String, Stamp>) -> Vec<String> {
+    let mut paths: Vec<String> = now
+        .iter()
+        .filter(|(path, stamp)| before.get(*path) != Some(stamp))
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.extend(
+        before
+            .keys()
+            .filter(|path| !now.contains_key(*path))
+            .cloned(),
+    );
+    paths.sort();
+    paths
 }

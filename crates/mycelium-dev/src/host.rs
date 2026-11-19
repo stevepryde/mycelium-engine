@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{ProjectConfig, RoleConfig};
+use crate::watch::{self, Stamp};
 
 /// Lines of output kept per process.
 const LOG_CAPACITY: usize = 2000;
@@ -28,6 +29,8 @@ pub struct Host {
     pub control_url: String,
     processes: Mutex<Processes>,
     next_request: AtomicU64,
+    /// The files under `game/` as last sent to the processes.
+    files: Mutex<BTreeMap<String, Stamp>>,
 }
 
 #[derive(Default)]
@@ -85,12 +88,30 @@ impl Process {
 
 impl Host {
     pub fn new(root: PathBuf, config: ProjectConfig, control_url: String) -> Host {
+        let files = Mutex::new(watch::scan(&root));
         Host {
             root,
             config,
             control_url,
             processes: Mutex::default(),
             next_request: AtomicU64::new(1),
+            files,
+        }
+    }
+
+    /// Look at the files under `game/` now and send every connected process
+    /// a `files_changed` notice for those that changed since the last look.
+    /// A tool call forwarded after this reaches each process behind the
+    /// notice, on the same channel.
+    pub fn sync_files(&self) {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let now = watch::scan(&self.root);
+        let paths = watch::changed(&files, &now);
+        *files = now;
+        if !paths.is_empty() {
+            // Sent while the lock is held, so notices go out in the order
+            // the changes were seen.
+            self.broadcast(HostMessage::FilesChanged { paths });
         }
     }
 

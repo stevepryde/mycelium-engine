@@ -28,13 +28,16 @@ mycelium-engine = { git = "...", rev = "..." }
 `run(content_dir)` runs a standalone process until its window closes. The
 content directory is relative to the working directory; the dev host starts
 processes in the project root, so it is usually `"game"`. Settings come from
-`game.ron`: `title` names the window and `tick_rate` sets the fixed step.
-`run` is native only for now.
+`game.ron`: `title` names the window, `tick_rate` sets the fixed step,
+`canvas` sizes the canvas, `background` fills it and `actions` binds the
+input actions. `run` is native only for now.
 
-Each step, the current input actions are fed to the world, then the world
-steps once. Diagnostics from the world, and the engine's own (a bad colour, a
-missing texture, an unknown binding), go to stderr and, in editor builds, to
-the dev host's `read_logs`. Each drawing problem is reported once.
+Each step, the state of every action `game.ron` declares goes to
+`World::set_action`, then the world steps once. Diagnostics from the world,
+and the engine's own (a bad colour, a missing texture, an unknown binding),
+go to stderr and, in editor builds, to the dev host's `read_logs` and
+`reload_status`. Each drawing problem is reported once. Editor builds keep
+the world's trace on.
 
 ## Features
 
@@ -63,11 +66,13 @@ Each frame draws the `rect`, `circle`, `sprite` and `text` components
   use. One that cannot be loaded is reported and not drawn.
 - The `camera` with the lowest entity id centres the view on its entity, at
   its `zoom`; with none, world (0, 0) is the canvas's top-left corner.
+- The background is drawn under everything in view.
 
 ## Input bindings
 
-Actions map to binding names (`mycelium_client::Binding::from_name`); an
-unknown name is reported.
+`actions` in `game.ron` maps each action to binding names
+(`mycelium_client::Binding::from_name`); an unknown name is reported against
+`game.ron`.
 
 | Kind | Names |
 | --- | --- |
@@ -78,25 +83,22 @@ unknown name is reported.
 
 Controller bindings match every connected controller.
 
-## Pending core support
+## Hot reload (editor builds)
 
-Three functions in `src/seams.rs` stand in for core API that is not there
-yet:
-
-- `presentation`: canvas size, background and the action table. Until
-  `game.ron` has them: a 960×540 canvas, background `#101418`, and one
-  action, `flip` (`Space`, `MouseLeft`, `PadSouth`).
-- `feed_actions`: until the world takes action state, an action pressed in
-  a step is sent as a broadcast event of the same name, if the game declares
-  one.
-- `reload`: until the world can reload, file changes are not applied (sprite
-  textures under a changed path do load again).
+A `files_changed` notice from the dev host is applied when the next frame
+starts, between steps and also while paused: the paths under the content
+directory go to `World::reload`, and a changed image is loaded again. A
+changed `game.ron` applies `title`, `actions`, `background` and the loop
+bounds at once; `canvas`, `tick_rate`, `start_scene` and `root` take a
+restart, which `reload_status` says. The dev host sends the notice for an
+edit ahead of any tool call made after it, so that call sees the edit; a
+`screenshot` is answered with the frame drawn after it arrived.
 
 ## MCP tools the game answers (editor builds)
 
 | Tool | Does |
 | --- | --- |
-| `screenshot` | PNG of the last rendered frame, at canvas size |
+| `screenshot` | PNG of the first frame drawn after the request, at canvas size |
 | `pause`, `resume` | Stop and restart the fixed step; drawing and tools go on |
 | `step` | Pause, then run `ticks` steps (1 to 10000, default 1) |
 | `inject_input` | `press`, `release` or `tap` a declared action; a tap is held for the next step, even when that comes later from `step` |
@@ -106,15 +108,19 @@ yet:
 | `scene_info` | Current scene and its entity, start scene, root entity, tick, paused, every prefab |
 | `load_scene` | Replace the scene with a prefab now |
 | `spawn_prefab` | Spawn a prefab under the scene, optionally at `x`, `y` relative to it |
-
-`eval`, `read_trace`, `snapshot_world`, `restore_world`, `run_tests` and
-`describe_game` are not implemented yet and answer so.
+| `eval` | `World::eval` of `code`: its value as JSON and what it printed, or the failing line |
+| `read_trace` | The trace (on in editor builds), filtered by `entity`, `event` and `changed` (`component` or `component.field`); the last `limit` events (default 20) |
+| `snapshot_world`, `restore_world` | Up to 16 named snapshots held in the process (`name`, default `s1`, `s2`, ...); restore takes `snapshot` (default the latest) and refuses, unchanged, one that no longer fits |
+| `run_tests` | `mycelium_core::run_tests` on the content, optional `filter`, on a thread with a 64 MiB stack; answered when done, while the game runs on |
+| `describe_game` | Settings, actions, components, events, asks, prefabs, behaviours with their wiring, modules, event cycles, `HOST_API` and `TEST_API`, as compact JSON |
+| `reload_status` | The last reload (files changed, definitions reloaded, settings applied or needing a restart), every content file failing to load with file and line, and the last 20 reports other than prints |
 
 ## Example
 
 `examples/demo` is a small game repository of its own: content in `game/`,
 a game shell and a dev shell. A lamp turns on and off with the `flip` action,
-and a block slides on a tick behaviour.
+and a block slides on a tick behaviour. `lamp.test.nybl` holds a passing
+test and one that fails on purpose, to show how a failure is reported.
 
 ```sh
 cd crates/mycelium-engine/examples/demo

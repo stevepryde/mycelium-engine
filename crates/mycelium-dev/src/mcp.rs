@@ -13,11 +13,16 @@ use serde_json::{Value, json};
 
 use crate::host::Host;
 
-const INSTRUCTIONS: &str = "Mycelium dev host for one game project. Lifecycle tools \
-(list_processes, start_process, stop_process, restart_process, rebuild, read_logs) run here. \
-Every other tool runs inside a game process: pass `process` (an id from list_processes) or omit \
-it when only one process exists. There are no file tools: edit files under game/ directly and \
-running processes reload them.";
+const INSTRUCTIONS: &str = "Mycelium dev host for one game project. Call `read_guide` with \
+topic `overview` first: it explains how to build, run and check the game with these tools.";
+
+/// The engine's guides for agents, by topic, from `docs/guide/` at the repository root.
+const GUIDES: [(&str, &str); 4] = [
+    ("overview", include_str!("../../../docs/guide/overview.md")),
+    ("world", include_str!("../../../docs/guide/world.md")),
+    ("builtins", include_str!("../../../docs/guide/builtins.md")),
+    ("workflow", include_str!("../../../docs/guide/workflow.md")),
+];
 
 /// Default number of log lines `read_logs` returns.
 const DEFAULT_TAIL: usize = 200;
@@ -70,6 +75,16 @@ fn host_tools() -> Vec<Tool> {
             schema(json!({
                 "type": "object",
                 "properties": { "role": { "type": "string", "description": "Role to build; all roles if omitted." } },
+            })),
+        ),
+        Tool::new(
+            "read_guide",
+            "Read one of the engine's guides: overview (start here), world (content files, scripts, the step), builtins (engine components and events), workflow (building and checking a game with these tools).",
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "enum": GUIDES.map(|(topic, _)| topic), "description": "Default overview." }
+                },
             })),
         ),
         Tool::new(
@@ -151,6 +166,16 @@ impl McpHandler {
                 }
                 text(built.join("\n"))
             }
+            "read_guide" => {
+                let topic = str_arg("topic").unwrap_or_else(|| "overview".into());
+                match GUIDES.iter().find(|(name, _)| *name == topic) {
+                    Some((_, guide)) => text(*guide),
+                    None => error(format!(
+                        "no guide `{topic}`; topics: {}",
+                        GUIDES.map(|(name, _)| name).join(", ")
+                    )),
+                }
+            }
             "read_logs" => match host.resolve(process.as_deref()) {
                 Ok(id) => {
                     let tail = args
@@ -170,6 +195,8 @@ impl McpHandler {
                 };
                 let mut forwarded = args.clone();
                 forwarded.remove("process");
+                // Edits already on disk reach the game before this call does.
+                host.sync_files();
                 match host.forward(&id, tool, Value::Object(forwarded)).await {
                     Ok(ToolOutcome::Ok { content }) => {
                         CallToolResult::success(content.into_iter().map(content_block).collect())
