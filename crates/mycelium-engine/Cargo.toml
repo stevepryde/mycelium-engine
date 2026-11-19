@@ -4,4 +4,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+# The control channel to the dev host and the tool handlers. Dev builds only.
+editor = ["dep:mycelium-editor", "dep:serde_json", "dep:base64"]
+
 [dependencies]
+mycelium-core.workspace = true
+mycelium-client.workspace = true
+mycelium-editor = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
+base64 = { version = "0.23", optional = true }

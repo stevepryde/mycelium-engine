@@ -1,0 +1,5 @@
+# The example game, laid out as a game repository: its own workspace with a
+# game shell and a dev shell, and its content in game/.
+[workspace]
+members = ["shells/*"]
+resolver = "3"

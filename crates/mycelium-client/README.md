@@ -82,6 +82,10 @@ Capture is native-only for now.
 stick Y is positive up). Controller bindings match every connected
 controller. Build it with `Bindings::default().bind("jump", Binding::Key(KeyCode::Space))`
 and replace it at any time with `ctx.input().set_bindings(..)`.
+`Bindings::from_names(&map)` builds it from action names to binding names
+(`KeyW`, `ArrowLeft`, `MouseLeft`, `PadSouth`, `LeftStickLeft`, ...; the full
+list is on `Binding::from_name`) and returns a message for each unknown name.
+`ActionState::iter()` lists every bound or injected action.
 
 Each step gets an `ActionState`; `get(name)` returns an `Action { pressed,
 released, held, value }` (unknown names read idle). `pressed` and `released`

@@ -45,18 +45,18 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "query_entities",
-            "List entities in the live world, optionally only those with a component or whose name contains a string.",
+            "List entities in the live world (id, prefab, parent, component names), optionally only those with a component or built from a prefab.",
             json!({
                 "component": { "type": "string", "description": "Only entities with this component." },
-                "name": { "type": "string", "description": "Only entities whose name contains this text." },
+                "prefab": { "type": "string", "description": "Only entities built from a prefab whose name contains this text." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum entities to return (default 100)." }
             }),
             &[],
         ),
         tool(
             "inspect_entity",
-            "Read one entity: its components and their values, its parent and children.",
-            json!({ "entity": { "type": "string", "description": "Entity id or name." } }),
+            "Read one entity: its components and their values, its parent and children, and its world transform.",
+            json!({ "entity": { "type": "integer", "minimum": 1, "description": "Entity id." } }),
             &["entity"],
         ),
         tool(
@@ -82,17 +82,16 @@ pub fn game_tools() -> Vec<ToolDef> {
         tool("resume", "Resume the simulation.", json!({}), &[]),
         tool(
             "step",
-            "Advance a paused simulation by a number of fixed ticks.",
-            json!({ "ticks": { "type": "integer", "minimum": 1, "description": "Ticks to advance (default 1)." } }),
+            "Pause the simulation if it is running, then advance it by a number of fixed ticks.",
+            json!({ "ticks": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Ticks to advance (default 1)." } }),
             &[],
         ),
         tool(
             "inject_input",
-            "Drive a declared input action as if a player did.",
+            "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused.",
             json!({
                 "action": { "type": "string", "description": "Input action name from game.ron." },
-                "state": { "type": "string", "enum": ["press", "release", "tap"], "description": "Default tap." },
-                "value": { "type": "number", "description": "Axis value, for analog actions." }
+                "state": { "type": "string", "enum": ["press", "release", "tap"], "description": "Default tap." }
             }),
             &["action"],
         ),
@@ -105,16 +104,16 @@ pub fn game_tools() -> Vec<ToolDef> {
         tool(
             "load_scene",
             "Load a scene, replacing the current one.",
-            json!({ "scene": { "type": "string", "description": "Scene path under game/." } }),
+            json!({ "scene": { "type": "string", "description": "Name of the scene's prefab." } }),
             &["scene"],
         ),
         tool(
             "spawn_prefab",
-            "Spawn a single prefab into the current scene.",
+            "Spawn a single prefab into the current scene and return its entity id.",
             json!({
-                "prefab": { "type": "string", "description": "Prefab path under game/." },
-                "x": { "type": "number" },
-                "y": { "type": "number" }
+                "prefab": { "type": "string", "description": "Prefab name." },
+                "x": { "type": "number", "description": "Position relative to the scene; default the prefab's." },
+                "y": { "type": "number", "description": "Position relative to the scene; default the prefab's." }
             }),
             &["prefab"],
         ),
