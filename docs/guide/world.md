@@ -340,8 +340,8 @@ fn show(me) {
   `std.json` are available, and `use <name>` imports game module `<name>`.
   Nybl's own `rand` is disabled; use `random()` and its kin.
 - Limits per call: `max_script_steps` interpreter steps, 16 MiB of memory,
-  and calls at most 12 deep, the handler counted: a handler's helper may
-  recurse 11 calls deep, and the 12th nested call fails. Exceeding one
+  and shallow recursion: a simple function may recurse about 15 calls deep,
+  fewer when the recursive call sits inside nested blocks. Exceeding one
   fails the call (`Too much nested code across active
   function calls`). Use loops, not recursion.
 

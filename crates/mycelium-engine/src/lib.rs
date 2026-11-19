@@ -153,7 +153,15 @@ impl Game {
                 let line = report.line.map(|l| format!(":{l}")).unwrap_or_default();
                 format!(" {}{}{line}", self.label, report.file)
             };
-            eprintln!("{:?}{file}: {}", report.kind, report.message);
+            // A dev host captures stderr too, so a report it is sent
+            // directly would appear twice in its logs.
+            #[cfg(feature = "editor")]
+            let direct = self.editor.link.is_some();
+            #[cfg(not(feature = "editor"))]
+            let direct = false;
+            if !direct {
+                eprintln!("{:?}{file}: {}", report.kind, report.message);
+            }
             #[cfg(feature = "editor")]
             self.editor
                 .send_report(&self.label, self.world.tick(), report);
