@@ -1,0 +1,7 @@
+(
+    title: "{{title}}",
+    start_scene: "main",
+    tick_rate: 60,
+    canvas: (960, 540),
+    background: "#101418",
+)
