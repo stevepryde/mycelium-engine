@@ -659,3 +659,68 @@ mod editor {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A release with neither a bundle nor a content directory says the game
+/// could not be loaded, not that the platform failed.
+#[cfg(not(feature = "editor"))]
+#[test]
+fn a_key_tapped_between_two_steps_is_pressed_then_released_in_the_world() {
+    let mut game = game(&[
+        (
+            "game.ron",
+            r#"(start_scene: "main", actions: (jump: ["Space"]))"#,
+        ),
+        (
+            "counter.component.ron",
+            "(fields: (presses: (type: Int), releases: (type: Int)))",
+        ),
+        (
+            "main.prefab.ron",
+            r#"(components: (counter: ()), behaviours: ["counter"])"#,
+        ),
+        (
+            "counter.behaviour.nybl",
+            r#"components("counter")
+
+pub fn on_action_pressed(me, event) {
+    me.counter.presses = me.counter.presses + 1
+    return me
+}
+
+pub fn on_action_released(me, event) {
+    me.counter.releases = me.counter.releases + 1
+    return me
+}
+"#,
+        ),
+    ]);
+    let mut client = Headless::without_gpu(&game.config);
+    client.advance(&mut game, Duration::ZERO);
+    let tick = client.tick();
+    // Down and up again before the next step runs.
+    client.input().key(mycelium_client::KeyCode::Space, true);
+    client.input().key(mycelium_client::KeyCode::Space, false);
+    client.advance(&mut game, tick);
+    client.advance(&mut game, tick);
+    client.advance(&mut game, tick);
+
+    let counter = game.world.entities_with(&["counter"]).next().unwrap();
+    let count = |field| game.world.field(counter, "counter", field).cloned();
+    assert_eq!(count("presses"), Some(mycelium_core::Value::Int(1)));
+    assert_eq!(count("releases"), Some(mycelium_core::Value::Int(1)));
+    assert_eq!(game.collected.as_deref(), Some(&[][..]), "no reports");
+}
+
+// An editor build always reads the content directory, so only a build
+// without `editor` looks for the bundle.
+#[cfg(not(feature = "editor"))]
+#[test]
+fn a_release_without_its_game_reports_a_content_error() {
+    match crate::run("no/such/content") {
+        Err(error @ crate::Error::Content(_)) => {
+            let message = error.to_string();
+            assert!(message.contains(mycelium_core::BUNDLE_FILE), "{message}");
+        }
+        other => panic!("expected a content error, got {other:?}"),
+    }
+}

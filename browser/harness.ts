@@ -7,8 +7,8 @@ import { chromium, type Browser, type Page } from "playwright";
 import { PNG } from "pngjs";
 
 export const REPO = resolve(import.meta.dir, "..");
-/// Every export shares one cargo target directory, so the engine is built
-/// for the browser once.
+/// Every build here shares one cargo target directory, so the engine is
+/// built for the browser once.
 const TARGET_DIR = join(REPO, "target", "browser");
 const SHOTS = join(import.meta.dir, "shots");
 
@@ -23,26 +23,24 @@ function run(command: string[], cwd: string): string {
   return result.stdout.toString();
 }
 
-/// Export the game workspace at `project` (relative to the repository) with
-/// `mycelium_dev::web_export::export_web` and return the exported directory.
-/// The exporter is built inside the game's own workspace, as the game's dev
-/// host is, so it and the game's client share that workspace's Cargo.lock.
-export function exportWeb(project: string, crate: string): string {
+let myce: string | undefined;
+
+/// Export the game repository at `project` (relative to this repository)
+/// for the web as a person would, with `myce export web` there, and return
+/// its `export/web/`.
+export function exportWeb(project: string): string {
+  if (!myce) {
+    const messages = run(["cargo", "build", "-p", "myce", "--message-format=json"], REPO);
+    myce = messages
+      .split("\n")
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line))
+      .find((message) => message.reason === "compiler-artifact" && message.target.name === "myce")?.executable;
+    if (!myce) throw new Error("cargo did not report the myce executable");
+  }
   const cwd = join(REPO, project);
-  const messages = run(
-    ["cargo", "build", "-p", "mycelium-dev", "--example", "export_web", "--message-format=json"],
-    cwd,
-  );
-  const exporter = messages
-    .split("\n")
-    .filter((line) => line.startsWith("{"))
-    .map((line) => JSON.parse(line))
-    .find((message) => message.reason === "compiler-artifact" && message.target.name === "export_web")
-    ?.executable;
-  if (!exporter) throw new Error("cargo did not report the exporter's executable");
-  const out = join(TARGET_DIR, "exports", project.replaceAll("/", "-"));
-  run([exporter, cwd, crate, out], REPO);
-  return out;
+  run([myce, "export", "web"], cwd);
+  return join(cwd, "export", "web");
 }
 
 const TYPES: Record<string, string> = {
@@ -116,7 +114,9 @@ export function decode(png: Buffer | Uint8Array) {
   };
 }
 
-function mismatches(image: ReturnType<typeof decode>, expected: Expectation[]): string[] {
+export type Image = ReturnType<typeof decode>;
+
+function mismatches(image: Image, expected: Expectation[]): string[] {
   return expected.flatMap(({ at: [x, y], color, what }) => {
     const got = image.pixel(x, y);
     const close = got.every((channel, i) => Math.abs(channel - color[i]) <= TOLERANCE);
@@ -127,11 +127,23 @@ function mismatches(image: ReturnType<typeof decode>, expected: Expectation[]): 
 /// Wait until a screenshot of the page shows every expected pixel, and save
 /// that screenshot as `shots/<name>.png`. Polling lets a moving object (the
 /// ball) cross a sampled pixel without failing the test.
-export async function expectPixels(page: Page, name: string, expected: Expectation[], errors: string[] = []) {
+export function expectPixels(page: Page, name: string, expected: Expectation[], errors: string[] = []) {
+  return expectScreenshot(page, name, (image) => mismatches(image, expected), errors);
+}
+
+/// Wait until `check` finds nothing wrong with a screenshot of the page, and
+/// save that screenshot as `shots/<name>.png`; fail with what it found
+/// wrong in the last one after 20 seconds.
+export async function expectScreenshot(
+  page: Page,
+  name: string,
+  check: (image: Image) => string[],
+  errors: string[] = [],
+) {
   const deadline = Date.now() + 20_000;
   for (;;) {
     const shot = await page.screenshot();
-    const wrong = mismatches(decode(shot), expected);
+    const wrong = check(decode(shot));
     if (wrong.length === 0 || Date.now() > deadline) {
       mkdirSync(SHOTS, { recursive: true });
       await Bun.write(join(SHOTS, `${name}.png`), shot);
@@ -140,4 +152,15 @@ export async function expectPixels(page: Page, name: string, expected: Expectati
     }
     await new Promise((done) => setTimeout(done, 100));
   }
+}
+
+/// How many pixels in the box `left, top, width, height` have `color`.
+export function count(image: Image, [left, top, width, height]: number[], color: Rgb): number {
+  let n = 0;
+  for (let y = top; y < top + height; y++) {
+    for (let x = left; x < left + width; x++) {
+      if (image.pixel(x, y).every((channel, i) => Math.abs(channel - color[i]) <= TOLERANCE)) n++;
+    }
+  }
+  return n;
 }

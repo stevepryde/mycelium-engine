@@ -129,3 +129,13 @@ a new one instead of rewriting it.
 - **D-33** The bundle is one packed file, `game.bundle`, without test files.
   *Why:* a browser fetches it in one request, and a directory would need a
   listing file anyway.
+- **D-34** A game's manifest holds no release settings. The exporter passes
+  each target's own: native strips symbols; the browser build uses LTO at
+  size optimisation.
+  *Why:* Cargo profiles are not per target, and stripping breaks the browser
+  build. Size optimisation cut the wasm from 2.5 MB to 1.85 MB with no
+  measurable cost per frame on Breakout.
+- **D-35** A key pressed and released between two steps counts as held for
+  one step.
+  *Why:* the world only sees held state at each step, so a quick tap was
+  lost.

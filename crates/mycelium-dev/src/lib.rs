@@ -17,7 +17,7 @@ mod export;
 mod host;
 mod mcp;
 mod watch;
-pub mod web_export;
+mod web_export;
 
 pub use config::{PROJECT_FILE, ProjectConfig, RoleConfig};
 pub use export::{EXPORT_DIR, Exported, Target, export};

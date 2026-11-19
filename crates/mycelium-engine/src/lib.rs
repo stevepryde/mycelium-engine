@@ -22,9 +22,35 @@ use mycelium_client::{
 };
 use mycelium_core::{ContentSource, Diagnostic, DiagnosticKind, Settings, World};
 
-pub use mycelium_client::Error;
 #[cfg(target_arch = "wasm32")]
 pub use web::run;
+
+/// Why a game could not run.
+#[derive(Debug)]
+pub enum Error {
+    /// The game could not be read: no bundle and no content directory, or a
+    /// bundle that cannot be read or unpacked.
+    Content(String),
+    /// The window, the GPU or the renderer failed.
+    Client(mycelium_client::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Content(problem) => write!(f, "This game could not be loaded: {problem}"),
+            Self::Client(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<mycelium_client::Error> for Error {
+    fn from(error: mycelium_client::Error) -> Self {
+        Self::Client(error)
+    }
+}
 
 /// Run the game as a standalone process until its window closes.
 ///
@@ -36,7 +62,7 @@ pub use web::run;
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(content_dir: &str) -> Result<(), Error> {
     let label = content_label(content_dir);
-    let source = content(content_dir).map_err(Error::Platform)?;
+    let source = content(content_dir).map_err(Error::Content)?;
     #[allow(unused_mut)]
     let mut game = Game::new(source, label, seed());
     #[cfg(feature = "editor")]
@@ -45,7 +71,7 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
         game.editor.link = link;
     }
     let config = game.config.clone();
-    mycelium_client::run(config, game)
+    Ok(mycelium_client::run(config, game)?)
 }
 
 /// Where [`run`] reads the game from.
@@ -246,19 +272,22 @@ impl App for Game {
             let action = actions.get(&name);
             // The world sends an event when `held` changes; remember who
             // changed it, for the trace.
+            // A press and release between two steps is still a press: the
+            // world sees it held for this one step and released the next.
+            let held = action.held || action.pressed;
+            let value = if action.held {
+                f64::from(action.value)
+            } else if held {
+                1.0
+            } else {
+                0.0
+            };
             #[cfg(feature = "editor")]
-            if (action.pressed && action.held)
-                || (action.released && !action.held && !action.pressed)
-            {
-                self.editor.action_changed(
-                    self.world.tick() + 1,
-                    &name,
-                    action.held,
-                    action.injected,
-                );
+            if action.pressed || (action.released && !held) {
+                self.editor
+                    .action_changed(self.world.tick() + 1, &name, held, action.injected);
             }
-            self.world
-                .set_action(&name, action.held, f64::from(action.value));
+            self.world.set_action(&name, held, value);
         }
         self.drawing.remember(&self.world);
         self.world.step();

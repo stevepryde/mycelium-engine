@@ -569,17 +569,32 @@ changed two fields:
 
 ## Export
 
-`export` with `target` `native` (or `myce export native` in the
-repository, with no dev host or agent needed) builds the `standalone`
+`export` with `target` `native` or `web` (or `myce export native|web` in
+the repository, with no dev host or agent needed) builds the `standalone`
 role's shell in release mode without the `editor` feature and replaces
-`export/native/` with two files: the executable, named after the
-repository directory, and `game.bundle`, which is `game/` packed without
-`*.test.nybl` files and hidden files. Copy that directory anywhere and run
-the executable: it reads the bundle beside it, needs no project directory
-or Rust toolchain, and opens no control channel. `target` `web` writes a
-browser build to `export/web/`. Export builds only the target asked for and
-runs no tests: run `run_tests` first. A failed native build returns the
-compiler's errors and leaves the last export in place. `export/` is ignored by Git.
+`export/<target>/`. Beside the build is `game.bundle`, which is `game/`
+packed without `*.test.nybl` files and hidden files. Export builds only the
+target asked for and runs no tests: run `run_tests` first. A failed export
+returns the compiler's errors and leaves the last export in place.
+`export/` is ignored by Git.
+
+- `native`: `export/native/` holds the executable, named after the
+  repository directory, and `game.bundle`. Copy that directory anywhere
+  and run the executable: it reads the bundle beside it, needs no project
+  directory or Rust toolchain, and opens no control channel.
+- `web`: `export/web/` holds `index.html`, `game.js`, `game_bg.wasm` and
+  `game.bundle`, to host as static files from any server and under any
+  path. It needs `rustup target add wasm32-unknown-unknown` once; the
+  first web export takes about half a minute more. To try it locally,
+  serve the directory and open it in a browser with WebGPU:
+
+  ```sh
+  cd export/web && python3 -m http.server 8000   # then open http://localhost:8000
+  ```
+
+  Opening `index.html` as a file does not work: the page fetches the wasm
+  and the bundle. Script `print`s and errors go to the browser console. A
+  browser without WebGPU, or a missing bundle, gets a message on the page.
 
 ## Building a feature
 

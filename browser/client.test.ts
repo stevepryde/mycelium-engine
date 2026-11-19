@@ -8,7 +8,7 @@ let browser: Browser;
 let server: ReturnType<typeof serve>;
 
 beforeAll(async () => {
-  server = serve(exportWeb("browser/probe", "probe"));
+  server = serve(exportWeb("browser/probe"));
   browser = await launch();
 }, 600_000);
 

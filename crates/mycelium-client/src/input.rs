@@ -306,7 +306,8 @@ impl Input {
         &self.state
     }
 
-    pub(crate) fn key(&mut self, key: KeyCode, down: bool) {
+    /// A key going down or up, as the platform reports it.
+    pub fn key(&mut self, key: KeyCode, down: bool) {
         self.digital(Digital::Key(key), down);
     }
 

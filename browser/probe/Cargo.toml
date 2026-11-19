@@ -1,26 +1,6 @@
 # A page that exercises `mycelium-client` in a browser where the example
-# games cannot: mouse and controller bindings, and capture. Built and
-# exported like a game's client shell; see ../README.md.
-[package]
-name = "probe"
-version = "0.1.0"
-edition = "2024"
-publish = false
-
+# games cannot: mouse and controller bindings, and capture. Laid out as a
+# game repository, so `myce export web` exports it; see ../README.md.
 [workspace]
-
-[lints.rust]
-unsafe_code = "forbid"
-
-[dependencies]
-mycelium-client = { path = "../../crates/mycelium-client" }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = "0.3"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-
-# Not linked: named so that the exporter, built in this workspace as a
-# game's dev shell is, shares this Cargo.lock with the probe.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mycelium-dev = { path = "../../crates/mycelium-dev" }
+members = ["shells/*"]
+resolver = "3"

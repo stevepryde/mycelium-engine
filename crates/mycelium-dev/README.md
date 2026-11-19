@@ -78,17 +78,29 @@ implement the tool gives an error result saying so.
 
 ## Export
 
-Export builds one target and nothing else: no tests or other checks.
+Export builds one target and nothing else: no tests or other checks. Each writes
+`export/<target>/` under the project root, replacing the previous export only once it has
+succeeded: a failed export returns the error (for a failed build, cargo's last 200 lines) and
+leaves the previous one as it was. `export/` belongs in the game's `.gitignore`.
 
 - `native`: `cargo build --release -p <package>` of the `standalone` role, without the
-  `editor` feature, then `export/native/` under the project root is replaced by the executable,
-  named after the project directory (`pong` for `examples/pong`), and `game.bundle` beside it.
-  The executable reads the bundle and needs nothing else from the project.
-- `web`: `web_export::export_web` for the `standalone` role's package, writing `export/web/`.
+  `editor` feature and with symbols stripped. `export/native/` holds the executable, named
+  after the project directory (`pong` for `examples/pong`), and `game.bundle` beside it. The
+  executable reads the bundle and needs nothing else from the project.
+- `web`: the same package built for `wasm32-unknown-unknown`
+  (`rustup target add wasm32-unknown-unknown` once), with LTO at `opt-level = "s"`.
+  `export/web/` holds `index.html`, `game.js` (the JS glue), `game_bg.wasm` (about 1.8 MB,
+  700 KB gzipped) and `game.bundle`; host it as static files, under any path. The glue is
+  generated in process by `wasm-bindgen-cli-support`, which the game's `Cargo.lock` holds at
+  the version of the `wasm-bindgen` the game links, so no `wasm-bindgen` command is needed.
+  The first web export builds the engine for the browser, about half a minute on a
+  10-core machine; later ones take seconds.
+
+Each target's release settings come from export (cargo `--config`), not from the game's
+`Cargo.toml`: cargo profiles are not per target, and stripping symbols breaks the web build.
 
 `game.bundle` is `mycelium_core::pack_bundle` of `game/`, leaving out `*.test.nybl` files and
-names starting with `.`. A failed native build returns cargo's error output (its last 200
-lines) and leaves the previous export untouched. `export/` belongs in the game's `.gitignore`.
+names starting with `.`.
 
 ## Process environment
 

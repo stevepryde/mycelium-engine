@@ -10,6 +10,7 @@ myce new my-game                   # a game repository: shells, an empty game/, 
 cd my-game
 myce dev                           # build and run its dev host: MCP at http://127.0.0.1:7801/mcp
 myce export native                 # a standalone release in export/native/
+myce export web                    # a static site in export/web/ (needs the wasm32-unknown-unknown target)
 ```
 
 `myce new` depends on the engine's Git repository by default; `--engine <path>` uses a local

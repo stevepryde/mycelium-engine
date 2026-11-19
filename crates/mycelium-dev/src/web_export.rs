@@ -14,6 +14,8 @@ use mycelium_core::{BUNDLE_FILE, World, unpack_bundle};
 use serde_json::Value;
 use wasm_bindgen_cli_support::Bindgen;
 
+use crate::config::RoleConfig;
+
 /// The page, with `{{title}}` where the game's title goes. It names the
 /// glue as `./game.js`.
 const PAGE: &str = include_str!("../web/index.html");
@@ -23,49 +25,54 @@ const STEM: &str = "game";
 
 const TARGET: &str = "wasm32-unknown-unknown";
 
-/// Build the cargo package `package` of the game workspace at `project` for
-/// the browser and write a statically hostable directory to `out_dir`: the
-/// page, the wasm and its glue, and `bundle` as the game bundle. Returns the
-/// files written.
-pub fn export_web(
+/// The browser build's release settings, as cargo `--config` values (see
+/// `export::NATIVE_PROFILE`). Symbols are not stripped: that drops the
+/// `target_features` section the glue generator reads. LTO at `opt-level`
+/// "s" makes Breakout's module 27% smaller than the default release
+/// settings (1.85 MB against 2.52 MB) at no measurable cost per frame.
+const PROFILE: &[&str] = &[
+    "profile.release.strip=\"debuginfo\"",
+    "profile.release.lto=true",
+    "profile.release.opt-level=\"s\"",
+];
+
+/// Build `role`'s shell in the game workspace at `project` for the browser
+/// and write a statically hostable directory to `out_dir`: the page, the
+/// wasm and its glue, and `bundle` as the game bundle.
+pub(crate) fn export_web(
     project: &Path,
-    package: &str,
+    role: &RoleConfig,
     bundle: &[u8],
     out_dir: &Path,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<(), String> {
     let title = title(bundle)?;
-    let wasm = build(project, package)?;
+    let wasm = build(project, role)?;
 
     let mut output = Bindgen::new()
         .input_path(&wasm)
         .web(true)
         .map_err(glue)?
         .typescript(false)
+        // What native's stripped symbols are: function names for stack
+        // traces, a quarter of the module.
+        .remove_name_section(true)
         // The glue finds the module beside itself, wherever it is hosted.
         .omit_default_module_path(false)
         .out_name(STEM)
         .generate_output()
         .map_err(glue)?;
+    // JS that crates embed in the wasm is written beside the glue, in `snippets/`.
     output.emit(out_dir).map_err(glue)?;
 
-    let mut files = vec![
-        out_dir.join(format!("{STEM}.js")),
-        out_dir.join(format!("{STEM}_bg.wasm")),
-    ];
-    // JS that crates embed in the wasm is written beside the glue.
-    list_files(&out_dir.join("snippets"), &mut files)?;
-    let mut write = |name: &str, bytes: &[u8]| {
+    let write = |name: &str, bytes: &[u8]| {
         let path = out_dir.join(name);
-        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        files.push(path);
-        Ok::<(), String>(())
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
     write(
         "index.html",
         PAGE.replace("{{title}}", &escape(&title)).as_bytes(),
     )?;
-    write(BUNDLE_FILE, bundle)?;
-    Ok(files)
+    write(BUNDLE_FILE, bundle)
 }
 
 /// The title the game in `bundle` gives its window.
@@ -90,13 +97,20 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-/// Build `package`'s binary for the browser in release mode, without the
+/// Build `role`'s binary for the browser in release mode, without the
 /// `editor` feature, and return the wasm module.
-fn build(project: &Path, package: &str) -> Result<PathBuf, String> {
-    let output = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+fn build(project: &Path, role: &RoleConfig) -> Result<PathBuf, String> {
+    let package = &role.package;
+    let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    cargo
         .current_dir(project)
         .args(["build", "--release", "--target", TARGET, "-p", package])
-        .arg("--message-format=json-render-diagnostics")
+        .args(PROFILE.iter().flat_map(|value| ["--config", value]))
+        .arg("--message-format=json-render-diagnostics");
+    if let Some(bin) = &role.bin {
+        cargo.args(["--bin", bin]);
+    }
+    let output = cargo
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
@@ -127,22 +141,8 @@ fn build(project: &Path, package: &str) -> Result<PathBuf, String> {
     match modules.as_slice() {
         [module] => Ok(module.clone()),
         [] => Err(format!("package `{package}` has no binary")),
-        _ => Err(format!("package `{package}` has several binaries")),
+        _ => Err(format!(
+            "package `{package}` has several binaries; set `bin` in myce.ron"
+        )),
     }
-}
-
-/// Every file under `dir`, which may not exist.
-fn list_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if path.is_dir() {
-            list_files(&path, files)?;
-        } else {
-            files.push(path);
-        }
-    }
-    Ok(())
 }

@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use mycelium_client::Error;
 use mycelium_core::{BUNDLE_FILE, DiagnosticKind, unpack_bundle};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::console;
 
-use crate::Game;
+use crate::{Error, Game};
 
 /// Start the game on the page and return at once: fetch [`BUNDLE_FILE`]
 /// from beside the page, load it into the world and run until the page
@@ -25,14 +24,12 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
             Ok(source) => {
                 let game = Game::new(Arc::new(source), label, seed());
                 let config = game.config.clone();
-                mycelium_client::run(config, game).map_err(|error| error.to_string())
+                mycelium_client::run(config, game).map_err(Error::Client)
             }
-            Err(problem) => Err(format!(
-                "This game could not be loaded ({BUNDLE_FILE}: {problem})."
-            )),
+            Err(problem) => Err(Error::Content(format!("{BUNDLE_FILE}: {problem}"))),
         };
-        if let Err(message) = started {
-            mycelium_client::show_failure(&message);
+        if let Err(error) = started {
+            mycelium_client::show_failure(&error.to_string());
         }
     });
     Ok(())

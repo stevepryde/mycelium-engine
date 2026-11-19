@@ -5,7 +5,20 @@
 // pixel (x + 480, y + 270); a 960 x 540 viewport shows the canvas 1:1.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import type { Browser } from "playwright";
-import { type Expectation, expectPixels, exportWeb, hex, launch, openPage, serve } from "./harness";
+import {
+  count,
+  decode,
+  type Expectation,
+  expectPixels,
+  expectScreenshot,
+  exportWeb,
+  hex,
+  type Image,
+  launch,
+  openPage,
+  type Rgb,
+  serve,
+} from "./harness";
 
 const BUILD = 600_000;
 const RUN = 60_000;
@@ -22,8 +35,8 @@ function host(dir: string, mount = "/"): string {
 }
 
 beforeAll(async () => {
-  pong = exportWeb("examples/pong", "client");
-  breakout = exportWeb("examples/breakout", "client");
+  pong = exportWeb("examples/pong");
+  breakout = exportWeb("examples/breakout");
   browser = await launch();
 }, BUILD);
 
@@ -76,6 +89,58 @@ test(
       { at: [920, 270], color: PONG.background, what: "where the right paddle was" },
       { at: [40, 30], color: PONG.left, what: "left paddle, still at the top" },
     ]);
+    await page.keyboard.up("ArrowDown");
+    expect(errors).toEqual([]);
+    await page.close();
+  },
+  RUN,
+);
+
+test(
+  "Pong plays: the ball is served after its pause, misses the paddles and scores a point",
+  async () => {
+    // examples/pong/game: the ball (8 radius, #f5f5f5) rests at (0, 0) until
+    // its one-second timer serves it at up to 0.35 rad from horizontal, so
+    // it is within 160 of the middle when it reaches a paddle. With both
+    // paddles held against the walls it passes them, reaches a goal, and
+    // the other player's 72-point score, centred on (-120, -200) or
+    // (120, -200), turns from 0 to 1.
+    const { page, errors } = await openPage(browser, 960, 540);
+    await page.goto(host(pong));
+    await expectPixels(page, "pong-rally-start", PONG_AT_REST, errors);
+    // Where a score's colour shows, as a pattern of pixels: a new digit
+    // changes it.
+    const SCORES: [number[], Rgb][] = [
+      [[300, 20, 120, 100], PONG.left],
+      [[540, 20, 120, 100], PONG.right],
+    ];
+    const ink = (image: Image) =>
+      SCORES.map(([[left, top, width, height], color]) => {
+        const at: boolean[] = [];
+        for (let y = top; y < top + height; y++) {
+          for (let x = left; x < left + width; x++) at.push(count(image, [x, y, 1, 1], color) === 1);
+        }
+        return at;
+      });
+    const before = ink(decode(await page.screenshot()));
+    for (const digit of before) expect(digit.filter(Boolean).length).toBeGreaterThan(50);
+    await page.keyboard.down("KeyW");
+    await page.keyboard.down("ArrowDown");
+    await expectPixels(page, "pong-serve", [
+      { at: [480, 270], color: PONG.court, what: "the centre dash, which the served ball has left" },
+      { at: [40, 30], color: PONG.left, what: "left paddle against the top wall" },
+      { at: [920, 510], color: PONG.right, what: "right paddle against the bottom wall" },
+    ]);
+    await expectScreenshot(
+      page,
+      "pong-point",
+      (image) => {
+        const changed = ink(image).map((digit, side) => digit.filter((on, i) => on !== before[side][i]).length);
+        return changed.some((pixels) => pixels > 100) ? [] : [`neither score changed: ${changed} pixels differ`];
+      },
+      errors,
+    );
+    await page.keyboard.up("KeyW");
     await page.keyboard.up("ArrowDown");
     expect(errors).toEqual([]);
     await page.close();
@@ -171,6 +236,48 @@ test(
       { at: [897, 495], color: background, what: "where the paddle was" },
     ]);
     await page.keyboard.up("KeyA");
+    expect(errors).toEqual([]);
+    await page.close();
+  },
+  RUN,
+);
+
+test(
+  "Breakout plays: Space launches the ball, which breaks a brick",
+  async () => {
+    // examples/breakout/game: the ball (7 radius, white) rides the paddle
+    // at (0, 208) until `launch`, then goes up at most 21 degrees from
+    // vertical into the bottom row of bricks at y = -50, and a brick it
+    // hits is removed. Brick centres are (-423 + 94 c, -190 + 28 r).
+    const background = hex("#0d1117");
+    const bricks: [number, number][] = [];
+    for (let row = 0; row < 6; row++) {
+      for (let column = 0; column < 10; column++) bricks.push([57 + 94 * column, 80 + 28 * row]);
+    }
+    const { page, errors } = await openPage(browser, 960, 540);
+    await page.goto(host(breakout));
+    await expectPixels(
+      page,
+      "breakout-serve",
+      [
+        { at: [480, 478], color: hex("#ffffff"), what: "ball resting on the paddle" },
+        { at: [57, 220], color: hex("#a29bfe"), what: "first brick of the bottom row" },
+      ],
+      errors,
+    );
+    // Held, as a player's key is for a few steps: the world sees `held`
+    // change at a step, so a press and release between two steps is lost.
+    await page.keyboard.down("Space");
+    await expectScreenshot(
+      page,
+      "breakout-launch",
+      (image) => {
+        const broken = bricks.some(([x, y]) => count(image, [x, y, 1, 1], background) === 1);
+        return broken ? [] : ["no brick has been broken"];
+      },
+      errors,
+    );
+    await page.keyboard.up("Space");
     expect(errors).toEqual([]);
     await page.close();
   },

@@ -36,6 +36,10 @@ it reads the game from:
 - Built with `editor` (under the dev host): always the content directory,
   so edits reload.
 
+A game that cannot be read is `Error::Content`, whose message names the
+bundle or directory and what is wrong with it; window, GPU and renderer
+failures are `Error::Client`.
+
 The content directory is relative to the working directory; the dev host
 starts processes in the project root, so it is usually `"game"`. Every
 content read, textures included, goes through one `ContentSource`. Settings come from
@@ -71,15 +75,10 @@ module), `run` starts the game on the page and returns at once.
 - The `editor` feature is native only: a browser build has no control
   channel.
 
-`mycelium_dev::web_export::export_web(project, package, bundle, out_dir)`
-builds the shell in release mode without `editor` and writes the directory
-to host: `index.html`, `game.js`, `game_bg.wasm` and `game.bundle`. Every
-URL in it is relative, so it works from any static host and under any path.
-It needs the Rust target (`rustup target add wasm32-unknown-unknown`) and
-no `wasm-bindgen` command: the JS glue comes from
-`wasm-bindgen-cli-support`, which the game's `Cargo.lock` holds at the
-version of the `wasm-bindgen` the game links. `browser/` at the repository
-root tests the exported examples in a browser.
+`myce export web` builds the shell for the browser and writes the directory
+to host (`mycelium-dev`'s README has the details). Every URL in it is
+relative, so it works from any static host and under any path. `browser/`
+at the repository root tests the exported examples in a browser.
 
 ## Features
 

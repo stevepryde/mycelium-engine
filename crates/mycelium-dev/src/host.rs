@@ -450,20 +450,23 @@ impl Host {
 pub enum Build {
     /// With the `editor` feature, in the dev profile: what the dev host runs.
     Editor,
-    /// Without features, in the release profile: what export ships.
-    Release,
+    /// Without features, in the release profile with these cargo `--config` values: what
+    /// export ships.
+    Release(&'static [&'static str]),
 }
 
 /// Build a role's shell and return its executable, or the compiler's errors.
 pub async fn build(root: &Path, role: &RoleConfig, kind: Build) -> Result<PathBuf, String> {
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(root)
-        .args(["build", "--message-format=json-render-diagnostics"])
-        .args(match kind {
-            Build::Editor => &["--features", "editor"][..],
-            Build::Release => &["--release"],
-        })
-        .args(["-p", &role.package]);
+        .args(["build", "--message-format=json-render-diagnostics"]);
+    match kind {
+        Build::Editor => cmd.args(["--features", "editor"]),
+        Build::Release(profile) => cmd
+            .arg("--release")
+            .args(profile.iter().flat_map(|value| ["--config", value])),
+    };
+    cmd.args(["-p", &role.package]);
     if let Some(bin) = &role.bin {
         cmd.args(["--bin", bin]);
     }

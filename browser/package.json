@@ -2,6 +2,8 @@
   "name": "mycelium-browser-tests",
   "private": true,
   "devDependencies": {
+    "@types/bun": "1.3.9",
+    "@types/pngjs": "6.0.5",
     "playwright": "1.61.1",
     "pngjs": "7.0.0"
   }

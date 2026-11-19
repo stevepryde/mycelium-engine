@@ -13,6 +13,11 @@ const ROLE: &str = "standalone";
 /// Where export writes, under the project root; one directory per target.
 pub const EXPORT_DIR: &str = "export";
 
+/// The native build's release settings, as cargo `--config` values. Each target's settings
+/// come from export, since cargo profiles are not per target and the browser build needs
+/// others (see `web_export`); a game's manifest holds none.
+const NATIVE_PROFILE: &[&str] = &["profile.release.strip=true"];
+
 /// What export can build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -53,7 +58,8 @@ pub struct Exported {
 }
 
 /// Export the project at `root` for `target` into `export/<target>/`, replacing what was
-/// there. Builds that target only; a failed build returns the compiler's errors.
+/// there. Builds that target only. A failed export returns the compiler's errors and leaves
+/// the previous export as it was: the new one is written beside it and moved into place.
 pub async fn export(
     root: &Path,
     config: &ProjectConfig,
@@ -65,26 +71,40 @@ pub async fn export(
         .ok_or_else(|| format!("myce.ron has no `{ROLE}` role, whose shell export builds"))?;
     let bundle = pack_bundle(&Shipped(DiskSource::new(root.join("game"))))?;
     let dir = root.join(EXPORT_DIR).join(target.name());
-    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
-    match target {
-        Target::Native => {
-            let exe = build(root, role, Build::Release).await?;
-            fresh_dir(&dir).map_err(io)?;
-            let name = format!("{}{}", game_name(root), std::env::consts::EXE_SUFFIX);
-            std::fs::copy(&exe, dir.join(&name)).map_err(io)?;
-            std::fs::write(dir.join(BUNDLE_FILE), &bundle).map_err(io)?;
+    let staging = root
+        .join(EXPORT_DIR)
+        .join(format!(".{}.new", target.name()));
+    let io = |e: std::io::Error| format!("{}: {e}", staging.display());
+    let written = async {
+        match target {
+            Target::Native => {
+                let exe = build(root, role, Build::Release(NATIVE_PROFILE)).await?;
+                fresh_dir(&staging).map_err(io)?;
+                let name = format!("{}{}", game_name(root), std::env::consts::EXE_SUFFIX);
+                std::fs::copy(&exe, staging.join(&name)).map_err(io)?;
+                std::fs::write(staging.join(BUNDLE_FILE), &bundle).map_err(io)?;
+            }
+            Target::Web => {
+                fresh_dir(&staging).map_err(io)?;
+                // The browser build runs cargo synchronously; keep it off the async workers.
+                let (project, role, out) = (root.to_path_buf(), role.clone(), staging.clone());
+                tokio::task::spawn_blocking(move || {
+                    crate::web_export::export_web(&project, &role, &bundle, &out)
+                })
+                .await
+                .map_err(|e| format!("browser export stopped: {e}"))??;
+            }
         }
-        Target::Web => {
-            fresh_dir(&dir).map_err(io)?;
-            // The browser build runs cargo synchronously; keep it off the async workers.
-            let (project, package, out) = (root.to_path_buf(), role.package.clone(), dir.clone());
-            tokio::task::spawn_blocking(move || {
-                crate::web_export::export_web(&project, &package, &bundle, &out)
-            })
-            .await
-            .map_err(|e| format!("browser export stopped: {e}"))??;
-        }
+        Ok::<(), String>(())
     }
+    .await;
+    if let Err(problem) = written {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(problem);
+    }
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    remove_dir(&dir).map_err(io)?;
+    std::fs::rename(&staging, &dir).map_err(io)?;
     let mut files = Vec::new();
     list(&dir, "", &mut files).map_err(io)?;
     files.sort();
@@ -99,11 +119,16 @@ fn game_name(root: &Path) -> String {
 }
 
 fn fresh_dir(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    remove_dir(dir)?;
     std::fs::create_dir_all(dir)
+}
+
+/// Remove `dir` and everything in it, if it exists.
+fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn list(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) -> std::io::Result<()> {
@@ -161,5 +186,28 @@ mod tests {
         let bundle = pack_bundle(&Shipped(DiskSource::new(game))).unwrap();
         let shipped = unpack_bundle(&bundle).unwrap().list().unwrap();
         assert_eq!(shipped, ["ball/ball.behaviour.nybl", "game.ron"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_export_leaves_the_previous_one() {
+        // No Cargo.toml, so the build of either target fails.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("game")).unwrap();
+        std::fs::write(root.join("game/game.ron"), "()").unwrap();
+        let config: ProjectConfig =
+            ron::from_str(r#"(mcp_port: 1, roles: {"standalone": (package: "client")})"#).unwrap();
+        for target in [Target::Native, Target::Web] {
+            let previous = root.join(EXPORT_DIR).join(target.name());
+            std::fs::create_dir_all(&previous).unwrap();
+            std::fs::write(previous.join(BUNDLE_FILE), "previous").unwrap();
+
+            assert!(export(root, &config, target).await.is_err());
+            assert_eq!(
+                std::fs::read_to_string(previous.join(BUNDLE_FILE)).unwrap(),
+                "previous",
+                "{target:?}"
+            );
+        }
     }
 }
