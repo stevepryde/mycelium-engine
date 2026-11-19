@@ -867,7 +867,7 @@ fn returned_components(
 }
 
 /// A named member of a struct or dict.
-fn member<'a>(value: &'a Nv, name: &str) -> Option<&'a Nv> {
+pub(crate) fn member<'a>(value: &'a Nv, name: &str) -> Option<&'a Nv> {
     match value {
         Nv::Struct(record) => record.field(name),
         Nv::Dict(entries) => entries
@@ -879,7 +879,7 @@ fn member<'a>(value: &'a Nv, name: &str) -> Option<&'a Nv> {
 }
 
 /// The named members of a struct or dict.
-fn members(value: &Nv) -> Option<&[(String, Nv)]> {
+pub(crate) fn members(value: &Nv) -> Option<&[(String, Nv)]> {
     match value {
         Nv::Struct(record) => Some(record.fields()),
         Nv::Dict(entries) => Some(entries),

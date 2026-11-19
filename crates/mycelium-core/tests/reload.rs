@@ -741,6 +741,111 @@ fn a_child_a_prefab_lost_and_has_again_before_a_step_is_built_again() {
     assert_eq!(game.world.drain_diagnostics(), []);
 }
 
+/// What an entity is, apart from its id: enough to tell whether two builds
+/// came out the same.
+fn built(world: &World, id: EntityId) -> impl PartialEq + std::fmt::Debug {
+    let info = world.entity_info(id).unwrap();
+    (info.prefab, info.behaviours, info.components)
+}
+
+/// The scene's children after `game`'s files are loaded into a new world.
+fn fresh_scene(game: &Game) -> (World, Vec<EntityId>) {
+    let mut fresh = World::new(1);
+    assert!(fresh.load_project(&game.source()));
+    let children = fresh.children(fresh.scene().unwrap()).to_vec();
+    (fresh, children)
+}
+
+/// One save may declare a component, a prefab that has it and the scene
+/// children built from that prefab. The children the running scene gains
+/// are then what loading the scene anew gives: here four HUD labels, each
+/// with the `label` component and the role the scene gives it.
+#[test]
+fn a_child_gained_in_the_save_that_declares_its_component_is_built_whole() {
+    const LABELS: &str = r#"(children: [
+        (components: (transform: (), camera: ())),
+        (prefab: "label", components: (transform: (position: (24.0, 16.0)), text: (align: "left"), label: (role: "score"))),
+        (prefab: "label", components: (transform: (position: (936.0, 16.0)), text: (align: "right"), label: (role: "lives"))),
+        (prefab: "label", components: (text: (size: 56.0), label: (role: "message"))),
+        (prefab: "label", components: (label: (role: "hint")), children: [(components: (label: (role: "shadow")))]),
+    ])"#;
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"main\")"),
+        (
+            "main.prefab.ron",
+            "(children: [(components: (transform: (), camera: ()))])",
+        ),
+    ]);
+    game.world.step();
+
+    let report = game.change(&[
+        (
+            "hud/label.component.ron",
+            Some("(fields: (role: (type: Str)))"),
+        ),
+        (
+            "hud/label.prefab.ron",
+            Some("(components: (transform: (), text: (size: 22.0, screen: true), label: ()))"),
+        ),
+        ("main.prefab.ron", Some(LABELS)),
+    ]);
+    assert_eq!(report.failed, []);
+
+    let world = &game.world;
+    let children = world.children(world.scene().unwrap()).to_vec();
+    let role = |id: EntityId| world.field(id, "label", "role").cloned();
+    let roles: Vec<Option<Value>> = children[1..].iter().map(|id| role(*id)).collect();
+    let expected = ["score", "lives", "message", "hint"].map(|role| Some(Value::Str(role.into())));
+    assert_eq!(roles, expected);
+    let shadow = world.children(children[4])[0];
+    assert_eq!(role(shadow), Some(Value::Str("shadow".into())));
+
+    let (fresh, fresh_children) = fresh_scene(&game);
+    assert_eq!(children.len(), fresh_children.len());
+    for (live, new) in children.iter().zip(&fresh_children) {
+        assert_eq!(built(world, *live), built(&fresh, *new));
+    }
+    assert_eq!(game.world.drain_diagnostics(), []);
+}
+
+/// The same for a component that changes shape in the save that gives a
+/// prefab a child with it: the new child holds the values the prefab gives
+/// it, in the fields the prefab names.
+#[test]
+fn a_child_gained_in_the_save_that_reshapes_its_component_holds_its_values() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"main\")"),
+        ("tag.component.ron", "(fields: (name: (type: Str)))"),
+        (
+            "main.prefab.ron",
+            "(children: [(components: (tag: (name: \"first\")))])",
+        ),
+    ]);
+    game.world.step();
+
+    let report = game.change(&[
+        (
+            "tag.component.ron",
+            Some("(fields: (colour: (type: Str, default: \"red\"), name: (type: Str)))"),
+        ),
+        (
+            "main.prefab.ron",
+            Some("(children: [(components: (tag: (name: \"first\"))), (components: (tag: (name: \"second\")))])"),
+        ),
+    ]);
+    assert_eq!(report.failed, []);
+
+    let world = &game.world;
+    let children = world.children(world.scene().unwrap()).to_vec();
+    let tag = |id: EntityId, field: &str| world.field(id, "tag", field).cloned();
+    for (child, name) in children.iter().zip(["first", "second"]) {
+        assert_eq!(tag(*child, "name"), Some(Value::Str(name.into())));
+        assert_eq!(tag(*child, "colour"), Some(Value::Str("red".into())));
+    }
+    assert_eq!(children.len(), 2);
+    assert_eq!(game.world.drain_diagnostics(), []);
+}
+
 /// AUTH-7, never half a change: a definition whose file is deleted stays
 /// loaded for as long as something loaded uses it, and each use is
 /// reported. It goes once nothing uses it.

@@ -321,22 +321,135 @@ fn tracing_is_off_until_switched_on_and_off_records_nothing() {
     assert_eq!(int(&world, world.root(), "score", "total"), 6);
 }
 
-/// The trace is bounded: it keeps the newest 4,096 records, an event and a
-/// handler run being one each, and drops the oldest events.
+/// The trace is bounded: of each event name it keeps the newest 4,096
+/// records, an event and a handler run being one each, and drops the
+/// oldest events.
 #[test]
 fn the_trace_is_bounded_and_keeps_the_newest() {
     let (mut world, button, _) = game();
-    // Each press is two events and three handler runs.
-    for _ in 0..2000 {
+    // Each press is a `press` and a `score_up`, with a handler run each.
+    for _ in 0..3000 {
         press(&mut world, button);
     }
 
+    for name in ["press", "score_up"] {
+        let trace = world.trace(None, Some(name));
+        let records: usize = trace.iter().map(|event| 1 + event.handlers.len()).sum();
+        assert!(records <= 4096, "{records} records of `{name}` kept");
+        assert!(records > 4000, "{records} records of `{name}` kept");
+        assert_eq!(trace.last().unwrap().tick, 3000);
+    }
     let trace = world.trace(None, None);
-    let records: usize = trace.iter().map(|event| 1 + event.handlers.len()).sum();
-    assert!(records <= 4096, "{records} records kept");
-    assert!(records > 4000, "{records} records kept");
     let newest = trace.last().unwrap();
-    assert_eq!((newest.event.as_str(), newest.tick), ("score_up", 2000));
-    assert_eq!(newest.id, 4000, "ids count every event delivered");
-    assert!(trace.windows(2).all(|pair| pair[0].id + 1 == pair[1].id));
+    assert_eq!(newest.event, "score_up");
+    assert_eq!(newest.id, 6000, "ids count every event delivered");
+    assert!(trace.windows(2).all(|pair| pair[0].id < pair[1].id));
+}
+
+/// Three watches with a `tick` handler that counts while the watch runs
+/// and does nothing while it is stopped; `nudge` starts and stops one.
+/// Returns the world, tracing, and the watches.
+fn watches() -> (World, [EntityId; 3]) {
+    let mut world = load_clean(&[
+        (
+            "watch.component.ron",
+            "(fields: (ticks: (type: Int), running: (type: Bool)))",
+        ),
+        ("nudge.event.ron", "()"),
+        (
+            "watch.behaviour.nybl",
+            r#"components("watch")
+
+pub fn on_tick(me, event) {
+    if me.watch.running {
+        me.watch.ticks += 1
+    }
+    return me
+}
+
+pub fn on_nudge(me, event) {
+    me.watch.running = !me.watch.running
+    return me
+}
+"#,
+        ),
+        ("watch.prefab.ron", r#"(behaviours: ["watch"])"#),
+    ]);
+    let watches = [(); 3].map(|()| world.spawn("watch", None).unwrap());
+    world.set_tracing(true);
+    (world, watches)
+}
+
+fn nudge(world: &mut World, watch: EntityId) {
+    world.send("nudge", Target::Entity(watch), &[]).unwrap();
+}
+
+fn names(events: &[TraceEvent]) -> Vec<&str> {
+    events.iter().map(|event| event.event.as_str()).collect()
+}
+
+/// Two minutes of play, at 60 steps a second.
+const TWO_MINUTES: usize = 2 * 60 * 60;
+
+/// What happened to an entity is still in the trace minutes later, in a
+/// game whose entities handle `tick`: a `tick` handler that changed, asked
+/// for and failed nothing leaves no record, so the steps in which nothing
+/// happened do not push out the ones in which something did.
+#[test]
+fn tick_handlers_that_do_nothing_leave_what_happened_in_the_trace() {
+    let (mut world, [first, second, _]) = watches();
+    // The first watch runs for ten steps. Nothing else ever happens.
+    nudge(&mut world, first);
+    for _ in 0..10 {
+        world.step();
+    }
+    nudge(&mut world, first);
+    for _ in 0..TWO_MINUTES {
+        world.step();
+    }
+    assert_eq!(int(&world, first, "watch", "ticks"), 10);
+
+    let happened = world.trace(Some(first), None);
+    let mut expected = vec!["nudge"];
+    expected.extend(["tick"; 10]);
+    expected.push("nudge");
+    assert_eq!(names(&happened), expected);
+    let ticks: Vec<u64> = happened.iter().map(|event| event.tick).collect();
+    assert_eq!(ticks, [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // Nothing happened to the second watch, though its handler ran every
+    // step; and of each `tick` only the handler that counted is kept.
+    assert_eq!(world.trace(Some(second), None), []);
+    for tick in world.trace(None, Some("tick")) {
+        let ran: Vec<EntityId> = tick.handlers.iter().map(|ran| ran.entity).collect();
+        assert_eq!(ran, [first], "tick {}", tick.tick);
+    }
+}
+
+/// A handler that changes something every step fills only the records of
+/// its own event: what else happened, however long ago, stays.
+#[test]
+fn a_busy_event_does_not_push_other_events_out_of_the_trace() {
+    let (mut world, [first, second, _]) = watches();
+    nudge(&mut world, first);
+    nudge(&mut world, second);
+    world.step();
+    nudge(&mut world, second);
+    // The first watch counts every step from here on.
+    for _ in 0..TWO_MINUTES {
+        world.step();
+    }
+
+    let happened = world.trace(Some(second), None);
+    assert_eq!(names(&happened), ["nudge", "nudge"]);
+    assert_eq!((happened[0].tick, happened[1].tick), (1, 2));
+    // The busy event is bounded, and keeps its newest.
+    let ticks = world.trace(None, Some("tick"));
+    let records: usize = ticks.iter().map(|event| 1 + event.handlers.len()).sum();
+    assert!(records <= 4096, "{records} records of `tick` kept");
+    assert!(records > 4000, "{records} records of `tick` kept");
+    assert_eq!(ticks.last().unwrap().tick, world.tick());
+    // Everything is still oldest first.
+    let all = world.trace(None, None);
+    assert!(all.windows(2).all(|pair| pair[0].id < pair[1].id));
+    assert_eq!(all.len(), ticks.len() + 3);
 }

@@ -204,10 +204,15 @@ impl App for Game {
             // The world sends an event when `held` changes; remember who
             // changed it, for the trace.
             #[cfg(feature = "editor")]
-            if (action.pressed && action.held) || (action.released && !action.held && !action.pressed)
+            if (action.pressed && action.held)
+                || (action.released && !action.held && !action.pressed)
             {
-                self.editor
-                    .action_changed(self.world.tick() + 1, &name, action.held, action.injected);
+                self.editor.action_changed(
+                    self.world.tick() + 1,
+                    &name,
+                    action.held,
+                    action.injected,
+                );
             }
             self.world
                 .set_action(&name, action.held, f64::from(action.value));

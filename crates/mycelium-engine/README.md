@@ -109,7 +109,7 @@ edit ahead of any tool call made after it, so that call sees the edit; a
 | `load_scene` | Replace the scene with a prefab now |
 | `spawn_prefab` | Spawn a prefab under the scene, optionally at `x`, `y` relative to it |
 | `eval` | `World::eval` of `code`: its value as JSON and what it printed, or the failing line |
-| `read_trace` | The trace (on in editor builds), filtered by `entity`, `event` and `changed` (`component` or `component.field`); the last `limit` events (default 20) |
+| `read_trace` | The trace (on in editor builds), filtered by `entity`, `event`, `exclude` (event names to leave out) and `changed` (`component` or `component.field`); the last `limit` events (default 20) |
 | `snapshot_world`, `restore_world` | Up to 16 named snapshots held in the process (`name`, default `s1`, `s2`, ...); restore takes `snapshot` (default the latest) and refuses, unchanged, one that no longer fits |
 | `run_tests` | `mycelium_core::run_tests` on the content, optional `filter`, on a thread with a 64 MiB stack; answered when done, while the game runs on |
 | `describe_game` | Settings, actions, components, events, asks, prefabs, behaviours with their wiring, modules, event cycles, `HOST_API` and `TEST_API`, as compact JSON |

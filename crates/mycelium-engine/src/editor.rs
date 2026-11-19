@@ -120,7 +120,10 @@ impl Editor {
         let mut status = Vec::new();
         if let Some(run) = &self.stepping {
             let done = run.ticks - run.left;
-            status.push(format!("Agent fast-forwarding: step {done} of {}", run.ticks));
+            status.push(format!(
+                "Agent fast-forwarding: step {done} of {}",
+                run.ticks
+            ));
         } else if self.paused {
             status.push("Paused by the agent".to_string());
         }
@@ -229,7 +232,11 @@ impl Game {
         self.finish_tests();
         // A `step` call is answered in the frame after its last step, which
         // drew the world as the steps left it.
-        if self.editor.stepping.as_ref().is_some_and(|run| run.left == 0)
+        if self
+            .editor
+            .stepping
+            .as_ref()
+            .is_some_and(|run| run.left == 0)
             && let Some(run) = self.editor.stepping.take()
         {
             let seconds = run.started.elapsed().as_secs_f64();
@@ -411,7 +418,10 @@ impl Game {
                     ctx.input().block_real(false);
                     note = "; real input works again".to_string();
                 }
-                Ok(text(format!("running from tick {}{note}", self.world.tick())))
+                Ok(text(format!(
+                    "running from tick {}{note}",
+                    self.world.tick()
+                )))
             }
             "block_real_input" => {
                 let blocked = args.get("blocked").and_then(Json::as_bool).unwrap_or(true);
@@ -454,9 +464,7 @@ impl Game {
     fn start_steps(&mut self, request: Request) {
         let ticks = match request.args.get("ticks") {
             None | Some(Json::Null) => Some(1),
-            Some(value) => value
-                .as_u64()
-                .filter(|n| (1..=MAX_STEP_TICKS).contains(n)),
+            Some(value) => value.as_u64().filter(|n| (1..=MAX_STEP_TICKS).contains(n)),
         };
         let Some(ticks) = ticks else {
             return request.respond(ToolOutcome::Error {
@@ -595,7 +603,16 @@ impl Game {
             .get("limit")
             .and_then(Json::as_u64)
             .map_or(TRACE_LIMIT, |n| n.max(1) as usize);
+        let exclude: Vec<&str> = match args.get("exclude") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::String(name)) => vec![name],
+            Some(names) => names
+                .as_array()
+                .and_then(|names| names.iter().map(Json::as_str).collect())
+                .ok_or("`exclude` must be a list of event names")?,
+        };
         let mut events = self.world.trace(entity, event);
+        events.retain(|traced| !exclude.contains(&traced.event.as_str()));
         if let Some(changed) = args.get("changed").and_then(Json::as_str) {
             let (component, field) = match changed.split_once('.') {
                 Some((component, field)) => (component, Some(field)),
@@ -622,9 +639,10 @@ impl Game {
             };
             let tick = traced["tick"].as_u64();
             let action = traced["payload"]["action"].as_str();
-            let edge = self.editor.action_edges.iter().rev().find(|(t, a, h, _)| {
-                Some(*t) == tick && Some(a.as_str()) == action && *h == held
-            });
+            let edge =
+                self.editor.action_edges.iter().rev().find(|(t, a, h, _)| {
+                    Some(*t) == tick && Some(a.as_str()) == action && *h == held
+                });
             if let Some((.., injected)) = edge {
                 traced["input"] = json!(if *injected { "injected" } else { "real" });
             }

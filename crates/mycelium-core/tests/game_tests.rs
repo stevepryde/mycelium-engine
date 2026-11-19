@@ -455,3 +455,98 @@ pub fn test_a_caught_assertion_still_fails() {
     let caught = named(&report, "refusals::test_a_caught_assertion_still_fails");
     assert_eq!(caught.failure.as_ref().unwrap().line, Some(9));
 }
+
+/// What a failing test said, by test name within `records.test.nybl`.
+fn message<'a>(report: &'a TestReport, test: &str) -> &'a str {
+    let name = format!("records::{test}");
+    let failure = named(report, &name).failure.as_ref();
+    &failure.unwrap_or_else(|| panic!("{name} passed")).message
+}
+
+/// A component read with `get` equals a map of the same fields and values,
+/// and so does a Vec2, alone or as a field. A field that differs, that the
+/// map lacks or that the component lacks fails the test and is named.
+/// `assert_near` takes them the same way, each number within the tolerance.
+#[test]
+fn a_component_compares_with_a_map_field_by_field() {
+    let report = run(
+        &[(
+            "records.test.nybl",
+            r#"pub fn test_equal() {
+    let paddle = spawn("paddle")
+    assert_eq(get(paddle, "paddle"), {"speed": 120.0, "presses": 0})
+    assert_eq({"presses": 0, "speed": 120}, get(paddle, "paddle"))
+    assert_eq(get(paddle, "transform").position, {"x": 0, "y": 0})
+    assert_eq(get(paddle, "transform"), {
+        "position": {"x": 0.0, "y": 0.0},
+        "rotation": 0.0,
+        "scale": vec2(1.0, 1.0),
+    })
+    assert_eq([get(paddle, "transform").scale], [{"x": 1.0, "y": 1.0}])
+}
+
+pub fn test_a_field_differs() {
+    assert_eq(get(spawn("paddle"), "paddle"), {"speed": 120.0, "presses": 3})
+}
+
+pub fn test_the_map_lacks_a_field() {
+    assert_eq(get(spawn("paddle"), "paddle"), {"speed": 120.0})
+}
+
+pub fn test_the_component_lacks_a_field() {
+    assert_eq(get(spawn("paddle"), "paddle"), {"speed": 120.0, "presses": 0, "lives": 3})
+}
+
+pub fn test_a_field_of_a_field_differs() {
+    assert_eq(get(spawn("paddle"), "transform"), {
+        "position": {"x": 0.0, "y": 7.0},
+        "rotation": 0.0,
+        "scale": vec2(1.0, 1.0),
+    })
+}
+
+pub fn test_near() {
+    let paddle = spawn("paddle")
+    set(paddle, "transform", "position", vec2(10.0004, 20.0))
+    assert_near(get(paddle, "transform").position, vec2(10.0, 20.0), 0.001)
+    assert_near(get(paddle, "transform").position, {"x": 10.0, "y": 20.0}, 0.001)
+    assert_near(get(paddle, "paddle"), {"speed": 120.0005, "presses": 0}, 0.001)
+}
+
+pub fn test_not_near() {
+    let paddle = spawn("paddle")
+    set(paddle, "transform", "position", vec2(10.0, 20.5))
+    assert_near(get(paddle, "transform").position, vec2(10.0, 20.0), 0.001)
+}
+"#,
+        )],
+        None,
+    );
+    assert_eq!(report.problems, []);
+    for passes in ["records::test_equal", "records::test_near"] {
+        assert_eq!(named(&report, passes).failure, None, "{passes}");
+    }
+
+    let differs = message(&report, "test_a_field_differs");
+    assert!(differs.contains("`presses`"), "{differs}");
+    assert!(!differs.contains("`speed`"), "{differs}");
+    // The report still holds the two values whole.
+    let failure = named(&report, "records::test_a_field_differs")
+        .failure
+        .as_ref();
+    let failure = failure.unwrap();
+    assert_eq!(
+        failure.expected,
+        Some(json!({"speed": 120.0, "presses": 3}))
+    );
+    assert_eq!(failure.actual, Some(json!({"speed": 120.0, "presses": 0})));
+
+    let lacks = message(&report, "test_the_map_lacks_a_field");
+    assert!(lacks.contains("`presses`"), "{lacks}");
+    let lacks = message(&report, "test_the_component_lacks_a_field");
+    assert!(lacks.contains("`lives`"), "{lacks}");
+    let nested = message(&report, "test_a_field_of_a_field_differs");
+    assert!(nested.contains("`position.y`"), "{nested}");
+    let far = message(&report, "test_not_near");
+    assert!(far.contains("`y`") && !far.contains("`x`"), "{far}");
+}

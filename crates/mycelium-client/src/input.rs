@@ -602,7 +602,10 @@ mod tests {
         let a = input.step().get("jump");
         assert!(a.pressed && a.held && a.injected);
         let a = input.step().get("jump");
-        assert!(a.released && !a.held && a.injected, "released by the injection");
+        assert!(
+            a.released && !a.held && a.injected,
+            "released by the injection"
+        );
         assert!(!input.step().held("jump"));
     }
 
@@ -612,7 +615,10 @@ mod tests {
         input.key(KeyCode::Space, true);
         assert!(input.step().held("jump"));
         input.block_real(true);
-        assert!(input.step().released("jump"), "blocking lets go of real input");
+        assert!(
+            input.step().released("jump"),
+            "blocking lets go of real input"
+        );
         input.key(KeyCode::Space, false);
         input.key(KeyCode::Space, true);
         let a = input.step().get("jump");

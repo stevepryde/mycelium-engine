@@ -58,12 +58,12 @@ pub const TEST_API: &[HostFunction] = &[
     HostFunction {
         name: "assert_eq",
         signature: "assert_eq(actual, expected)",
-        description: "Fail the test unless the two values are equal, as `==` has it.",
+        description: "Fail the test unless the two values are equal: as `==` has it, and a component or Vec2 also equals a map of the same fields and values. The failure names the field that differs.",
     },
     HostFunction {
         name: "assert_near",
         signature: "assert_near(actual, expected, tolerance)",
-        description: "Fail the test unless two numbers are within `tolerance` of each other.",
+        description: "As assert_eq, with two numbers equal when they are within `tolerance` of each other: for two numbers, or two Vec2s, components, maps or lists.",
     },
 ];
 
@@ -359,34 +359,30 @@ impl TestHost<'_> {
                 };
                 fail(message, Json::Bool(true), script::to_json(found))
             }
-            ("assert_eq", [actual, expected]) => match values_equal(actual, expected) {
-                true => Ok(Nv::None),
-                false => fail(
-                    format!(
-                        "assert_eq failed: expected {}, found {}",
-                        expected.inspect(),
-                        actual.inspect()
-                    ),
+            ("assert_eq", [actual, expected]) => match difference(actual, expected, None) {
+                None => Ok(Nv::None),
+                Some(difference) => fail(
+                    difference.message("assert_eq", ""),
                     script::to_json(expected),
                     script::to_json(actual),
                 ),
             },
             ("assert_near", [actual, expected, tolerance]) => {
-                let (Some(found), Some(wanted), Some(within)) =
-                    (number(actual), number(expected), number(tolerance))
-                else {
+                // Two numbers, or two values made of them.
+                let comparable = match (number(actual), number(expected)) {
+                    (None, None) => [actual, expected]
+                        .iter()
+                        .all(|value| matches!(value, Nv::Struct(_) | Nv::Dict(_) | Nv::Array(_))),
+                    (found, wanted) => found.is_some() && wanted.is_some(),
+                };
+                let (true, Some(within)) = (comparable, number(tolerance)) else {
                     return Some(Err(usage()));
                 };
-                // Written so that a NaN fails.
-                match (found - wanted).abs() <= within {
-                    true => Ok(Nv::None),
-                    false => fail(
-                        format!(
-                            "assert_near failed: expected {} within {}, found {}",
-                            expected.inspect(),
-                            tolerance.inspect(),
-                            actual.inspect()
-                        ),
+                match difference(actual, expected, Some(within)) {
+                    None => Ok(Nv::None),
+                    Some(difference) => fail(
+                        difference
+                            .message("assert_near", &format!(" within {}", tolerance.inspect())),
                         script::to_json(expected),
                         script::to_json(actual),
                     ),
@@ -394,6 +390,108 @@ impl TestHost<'_> {
             }
             _ => Err(usage()),
         })
+    }
+}
+
+/// The first place two compared values differ.
+struct Difference {
+    /// The way to it from the values compared: `position.y`, `tags[2]`.
+    /// Empty when the values themselves differ.
+    path: String,
+    /// What was expected there, as Nybl shows it; `None` when the expected
+    /// value has no such field.
+    expected: Option<String>,
+    /// What was found there; `None` when the actual value has no such field.
+    actual: Option<String>,
+}
+
+impl Difference {
+    /// The failure message of the assertion `what`. `within` is put after
+    /// the expected value: the tolerance of `assert_near`.
+    fn message(&self, what: &str, within: &str) -> String {
+        let at = match self.path.trim_start_matches('.') {
+            "" => String::new(),
+            path => format!(" at `{path}`"),
+        };
+        let expected = match &self.expected {
+            Some(expected) => format!("{expected}{within}"),
+            None => "no such field".to_string(),
+        };
+        let actual = self.actual.as_deref().unwrap_or("no such field");
+        format!("{what} failed{at}: expected {expected}, found {actual}")
+    }
+}
+
+/// Where what a test found first differs from what it expected, if it
+/// does. Values are equal as `==` has them, except that a record (a
+/// component, a payload, a Vec2) also equals a map with the same fields,
+/// which is how a test writes one down, and that with a `tolerance` two
+/// numbers are equal when they are that close.
+fn difference(actual: &Nv, expected: &Nv, tolerance: Option<f64>) -> Option<Difference> {
+    let differ = |equal: bool| {
+        (!equal).then(|| Difference {
+            path: String::new(),
+            expected: Some(expected.inspect()),
+            actual: Some(actual.inspect()),
+        })
+    };
+    let below = |step: String, difference: Option<Difference>| {
+        difference.map(|mut difference| {
+            difference.path.insert_str(0, &step);
+            difference
+        })
+    };
+    let number = |value: &Nv| match value {
+        Nv::Number(value) => Some(*value),
+        Nv::Int(value) => Some(*value as f64),
+        _ => None,
+    };
+    match (actual, expected) {
+        (Nv::Array(found), Nv::Array(wanted)) if found.len() == wanted.len() => {
+            let mut items = found.iter().zip(wanted.iter()).enumerate();
+            items.find_map(|(index, (found, wanted))| {
+                below(format!("[{index}]"), difference(found, wanted, tolerance))
+            })
+        }
+        // Two records of different types are different values.
+        (Nv::Struct(found), Nv::Struct(wanted))
+            if (found.module_path(), found.type_name())
+                != (wanted.module_path(), wanted.type_name()) =>
+        {
+            differ(false)
+        }
+        (Nv::Struct(_) | Nv::Dict(_), Nv::Struct(_) | Nv::Dict(_)) => {
+            let found = script::members(actual).unwrap_or_default();
+            let wanted = script::members(expected).unwrap_or_default();
+            let shared = found.iter().find_map(|(name, value)| {
+                let difference = match script::member(expected, name) {
+                    Some(wanted) => difference(value, wanted, tolerance),
+                    None => Some(Difference {
+                        path: String::new(),
+                        expected: None,
+                        actual: Some(value.inspect()),
+                    }),
+                };
+                below(format!(".{name}"), difference)
+            });
+            shared.or_else(|| {
+                let (name, value) = wanted
+                    .iter()
+                    .find(|(name, _)| script::member(actual, name).is_none())?;
+                Some(Difference {
+                    path: format!(".{name}"),
+                    expected: Some(value.inspect()),
+                    actual: None,
+                })
+            })
+        }
+        _ => match (tolerance, number(actual), number(expected)) {
+            // Written so that a NaN differs.
+            (Some(tolerance), Some(found), Some(wanted)) => {
+                differ((found - wanted).abs() <= tolerance)
+            }
+            _ => differ(values_equal(actual, expected)),
+        },
     }
 }
 

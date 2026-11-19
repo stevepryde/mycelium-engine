@@ -759,8 +759,34 @@ On top of that (`TEST_API`):
 | `set_action(action, held, value?)` | Sets an input action declared in `game.ron`, as the client does. `value` defaults to 1 when held and 0 when not. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
 | `assert(condition, message?)` | Fails unless `condition` is `true`. |
-| `assert_eq(actual, expected)` | Fails unless the two are equal, as `==` has it: `1 == 1.0`, and records and lists compare field by field. |
-| `assert_near(actual, expected, tolerance)` | Fails unless two numbers are within `tolerance`. Use it for anything computed from floats. |
+| `assert_eq(actual, expected)` | Fails unless the two are equal. See Comparing. |
+| `assert_near(actual, expected, tolerance)` | As `assert_eq`, with two numbers equal when they are within `tolerance`. Use it for anything computed from floats. |
+
+### Comparing
+
+`assert_eq` compares as `==` does (`1 == 1.0`, lists item by item), and
+goes further for records. A record is what the engine hands a script: a
+component from `get`, a Vec2, an event's payload.
+
+- A record equals a map with the same fields and equal values, in any
+  order, at any depth:
+  `assert_eq(get(game, "game"), {"score": 0, "lives": 3, "state": "serve"})`.
+  The map names every field. To check some, compare them one by one:
+  `assert_eq(get(game, "game").lives, 3)`.
+- A Vec2 equals `vec2(x, y)` and `{"x": x, "y": y}`; not `[x, y]`.
+- Two components equal each other when they are the same component with
+  equal values.
+- The failure names the first field that differs:
+  ``assert_eq failed at `position.y`: expected 208, found 210``, with
+  `no such field` for a side that lacks it. A float without a fraction
+  prints as `208`.
+
+`assert_near` takes two numbers, or two Vec2s, components, maps or lists,
+and compares them the same way with every number inside within
+`tolerance`: `assert_near(get(ball, "transform").position, vec2(0.0, 208.0), 0.01)`.
+
+Only the assertions do this. In a script `==` between a record and a map
+is `false`: compare fields.
 
 ### Running tests
 
@@ -843,10 +869,16 @@ event first, as plain data that serialises to JSON.
 }
 ```
 
-- One entry is one delivered event: its `id` (counting up from 1 since
-  tracing was switched on), `tick`, name, `target` (`null` for a
-  broadcast) and `payload`. An event nothing handled is there with no
-  handlers.
+- One entry is one delivered event: its `id` (counting every event
+  delivered since tracing was switched on, from 1), `tick`, name, `target`
+  (`null` for a broadcast) and `payload`. An event nothing handled is
+  there with no handlers.
+- **`tick` is kept only where it did something.** It reaches every `tick`
+  handler every step, so a `tick` handler that changed nothing, asked for
+  nothing and had no failure leaves no record, and a `tick` in which no
+  handler did anything is not in the trace at all. Its `id` is skipped.
+  Every other event is kept whole, with the handlers that ran and did
+  nothing.
 - `cause` is the handler that caused it: the `id` and name of the event
   that handler was handling, its entity and behaviour, and the script line
   that asked. It is set for an event a handler sent, and for the `spawned`
@@ -866,9 +898,13 @@ event first, as plain data that serialises to JSON.
   child of it, removed it or sent it an event. Of each event it keeps
   those handlers only. `trace(.., Some(name))` keeps the events of that
   name.
-- The trace holds 4,096 records (`TRACE_CAPACITY`), an event and a handler
-  run counting one each. Past that the oldest events are dropped whole;
-  the newest event is always kept.
+- The trace holds 4,096 records (`TRACE_CAPACITY`) for each event name,
+  an event and a handler run counting one each. Past that the oldest
+  events of that name are dropped whole; the newest is always kept. An
+  event delivered every step therefore never pushes out one delivered
+  once a minute: a handler that moves its entity on every `tick` fills
+  the records of `tick` in about half a minute at 60 steps a second, and
+  a `hit` from ten minutes before is still there.
 - What engine systems, eval and the Rust write API change is not traced.
   The trace is not world state: a snapshot does not hold it.
 

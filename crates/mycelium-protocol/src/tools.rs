@@ -70,10 +70,11 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "read_trace",
-            "Read the recent events, oldest first: each with its cause, the handlers that ran for it, the fields each changed (old to new), and what each spawned, removed or sent. Use it to find which handler changed a field.",
+            "Read the recent events, oldest first: each with its cause, the handlers that ran for it, the fields each changed (old to new), and what each spawned, removed or sent. Use it to find which handler changed a field, or what happened to an entity. A `tick` handler that did nothing is not in it.",
             json!({
                 "entity": { "type": "integer", "minimum": 1, "description": "Only events sent to this entity or with a handler that touched it, and only those handlers." },
                 "event": { "type": "string", "description": "Only events of this name." },
+                "exclude": { "type": "array", "items": { "type": "string" }, "description": "Leave out events of these names: `[\"tick\"]` when a handler changes something every step." },
                 "changed": { "type": "string", "description": "Only handlers that changed this component, or `component.field`." },
                 "limit": { "type": "integer", "minimum": 1, "description": "How many of the most recent matching events to return (default 20)." }
             }),

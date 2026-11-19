@@ -59,7 +59,7 @@ Observe:
 | `inspect_entity` | `entity` | Read one entity: every component and value, parent, children, behaviours, world transform. |
 | `scene_info` | | Current scene and its entity, start scene, root entity, tick, paused, every prefab. |
 | `performance` | | Tick, paused, entity count, fps, mean and max frame and step times. |
-| `read_trace` | `entity`, `event`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed, and whether an input action came from you or the person. |
+| `read_trace` | `entity`, `event`, `exclude`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed, and whether an input action came from you or the person. |
 
 Control:
 
@@ -345,8 +345,23 @@ Test-only functions:
 | `set_action(action, held, value?)` | Sets a declared input action as a player would. `value` defaults to 1 when held, 0 when not. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
 | `assert(condition, message?)` | Fails unless `condition` is `true`. |
-| `assert_eq(actual, expected)` | Fails unless equal as `==` has it: `1 == 1.0`, records and lists field by field. |
-| `assert_near(actual, expected, tolerance)` | Fails unless two numbers are within `tolerance`. Use it for anything computed from floats. |
+| `assert_eq(actual, expected)` | Fails unless equal: `1 == 1.0`, lists item by item, and a component or Vec2 against another or against a map of the same fields. |
+| `assert_near(actual, expected, tolerance)` | As `assert_eq`, with numbers equal when within `tolerance`: two numbers, or two Vec2s, components, maps or lists. Use it for anything computed from floats. |
+
+A component from `get` equals a map that names every field, in any order
+and at any depth, and a Vec2 equals `vec2(x, y)` or `{"x": x, "y": y}`
+(not `[x, y]`):
+
+```nybl
+assert_eq(get(game, "game"), {"score": 0, "lives": 3, "state": "serve"})
+assert_near(get(ball, "transform").position, vec2(0.0, 208.0), 0.01)
+```
+
+The failure names the first field that differs, or that one side lacks:
+``assert_eq failed at `lives`: expected 3, found 2``. To check only some
+fields, compare them one by one: `assert_eq(get(game, "game").lives, 3)`.
+Only the assertions compare this way: in a script, `==` between a
+component and a map is `false`.
 
 The report, with empty fields left out (here after the paddle was
 widened to 240, one of the four tests shown):
@@ -468,10 +483,20 @@ changed two fields:
 }
 ```
 
-- Filters: `event` keeps events of that name; `entity` keeps events sent
-  to that entity or with a handler that touched it, and only those
-  handlers; `changed` (`"score"` or `"score.hits"`) keeps handlers that
-  changed that component or field, and the events that have one.
+- Filters: `event` keeps events of that name; `exclude` (a list of names)
+  leaves events out; `entity` keeps events sent to that entity or with a
+  handler that touched it, and only those handlers; `changed` (`"score"`
+  or `"score.hits"`) keeps handlers that changed that component or field,
+  and the events that have one.
+- **What happened to this entity?** `{"entity": 20, "limit": 50}`. If a
+  handler changes it on every `tick` (a paddle that is moving), the
+  answer is all `tick`: add `"exclude": ["tick"]` for everything else.
+- **`tick` is kept only where it did something.** A `tick` handler that
+  changed nothing, requested nothing and had no failure is not recorded,
+  and a `tick` in which no handler did anything is not in the trace. So a
+  `tick` handler missing from the trace either did nothing or is not
+  attached (`inspect_entity` shows `behaviours`). Every other event is
+  recorded whole, with the handlers that ran and changed nothing.
 - `target` is the addressed entity; absent for a broadcast. `payload` is
   absent when empty.
 - `cause` is the handler that sent the event: the event it was handling,
@@ -491,8 +516,13 @@ changed two fields:
   `action_pressed` and `action_released` are only sent, and so only
   traced, while some behaviour handles them.
 - Not traced: what engine systems (movement, collision, timers), eval and
-  the tools change. The trace holds about 4,096 records; older events drop
-  off whole.
+  the tools change.
+- The trace holds 4,096 records for each event name, an event and a
+  handler run counting one each; past that the oldest events of that name
+  drop off whole. A busy event cannot push out a rare one: with a handler
+  that changes something on every `tick`, `tick` goes back about half a
+  minute, and a `hit` or `action_pressed` from minutes ago is still
+  there. Event `id`s count every delivery, so they have gaps.
 
 ## Debugging
 
@@ -505,7 +535,8 @@ changed two fields:
   be `pub fn on_<event>(me, event)`, the behaviour must be attached to the
   entity (`inspect_entity` shows `behaviours`), and an addressed event must
   go to that exact entity. `read_trace` shows whether the event was
-  delivered and which handlers ran.
+  delivered and which handlers ran (for `tick`, only the handlers that
+  did something).
 - **A handler runs but nothing changes.** It failed (an `error` line for
   its script in `read_logs`, `failures` in `read_trace`: a failed handler
   changes nothing), or it changed a copy (`let p = me.transform.position` then `p.x =

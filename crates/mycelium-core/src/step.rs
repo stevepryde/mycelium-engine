@@ -271,6 +271,9 @@ impl World {
                 self.chain.len() - 1
             });
             self.deliver(&event, link);
+            if let Some(trace) = &mut self.trace {
+                trace.end_event();
+            }
         }
     }
 

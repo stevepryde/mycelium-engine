@@ -354,6 +354,46 @@ mod editor {
         );
     }
 
+    /// Changes its lamp every step.
+    const BLINKER: &str = "components(\"lamp\")\n\npub fn on_tick(me, event) {\n    me.lamp.on = !me.lamp.on\n    return me\n}\n";
+
+    /// In a game with a handler that changes something every step, the
+    /// recent events are all `tick`. `exclude` leaves them out, so that
+    /// what else happened is what `read_trace` returns.
+    #[test]
+    fn read_trace_leaves_out_the_events_it_is_asked_to() {
+        let mut files = LAMP_GAME.to_vec();
+        files.push(("blinker.behaviour.nybl", BLINKER));
+        files[2] = (
+            "room.prefab.ron",
+            r#"(children: [(behaviours: ["lamp"]), (behaviours: ["blinker"])])"#,
+        );
+        let (mut app, mut client) = driven(game(&files));
+        call(&mut app, &mut client, "pause", json!({}));
+        let flip = json!({ "action": "flip", "state": "tap" });
+        call(&mut app, &mut client, "inject_input", flip);
+        let pressed_at = app.game.world.tick() + 1;
+        call(&mut app, &mut client, "step", json!({ "ticks": 50 }));
+
+        let exclude = json!({ "exclude": ["tick"] });
+        call(&mut app, &mut client, "read_trace", exclude);
+        let trace = answer_json(&app);
+        let events: Vec<(&str, u64)> = trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                (
+                    event["event"].as_str().unwrap(),
+                    event["tick"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(events.iter().all(|(name, _)| *name != "tick"), "{trace}");
+        assert!(events.contains(&("action_pressed", pressed_at)), "{trace}");
+        assert_eq!(trace["matching"], json!(events.len()), "{trace}");
+    }
+
     #[test]
     fn real_input_stays_blocked_until_given_back_or_resumed() {
         let (mut app, mut client) = lamp_game();
@@ -378,9 +418,18 @@ mod editor {
     #[test]
     fn query_entities_lists_behaviours() {
         let (mut app, mut client) = lamp_game();
-        call(&mut app, &mut client, "query_entities", json!({ "component": "lamp" }));
+        call(
+            &mut app,
+            &mut client,
+            "query_entities",
+            json!({ "component": "lamp" }),
+        );
         let found = answer_json(&app);
-        assert_eq!(found["entities"][0]["behaviours"], json!(["lamp"]), "{found}");
+        assert_eq!(
+            found["entities"][0]["behaviours"],
+            json!(["lamp"]),
+            "{found}"
+        );
     }
 
     #[test]
@@ -402,13 +451,21 @@ mod editor {
         let spot = (6, 540 - 6);
         client.advance(&mut app, Duration::ZERO);
         let running = client.capture().unwrap();
-        assert_near(&running, spot, [255, 255, 255], "nothing drawn while running");
+        assert_near(
+            &running,
+            spot,
+            [255, 255, 255],
+            "nothing drawn while running",
+        );
 
         call(&mut app, &mut client, "pause", json!({}));
         client.advance(&mut app, Duration::ZERO);
         let window = client.capture().unwrap();
         let shaded = window.pixel(spot.0, spot.1).unwrap();
-        assert!(shaded[0] < 200, "the status line shows while paused: {shaded:?}");
+        assert!(
+            shaded[0] < 200,
+            "the status line shows while paused: {shaded:?}"
+        );
 
         app.calls.push(("screenshot", json!({})));
         let answered = app.answers.len();
@@ -432,7 +489,10 @@ mod editor {
         );
         client.advance(&mut app, Duration::ZERO);
         let again = client.capture().unwrap();
-        assert!(again.pixel(spot.0, spot.1).unwrap()[0] < 200, "back after the screenshot");
+        assert!(
+            again.pixel(spot.0, spot.1).unwrap()[0] < 200,
+            "back after the screenshot"
+        );
     }
 
     #[test]
@@ -524,7 +584,10 @@ mod editor {
         call(&mut app, &mut client, "reload_status", json!({}));
         let status = answer_json(&app);
         assert_eq!(status["failing"], json!([]), "{status}");
-        assert!(!mentions_lamp(&status), "a fixed file's reports are dropped: {status}");
+        assert!(
+            !mentions_lamp(&status),
+            "a fixed file's reports are dropped: {status}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

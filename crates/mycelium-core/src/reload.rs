@@ -221,11 +221,14 @@ impl World {
             }
         }
         let Patch {
-            handled,
+            mut handled,
             created,
             lost,
             ..
         } = patch;
+        // An entity this reload built is already what the new definitions
+        // say: it holds nothing from before to carry over.
+        handled.extend(&created);
 
         // A behaviour goes only once no prefab attaches it. An entity that
         // still has it then is one no prefab accounts for, and loses it, so

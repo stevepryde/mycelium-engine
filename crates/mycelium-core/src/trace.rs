@@ -6,20 +6,26 @@
 //! pays one branch per handler and nothing else. It is a record for tools,
 //! not world state: nothing in the simulation reads it, and a snapshot
 //! does not hold it.
+//!
+//! It is kept so that what happened stays findable in a game that runs
+//! handlers every step. A `tick` handler that did nothing leaves no
+//! record, and each event name has its own bound, so that an event
+//! delivered every step cannot push out one delivered once a minute.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use serde::Serialize;
 
-use crate::defs::RecordDef;
+use crate::defs::{RecordDef, TICK};
 use crate::diagnostics::Diagnostic;
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, Value};
 use crate::world::World;
 
-/// How much the trace keeps: one record for each delivered event and one
-/// for each handler that ran. Past this the oldest events are dropped,
-/// each with its handlers. The newest event is always kept whole.
+/// How much the trace keeps of the events of one name: one record for each
+/// delivered event and one for each handler that ran. Past this the oldest
+/// events of that name are dropped, each with its handlers. The newest
+/// event of a name is always kept whole.
 pub const TRACE_CAPACITY: usize = 4096;
 
 /// One delivered event.
@@ -119,29 +125,49 @@ impl TraceHandler {
             || self.removed.contains(&entity)
             || self.sent.iter().any(|sent| sent.target == Some(entity))
     }
+
+    /// Whether this run changed, asked for and failed nothing.
+    fn idle(&self) -> bool {
+        self.changes.is_empty()
+            && self.spawned.is_empty()
+            && self.removed.is_empty()
+            && self.sent.is_empty()
+            && self.scene.is_none()
+            && self.failures.is_empty()
+    }
+}
+
+/// The events kept of one name, oldest first.
+#[derive(Default)]
+struct Kept {
+    events: VecDeque<TraceEvent>,
+    /// Events and handler runs held.
+    records: usize,
 }
 
 /// The record itself.
 pub(crate) struct Trace {
-    events: VecDeque<TraceEvent>,
-    /// Events and handler runs held.
-    records: usize,
+    /// The delivered events that are kept, by event name.
+    kept: BTreeMap<String, Kept>,
+    /// The event being delivered.
+    open: Option<TraceEvent>,
     next_id: u64,
-    /// The newest event's newest handler is still being carried out.
+    /// The open event's newest handler is still being carried out.
     handling: bool,
 }
 
 impl Trace {
     fn new() -> Self {
         Self {
-            events: VecDeque::new(),
-            records: 0,
+            kept: BTreeMap::new(),
+            open: None,
             next_id: 1,
             handling: false,
         }
     }
 
-    /// Record an event that is about to be delivered. Returns its id.
+    /// Record an event that is about to be delivered. Returns its id. Its
+    /// handlers are recorded until [`Self::end_event`].
     pub fn begin_event(
         &mut self,
         tick: u64,
@@ -149,9 +175,10 @@ impl Trace {
         event: &Queued,
         cause: Option<TraceCause>,
     ) -> u64 {
+        self.end_event();
         let id = self.next_id;
         self.next_id += 1;
-        self.events.push_back(TraceEvent {
+        self.open = Some(TraceEvent {
             id,
             tick,
             event: event.name.clone(),
@@ -160,14 +187,40 @@ impl Trace {
             cause,
             handlers: Vec::new(),
         });
-        self.keep(1);
         id
     }
 
-    /// Record a handler that has just run for the newest event. What it
+    /// The open event has been delivered: keep it, and drop the oldest
+    /// events of its name while there are too many.
+    ///
+    /// `tick` reaches every handler of it every step, and most steps most
+    /// of them do nothing. Those runs are not kept, nor is a `tick` in
+    /// which no handler did anything: they would bury the runs that did.
+    pub fn end_event(&mut self) {
+        self.handling = false;
+        let Some(mut event) = self.open.take() else {
+            return;
+        };
+        if event.event == TICK {
+            event.handlers.retain(|handler| !handler.idle());
+            if event.handlers.is_empty() {
+                return;
+            }
+        }
+        let kept = self.kept.entry(event.event.clone()).or_default();
+        kept.records += 1 + event.handlers.len();
+        kept.events.push_back(event);
+        while kept.records > TRACE_CAPACITY && kept.events.len() > 1 {
+            if let Some(dropped) = kept.events.pop_front() {
+                kept.records -= 1 + dropped.handlers.len();
+            }
+        }
+    }
+
+    /// Record a handler that has just run for the open event. What it
     /// changes and asks for is recorded until [`Self::end_handler`].
     pub fn begin_handler(&mut self, entity: EntityId, behaviour: &str) {
-        let Some(event) = self.events.back_mut() else {
+        let Some(event) = &mut self.open else {
             return;
         };
         event.handlers.push(TraceHandler {
@@ -181,28 +234,16 @@ impl Trace {
             failures: Vec::new(),
         });
         self.handling = true;
-        self.keep(1);
     }
 
     pub fn end_handler(&mut self) {
         self.handling = false;
     }
 
-    /// Count `added` new records, and drop the oldest events while there
-    /// are too many.
-    fn keep(&mut self, added: usize) {
-        self.records += added;
-        while self.records > TRACE_CAPACITY && self.events.len() > 1 {
-            if let Some(dropped) = self.events.pop_front() {
-                self.records -= 1 + dropped.handlers.len();
-            }
-        }
-    }
-
     /// The handler being carried out.
     fn handler(&mut self) -> Option<&mut TraceHandler> {
         match self.handling {
-            true => self.events.back_mut()?.handlers.last_mut(),
+            true => self.open.as_mut()?.handlers.last_mut(),
             false => None,
         }
     }
@@ -306,7 +347,9 @@ impl World {
     }
 
     /// The recent events, oldest first, each with the handlers that ran for
-    /// it. Empty while tracing is off.
+    /// it. Empty while tracing is off. A `tick` handler that changed, asked
+    /// for and failed nothing is not among them, nor is a `tick` none of
+    /// whose handlers did anything.
     ///
     /// With `event`, only the events of that name. With `entity`, only the
     /// events addressed to that entity or with a handler run that touched
@@ -314,9 +357,14 @@ impl World {
     /// for its removal or sent it an event), and of each such event only
     /// those handler runs.
     pub fn trace(&self, entity: Option<EntityId>, event: Option<&str>) -> Vec<TraceEvent> {
-        let events = self.trace.iter().flat_map(|trace| &trace.events);
+        let kept = self.trace.iter().flat_map(|trace| &trace.kept);
+        let mut events: Vec<&TraceEvent> = kept
+            .filter(|(name, _)| event.is_none_or(|event| *name == event))
+            .flat_map(|(_, kept)| &kept.events)
+            .collect();
+        events.sort_by_key(|traced| traced.id);
         events
-            .filter(|traced| event.is_none_or(|name| traced.event == name))
+            .into_iter()
             .filter_map(|traced| {
                 let Some(entity) = entity else {
                     return Some(traced.clone());
