@@ -1569,6 +1569,13 @@ dependencies = [
 [[package]]
 name = "mycelium-engine"
 version = "0.1.0"
+dependencies = [
+ "base64",
+ "mycelium-client",
+ "mycelium-core",
+ "mycelium-editor",
+ "serde_json",
+]
 
 [[package]]
 name = "mycelium-protocol"

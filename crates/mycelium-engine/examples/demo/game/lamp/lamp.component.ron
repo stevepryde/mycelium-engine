@@ -1,0 +1,6 @@
+(
+    description: "A lamp that the `flip` action turns on and off.",
+    fields: (
+        on: (type: Bool),
+    ),
+)

@@ -1,0 +1,9 @@
+components("transform")
+
+// Slide back and forth along the ground.
+pub fn on_tick(me, event) {
+    let position = me.transform.position
+    position.x = (time() * 1.5).sin() * 300.0
+    me.transform.position = position
+    return me
+}

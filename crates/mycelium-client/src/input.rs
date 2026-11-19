@@ -47,6 +47,134 @@ impl Bindings {
         self.actions.entry(action.into()).or_default().push(binding);
         self
     }
+
+    /// Build bindings from action names to binding names (see
+    /// [`Binding::from_name`]). Every action is kept, even one whose names
+    /// are all unknown. The second value describes each unknown name.
+    pub fn from_names(actions: &BTreeMap<String, Vec<String>>) -> (Self, Vec<String>) {
+        let mut bindings = Self::default();
+        let mut unknown = Vec::new();
+        for (action, names) in actions {
+            let list = bindings.actions.entry(action.clone()).or_default();
+            for name in names {
+                match Binding::from_name(name) {
+                    Some(binding) => list.push(binding),
+                    None => unknown.push(format!("action `{action}`: unknown binding `{name}`")),
+                }
+            }
+        }
+        (bindings, unknown)
+    }
+}
+
+impl Binding {
+    /// The binding a name stands for, or `None` for an unknown name.
+    ///
+    /// - Keys use the W3C `KeyboardEvent.code` names: `KeyA`..`KeyZ`,
+    ///   `Digit0`..`Digit9`, `F1`..`F12`, `ArrowUp`, `ArrowDown`,
+    ///   `ArrowLeft`, `ArrowRight`, `Space`, `Enter`, `Escape`, `Tab`,
+    ///   `Backspace`, `ShiftLeft`, `ShiftRight`, `ControlLeft`,
+    ///   `ControlRight`, `AltLeft`, `AltRight`, `Minus`, `Equal`, `Comma`,
+    ///   `Period`, `Slash`.
+    /// - Mouse: `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`,
+    ///   `MouseForward`.
+    /// - Controller buttons: `PadSouth`, `PadEast`, `PadWest`, `PadNorth`,
+    ///   `PadDPadUp`, `PadDPadDown`, `PadDPadLeft`, `PadDPadRight`,
+    ///   `PadLeftTrigger`, `PadRightTrigger` (bumpers), `PadLeftTrigger2`,
+    ///   `PadRightTrigger2`, `PadLeftThumb`, `PadRightThumb`, `PadSelect`,
+    ///   `PadStart`, `PadMode`.
+    /// - Stick directions: `LeftStickUp`, `LeftStickDown`, `LeftStickLeft`,
+    ///   `LeftStickRight`, and the same for `RightStick`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if let Some(key) = key_from_name(name) {
+            return Some(Self::Key(key));
+        }
+        let binding = match name {
+            "MouseLeft" => Self::Mouse(MouseButton::Left),
+            "MouseRight" => Self::Mouse(MouseButton::Right),
+            "MouseMiddle" => Self::Mouse(MouseButton::Middle),
+            "MouseBack" => Self::Mouse(MouseButton::Back),
+            "MouseForward" => Self::Mouse(MouseButton::Forward),
+            "PadSouth" => Self::PadButton(Button::South),
+            "PadEast" => Self::PadButton(Button::East),
+            "PadWest" => Self::PadButton(Button::West),
+            "PadNorth" => Self::PadButton(Button::North),
+            "PadDPadUp" => Self::PadButton(Button::DPadUp),
+            "PadDPadDown" => Self::PadButton(Button::DPadDown),
+            "PadDPadLeft" => Self::PadButton(Button::DPadLeft),
+            "PadDPadRight" => Self::PadButton(Button::DPadRight),
+            "PadLeftTrigger" => Self::PadButton(Button::LeftTrigger),
+            "PadRightTrigger" => Self::PadButton(Button::RightTrigger),
+            "PadLeftTrigger2" => Self::PadButton(Button::LeftTrigger2),
+            "PadRightTrigger2" => Self::PadButton(Button::RightTrigger2),
+            "PadLeftThumb" => Self::PadButton(Button::LeftThumb),
+            "PadRightThumb" => Self::PadButton(Button::RightThumb),
+            "PadSelect" => Self::PadButton(Button::Select),
+            "PadStart" => Self::PadButton(Button::Start),
+            "PadMode" => Self::PadButton(Button::Mode),
+            "LeftStickUp" => Self::PadAxis(Axis::LeftStickY, AxisDir::Positive),
+            "LeftStickDown" => Self::PadAxis(Axis::LeftStickY, AxisDir::Negative),
+            "LeftStickLeft" => Self::PadAxis(Axis::LeftStickX, AxisDir::Negative),
+            "LeftStickRight" => Self::PadAxis(Axis::LeftStickX, AxisDir::Positive),
+            "RightStickUp" => Self::PadAxis(Axis::RightStickY, AxisDir::Positive),
+            "RightStickDown" => Self::PadAxis(Axis::RightStickY, AxisDir::Negative),
+            "RightStickLeft" => Self::PadAxis(Axis::RightStickX, AxisDir::Negative),
+            "RightStickRight" => Self::PadAxis(Axis::RightStickX, AxisDir::Positive),
+            _ => return None,
+        };
+        Some(binding)
+    }
+}
+
+fn key_from_name(name: &str) -> Option<KeyCode> {
+    use KeyCode::*;
+    const LETTERS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    const FUNCTION: [KeyCode; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    if let Some(letter) = name.strip_prefix("Key")
+        && let [c @ b'A'..=b'Z'] = letter.as_bytes()
+    {
+        return Some(LETTERS[usize::from(c - b'A')]);
+    }
+    if let Some(digit) = name.strip_prefix("Digit")
+        && let [c @ b'0'..=b'9'] = digit.as_bytes()
+    {
+        return Some(DIGITS[usize::from(c - b'0')]);
+    }
+    if let Some(number) = name.strip_prefix('F')
+        && !number.starts_with('0')
+        && let Ok(n @ 1..=12) = number.parse::<usize>()
+    {
+        return Some(FUNCTION[n - 1]);
+    }
+    Some(match name {
+        "ArrowUp" => ArrowUp,
+        "ArrowDown" => ArrowDown,
+        "ArrowLeft" => ArrowLeft,
+        "ArrowRight" => ArrowRight,
+        "Space" => Space,
+        "Enter" => Enter,
+        "Escape" => Escape,
+        "Tab" => Tab,
+        "Backspace" => Backspace,
+        "ShiftLeft" => ShiftLeft,
+        "ShiftRight" => ShiftRight,
+        "ControlLeft" => ControlLeft,
+        "ControlRight" => ControlRight,
+        "AltLeft" => AltLeft,
+        "AltRight" => AltRight,
+        "Minus" => Minus,
+        "Equal" => Equal,
+        "Comma" => Comma,
+        "Period" => Period,
+        "Slash" => Slash,
+        _ => return None,
+    })
 }
 
 /// One action's state for one fixed step.
@@ -88,6 +216,13 @@ impl ActionState {
 
     pub fn value(&self, action: &str) -> f32 {
         self.get(action).value
+    }
+
+    /// Every bound or injected action, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Action)> {
+        self.actions
+            .iter()
+            .map(|(name, action)| (name.as_str(), *action))
     }
 }
 
@@ -369,6 +504,52 @@ mod tests {
             1.0,
             "the strongest binding wins"
         );
+    }
+
+    #[test]
+    fn bindings_built_from_names_drive_their_actions() {
+        let names: BTreeMap<String, Vec<String>> = [
+            ("jump", vec!["Space", "PadSouth", "Bogus"]),
+            ("left", vec!["KeyA", "ArrowLeft", "LeftStickLeft"]),
+            ("menu", vec!["F12", "F13", "Digit0", "MouseRight"]),
+        ]
+        .into_iter()
+        .map(|(a, n)| (a.to_owned(), n.into_iter().map(str::to_owned).collect()))
+        .collect();
+        let (bindings, unknown) = Bindings::from_names(&names);
+        assert_eq!(
+            unknown,
+            [
+                "action `jump`: unknown binding `Bogus`",
+                "action `menu`: unknown binding `F13`"
+            ]
+        );
+        let mut input = Input::default();
+        input.set_bindings(bindings);
+
+        input.key(KeyCode::KeyA, true);
+        input.pad_button(0, Button::South, true);
+        input.key(KeyCode::Digit0, true);
+        let state = input.step();
+        assert!(state.held("left") && state.held("jump") && state.held("menu"));
+
+        input.key(KeyCode::KeyA, false);
+        input.pad_button(0, Button::South, false);
+        input.key(KeyCode::Digit0, false);
+        input.pad_axis(0, Axis::LeftStickX, -0.8);
+        input.key(KeyCode::F12, true);
+        let state = input.step();
+        assert!(state.held("left"), "the stick pushed left holds `left`");
+        assert!(state.released("jump"));
+        assert!(state.held("menu"), "F12 is bound");
+
+        input.pad_axis(0, Axis::LeftStickX, 0.0);
+        input.key(KeyCode::F12, false);
+        input.key(KeyCode::KeyD, true);
+        input.mouse(MouseButton::Right, true);
+        let state = input.step();
+        assert!(!state.held("left"), "D is not bound");
+        assert!(state.held("menu"));
     }
 
     #[test]

@@ -1,0 +1,5 @@
+(
+    title: "Mycelium Demo",
+    start_scene: "stage",
+    tick_rate: 60,
+)
