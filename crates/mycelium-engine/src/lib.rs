@@ -1,20 +1,19 @@
 //! Facade that games depend on: a game's shell calls [`run`] with its
-//! content directory, and the engine does the rest.
+//! content directory, and the engine does the rest. Built for the browser,
+//! `run` reads the game bundle beside the page instead.
 //!
 //! The engine loads the content into a [`World`], opens the client and, each
 //! fixed step, advances the world. Each rendered frame it draws the world's
 //! drawing components. With the `editor` feature it also connects to the dev
 //! host and answers its tools. `README.md` beside this crate has the details.
 
-// `run` reads content from disk, so it is native only; a browser entry point
-// comes with packed bundles. Until then the rest is unused on wasm32.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
 mod draw;
 #[cfg(feature = "editor")]
 mod editor;
 #[cfg(test)]
 mod tests;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use std::sync::Arc;
 
@@ -24,6 +23,8 @@ use mycelium_client::{
 use mycelium_core::{ContentSource, Diagnostic, DiagnosticKind, Settings, World};
 
 pub use mycelium_client::Error;
+#[cfg(target_arch = "wasm32")]
+pub use web::run;
 
 /// Run the game whose content is in `content_dir`, as a standalone process,
 /// until its window closes. `content_dir` is relative to the working
@@ -162,7 +163,11 @@ impl Game {
             #[cfg(not(feature = "editor"))]
             let direct = false;
             if !direct {
-                eprintln!("{:?}{file}: {}", report.kind, report.message);
+                let line = format!("{:?}{file}: {}", report.kind, report.message);
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("{line}");
+                #[cfg(target_arch = "wasm32")]
+                web::report(report.kind, &line);
             }
             #[cfg(feature = "editor")]
             self.editor

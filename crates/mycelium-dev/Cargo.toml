@@ -16,6 +16,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal"] }
 tokio-tungstenite = "0.30"
+# Generates the browser export's JS glue in process. Left unpinned on purpose:
+# it and the `wasm-bindgen` a game links both require one exact
+# `wasm-bindgen-shared`, so a lockfile can only hold matching versions.
+wasm-bindgen-cli-support = "0.2"
 
 [dev-dependencies]
 rmcp = { version = "3.11", features = ["client", "transport-streamable-http-client-reqwest"] }

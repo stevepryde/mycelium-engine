@@ -1,0 +1,143 @@
+// Shared by the browser tests: export a game for the web, serve the export
+// with a plain static file server, open it in a WebGPU-capable Chromium and
+// read pixels from a screenshot of the page.
+import { mkdirSync } from "node:fs";
+import { join, normalize, resolve } from "node:path";
+import { chromium, type Browser, type Page } from "playwright";
+import { PNG } from "pngjs";
+
+export const REPO = resolve(import.meta.dir, "..");
+/// Every export shares one cargo target directory, so the engine is built
+/// for the browser once.
+const TARGET_DIR = join(REPO, "target", "browser");
+const SHOTS = join(import.meta.dir, "shots");
+
+function run(command: string[], cwd: string): string {
+  const result = Bun.spawnSync(command, {
+    cwd,
+    env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  if (result.exitCode !== 0) throw new Error(`${command.join(" ")} failed in ${cwd}`);
+  return result.stdout.toString();
+}
+
+/// Export the game workspace at `project` (relative to the repository) with
+/// `mycelium_dev::web_export::export_web` and return the exported directory.
+/// The exporter is built inside the game's own workspace, as the game's dev
+/// host is, so it and the game's client share that workspace's Cargo.lock.
+export function exportWeb(project: string, crate: string): string {
+  const cwd = join(REPO, project);
+  const messages = run(
+    ["cargo", "build", "-p", "mycelium-dev", "--example", "export_web", "--message-format=json"],
+    cwd,
+  );
+  const exporter = messages
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line))
+    .find((message) => message.reason === "compiler-artifact" && message.target.name === "export_web")
+    ?.executable;
+  if (!exporter) throw new Error("cargo did not report the exporter's executable");
+  const out = join(TARGET_DIR, "exports", project.replaceAll("/", "-"));
+  run([exporter, cwd, crate, out], REPO);
+  return out;
+}
+
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript",
+  ".wasm": "application/wasm",
+};
+
+/// Serve `dir` as static files under `mount` (`/`, or a sub-path ending in
+/// `/`) on a free loopback port. No logic beyond mapping a directory URL to
+/// its `index.html`.
+export function serve(dir: string, mount = "/") {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = decodeURIComponent(new URL(request.url).pathname);
+      if (!path.startsWith(mount)) return new Response("not found", { status: 404 });
+      const relative = normalize(path.slice(mount.length) || "index.html");
+      if (relative.startsWith("..")) return new Response("not found", { status: 404 });
+      const file = Bun.file(join(dir, relative));
+      if (!(await file.exists())) return new Response("not found", { status: 404 });
+      const type = TYPES[relative.slice(relative.lastIndexOf("."))] ?? "application/octet-stream";
+      return new Response(file, { headers: { "content-type": type } });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}${mount}`, stop: () => server.stop(true) };
+}
+
+/// Playwright's default headless shell exposes no WebGPU adapter on macOS;
+/// the `chromium` channel is the full browser in its new headless mode,
+/// which exposes the GPU's.
+export function launch(): Promise<Browser> {
+  return chromium.launch({ channel: "chromium" });
+}
+
+/// A page with a viewport of `width` x `height` CSS pixels at one device
+/// pixel each, and everything the page reported as an error.
+export async function openPage(browser: Browser, width: number, height: number) {
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(`page error: ${error.stack ?? error}`));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console error: ${message.text()}`);
+  });
+  return { page, errors };
+}
+
+export type Rgb = [number, number, number];
+export type Expectation = { at: [number, number]; color: Rgb; what: string };
+
+/// `#rrggbb` as the game's content writes colours.
+export function hex(color: string): Rgb {
+  const value = Number.parseInt(color.slice(1), 16);
+  return [value >> 16, (value >> 8) & 255, value & 255];
+}
+
+/// Screenshot rounding and colour management may move a channel by a step
+/// or two; the colours told apart here differ by far more.
+const TOLERANCE = 3;
+
+export function decode(png: Buffer | Uint8Array) {
+  const image = PNG.sync.read(Buffer.from(png));
+  return {
+    width: image.width,
+    height: image.height,
+    pixel(x: number, y: number): Rgb {
+      const i = (y * image.width + x) * 4;
+      return [image.data[i], image.data[i + 1], image.data[i + 2]];
+    },
+  };
+}
+
+function mismatches(image: ReturnType<typeof decode>, expected: Expectation[]): string[] {
+  return expected.flatMap(({ at: [x, y], color, what }) => {
+    const got = image.pixel(x, y);
+    const close = got.every((channel, i) => Math.abs(channel - color[i]) <= TOLERANCE);
+    return close ? [] : [`${what} at (${x}, ${y}): expected ${color}, saw ${got}`];
+  });
+}
+
+/// Wait until a screenshot of the page shows every expected pixel, and save
+/// that screenshot as `shots/<name>.png`. Polling lets a moving object (the
+/// ball) cross a sampled pixel without failing the test.
+export async function expectPixels(page: Page, name: string, expected: Expectation[], errors: string[] = []) {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const shot = await page.screenshot();
+    const wrong = mismatches(decode(shot), expected);
+    if (wrong.length === 0 || Date.now() > deadline) {
+      mkdirSync(SHOTS, { recursive: true });
+      await Bun.write(join(SHOTS, `${name}.png`), shot);
+      if (wrong.length > 0) throw new Error([`${name}:`, ...wrong, ...errors].join("\n"));
+      return;
+    }
+    await new Promise((done) => setTimeout(done, 100));
+  }
+}

@@ -242,4 +242,21 @@ impl Scene {
             rgba,
         })
     }
+
+    /// Read the most recently rendered canvas back without blocking: the
+    /// browser maps the copy once control returns to it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn capture_async(&self, gpu: &Gpu) -> Result<Capture, Error> {
+        let (width, height) = self.canvas;
+        let rgba = self
+            .renderer
+            .read_scene_async(gpu)
+            .await
+            .map_err(|e| Error::Image(e.to_string()))?;
+        Ok(Capture {
+            width,
+            height,
+            rgba,
+        })
+    }
 }

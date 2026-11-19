@@ -1,0 +1,8 @@
+{
+  "name": "mycelium-browser-tests",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.61.1",
+    "pngjs": "7.0.0"
+  }
+}

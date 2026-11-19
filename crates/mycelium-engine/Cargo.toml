@@ -18,5 +18,12 @@ mycelium-editor = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 
+# The browser entry point: fetching the bundle and writing to the console.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["console", "Response", "Window"] }
+
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

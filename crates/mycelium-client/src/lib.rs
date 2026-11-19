@@ -10,6 +10,8 @@ mod draw;
 mod headless;
 mod input;
 mod scene;
+#[cfg(target_arch = "wasm32")]
+mod web;
 mod window;
 
 pub use app::{App, ClientConfig, Ctx, Stepping};
@@ -17,6 +19,8 @@ pub use draw::{Align, Camera2d, Color, DrawItem, Drawable, Frame, Space};
 pub use headless::Headless;
 pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};
+#[cfg(target_arch = "wasm32")]
+pub use web::show_failure;
 pub use window::run;
 
 pub use sgl_core::math::Vec2;
