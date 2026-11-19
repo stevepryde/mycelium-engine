@@ -48,6 +48,13 @@ agent --MCP--> dev host <--control channel-- client | server | standalone
   overlay shows status and errors ([D-8](decisions.md)).
 - **AUTH-12** Authoring runs against native processes first. A browser client
   joins the control channel later ([D-13](decisions.md)).
+- **AUTH-13** A person may watch and play the game the agent is working on.
+  The window must keep drawing while the agent steps the game, must show
+  when the agent has paused it or taken the controls, and the agent must be
+  able to block real input while it drives ([D-31](decisions.md)).
+- **AUTH-14** An edit followed at once by a tool call must see the edit.
+- **AUTH-15** The guides an agent needs are served by the dev host, so they
+  match the pinned engine ([PROJ-11](projects.md)).
 
 ## MCP capabilities
 
@@ -75,6 +82,4 @@ There are no file tools: the agent has the repository
 
 ## Open questions
 
-- How an edit to the loaded scene meets a session in play: patch it or reset
-  it.
-- How long the event trace is, and what it costs to keep.
+- Playing a stretch of the live game under script control in one call.

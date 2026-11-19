@@ -1,0 +1,9 @@
+(
+    description: "Points in the current match, the points needed to win, and whether it is over.",
+    fields: (
+        left: (type: Int),
+        right: (type: Int),
+        target: (type: Int, default: 5),
+        over: (type: Bool),
+    ),
+)

@@ -1,0 +1,6 @@
+(
+    description: "A line of HUD text the game fills in: `score`, `lives`, `message` or `hint`.",
+    fields: (
+        role: (type: Str),
+    ),
+)

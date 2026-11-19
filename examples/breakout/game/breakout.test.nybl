@@ -1,0 +1,174 @@
+// Rules of a game of Breakout, each played from a fresh `main` scene.
+
+fn start() {
+    load_scene("main")
+    step(2)
+}
+
+fn game_state() {
+    return get(find("game")[0], "game")
+}
+
+fn label_text(role) {
+    for label in find("label") {
+        if get(label, "label").role == role {
+            return get(label, "text").text
+        }
+    }
+    return none
+}
+
+fn assert_fresh_game() {
+    let game = game_state()
+    assert_eq(game.score, 0)
+    assert_eq(game.lives, 3)
+    assert_eq(game.state, "serve")
+}
+
+fn press_space() {
+    set_action("launch", true)
+    step(1)
+    set_action("launch", false)
+    step(1)
+}
+
+// Launch, then aim the ball straight up from (x, y).
+fn shoot_up(x, y) {
+    press_space()
+    let ball = find("ball")[0]
+    set(ball, "transform", "position", vec2(x, y))
+    set(ball, "motion", "velocity", vec2(0.0, -400.0))
+}
+
+// Launch, then drop the ball below the paddle.
+fn drop_ball() {
+    press_space()
+    let ball = find("ball")[0]
+    set(ball, "transform", "position", vec2(300.0, 255.0))
+    set(ball, "motion", "velocity", vec2(0.0, 400.0))
+    step(10)
+}
+
+pub fn test_a_new_game_has_six_rows_of_ten_and_three_lives() {
+    start()
+    assert_eq(find("brick").len(), 60)
+    assert_fresh_game()
+    assert_eq(label_text("lives"), "LIVES 3")
+    assert(get(find("ball")[0], "ball").held, "ball rests on the paddle")
+}
+
+pub fn test_the_ball_rides_the_paddle_until_space() {
+    start()
+    let ball = find("ball")[0]
+    let paddle = find("paddle")[0]
+    set_action("right", true)
+    step(20)
+    set_action("right", false)
+    step(2)
+    assert_near(get(ball, "transform").position.x, get(paddle, "transform").position.x, 0.5)
+    press_space()
+    assert(get(ball, "motion").velocity.y < 0.0, "launched upwards")
+    assert_eq(game_state().state, "play")
+}
+
+pub fn test_the_paddle_stays_in_the_court() {
+    start()
+    let paddle = find("paddle")[0]
+    set_action("left", true)
+    step(120)
+    // Left wall's inner face is at -472; the paddle is 110 wide.
+    assert_near(get(paddle, "transform").position.x, -417.0, 0.1)
+    set_action("left", false)
+    set_action("right", true)
+    step(240)
+    assert_near(get(paddle, "transform").position.x, 417.0, 0.1)
+}
+
+pub fn test_the_paddle_angles_the_ball_by_where_it_strikes() {
+    start()
+    press_space()
+    let ball = find("ball")[0]
+    set(ball, "transform", "position", vec2(40.0, 150.0))
+    set(ball, "motion", "velocity", vec2(0.0, 400.0))
+    step(15)
+    let right = get(ball, "motion").velocity
+    assert(right.y < 0.0, "goes back up")
+    assert(right.x > 200.0, "leaves to the right off the right end")
+    set(ball, "transform", "position", vec2(-15.0, 150.0))
+    set(ball, "motion", "velocity", vec2(0.0, 400.0))
+    step(15)
+    let left = get(ball, "motion").velocity
+    assert(left.y < 0.0, "goes back up")
+    assert(left.x < 0.0 && left.x > right.x * -1.0, "a little left off just left of centre")
+}
+
+pub fn test_a_hit_brick_is_removed_and_scores_by_row() {
+    start()
+    // Bottom row (10 points) in the first column.
+    shoot_up(-423.0, 0.0)
+    step(15)
+    assert_eq(find("brick").len(), 59)
+    assert_eq(game_state().score, 10)
+    assert_eq(label_text("score"), "SCORE 10")
+    assert(get(find("ball")[0], "motion").velocity.y > 0.0, "bounced back down")
+    // Through the gap it left, the next row up is worth 20.
+    let ball = find("ball")[0]
+    set(ball, "transform", "position", vec2(-423.0, -10.0))
+    set(ball, "motion", "velocity", vec2(0.0, -400.0))
+    step(15)
+    assert_eq(find("brick").len(), 58)
+    assert_eq(game_state().score, 30)
+}
+
+pub fn test_a_lost_ball_costs_a_life_and_returns_to_the_paddle() {
+    start()
+    drop_ball()
+    assert_eq(game_state().lives, 2)
+    assert_eq(game_state().state, "serve")
+    assert_eq(label_text("lives"), "LIVES 2")
+    let ball = find("ball")[0]
+    assert(get(ball, "ball").held, "held again")
+    step(2)
+    let paddle = find("paddle")[0]
+    assert_near(get(ball, "transform").position.x, get(paddle, "transform").position.x, 0.01)
+    assert_near(get(ball, "transform").position.y, 208.0, 0.01)
+}
+
+pub fn test_losing_the_last_life_ends_the_game_and_space_restarts() {
+    start()
+    drop_ball()
+    drop_ball()
+    drop_ball()
+    assert_eq(game_state().lives, 0)
+    assert_eq(game_state().state, "over")
+    assert_eq(label_text("message"), "GAME OVER")
+    // Space while over starts a new game, without launching.
+    press_space()
+    step(1)
+    assert_fresh_game()
+    assert_eq(find("brick").len(), 60)
+    assert_eq(label_text("message"), "")
+    assert(get(find("ball")[0], "ball").held, "ball waits on the paddle")
+}
+
+pub fn test_breaking_the_last_brick_wins_and_space_restarts() {
+    start()
+    let bricks = find("brick")
+    // Keep only the top-left brick (60 points).
+    let i = 1
+    while i < bricks.len() {
+        remove(bricks[i])
+        i += 1
+    }
+    shoot_up(-423.0, 0.0)
+    step(30)
+    assert_eq(find("brick").len(), 0)
+    assert_eq(game_state().score, 60)
+    assert_eq(game_state().state, "won")
+    assert_eq(label_text("message"), "YOU WIN")
+    assert(get(find("ball")[0], "ball").held, "ball stops on the paddle")
+    press_space()
+    step(1)
+    assert_fresh_game()
+    assert_eq(find("brick").len(), 60)
+}

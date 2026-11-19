@@ -1,0 +1,11 @@
+(
+    description: "The ball. The engine moves it and bounces it off walls, paddle and bricks.",
+    components: (
+        transform: (position: (0.0, 208.0)),
+        motion: (),
+        collider: (radius: 7.0, bounce: true),
+        circle: (radius: 7.0, color: "#ffffff", z: 2.0),
+        ball: (),
+    ),
+    behaviours: ["ball"],
+)

@@ -1,0 +1,6 @@
+(
+    description: "A player won a point. player is -1 for the left player, 1 for the right.",
+    payload: (
+        player: (type: Int),
+    ),
+)

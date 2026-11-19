@@ -1,0 +1,42 @@
+components("scoreboard", "text", "rect")
+
+pub fn on_scored(me, event) {
+    if me.scoreboard.over {
+        return me
+    }
+    if event.player < 0 {
+        me.scoreboard.left += 1
+    } else {
+        me.scoreboard.right += 1
+    }
+    let left = me.scoreboard.left
+    let right = me.scoreboard.right
+    for id in find("score_label") {
+        if get(id, "score_label").side < 0 {
+            set(id, "text", "text", "{left}")
+        } else {
+            set(id, "text", "text", "{right}")
+        }
+    }
+    let winner = ""
+    if left >= me.scoreboard.target {
+        winner = "Left"
+    } else if right >= me.scoreboard.target {
+        winner = "Right"
+    }
+    if winner != "" {
+        me.scoreboard.over = true
+        me.text.text = "{winner} player wins  -  Space for a new match"
+        me.rect.color = "#101418f0"
+    }
+    return me
+}
+
+pub fn on_action_pressed(me, event) {
+    if event.action == "new_match" {
+        if me.scoreboard.over {
+            load_scene("main")
+        }
+    }
+    return me
+}

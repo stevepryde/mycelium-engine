@@ -1,0 +1,6 @@
+(
+    description: "Shows one player's points. side is -1 for the left player, 1 for the right.",
+    fields: (
+        side: (type: Int, default: -1),
+    ),
+)

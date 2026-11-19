@@ -1,0 +1,8 @@
+(
+    description: "A solid bar. The scene sets its size.",
+    components: (
+        transform: (),
+        collider: (),
+        rect: (color: "#2a3444"),
+    ),
+)

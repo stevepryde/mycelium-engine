@@ -1,0 +1,48 @@
+fn paddle_on(side) {
+    for id in find("paddle") {
+        if get(id, "paddle").side == side {
+            return id
+        }
+    }
+    return none
+}
+
+// Walls are 8 tall at y = +-266 and paddles 90 tall, so a paddle's centre
+// can reach 262 - 45 = 217 either side of the middle.
+pub fn test_left_paddle_moves_with_w_and_s_and_stops_at_the_top() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    set_action("left_up", true)
+    step(15)
+    // 15 steps of 1/60 s at 480 units a second.
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+    step(120)
+    assert_near(get(left, "transform").position.y, -217.0, 0.05)
+    set_action("left_up", false)
+    set_action("left_down", true)
+    step(10)
+    assert(get(left, "transform").position.y > -217.0, "moves down again")
+}
+
+pub fn test_right_paddle_moves_with_arrows_and_stops_at_the_bottom() {
+    load_scene("main")
+    let right = paddle_on(1)
+    let left = paddle_on(-1)
+    set_action("right_down", true)
+    step(200)
+    assert_near(get(right, "transform").position.y, 217.0, 0.05)
+    assert_eq(get(left, "transform").position.y, 0.0)
+    set_action("right_down", false)
+    set_action("right_up", true)
+    step(200)
+    assert_near(get(right, "transform").position.y, -217.0, 0.05)
+}
+
+pub fn test_holding_both_directions_stops_the_paddle() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    set_action("left_up", true)
+    set_action("left_down", true)
+    step(30)
+    assert_eq(get(left, "transform").position.y, 0.0)
+}

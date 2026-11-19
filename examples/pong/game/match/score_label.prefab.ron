@@ -1,0 +1,8 @@
+(
+    description: "One player's points. The scene sets its side, position and colour.",
+    components: (
+        transform: (),
+        text: (text: "0", size: 72.0),
+        score_label: (),
+    ),
+)

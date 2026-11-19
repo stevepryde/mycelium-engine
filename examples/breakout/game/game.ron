@@ -1,0 +1,12 @@
+(
+    title: "Breakout",
+    start_scene: "main",
+    tick_rate: 60,
+    canvas: (960, 540),
+    background: "#0d1117",
+    actions: (
+        left: ["ArrowLeft", "KeyA"],
+        right: ["ArrowRight", "KeyD"],
+        launch: ["Space"],
+    ),
+)

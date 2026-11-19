@@ -1,0 +1,6 @@
+(
+    mcp_port: 7812,
+    roles: {
+        "standalone": (package: "client"),
+    },
+)

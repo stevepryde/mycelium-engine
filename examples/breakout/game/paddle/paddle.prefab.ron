@@ -1,0 +1,11 @@
+(
+    description: "The bat. Left and right move it; the side walls stop it.",
+    components: (
+        transform: (position: (0.0, 225.0)),
+        motion: (),
+        collider: (size: (110.0, 14.0)),
+        rect: (size: (110.0, 14.0), color: "#e6edf3", z: 1.0),
+        paddle: (),
+    ),
+    behaviours: ["paddle"],
+)

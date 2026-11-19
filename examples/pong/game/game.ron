@@ -1,0 +1,14 @@
+(
+    title: "pong",
+    start_scene: "main",
+    tick_rate: 60,
+    canvas: (960, 540),
+    background: "#101418",
+    actions: (
+        left_up: ["KeyW"],
+        left_down: ["KeyS"],
+        right_up: ["ArrowUp"],
+        right_down: ["ArrowDown"],
+        new_match: ["Space"],
+    ),
+)

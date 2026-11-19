@@ -1,0 +1,7 @@
+(
+    description: "The ball: its speed, and whether it rests on the paddle waiting to be launched.",
+    fields: (
+        speed: (type: Float, default: 400.0),
+        held: (type: Bool, default: true),
+    ),
+)

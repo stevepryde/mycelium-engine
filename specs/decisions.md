@@ -107,3 +107,22 @@ a new one instead of rewriting it.
 - **D-28** The engine reads RON with its own reader.
   *Why:* validation reports need the line of every value, which the `ron`
   crate does not keep.
+- **D-29** Reload keeps played state. A component that changes shape keeps
+  each value whose field remains and still fits; an edited prefab moves a
+  field to its new authored value only where the entity still holds the old
+  one, and adds or removes what the prefab gained or lost. The loaded scene
+  is patched, never reset.
+  *Why:* an agent editing a paddle's size should see it change without
+  losing the score.
+- **D-30** Development builds optimise the engine and every other
+  dependency.
+  *Why:* measured about 4.5 times faster per step for about 25 s more on a
+  first build.
+- **D-31** The window the agent works on is the one a person watches. A
+  status line says when the agent has paused, is stepping, or has the
+  controls, and it never appears in screenshots.
+  *Why:* a paused game is otherwise indistinguishable from a hung one, and
+  real key presses mixed with the agent's input.
+- **D-32** `canvas`, `tick_rate`, `start_scene` and `root` apply at start;
+  every other setting applies on reload.
+  *Why:* the window and step rate cannot change under a running loop.

@@ -71,7 +71,6 @@ provisional.
 
 ## Open questions
 
-- Whether the template always includes the server shell or adds it when a
-  game becomes multiplayer. Default: always.
+- The template has no server shell yet; it arrives with multiplayer.
 - Bundle format: a directory or one packed file.
 - Cross-compiling native targets from one machine.

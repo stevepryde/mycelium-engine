@@ -117,6 +117,4 @@ order are in the [core reference](../crates/mycelium-core/README.md).
 
 ## Open questions
 
-- What a reload does when a component definition changes shape under live
-  state.
 - A batch form of handler for behaviours attached to many entities.

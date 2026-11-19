@@ -1,0 +1,123 @@
+components("game")
+
+const LIVES = 3
+const COLUMNS = 10
+// Top row first: colour and points.
+const COLORS = ["#ff5c5c", "#ff9f43", "#feca57", "#1dd1a1", "#48dbfb", "#a29bfe"]
+const POINTS = [60, 50, 40, 30, 20, 10]
+const BRICK_STEP_X = 94.0
+const BRICK_STEP_Y = 28.0
+const FIRST_X = -423.0
+const FIRST_Y = -190.0
+
+pub fn on_spawned(me, event) {
+    return new_game(me)
+}
+
+pub fn on_action_pressed(me, event) {
+    if event.action != "launch" {
+        return me
+    }
+    if me.game.state == "serve" {
+        for ball in find("ball") {
+            send_to(ball, "launch")
+        }
+        me.game.state = "play"
+        return show(me)
+    }
+    if me.game.state == "over" || me.game.state == "won" {
+        return new_game(me)
+    }
+    return me
+}
+
+pub fn on_scored(me, event) {
+    me.game.score += event.points
+    let left = 0
+    for brick in find("brick") {
+        if brick != event.brick {
+            left += 1
+        }
+    }
+    if left == 0 && me.game.state == "play" {
+        me.game.state = "won"
+        rest_ball()
+    }
+    return show(me)
+}
+
+pub fn on_ball_lost(me, event) {
+    if me.game.state != "play" {
+        return me
+    }
+    me.game.lives -= 1
+    if me.game.lives <= 0 {
+        me.game.lives = 0
+        me.game.state = "over"
+    } else {
+        me.game.state = "serve"
+    }
+    return show(me)
+}
+
+fn new_game(me) {
+    for brick in find("brick") {
+        remove(brick)
+    }
+    let row = 0
+    while row < COLORS.len() {
+        let col = 0
+        while col < COLUMNS {
+            let x = FIRST_X + col * BRICK_STEP_X
+            let y = FIRST_Y + row * BRICK_STEP_Y
+            spawn("brick", {
+                "transform": {"position": vec2(x, y)},
+                "rect": {"color": COLORS[row]},
+                "brick": {"points": POINTS[row]},
+            })
+            col += 1
+        }
+        row += 1
+    }
+    me.game.score = 0
+    me.game.lives = LIVES
+    me.game.state = "serve"
+    rest_ball()
+    return show(me)
+}
+
+fn rest_ball() {
+    for ball in find("ball") {
+        send_to(ball, "rest")
+    }
+}
+
+fn show(me) {
+    let score = me.game.score
+    let lives = me.game.lives
+    let state = me.game.state
+    let message = ""
+    let hint = ""
+    if state == "serve" {
+        hint = "SPACE to launch"
+    } else if state == "over" {
+        message = "GAME OVER"
+        hint = "SPACE to play again"
+    } else if state == "won" {
+        message = "YOU WIN"
+        hint = "SPACE to play again"
+    }
+    for label in find("label") {
+        let role = get(label, "label").role
+        if role == "score" {
+            set(label, "text", "text", "SCORE {score}")
+        } else if role == "lives" {
+            set(label, "text", "text", "LIVES {lives}")
+        } else if role == "message" {
+            set(label, "text", "text", message)
+        } else if role == "hint" {
+            set(label, "text", "text", hint)
+        }
+    }
+    return me
+}

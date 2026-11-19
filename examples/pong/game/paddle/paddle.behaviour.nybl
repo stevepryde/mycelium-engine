@@ -1,0 +1,22 @@
+components("transform", "motion", "paddle")
+
+pub fn on_action_pressed(me, event) {
+    return steer(me)
+}
+
+pub fn on_action_released(me, event) {
+    return steer(me)
+}
+
+// Velocity follows the player's two actions; both or neither stops the bat.
+// The top and bottom walls block it, so it cannot leave the court.
+fn steer(me) {
+    let direction = 0.0
+    if me.paddle.side < 0 {
+        direction = action_value("left_down") - action_value("left_up")
+    } else {
+        direction = action_value("right_down") - action_value("right_up")
+    }
+    me.motion.velocity = vec2(0.0, direction * me.paddle.speed)
+    return me
+}

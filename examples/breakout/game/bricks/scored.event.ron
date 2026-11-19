@@ -1,0 +1,7 @@
+(
+    description: "A brick was broken.",
+    payload: (
+        points: (type: Int),
+        brick: (type: Entity),
+    ),
+)

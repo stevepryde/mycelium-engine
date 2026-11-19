@@ -1,0 +1,10 @@
+(
+    description: "Keeps the match score and shows the winner's message.",
+    components: (
+        transform: (),
+        scoreboard: (),
+        text: (text: "", size: 30.0, z: 3.0),
+        rect: (size: (720.0, 64.0), color: "#10141800", z: 2.0),
+    ),
+    behaviours: ["scoreboard"],
+)
