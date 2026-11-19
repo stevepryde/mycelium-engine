@@ -3,3 +3,11 @@ name = "mycelium-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+nybl-lang.workspace = true
+sgl-core.workspace = true
+serde = { version = "1", features = ["derive"] }

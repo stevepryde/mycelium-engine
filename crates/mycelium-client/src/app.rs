@@ -1,0 +1,276 @@
+//! The app trait and the frame loop shared by the window and headless
+//! drivers.
+
+use std::time::Duration;
+
+use sgl_2d::canvas::Gpu;
+use sgl_core::time::{CatchUp, FixedClock};
+
+use crate::Error;
+use crate::draw::Frame;
+use crate::input::{ActionState, Input};
+use crate::scene::{Scene, TextureId};
+
+/// Most fixed steps one rendered frame runs. Time owed beyond them after a
+/// stall is dropped, so the simulation slows instead of spiralling.
+const MAX_STEPS_PER_FRAME: u32 = 5;
+
+/// How the client starts.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub title: String,
+    /// The logical canvas the game draws on, in pixels. It is letterboxed
+    /// into the window at any window size.
+    pub canvas: (u32, u32),
+    /// Initial window size in logical pixels; the canvas size when `None`.
+    pub window_size: Option<(u32, u32)>,
+    /// Fixed simulation steps per second.
+    pub tick_hz: f32,
+    /// Canvas background, sRGB.
+    pub clear_color: [f32; 3],
+    /// Show the window. A hidden window still renders and captures.
+    pub visible: bool,
+    pub vsync: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            title: "Mycelium".to_owned(),
+            canvas: (960, 540),
+            window_size: None,
+            tick_hz: 60.0,
+            clear_color: [0.0, 0.0, 0.0],
+            visible: true,
+            vsync: true,
+        }
+    }
+}
+
+/// What the simulation does this frame, chosen by [`App::frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stepping {
+    /// Run as many fixed steps as elapsed time calls for.
+    Run,
+    /// Run no steps. Elapsed time is not accumulated.
+    Pause,
+    /// Run exactly this many steps now, whatever the elapsed time.
+    Steps(u32),
+}
+
+/// A game or tool driven by the client. Per rendered frame the client calls
+/// [`frame`](Self::frame), then [`step`](Self::step) zero or more times,
+/// then [`draw`](Self::draw).
+pub trait App {
+    /// Called once, before the first frame, when textures can be loaded.
+    fn init(&mut self, _ctx: &mut Ctx<'_>) {}
+
+    /// Called every frame, before any step, whether or not the app steps.
+    /// Poll control channels, inject actions, capture or quit here.
+    fn frame(&mut self, _ctx: &mut Ctx<'_>) -> Stepping {
+        Stepping::Run
+    }
+
+    /// One fixed simulation step of `dt` seconds (`1 / tick_hz`) with the
+    /// input sampled for this step.
+    fn step(&mut self, actions: &ActionState, dt: f32);
+
+    /// Describe this frame. `alpha` in `0..=1` is how far time has moved
+    /// from the previous step's state towards the latest one: draw
+    /// `lerp(previous, latest, alpha)`. Paused and manually stepped frames
+    /// draw with alpha 1. Not called when the client has no renderer.
+    fn draw(&mut self, frame: &mut Frame, alpha: f32);
+}
+
+/// What an app can do from [`App::init`] and [`App::frame`].
+pub struct Ctx<'a> {
+    graphics: Option<(&'a Gpu, &'a mut Scene)>,
+    input: &'a mut Input,
+    quit: &'a mut bool,
+}
+
+impl Ctx<'_> {
+    /// The input: replace bindings, inject action presses and releases.
+    pub fn input(&mut self) -> &mut Input {
+        self.input
+    }
+
+    /// Create a texture from encoded image bytes (PNG).
+    pub fn load_texture(&mut self, bytes: &[u8]) -> Result<TextureId, Error> {
+        let (gpu, scene) = self.graphics()?;
+        scene.load_texture(gpu, bytes)
+    }
+
+    /// A texture's size in pixels.
+    pub fn texture_size(&self, texture: TextureId) -> Option<(u32, u32)> {
+        self.graphics
+            .as_ref()
+            .and_then(|(_, scene)| scene.texture_size(texture))
+    }
+
+    /// The logical canvas size, or `None` without a renderer.
+    pub fn canvas(&self) -> Option<(u32, u32)> {
+        self.graphics.as_ref().map(|(_, scene)| scene.canvas())
+    }
+
+    /// Read back the most recently rendered frame from the canvas render
+    /// target (not the screen), so it works with the window hidden or
+    /// covered. Called from [`App::frame`] it returns the previous frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture(&mut self) -> Result<crate::Capture, Error> {
+        let (gpu, scene) = self.graphics()?;
+        scene.capture(gpu)
+    }
+
+    /// End the run after this frame.
+    pub fn quit(&mut self) {
+        *self.quit = true;
+    }
+
+    fn graphics(&mut self) -> Result<(&Gpu, &mut Scene), Error> {
+        self.graphics
+            .as_mut()
+            .map(|(gpu, scene)| (*gpu, &mut **scene))
+            .ok_or_else(|| Error::Gpu("this client has no renderer".to_owned()))
+    }
+}
+
+/// The per-frame sequence: hook, fixed steps, draw.
+pub(crate) struct Driver {
+    clock: FixedClock,
+    pub(crate) input: Input,
+    frame: Frame,
+    started: bool,
+    pub(crate) quit: bool,
+}
+
+impl Driver {
+    pub(crate) fn new(config: &ClientConfig) -> Self {
+        Self {
+            clock: FixedClock::with_catch_up(
+                config.tick_hz,
+                CatchUp {
+                    max_steps_per_frame: MAX_STEPS_PER_FRAME,
+                    max_debt_steps: 0,
+                },
+            ),
+            input: Input::default(),
+            frame: Frame::new(config.canvas),
+            started: false,
+            quit: false,
+        }
+    }
+
+    pub(crate) fn tick_duration(&self) -> Duration {
+        self.clock.fixed_step()
+    }
+
+    /// Run one frame of `app` and, with a renderer, prepare its draw list.
+    pub(crate) fn advance<A: App + ?Sized>(
+        &mut self,
+        app: &mut A,
+        mut graphics: Option<(&Gpu, &mut Scene)>,
+        elapsed: Duration,
+    ) {
+        let stepping = {
+            let mut ctx = Ctx {
+                graphics: graphics.as_mut().map(|(gpu, scene)| (*gpu, &mut **scene)),
+                input: &mut self.input,
+                quit: &mut self.quit,
+            };
+            if !self.started {
+                self.started = true;
+                app.init(&mut ctx);
+            }
+            app.frame(&mut ctx)
+        };
+        let dt = self.clock.fixed_dt();
+        let alpha = match stepping {
+            Stepping::Run => {
+                self.clock.begin_frame(elapsed);
+                while self.clock.step() {
+                    app.step(self.input.step(), dt);
+                }
+                self.clock.finish();
+                self.clock.alpha
+            }
+            Stepping::Pause => 1.0,
+            Stepping::Steps(n) => {
+                for _ in 0..n {
+                    app.step(self.input.step(), dt);
+                }
+                1.0
+            }
+        };
+        if let Some((gpu, scene)) = graphics {
+            self.frame.reset();
+            app.draw(&mut self.frame, alpha);
+            scene.prepare(gpu, &self.frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Binding, Bindings};
+    use winit::keyboard::KeyCode;
+
+    /// Records what the driver asked of it.
+    struct Probe {
+        stepping: Stepping,
+        frames: u32,
+        steps: Vec<bool>,
+    }
+
+    impl App for Probe {
+        fn init(&mut self, ctx: &mut Ctx<'_>) {
+            ctx.input()
+                .set_bindings(Bindings::default().bind("go", Binding::Key(KeyCode::Space)));
+        }
+        fn frame(&mut self, _ctx: &mut Ctx<'_>) -> Stepping {
+            self.frames += 1;
+            self.stepping
+        }
+        fn step(&mut self, actions: &ActionState, _dt: f32) {
+            self.steps.push(actions.pressed("go"));
+        }
+        fn draw(&mut self, _frame: &mut Frame, _alpha: f32) {}
+    }
+
+    #[test]
+    fn steps_follow_elapsed_time_and_the_hook_runs_while_paused() {
+        let config = ClientConfig {
+            tick_hz: 10.0,
+            ..ClientConfig::default()
+        };
+        let mut driver = Driver::new(&config);
+        let mut app = Probe {
+            stepping: Stepping::Run,
+            frames: 0,
+            steps: Vec::new(),
+        };
+        // 0.35 s at 10 Hz is three steps; the press lands in the first only.
+        driver.input.key(KeyCode::Space, true);
+        driver.advance(&mut app, None, Duration::from_millis(350));
+        assert_eq!(app.steps, [true, false, false]);
+        assert!((driver.clock.alpha - 0.5).abs() < 1e-3);
+
+        app.stepping = Stepping::Pause;
+        for _ in 0..3 {
+            driver.advance(&mut app, None, Duration::from_secs(1));
+        }
+        assert_eq!(app.frames, 4, "the hook runs every frame");
+        assert_eq!(app.steps.len(), 3, "a paused app does not step");
+
+        app.stepping = Stepping::Steps(2);
+        driver.advance(&mut app, None, Duration::ZERO);
+        assert_eq!(app.steps.len(), 5, "single-stepping ignores elapsed time");
+
+        // Paused time was not banked: resuming runs only the new frame's
+        // step (plus the 0.05 s left over from the first frame).
+        app.stepping = Stepping::Run;
+        driver.advance(&mut app, None, Duration::from_millis(60));
+        assert_eq!(app.steps.len(), 6);
+    }
+}

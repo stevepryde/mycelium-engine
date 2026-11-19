@@ -1,0 +1,7 @@
+(
+    description: "The root entity.",
+    components: (
+        score: (),
+    ),
+    behaviours: ["scorekeeper"],
+)

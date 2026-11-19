@@ -1,0 +1,9 @@
+(
+    description: "A bat that moves up and down.",
+    fields: (
+        side: (type: Str, default: "left"),
+        speed: (type: Float, default: 240.0),
+        // How far from the centre line it may travel.
+        limit: (type: Float, default: 200.0),
+    ),
+)

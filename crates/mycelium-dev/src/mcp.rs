@@ -1,0 +1,229 @@
+//! The MCP endpoint: lifecycle tools run here, game-side tools are forwarded.
+
+use std::sync::Arc;
+
+use mycelium_protocol::{Content, ToolOutcome, game_tools};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde_json::{Value, json};
+
+use crate::host::Host;
+
+const INSTRUCTIONS: &str = "Mycelium dev host for one game project. Lifecycle tools \
+(list_processes, start_process, stop_process, restart_process, rebuild, read_logs) run here. \
+Every other tool runs inside a game process: pass `process` (an id from list_processes) or omit \
+it when only one process exists. There are no file tools: edit files under game/ directly and \
+running processes reload them.";
+
+/// Default number of log lines `read_logs` returns.
+const DEFAULT_TAIL: usize = 200;
+
+#[derive(Clone)]
+pub struct McpHandler {
+    pub host: Arc<Host>,
+}
+
+fn schema(value: Value) -> Arc<JsonObject> {
+    match value {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+const PROCESS_PARAM: &str =
+    "Process id from list_processes. Defaults to the only process, or the only running one.";
+
+fn host_tools() -> Vec<Tool> {
+    let process = json!({ "process": { "type": "string", "description": PROCESS_PARAM } });
+    vec![
+        Tool::new(
+            "list_processes",
+            "List the roles defined in myce.ron and every game process with its state (running or exited), pid and whether its control channel is connected.",
+            schema(json!({ "type": "object", "properties": {} })),
+        ),
+        Tool::new(
+            "start_process",
+            "Build the role's shell with the editor feature and start a new process in that role. Returns once it has connected (or after 10 s).",
+            schema(json!({
+                "type": "object",
+                "properties": { "role": { "type": "string", "description": "Role name from myce.ron." } },
+                "required": ["role"],
+            })),
+        ),
+        Tool::new(
+            "stop_process",
+            "Kill a game process. Its logs stay readable.",
+            schema(json!({ "type": "object", "properties": process })),
+        ),
+        Tool::new(
+            "restart_process",
+            "Stop a process, rebuild its shell and start it again under the same id. Use after changing Rust code.",
+            schema(json!({ "type": "object", "properties": process })),
+        ),
+        Tool::new(
+            "rebuild",
+            "Build shells with the editor feature without starting anything. Returns compiler errors on failure.",
+            schema(json!({
+                "type": "object",
+                "properties": { "role": { "type": "string", "description": "Role to build; all roles if omitted." } },
+            })),
+        ),
+        Tool::new(
+            "read_logs",
+            "Read a process's captured stdout and stderr, game log lines and diagnostics (errors with file and line).",
+            schema(json!({
+                "type": "object",
+                "properties": {
+                    "process": { "type": "string", "description": PROCESS_PARAM },
+                    "tail": { "type": "integer", "minimum": 1, "description": "Most recent lines to return (default 200)." },
+                    "errors_only": { "type": "boolean", "description": "Only diagnostics, error logs and exits." }
+                },
+            })),
+        ),
+    ]
+}
+
+fn forwarded_tools() -> Vec<Tool> {
+    game_tools()
+        .into_iter()
+        .map(|def| {
+            let mut input = def.input_schema;
+            if let Some(props) = input["properties"].as_object_mut() {
+                props.insert(
+                    "process".into(),
+                    json!({ "type": "string", "description": PROCESS_PARAM }),
+                );
+            }
+            Tool::new(def.name, def.description, schema(input))
+        })
+        .collect()
+}
+
+fn text(value: impl Into<String>) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(value)])
+}
+
+fn error(message: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(message)])
+}
+
+fn json_result(result: Result<Value, String>) -> CallToolResult {
+    match result {
+        Ok(value) => text(serde_json::to_string_pretty(&value).unwrap_or_default()),
+        Err(e) => error(e),
+    }
+}
+
+impl McpHandler {
+    async fn call(&self, name: &str, args: JsonObject) -> Result<CallToolResult, ErrorData> {
+        let host = &self.host;
+        let str_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+        let process = str_arg("process");
+        Ok(match name {
+            "list_processes" => json_result(Ok(host.list())),
+            "start_process" => match str_arg("role") {
+                Some(role) => json_result(host.start(&role).await),
+                None => error("`role` is required"),
+            },
+            "stop_process" => match host.resolve(process.as_deref()) {
+                Ok(id) => json_result(host.stop(&id).await),
+                Err(e) => error(e),
+            },
+            "restart_process" => match host.resolve(process.as_deref()) {
+                Ok(id) => json_result(host.restart(&id).await),
+                Err(e) => error(e),
+            },
+            "rebuild" => {
+                let roles: Vec<String> = match str_arg("role") {
+                    Some(role) => vec![role],
+                    None => host.config.roles.keys().cloned().collect(),
+                };
+                let mut built = Vec::new();
+                for role in roles {
+                    match host.build(&role).await {
+                        Ok(exe) => built.push(format!("{role}: built {}", exe.display())),
+                        Err(e) => return Ok(error(e)),
+                    }
+                }
+                text(built.join("\n"))
+            }
+            "read_logs" => match host.resolve(process.as_deref()) {
+                Ok(id) => {
+                    let tail = args
+                        .get("tail")
+                        .and_then(Value::as_u64)
+                        .map_or(DEFAULT_TAIL, |t| t as usize);
+                    let errors_only =
+                        args.get("errors_only").and_then(Value::as_bool) == Some(true);
+                    text(host.read_logs(&id, tail, errors_only))
+                }
+                Err(e) => error(e),
+            },
+            tool if game_tools().iter().any(|t| t.name == tool) => {
+                let id = match host.resolve(process.as_deref()) {
+                    Ok(id) => id,
+                    Err(e) => return Ok(error(e)),
+                };
+                let mut forwarded = args.clone();
+                forwarded.remove("process");
+                match host.forward(&id, tool, Value::Object(forwarded)).await {
+                    Ok(ToolOutcome::Ok { content }) => {
+                        CallToolResult::success(content.into_iter().map(content_block).collect())
+                    }
+                    Ok(ToolOutcome::Error { message }) => error(message),
+                    Ok(ToolOutcome::NotImplemented) => {
+                        error(format!("`{tool}` is not implemented by process `{id}`"))
+                    }
+                    Err(e) => error(e),
+                }
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown tool `{other}`"),
+                    None,
+                ));
+            }
+        })
+    }
+}
+
+fn content_block(content: Content) -> ContentBlock {
+    match content {
+        Content::Text { text } => ContentBlock::text(text),
+        Content::Image { data, mime_type } => ContentBlock::image(data, mime_type),
+    }
+}
+
+impl ServerHandler for McpHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "mycelium-dev",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = host_tools();
+        tools.extend(forwarded_tools());
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args = request.arguments.unwrap_or_default();
+        self.call(&request.name, args).await.map(Into::into)
+    }
+}

@@ -1,0 +1,6 @@
+(
+    description: "The title screen.",
+    children: [
+        (components: (transform: (position: (0.0, 120.0)))),
+    ],
+)

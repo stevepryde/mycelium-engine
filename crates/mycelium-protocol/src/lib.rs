@@ -1,1 +1,161 @@
 //! Control channel messages and MCP tool definitions shared by the dev host and game processes.
+//!
+//! The control channel is a WebSocket carrying one JSON message per text frame. A game
+//! process connects out to the dev host (AUTH-4), sends [`GameMessage::Hello`] first, and
+//! gets [`HostMessage::Welcome`] or [`HostMessage::Refused`] back.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+mod tools;
+
+pub use tools::{ToolDef, game_tools};
+
+/// Version of the control channel wire format. Bump on any incompatible change.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Engine version compiled into this build. The dev host refuses a game built from a
+/// different engine version (AUTH-5).
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Set by the dev host on every process it spawns: the `ws://` URL of its control channel.
+pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
+/// Set by the dev host on every process it spawns: the id the host addresses it by.
+pub const ENV_PROCESS_ID: &str = "MYCELIUM_PROCESS_ID";
+
+/// Message from a game process to the dev host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GameMessage {
+    /// Must be the first message on a connection.
+    Hello(Hello),
+    /// Answer to [`HostMessage::Request`] with the same `id`.
+    Response { id: u64, outcome: ToolOutcome },
+    /// A log line from the game.
+    Log { level: LogLevel, message: String },
+    /// An error or warning tied to a source location (reload or script errors).
+    Diagnostic(Diagnostic),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol_version: u32,
+    pub engine_version: String,
+    /// The id from [`ENV_PROCESS_ID`], if the process was spawned by a dev host.
+    pub process_id: Option<String>,
+    /// `client`, `server` or `standalone`.
+    pub role: String,
+    pub pid: u32,
+    /// Human-readable name, e.g. the game title.
+    pub name: String,
+}
+
+impl Hello {
+    /// Why the host must refuse this hello, or `None` if it is compatible with this build.
+    pub fn incompatibility(&self) -> Option<String> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Some(format!(
+                "control protocol version {} does not match the dev host's {}",
+                self.protocol_version, PROTOCOL_VERSION
+            ));
+        }
+        if self.engine_version != ENGINE_VERSION {
+            return Some(format!(
+                "engine version {} does not match the dev host's {}; rebuild both from the same engine revision",
+                self.engine_version, ENGINE_VERSION
+            ));
+        }
+        None
+    }
+}
+
+/// Message from the dev host to a game process.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostMessage {
+    /// The hello was accepted.
+    Welcome,
+    /// The hello was refused; the host closes the connection after this.
+    Refused { reason: String },
+    /// Run a game-side tool. Answer with [`GameMessage::Response`] carrying the same `id`.
+    Request { id: u64, tool: String, args: Value },
+    /// Files under the project changed. Paths are relative to the project root, with `/`
+    /// separators, e.g. `game/ball/ball.ron`.
+    FilesChanged { paths: Vec<String> },
+}
+
+/// Result of a game-side tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Ok {
+        content: Vec<Content>,
+    },
+    Error {
+        message: String,
+    },
+    /// The process does not handle this tool (yet).
+    NotImplemented,
+}
+
+/// One piece of a tool result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Content {
+    Text {
+        text: String,
+    },
+    /// Base64-encoded image, e.g. a PNG screenshot.
+    Image {
+        data: String,
+        mime_type: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub message: String,
+    /// Path relative to the project root, e.g. `game/ball/ball.nyb`.
+    pub file: Option<String>,
+    /// 1-based.
+    pub line: Option<u32>,
+    /// 1-based.
+    pub column: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let severity = match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        write!(f, "{severity}")?;
+        if let Some(file) = &self.file {
+            write!(f, " {file}")?;
+            if let Some(line) = self.line {
+                write!(f, ":{line}")?;
+                if let Some(column) = self.column {
+                    write!(f, ":{column}")?;
+                }
+            }
+        }
+        write!(f, ": {}", self.message)
+    }
+}

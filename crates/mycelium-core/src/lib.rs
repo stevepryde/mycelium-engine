@@ -1,1 +1,34 @@
-//! Shared foundation for the Mycelium game runtime.
+//! The core of Mycelium Engine: the world, its definitions, project loading,
+//! Nybl behaviour hosting and the fixed step.
+//!
+//! A game is content: RON definitions and Nybl behaviour scripts. This crate
+//! loads it through a [`ContentSource`], holds every bit of persistent state
+//! as component data in a [`World`], and advances that world one fixed
+//! [`World::step`] at a time. It has no window, renderer, clock or socket,
+//! and builds for `wasm32-unknown-unknown`.
+//!
+//! `README.md` beside this crate is the reference for file naming and
+//! formats, the handler signature, the script host API and the step order.
+
+mod defs;
+mod diagnostics;
+mod project;
+pub mod ron;
+mod script;
+mod source;
+mod step;
+mod value;
+mod world;
+
+pub use defs::{
+    BehaviourDef, Definitions, FieldDef, FileKind, Overrides, PrefabDef, PrefabNode, REMOVED,
+    RecordDef, SCENE_LOADED, SPAWNED, Settings, TICK, TRANSFORM,
+};
+pub use diagnostics::{Diagnostic, DiagnosticKind};
+pub use script::{HOST_API, HostFunction};
+#[cfg(not(target_arch = "wasm32"))]
+pub use source::DiskSource;
+pub use source::{ContentSource, MemorySource};
+pub use step::Target;
+pub use value::{EntityId, FieldType, Value};
+pub use world::{Component, EntityInfo, System, Transform, World};

@@ -1,0 +1,46 @@
+//! A stand-in game loop for exercising the dev host: answers `describe_game` and
+//! `screenshot`, leaves every other tool unhandled, and logs `files_changed` notices.
+
+use std::time::Duration;
+
+use mycelium_editor::{Content, EditorLink, Event, LogLevel, ToolOutcome};
+
+/// A 1x1 PNG.
+const PIXEL_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMwWBAAAAIkASGONH4iAAAAAElFTkSuQmCC";
+
+fn main() {
+    println!("fake game started");
+    let Some(link) = EditorLink::connect("standalone", "fake game") else {
+        println!("no dev host; exiting");
+        return;
+    };
+    loop {
+        // Tick boundary.
+        for event in link.poll() {
+            match event {
+                Event::Request(request) => match request.tool.as_str() {
+                    "describe_game" => request.respond(ToolOutcome::Ok {
+                        content: vec![Content::Text {
+                            text: "fake game: no components".into(),
+                        }],
+                    }),
+                    "screenshot" => request.respond(ToolOutcome::Ok {
+                        content: vec![Content::Image {
+                            data: PIXEL_PNG.into(),
+                            mime_type: "image/png".into(),
+                        }],
+                    }),
+                    _ => {} // Dropped: answers "not implemented".
+                },
+                Event::FilesChanged(paths) => {
+                    link.log(
+                        LogLevel::Info,
+                        format!("files_changed: {}", paths.join(", ")),
+                    );
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}

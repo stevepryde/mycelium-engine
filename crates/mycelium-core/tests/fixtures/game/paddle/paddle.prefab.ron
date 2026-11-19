@@ -1,0 +1,8 @@
+(
+    description: "A bat.",
+    components: (
+        transform: (scale: (1.0, 4.0)),
+        paddle: (speed: 300.0),
+    ),
+    behaviours: ["paddle"],
+)

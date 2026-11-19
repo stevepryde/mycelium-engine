@@ -1,0 +1,16 @@
+(
+    description: "The ball, with its halo.",
+    components: (
+        transform: (),
+        ball: (speed: 180.0),
+    ),
+    behaviours: ["ball"],
+    children: [
+        (
+            prefab: "glow",
+            components: (
+                transform: (position: (0.0, -4.0)),
+            ),
+        ),
+    ],
+)

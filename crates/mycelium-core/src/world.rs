@@ -1,0 +1,720 @@
+//! The world: entities, their components and the hierarchy.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::Serialize;
+use sgl_core::math::Vec2;
+
+use crate::defs::{Definitions, Overrides, PrefabNode, REMOVED, RecordDef, SPAWNED, TRANSFORM};
+use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::script::Script;
+use crate::step::{Link, Queued, Target};
+use crate::value::{EntityId, Value};
+
+/// Deepest an entity may sit below the entity a prefab is spawned as.
+const MAX_PREFAB_DEPTH: u32 = 64;
+
+/// One entity. All of it is plain data.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Entity {
+    pub parent: Option<EntityId>,
+    pub children: Vec<EntityId>,
+    /// The prefab this entity was built from.
+    pub prefab: Option<String>,
+    /// Attached behaviours, in attachment order.
+    pub behaviours: Vec<String>,
+    /// Component name to field values, in the declaration's field order.
+    pub components: BTreeMap<String, Vec<Value>>,
+    /// Removed during this step: hidden from everything but its `removed`
+    /// event, and deleted when the step ends.
+    pub removing: bool,
+}
+
+/// Everything that persists from one step to the next. Script instances and
+/// definitions are not here: they are rebuilt from content.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct State {
+    pub entities: BTreeMap<EntityId, Entity>,
+    pub next_id: u64,
+    pub root: EntityId,
+    pub scene: Option<EntityId>,
+    pub scene_name: Option<String>,
+    /// A scene change a script asked for, applied when the next step starts.
+    pub pending_scene: Option<String>,
+    pub tick: u64,
+    /// The random stream's position.
+    pub rng: u64,
+    /// Events waiting for the next delivery.
+    pub queue: VecDeque<Queued>,
+}
+
+impl State {
+    pub fn alive(&self, id: EntityId) -> Option<&Entity> {
+        self.entities.get(&id).filter(|entity| !entity.removing)
+    }
+}
+
+/// An entity's place: position and scale in world units, rotation in
+/// radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    pub position: Vec2,
+    pub rotation: f32,
+    pub scale: Vec2,
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        position: Vec2::ZERO,
+        rotation: 0.0,
+        scale: Vec2::ONE,
+    };
+
+    /// `child`, which is relative to `self`, in the space `self` is in.
+    /// Exact while scales along the chain are uniform; a non-uniform scale
+    /// under a rotation would need a shear, which is not represented.
+    pub fn then(&self, child: &Transform) -> Transform {
+        Transform {
+            position: self.position
+                + Vec2::from_angle(self.rotation).rotate(child.position * self.scale),
+            rotation: self.rotation + child.rotation,
+            scale: self.scale * child.scale,
+        }
+    }
+}
+
+/// One component of one entity.
+#[derive(Clone, Copy, Debug)]
+pub struct Component<'a> {
+    pub def: &'a RecordDef,
+    values: &'a [Value],
+}
+
+impl<'a> Component<'a> {
+    pub fn get(&self, field: &str) -> Option<&'a Value> {
+        self.values.get(self.def.field_index(field)?)
+    }
+
+    /// Each field's name and value, in declared order.
+    pub fn fields(&self) -> impl Iterator<Item = (&'a str, &'a Value)> + use<'a> {
+        self.def
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .zip(self.values)
+    }
+}
+
+/// An entity as plain data, for tools. Serialises to JSON as written.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EntityInfo {
+    pub id: EntityId,
+    pub parent: Option<EntityId>,
+    pub children: Vec<EntityId>,
+    pub prefab: Option<String>,
+    pub behaviours: Vec<String>,
+    /// Component name to field name to value.
+    pub components: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// Per-step work done in Rust. Systems run in the order they were added,
+/// after the step's first event delivery. A system keeps its state in
+/// components, like everything else.
+pub trait System {
+    fn run(&mut self, world: &mut World);
+}
+
+/// A running game: definitions, script instances and the entities.
+pub struct World {
+    pub(crate) defs: Definitions,
+    pub(crate) scripts: BTreeMap<String, Script>,
+    pub(crate) state: State,
+    pub(crate) systems: Vec<Box<dyn System>>,
+    pub(crate) diagnostics: Diagnostics,
+    /// The events of the step in progress, for reporting chains.
+    pub(crate) chain: Vec<Link>,
+    /// Events delivered so far in the step in progress.
+    pub(crate) delivered: u32,
+}
+
+impl World {
+    /// An empty world: the engine's own declarations and a bare root entity.
+    /// `seed` starts the random stream scripts draw from.
+    pub fn new(seed: u64) -> Self {
+        let root = EntityId(1);
+        let mut state = State {
+            entities: BTreeMap::new(),
+            next_id: 2,
+            root,
+            scene: None,
+            scene_name: None,
+            pending_scene: None,
+            tick: 0,
+            rng: seed,
+            queue: VecDeque::new(),
+        };
+        state.entities.insert(root, Entity::new(None));
+        Self {
+            defs: Definitions::engine(),
+            scripts: BTreeMap::new(),
+            state,
+            systems: Vec::new(),
+            diagnostics: Diagnostics::default(),
+            chain: Vec::new(),
+            delivered: 0,
+        }
+    }
+
+    /// Declare a component from Rust. Do this before loading a project, so
+    /// content can use it.
+    pub fn declare_component(&mut self, def: RecordDef) -> Result<(), String> {
+        if self.defs.components.contains_key(&def.name) {
+            return Err(format!("component `{}` is already declared", def.name));
+        }
+        self.defs.components.insert(def.name.clone(), def);
+        Ok(())
+    }
+
+    /// Declare an event from Rust. Do this before loading a project, so
+    /// behaviours can handle it.
+    pub fn declare_event(&mut self, def: RecordDef) -> Result<(), String> {
+        if self.defs.events.contains_key(&def.name) {
+            return Err(format!("event `{}` is already declared", def.name));
+        }
+        self.defs.events.insert(def.name.clone(), def);
+        Ok(())
+    }
+
+    /// Add a system to the end of the step's system slot.
+    pub fn add_system(&mut self, system: Box<dyn System>) {
+        self.systems.push(system);
+    }
+
+    /// Take every report made since the last call.
+    pub fn drain_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.diagnostics.drain()
+    }
+
+    /// Everything declared: settings, components, events, prefabs and
+    /// behaviours.
+    pub fn definitions(&self) -> &Definitions {
+        &self.defs
+    }
+
+    /// Steps taken so far.
+    pub fn tick(&self) -> u64 {
+        self.state.tick
+    }
+
+    /// The length of one step, in seconds.
+    pub fn dt(&self) -> f64 {
+        1.0 / f64::from(self.defs.settings.tick_rate)
+    }
+
+    /// Simulated seconds since the world began.
+    pub fn time(&self) -> f64 {
+        self.state.tick as f64 * self.dt()
+    }
+
+    /// The next value of the world's random stream, in `[0, 1)`.
+    pub fn random(&mut self) -> f64 {
+        crate::script::random_unit(&mut self.state.rng)
+    }
+
+    /// The entity that outlives scene changes.
+    pub fn root(&self) -> EntityId {
+        self.state.root
+    }
+
+    /// The entity the current scene was loaded as.
+    pub fn scene(&self) -> Option<EntityId> {
+        self.state.scene
+    }
+
+    /// The prefab name of the current scene.
+    pub fn scene_name(&self) -> Option<&str> {
+        self.state.scene_name.as_deref()
+    }
+
+    /// Every entity, in ascending id order.
+    pub fn entities(&self) -> impl Iterator<Item = EntityId> + '_ {
+        self.state
+            .entities
+            .iter()
+            .filter(|(_, entity)| !entity.removing)
+            .map(|(id, _)| *id)
+    }
+
+    /// Every entity that has all of `components`, in ascending id order.
+    pub fn entities_with<'a>(
+        &'a self,
+        components: &'a [&'a str],
+    ) -> impl Iterator<Item = EntityId> + 'a {
+        self.state
+            .entities
+            .iter()
+            .filter(|(_, entity)| {
+                !entity.removing
+                    && components
+                        .iter()
+                        .all(|name| entity.components.contains_key(*name))
+            })
+            .map(|(id, _)| *id)
+    }
+
+    pub fn contains(&self, id: EntityId) -> bool {
+        self.state.alive(id).is_some()
+    }
+
+    pub fn parent(&self, id: EntityId) -> Option<EntityId> {
+        self.state.alive(id)?.parent
+    }
+
+    /// An entity's children, in the order they were added.
+    pub fn children(&self, id: EntityId) -> &[EntityId] {
+        self.state
+            .alive(id)
+            .map_or(&[], |entity| entity.children.as_slice())
+    }
+
+    /// The behaviours attached to an entity, in attachment order.
+    pub fn behaviours(&self, id: EntityId) -> &[String] {
+        self.state
+            .alive(id)
+            .map_or(&[], |entity| entity.behaviours.as_slice())
+    }
+
+    pub fn component(&self, id: EntityId, component: &str) -> Option<Component<'_>> {
+        let values = self.state.alive(id)?.components.get(component)?;
+        let def = self.defs.components.get(component)?;
+        Some(Component { def, values })
+    }
+
+    pub fn field(&self, id: EntityId, component: &str, field: &str) -> Option<&Value> {
+        self.component(id, component)?.get(field)
+    }
+
+    /// Set one field, checked against the component's declaration.
+    pub fn set_field(
+        &mut self,
+        id: EntityId,
+        component: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<(), String> {
+        let def = self
+            .defs
+            .components
+            .get(component)
+            .ok_or_else(|| format!("unknown component `{component}`"))?;
+        let index = def
+            .field_index(field)
+            .ok_or_else(|| format!("`{component}` has no field `{field}`"))?;
+        let value = def.fields[index]
+            .ty
+            .check(value)
+            .map_err(|problem| format!("{component}.{field}: {problem}"))?;
+        let entity = self
+            .state
+            .entities
+            .get_mut(&id)
+            .filter(|entity| !entity.removing)
+            .ok_or_else(|| format!("no entity {id}"))?;
+        let values = entity
+            .components
+            .get_mut(component)
+            .ok_or_else(|| format!("entity {id} has no `{component}`"))?;
+        values[index] = value;
+        Ok(())
+    }
+
+    /// An entity's own transform, relative to its parent. `None` when it has
+    /// no `transform` component.
+    pub fn transform(&self, id: EntityId) -> Option<Transform> {
+        local_transform(self.state.alive(id)?)
+    }
+
+    /// An entity's transform in world space: its own and every ancestor's,
+    /// composed. An entity without a `transform` contributes nothing.
+    pub fn world_transform(&self, id: EntityId) -> Transform {
+        let mut chain = Vec::new();
+        let mut next = Some(id);
+        while let Some(entity) = next.and_then(|id| self.state.entities.get(&id)) {
+            chain.extend(local_transform(entity));
+            next = entity.parent;
+        }
+        chain
+            .iter()
+            .rev()
+            .fold(Transform::IDENTITY, |world, local| world.then(local))
+    }
+
+    /// One entity as plain data.
+    pub fn entity_info(&self, id: EntityId) -> Option<EntityInfo> {
+        let entity = self.state.alive(id)?;
+        let components = entity
+            .components
+            .iter()
+            .filter_map(|(name, values)| {
+                let def = self.defs.components.get(name)?;
+                let fields = def
+                    .fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| (field.name.clone(), value.clone()))
+                    .collect();
+                Some((name.clone(), fields))
+            })
+            .collect();
+        Some(EntityInfo {
+            id,
+            parent: entity.parent,
+            children: entity.children.clone(),
+            prefab: entity.prefab.clone(),
+            behaviours: entity.behaviours.clone(),
+            components,
+        })
+    }
+
+    /// Create an entity with no components. With no parent it stands apart
+    /// from the scene and outlives scene changes.
+    pub fn create_entity(&mut self, parent: Option<EntityId>) -> Result<EntityId, String> {
+        self.check_parent(parent)?;
+        let id = self.state.allocate();
+        self.state.insert(id, parent);
+        Ok(id)
+    }
+
+    /// Give an entity a component with its default values. Does nothing if
+    /// the entity already has it.
+    pub fn insert_component(&mut self, id: EntityId, component: &str) -> Result<(), String> {
+        let def = self
+            .defs
+            .components
+            .get(component)
+            .ok_or_else(|| format!("unknown component `{component}`"))?;
+        let entity = self
+            .state
+            .entities
+            .get_mut(&id)
+            .filter(|entity| !entity.removing)
+            .ok_or_else(|| format!("no entity {id}"))?;
+        entity
+            .components
+            .entry(component.to_string())
+            .or_insert_with(|| def.defaults());
+        Ok(())
+    }
+
+    /// Build an entity from a prefab. With no parent it stands apart from
+    /// the scene and outlives scene changes. Its `spawned` events are
+    /// delivered in the next step.
+    pub fn spawn(&mut self, prefab: &str, parent: Option<EntityId>) -> Result<EntityId, String> {
+        if !self.defs.prefabs.contains_key(prefab) {
+            return Err(format!("unknown prefab `{prefab}`"));
+        }
+        self.check_parent(parent)?;
+        let id = self.state.allocate();
+        self.build(id, parent, prefab, &Vec::new(), None);
+        Ok(id)
+    }
+
+    /// Remove an entity and its children. Returns whether it existed. The
+    /// root entity cannot be removed.
+    pub fn remove(&mut self, id: EntityId) -> bool {
+        if id == self.state.root || !self.contains(id) {
+            return false;
+        }
+        self.remove_tree(id, None);
+        true
+    }
+
+    /// Replace the current scene with `prefab`, now. Scripts ask for this
+    /// with `load_scene`, which takes effect when the next step starts.
+    pub fn load_scene(&mut self, prefab: &str) -> Result<(), String> {
+        if !self.defs.prefabs.contains_key(prefab) {
+            return Err(format!("unknown prefab `{prefab}`"));
+        }
+        if let Some(old) = self.state.scene.take() {
+            self.remove_tree(old, None);
+        }
+        let id = self.state.allocate();
+        self.state.scene = Some(id);
+        self.state.scene_name = Some(prefab.to_string());
+        self.build(id, Some(self.state.root), prefab, &Vec::new(), None);
+        let payload = vec![Value::Str(prefab.to_string())];
+        self.enqueue(crate::defs::SCENE_LOADED, Target::Broadcast, payload, None);
+        Ok(())
+    }
+
+    fn check_parent(&self, parent: Option<EntityId>) -> Result<(), String> {
+        match parent {
+            Some(id) if !self.contains(id) => Err(format!("no entity {id}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Create entity `id` from `prefab` with `overrides` on top, then send
+    /// `spawned` to each entity created. `cause` is the event whose handler
+    /// asked for it, if one did.
+    pub(crate) fn build(
+        &mut self,
+        id: EntityId,
+        parent: Option<EntityId>,
+        prefab: &str,
+        overrides: &Overrides,
+        cause: Option<Cause<'_>>,
+    ) {
+        self.state.insert(id, parent);
+        self.build_onto(id, prefab, overrides, cause);
+    }
+
+    /// As [`Self::build`], for an entity that already exists.
+    pub(crate) fn build_onto(
+        &mut self,
+        id: EntityId,
+        prefab: &str,
+        overrides: &Overrides,
+        cause: Option<Cause<'_>>,
+    ) {
+        let mut builder = Builder {
+            defs: &self.defs,
+            state: &mut self.state,
+            created: vec![id],
+            path: Vec::new(),
+            too_deep: false,
+        };
+        builder.apply_prefab(id, prefab, 0);
+        builder.apply_components(id, overrides);
+        let (created, too_deep) = (builder.created, builder.too_deep);
+        if too_deep {
+            let file = self
+                .defs
+                .prefabs
+                .get(prefab)
+                .map_or("", |def| def.file.as_str());
+            self.diagnostics.push(
+                crate::DiagnosticKind::Content,
+                file,
+                None,
+                format!(
+                    "prefab `{prefab}` nests entities deeper than {MAX_PREFAB_DEPTH} levels; the deeper ones were not created"
+                ),
+            );
+        }
+        for id in created {
+            if self.handles(id, SPAWNED) {
+                self.enqueue(SPAWNED, Target::Entity(id), Vec::new(), cause);
+            }
+        }
+    }
+
+    /// Mark `id` and everything below it as removed, and send `removed` to
+    /// each, children first.
+    pub(crate) fn remove_tree(&mut self, id: EntityId, cause: Option<Cause<'_>>) {
+        let mut order = Vec::new();
+        self.state.mark_removing(id, &mut order);
+        for id in order {
+            if self.handles(id, REMOVED) {
+                self.enqueue(REMOVED, Target::Entity(id), Vec::new(), cause);
+            }
+        }
+    }
+
+    /// Whether a behaviour attached to `id` handles `event`.
+    fn handles(&self, id: EntityId, event: &str) -> bool {
+        self.state.entities.get(&id).is_some_and(|entity| {
+            entity.behaviours.iter().any(|name| {
+                self.defs
+                    .behaviours
+                    .get(name)
+                    .is_some_and(|behaviour| behaviour.events.contains(event))
+            })
+        })
+    }
+
+    /// Delete the entities removed during the step.
+    pub(crate) fn finish_removals(&mut self) {
+        let removed: Vec<EntityId> = self
+            .state
+            .entities
+            .iter()
+            .filter(|(_, entity)| entity.removing)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &removed {
+            let Some(entity) = self.state.entities.remove(id) else {
+                continue;
+            };
+            if let Some(parent) = entity
+                .parent
+                .and_then(|id| self.state.entities.get_mut(&id))
+            {
+                parent.children.retain(|child| child != id);
+            }
+            if self.state.scene == Some(*id) {
+                self.state.scene = None;
+                self.state.scene_name = None;
+            }
+        }
+    }
+}
+
+/// The handler call an effect came from: the event being handled, and the
+/// behaviour and script line that asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Cause<'a> {
+    pub link: usize,
+    pub behaviour: &'a str,
+    pub line: u32,
+}
+
+impl Entity {
+    fn new(parent: Option<EntityId>) -> Self {
+        Self {
+            parent,
+            children: Vec::new(),
+            prefab: None,
+            behaviours: Vec::new(),
+            components: BTreeMap::new(),
+            removing: false,
+        }
+    }
+}
+
+impl State {
+    pub fn allocate(&mut self) -> EntityId {
+        let id = EntityId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    fn insert(&mut self, id: EntityId, parent: Option<EntityId>) {
+        if let Some(parent) = parent.and_then(|id| self.entities.get_mut(&id)) {
+            parent.children.push(id);
+        }
+        self.entities.insert(id, Entity::new(parent));
+    }
+
+    /// Mark `id` and its descendants, listing each newly marked entity after
+    /// its children.
+    fn mark_removing(&mut self, id: EntityId, order: &mut Vec<EntityId>) {
+        let mut stack = vec![(id, false)];
+        while let Some((id, children_done)) = stack.pop() {
+            let Some(entity) = self.entities.get_mut(&id).filter(|entity| !entity.removing) else {
+                continue;
+            };
+            if children_done {
+                entity.removing = true;
+                order.push(id);
+            } else {
+                stack.push((id, true));
+                stack.extend(entity.children.iter().rev().map(|child| (*child, false)));
+            }
+        }
+    }
+}
+
+fn local_transform(entity: &Entity) -> Option<Transform> {
+    // The engine declares `transform` as position, rotation, scale.
+    let values = entity.components.get(TRANSFORM)?;
+    let (px, py) = values.first()?.as_vec2()?;
+    let rotation = values.get(1)?.as_f64()?;
+    let (sx, sy) = values.get(2)?.as_vec2()?;
+    Some(Transform {
+        position: Vec2::new(px as f32, py as f32),
+        rotation: rotation as f32,
+        scale: Vec2::new(sx as f32, sy as f32),
+    })
+}
+
+/// Turns prefab nodes into entities.
+struct Builder<'a> {
+    defs: &'a Definitions,
+    state: &'a mut State,
+    created: Vec<EntityId>,
+    /// The prefabs being applied, outermost first, to stop a prefab that
+    /// contains itself.
+    path: Vec<&'a str>,
+    too_deep: bool,
+}
+
+impl<'a> Builder<'a> {
+    fn apply_prefab(&mut self, id: EntityId, prefab: &'a str, depth: u32) {
+        let Some(def) = self.defs.prefabs.get(prefab) else {
+            return;
+        };
+        if self.path.contains(&prefab) {
+            return;
+        }
+        self.path.push(prefab);
+        self.apply_node(id, &def.root, depth);
+        self.path.pop();
+        if let Some(entity) = self.state.entities.get_mut(&id) {
+            entity.prefab = Some(prefab.to_string());
+        }
+    }
+
+    fn apply_node(&mut self, id: EntityId, node: &'a PrefabNode, depth: u32) {
+        if depth > MAX_PREFAB_DEPTH {
+            self.too_deep = true;
+            return;
+        }
+        if let Some(prefab) = &node.prefab {
+            self.apply_prefab(id, prefab, depth + 1);
+        }
+        self.apply_components(id, &node.components);
+        for behaviour in &node.behaviours {
+            self.attach(id, behaviour);
+        }
+        for child in &node.children {
+            let child_id = self.state.allocate();
+            self.state.insert(child_id, Some(id));
+            self.created.push(child_id);
+            self.apply_node(child_id, child, depth + 1);
+        }
+    }
+
+    fn apply_components(&mut self, id: EntityId, components: &Overrides) {
+        let Some(entity) = self.state.entities.get_mut(&id) else {
+            return;
+        };
+        for (name, fields) in components {
+            let Some(def) = self.defs.components.get(name) else {
+                continue;
+            };
+            let values = entity
+                .components
+                .entry(name.clone())
+                .or_insert_with(|| def.defaults());
+            for (index, value) in fields {
+                if let Some(slot) = values.get_mut(*index) {
+                    *slot = value.clone();
+                }
+            }
+        }
+    }
+
+    /// Attach a behaviour, giving the entity any component the behaviour
+    /// needs and the entity lacks.
+    fn attach(&mut self, id: EntityId, behaviour: &str) {
+        let Some(entity) = self.state.entities.get_mut(&id) else {
+            return;
+        };
+        if entity.behaviours.iter().any(|name| name == behaviour) {
+            return;
+        }
+        entity.behaviours.push(behaviour.to_string());
+        let Some(def) = self.defs.behaviours.get(behaviour) else {
+            return;
+        };
+        for component in &def.components {
+            if let Some(component_def) = self.defs.components.get(component) {
+                entity
+                    .components
+                    .entry(component.clone())
+                    .or_insert_with(|| component_def.defaults());
+            }
+        }
+    }
+}

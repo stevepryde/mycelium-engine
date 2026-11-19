@@ -1,0 +1,6 @@
+(
+    description: "A halo drawn behind something.",
+    components: (
+        transform: (scale: (2.0, 2.0)),
+    ),
+)

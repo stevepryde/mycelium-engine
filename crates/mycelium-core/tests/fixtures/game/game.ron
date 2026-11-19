@@ -1,0 +1,7 @@
+// A small bat-and-ball game used by the engine's own tests.
+(
+    title: "Fixture",
+    start_scene: "court",
+    root: "session",
+    tick_rate: 60,
+)

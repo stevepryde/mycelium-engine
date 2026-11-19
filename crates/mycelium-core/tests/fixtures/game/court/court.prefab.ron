@@ -1,0 +1,19 @@
+(
+    description: "The play space: two bats and a ball.",
+    children: [
+        (
+            prefab: "paddle",
+            components: (
+                transform: (position: (-360.0, 0.0)),
+            ),
+        ),
+        (
+            prefab: "paddle",
+            components: (
+                transform: (position: (360.0, 0.0)),
+                paddle: (side: "right", speed: 150.0),
+            ),
+        ),
+        (prefab: "ball"),
+    ],
+)
