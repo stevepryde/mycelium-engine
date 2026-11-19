@@ -93,6 +93,9 @@ pub struct Ctx<'a> {
     input: &'a mut Input,
     quit: &'a mut bool,
     title: &'a mut Option<String>,
+    /// The window's renderer, for a capture that outlives the frame.
+    #[cfg(target_arch = "wasm32")]
+    shared: Option<&'a crate::window::ReadyGraphics>,
 }
 
 impl Ctx<'_> {
@@ -128,6 +131,26 @@ impl Ctx<'_> {
         scene.capture(gpu)
     }
 
+    /// Read a rendered frame back from the canvas render target in a
+    /// browser, where a readback cannot block. The future starts work when
+    /// first polled, which must be after [`App::frame`] returns (spawn it),
+    /// and reads the frame most recently rendered by then: the frame it was
+    /// asked for in, when spawned from `App::frame`. Until it resolves the
+    /// client runs no frames; the time is made up in later steps like any
+    /// other stall.
+    #[cfg(target_arch = "wasm32")]
+    pub fn capture_async(
+        &self,
+    ) -> impl Future<Output = Result<crate::Capture, Error>> + 'static + use<> {
+        let shared = self.shared.cloned();
+        async move {
+            match shared {
+                Some(ready) => crate::window::capture(ready).await,
+                None => Err(Error::Gpu("this client has no renderer".to_owned())),
+            }
+        }
+    }
+
     /// End the run after this frame.
     pub fn quit(&mut self) {
         *self.quit = true;
@@ -155,6 +178,9 @@ pub(crate) struct Driver {
     pub(crate) quit: bool,
     /// A new window title asked for by the app, not yet applied.
     pub(crate) title: Option<String>,
+    /// The window's renderer, set by the windowed driver.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) shared: Option<crate::window::ReadyGraphics>,
 }
 
 impl Driver {
@@ -172,6 +198,8 @@ impl Driver {
             started: false,
             quit: false,
             title: None,
+            #[cfg(target_arch = "wasm32")]
+            shared: None,
         }
     }
 
@@ -192,6 +220,8 @@ impl Driver {
                 input: &mut self.input,
                 quit: &mut self.quit,
                 title: &mut self.title,
+                #[cfg(target_arch = "wasm32")]
+                shared: self.shared.as_ref(),
             };
             if !self.started {
                 self.started = true;

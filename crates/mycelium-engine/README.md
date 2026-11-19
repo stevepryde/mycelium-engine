@@ -41,14 +41,45 @@ starts processes in the project root, so it is usually `"game"`. Every
 content read, textures included, goes through one `ContentSource`. Settings come from
 `game.ron`: `title` names the window, `tick_rate` sets the fixed step,
 `canvas` sizes the canvas, `background` fills it and `actions` binds the
-input actions. `run` is native only for now.
+input actions. The same shell builds for the browser, where `run` reads the
+game bundle instead (see [Running in a browser](#running-in-a-browser)).
 
 Each step, the state of every action `game.ron` declares goes to
 `World::set_action`, then the world steps once. Diagnostics from the world,
 and the engine's own (a bad colour, a missing texture, an unknown binding),
-go to stderr and, in editor builds, to the dev host's `read_logs` and
-`reload_status`. Each drawing problem is reported once. Editor builds keep
-the world's trace on.
+go to stderr (in a browser, to the console) and, in editor builds, to the
+dev host's `read_logs` and `reload_status`. Each drawing problem is reported
+once. Editor builds keep the world's trace on.
+
+## Running in a browser
+
+The client shell needs no change: built for `wasm32-unknown-unknown` (a
+binary crate; `wasm-bindgen` runs its `main` when the page loads the
+module), `run` starts the game on the page and returns at once.
+
+- Content is `game.bundle` (`mycelium_core::BUNDLE_FILE`), fetched from
+  beside the page and unpacked into the world; sprite textures come from it
+  too. `content_dir` only names the content in diagnostics (`game/ball/..`).
+- The canvas fills the viewport and letterboxes the game's canvas; the
+  fixed step, the input bindings and the action names are the native ones
+  (`mycelium-client`'s README has the browser details).
+- Diagnostics go to the browser console: a script's `print` with
+  `console.log`, everything else with `console.error`. A panic is logged
+  there too.
+- When the browser has no WebGPU, or the bundle cannot be fetched or read,
+  the page says so in place of the game.
+- The `editor` feature is native only: a browser build has no control
+  channel.
+
+`mycelium_dev::web_export::export_web(project, package, bundle, out_dir)`
+builds the shell in release mode without `editor` and writes the directory
+to host: `index.html`, `game.js`, `game_bg.wasm` and `game.bundle`. Every
+URL in it is relative, so it works from any static host and under any path.
+It needs the Rust target (`rustup target add wasm32-unknown-unknown`) and
+no `wasm-bindgen` command: the JS glue comes from
+`wasm-bindgen-cli-support`, which the game's `Cargo.lock` holds at the
+version of the `wasm-bindgen` the game links. `browser/` at the repository
+root tests the exported examples in a browser.
 
 ## Features
 

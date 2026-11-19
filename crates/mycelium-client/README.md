@@ -10,9 +10,11 @@ and describes each frame as a draw list.
 mycelium_client::run(ClientConfig { tick_hz: 60.0, canvas: (960, 540), ..Default::default() }, app)?;
 ```
 
-`run` opens a winit window and blocks (natively; in a browser it starts the
-app and returns). `ClientConfig` sets the title, logical canvas size, initial
-window size, tick rate, clear colour, visibility and vsync.
+`run` opens a winit window and blocks until it closes. In a browser it
+starts the app on the page and returns at once (see
+[Running in a browser](#running-in-a-browser)). `ClientConfig` sets the
+title, logical canvas size, initial window size, tick rate, clear colour,
+visibility and vsync.
 
 `Headless` drives the same app with no window, the caller supplying frame
 time: `Headless::new(&config)?` renders offscreen on any GPU adapter
@@ -39,8 +41,8 @@ one runs), so long runs spread over frames; the app counts the steps it
 got. Paused and manually stepped frames draw with `alpha = 1`.
 
 `Ctx` offers `input()` (bindings and injection), `load_texture(png_bytes)`,
-`texture_size`, `canvas`, `capture()`, `set_title(..)` (ignored headless) and
-`quit()`.
+`texture_size`, `canvas`, `capture()` (native) or `capture_async()`
+(browser), `set_title(..)` (ignored headless) and `quit()`.
 
 ## Frame and draw list
 
@@ -75,7 +77,15 @@ frame back from the canvas render target, not the screen, so it works with
 the window hidden or covered. From `App::frame` that is the previous frame.
 `Capture { width, height, rgba }` is the logical canvas as opaque sRGB RGBA8
 rows, top first; `pixel(x, y)` reads one pixel and `to_png()` encodes it.
-Capture is native-only for now.
+
+A browser cannot block on a readback, so there `ctx.capture_async()` returns
+a future of the same `Capture` instead. It starts work when first polled,
+which must be after `App::frame` returns (pass it to
+`wasm_bindgen_futures::spawn_local`), and reads the frame most recently
+rendered by then: spawned from `App::frame`, the frame it was asked for in.
+The client lends it the renderer and runs no frames until it resolves,
+usually a frame or two later; the steps missed are made up like any other
+stall.
 
 ## Input
 
@@ -102,6 +112,29 @@ merged with real input: the action is held while either holds it. `inject_tap(na
 actions need not be bound. Losing window focus releases real input but keeps
 injected presses. `block_real(true)` ignores real input, releasing what it
 holds, until `block_real(false)`; injected input still works.
+
+## Running in a browser
+
+Built for `wasm32-unknown-unknown`, the client needs WebGPU. `run` returns
+at once and the app runs from the browser's events:
+
+- The canvas is appended to the document body and fills the viewport, at
+  the display's pixel density. The logical canvas is letterboxed into it as
+  into a native window; `window_size`, `visible` and `vsync` have no effect.
+- A frame runs once per display frame (`requestAnimationFrame`), with the
+  same stepping as native. A hidden tab is paced by a timer, which browsers
+  slow to about one frame a second.
+- The canvas takes keyboard focus when it is created and when clicked, and
+  keeps the browser from acting on the keys and mouse buttons it receives
+  (scrolling, the context menu, and shortcuts such as F5). Controllers come
+  from the Gamepad API, which reports one only after a button on it is
+  pressed while the page has focus.
+- A failure to start does not return from `run`: it is shown on the page and
+  logged to the console. `show_failure(message)` (browser only) shows a
+  message of the app's own the same way. Without WebGPU the message is
+  "This game needs WebGPU, which this browser does not provide."
+- `Headless::new` and `capture()` are native only; `Headless::without_gpu`
+  works.
 
 ## Example
 

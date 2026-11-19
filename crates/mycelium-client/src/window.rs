@@ -10,6 +10,7 @@ use sgl_2d::canvas::{Context, Renderer};
 use sgl_input::{EventType, GamepadId, Gamepads};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
+#[cfg(not(target_arch = "wasm32"))]
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -20,13 +21,13 @@ use crate::Error;
 use crate::app::{App, ClientConfig, Driver};
 use crate::scene::Scene;
 
-struct Graphics {
+pub(crate) struct Graphics {
     context: Context,
     scene: Scene,
 }
 
 /// Filled once the GPU is up (asynchronously in a browser).
-type ReadyGraphics = Rc<RefCell<Option<Result<Graphics, Error>>>>;
+pub(crate) type ReadyGraphics = Rc<RefCell<Option<Result<Graphics, Error>>>>;
 
 struct Runner<A> {
     config: ClientConfig,
@@ -40,22 +41,35 @@ struct Runner<A> {
     last_frame: Option<Instant>,
     focused: bool,
     occluded: bool,
+    /// A window size that arrived while the renderer was away: still
+    /// starting, or lent to a capture.
+    resize: Option<(u32, u32)>,
+    #[cfg(not(target_arch = "wasm32"))]
     error: Option<Error>,
 }
 
 /// Open a window and run `app` until it quits or the window closes.
 ///
 /// Natively this blocks. In a browser it starts the app on the page and
-/// returns at once; the canvas is appended to the document body.
+/// returns at once: the canvas is appended to the document body and fills
+/// the viewport, and a failure to start is shown on the page
+/// ([`show_failure`](crate::show_failure)).
 pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> {
     let event_loop = EventLoop::new().map_err(|e| Error::Platform(e.to_string()))?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let graphics = ReadyGraphics::default();
+    #[allow(unused_mut)]
+    let mut driver = Driver::new(&config);
+    #[cfg(target_arch = "wasm32")]
+    {
+        driver.shared = Some(Rc::clone(&graphics));
+    }
     let runner = Runner {
-        driver: Driver::new(&config),
+        driver,
         config,
         app,
         window: None,
-        graphics: Rc::default(),
+        graphics,
         // A host without controller support still runs on keyboard and mouse.
         pads: Gamepads::new().ok(),
         pad_ids: BTreeMap::new(),
@@ -63,6 +77,8 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
         last_frame: None,
         focused: true,
         occluded: false,
+        resize: None,
+        #[cfg(not(target_arch = "wasm32"))]
         error: None,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -91,7 +107,61 @@ fn install(ready: &ReadyGraphics, config: &ClientConfig, context: Result<Context
     *ready.borrow_mut() = Some(graphics);
 }
 
+/// Read the most recently rendered canvas back in a browser. The renderer is
+/// taken out of `ready` until the page has mapped the copy, so no frame runs
+/// meanwhile.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn capture(ready: ReadyGraphics) -> Result<crate::Capture, Error> {
+    /// Puts the renderer back when the capture ends, however it ends.
+    struct Lease {
+        home: ReadyGraphics,
+        graphics: Option<Graphics>,
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            *self.home.borrow_mut() = self.graphics.take().map(Ok);
+        }
+    }
+
+    let unavailable = || Error::Gpu("the renderer is starting, drawing or capturing".to_owned());
+    let graphics = {
+        let mut slot = ready.try_borrow_mut().map_err(|_| unavailable())?;
+        match slot.take() {
+            Some(Ok(graphics)) => graphics,
+            other => {
+                *slot = other;
+                return Err(unavailable());
+            }
+        }
+    };
+    let lease = Lease {
+        home: ready,
+        graphics: Some(graphics),
+    };
+    let graphics = lease.graphics.as_ref().expect("just leased");
+    graphics.scene.capture_async(&graphics.context).await
+}
+
 impl<A: App> Runner<A> {
+    /// The app cannot go on: natively `run` returns the error, in a browser
+    /// the page shows it.
+    fn fail(&mut self, error: Error) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.error = Some(error);
+        }
+        #[cfg(target_arch = "wasm32")]
+        match error {
+            Error::Gpu(detail) => {
+                crate::web::log_error(&format!("WebGPU: {detail}"));
+                crate::web::show_failure(
+                    "This game needs WebGPU, which this browser does not provide.",
+                );
+            }
+            other => crate::web::show_failure(&other.to_string()),
+        }
+    }
+
     fn poll_pads(&mut self) {
         let Some(pads) = &mut self.pads else {
             return;
@@ -132,12 +202,15 @@ impl<A: App> Runner<A> {
             Some(Ok(graphics)) => graphics,
             Some(Err(_)) => {
                 if let Some(Err(error)) = ready.take() {
-                    self.error = Some(error);
+                    self.fail(error);
                 }
                 event_loop.exit();
                 return;
             }
         };
+        if let Some((width, height)) = self.resize.take() {
+            graphics.context.resize(width, height);
+        }
         let now = Instant::now();
         let elapsed = self.last_frame.map_or(Duration::ZERO, |last| now - last);
         self.last_frame = Some(now);
@@ -178,11 +251,16 @@ impl<A: App> ApplicationHandler for Runner<A> {
         if self.window.is_some() {
             return;
         }
-        let (w, h) = self.config.window_size.unwrap_or(self.config.canvas);
         let attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
-            .with_inner_size(LogicalSize::new(w, h))
             .with_visible(self.config.visible);
+        #[cfg(not(target_arch = "wasm32"))]
+        let attributes = {
+            let (w, h) = self.config.window_size.unwrap_or(self.config.canvas);
+            attributes.with_inner_size(LogicalSize::new(w, h))
+        };
+        // In a browser the window is the viewport: the canvas takes its size
+        // from the page, not from the config.
         #[cfg(target_arch = "wasm32")]
         let attributes = {
             use winit::platform::web::WindowAttributesExtWebSys;
@@ -191,7 +269,7 @@ impl<A: App> ApplicationHandler for Runner<A> {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(e) => {
-                self.error = Some(Error::Platform(e.to_string()));
+                self.fail(Error::Platform(e.to_string()));
                 event_loop.exit();
                 return;
             }
@@ -207,6 +285,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            use winit::platform::web::WindowExtWebSys;
+            if let Some(canvas) = window.canvas() {
+                crate::web::fill_viewport(&canvas);
+            }
             let ready = Rc::clone(&self.graphics);
             let config = self.config.clone();
             wasm_bindgen_futures::spawn_local(async move {
@@ -223,11 +305,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
         let input = &mut self.driver.input;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                if let Some(Ok(graphics)) = self.graphics.borrow_mut().as_mut() {
-                    graphics.context.resize(size.width, size.height);
-                }
-            }
+            WindowEvent::Resized(size) => match self.graphics.borrow_mut().as_mut() {
+                Some(Ok(graphics)) => graphics.context.resize(size.width, size.height),
+                _ => self.resize = Some((size.width, size.height)),
+            },
             WindowEvent::Occluded(occluded) => self.occluded = occluded,
             WindowEvent::Focused(focused) => {
                 self.focused = focused;
@@ -255,7 +336,12 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 Instant::now() + self.driver.tick_duration(),
             ));
         } else {
+            // A browser calls back once per display frame for a requested
+            // redraw; polling between them would only spin.
+            #[cfg(not(target_arch = "wasm32"))]
             event_loop.set_control_flow(ControlFlow::Poll);
+            #[cfg(target_arch = "wasm32")]
+            event_loop.set_control_flow(ControlFlow::Wait);
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
