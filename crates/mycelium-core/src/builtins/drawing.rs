@@ -1,0 +1,62 @@
+//! Components that describe how an entity is drawn. They are data only: the
+//! client draws them, and a headless process ignores them.
+//!
+//! Every drawable is placed by its entity's world transform. `color` is
+//! `#rrggbb` or `#rrggbbaa`. Higher `z` draws on top. `screen: true` places
+//! the entity in canvas coordinates, unaffected by the camera.
+
+use crate::{FieldType, RecordDef, Value, World};
+
+pub(crate) fn declare(world: &mut World) {
+    let white = || Value::Str("#ffffff".to_string());
+    let common = || {
+        vec![
+            ("color", FieldType::Str, white()),
+            ("z", FieldType::Float, Value::Float(0.0)),
+            ("screen", FieldType::Bool, Value::Bool(false)),
+        ]
+    };
+    let with = |mut first: Vec<(&'static str, FieldType, Value)>| {
+        first.extend(common());
+        first
+    };
+    let defs = [
+        RecordDef::builtin(
+            "rect",
+            "A filled rectangle centred on the entity.",
+            with(vec![("size", FieldType::Vec2, Value::Vec2(16.0, 16.0))]),
+        ),
+        RecordDef::builtin(
+            "circle",
+            "A filled circle centred on the entity.",
+            with(vec![("radius", FieldType::Float, Value::Float(8.0))]),
+        ),
+        RecordDef::builtin(
+            "sprite",
+            "An image centred on the entity. `texture` is a path in the content directory. A `size` of (0, 0) uses the image's own size. `color` tints it.",
+            with(vec![
+                ("texture", FieldType::Str, Value::Str(String::new())),
+                ("size", FieldType::Vec2, Value::Vec2(0.0, 0.0)),
+            ]),
+        ),
+        RecordDef::builtin(
+            "text",
+            "A line of text. `size` is its height in canvas units. `align` is `left`, `center` or `right` of the entity's position.",
+            with(vec![
+                ("text", FieldType::Str, Value::Str(String::new())),
+                ("size", FieldType::Float, Value::Float(16.0)),
+                ("align", FieldType::Str, Value::Str("center".to_string())),
+            ]),
+        ),
+        RecordDef::builtin(
+            "camera",
+            "The view is centred on this entity. With several cameras, the lowest entity id is used; with none, the view is centred on the canvas.",
+            vec![("zoom", FieldType::Float, Value::Float(1.0))],
+        ),
+    ];
+    for def in defs {
+        world
+            .declare_component(def)
+            .expect("built-in drawing components are valid and declared once");
+    }
+}
