@@ -57,22 +57,18 @@ issues, not in these files.
   either, make it in that project; do not fork or vendor a patched copy.
   Audio is such a change: it is added to SGL ([D-14](decisions.md)).
 
-## Planned crates
-
-Only `mycelium-core` exists. Create each of the others when code needs a home.
+## Crates
 
 | Crate | Owns |
 | --- | --- |
 | `mycelium-core` | World, definitions, project and bundle loading, Nybl hosting, fixed-step simulation, replication. No wgpu or winit. |
 | `mycelium-client` | Window or canvas, rendering, input, client connection. |
 | `mycelium-server` | Headless host and transport listeners. No wgpu or winit. |
+| `mycelium-protocol` | Control channel messages and MCP tool definitions, shared by the dev host and game processes. |
 | `mycelium-editor` | In-process half of the control channel: reload, introspection, capture, input injection. |
 | `mycelium-dev` | Dev host: MCP endpoint, process supervision, build and export. Never linked by a game process. |
 | `mycelium-engine` | Facade that games depend on. Features select the role and `editor`. |
 | `myce` (binary) | The command: creates a game repository, and inside one runs that game's pinned dev host ([PROJ-10](projects.md)). |
-
-The scaffold's `bins/mycelium-engine` smoke binary becomes `myce` when the
-facade crate takes its name ([D-20](decisions.md)).
 
 ## Open questions
 

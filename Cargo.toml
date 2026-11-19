@@ -9,3 +9,13 @@ publish = false
 
 [workspace.dependencies]
 mycelium-core = { path = "crates/mycelium-core" }
+mycelium-client = { path = "crates/mycelium-client" }
+mycelium-protocol = { path = "crates/mycelium-protocol" }
+mycelium-editor = { path = "crates/mycelium-editor" }
+mycelium-dev = { path = "crates/mycelium-dev" }
+mycelium-engine = { path = "crates/mycelium-engine" }
+nybl-lang = "0.5.0"
+sgl-core = "0.8.1"
+sgl-2d = "0.8.1"
+sgl-input = "0.8.1"
+sgl-net = "0.8.1"

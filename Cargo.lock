@@ -3,12 +3,29 @@
 version = 4
 
 [[package]]
+name = "myce"
+version = "0.1.0"
+
+[[package]]
+name = "mycelium-client"
+version = "0.1.0"
+
+[[package]]
 name = "mycelium-core"
+version = "0.1.0"
+
+[[package]]
+name = "mycelium-dev"
+version = "0.1.0"
+
+[[package]]
+name = "mycelium-editor"
 version = "0.1.0"
 
 [[package]]
 name = "mycelium-engine"
 version = "0.1.0"
-dependencies = [
- "mycelium-core",
-]
+
+[[package]]
+name = "mycelium-protocol"
+version = "0.1.0"

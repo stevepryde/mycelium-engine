@@ -5,10 +5,10 @@ An AI-first game engine. An AI agent builds a game while it runs, almost entirel
 This repository is a scaffold plus specs. SGL and Nybl are not dependencies yet.
 
 - `specs/`: [architecture](specs/architecture.md), [world model](specs/world.md), [game projects](specs/projects.md), [authoring](specs/authoring.md), [multiplayer](specs/multiplayer.md) and [decisions](specs/decisions.md). Planned work is in GitHub [milestones](https://github.com/stevepryde/mycelium-engine/milestones) and issues.
-- `crates/`: reusable libraries, starting with `mycelium-core`.
-- `bins/`: executables, starting with the `mycelium-engine` smoke binary.
+- `crates/`: the engine's libraries; see [architecture](specs/architecture.md#crates).
+- `bins/`: the `myce` command.
 
 ```sh
 cargo test --workspace
-cargo run -p mycelium-engine
+cargo run -p myce
 ```
