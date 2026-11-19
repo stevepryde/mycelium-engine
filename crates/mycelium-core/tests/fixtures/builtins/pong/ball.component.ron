@@ -1,0 +1,6 @@
+(
+    description: "The ball. `speed` is how fast it is served.",
+    fields: (
+        speed: (type: Float, default: 300.0),
+    ),
+)

@@ -1,0 +1,21 @@
+(
+    description: "A circle ball and a box ball, each in its own arena, at 750 units/s.",
+    children: [
+        (prefab: "arena"),
+        (prefab: "arena", components: (transform: (position: (300.0, 0.0)))),
+        (
+            components: (
+                transform: (),
+                motion: (velocity: (600.0, 450.0)),
+                collider: (radius: 4.0, bounce: true),
+            ),
+        ),
+        (
+            components: (
+                transform: (position: (300.0, 0.0)),
+                motion: (velocity: (600.0, 450.0)),
+                collider: (size: (8.0, 8.0), bounce: true),
+            ),
+        ),
+    ],
+)

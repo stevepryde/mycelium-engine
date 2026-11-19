@@ -1,0 +1,12 @@
+(
+    description: "A paddle at the origin and a wall whose near face is at y = 146.",
+    children: [
+        (
+            components: (
+                transform: (position: (0.0, 150.0)),
+                collider: (size: (200.0, 8.0)),
+            ),
+        ),
+        (prefab: "paddle"),
+    ],
+)

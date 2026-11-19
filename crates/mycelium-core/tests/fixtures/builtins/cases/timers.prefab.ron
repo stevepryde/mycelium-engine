@@ -1,0 +1,7 @@
+(
+    description: "A one-shot timer of 0.5 s and a repeating timer of 0.25 s.",
+    children: [
+        (components: (timer: (interval: 0.5)), behaviours: ["ticks"]),
+        (components: (timer: (interval: 0.25, repeat: true)), behaviours: ["ticks"]),
+    ],
+)

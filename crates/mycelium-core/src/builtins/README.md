@@ -1,0 +1,253 @@
+# Built-in components and events
+
+The engine declares these in every game, beside `transform` and the engine
+events `tick`, `spawned`, `removed` and `scene_loaded`. A game cannot
+redeclare any of them. Use them in prefabs and in a behaviour's
+`components(..)` like any other component.
+
+Coordinates are canvas units, y down. Every field is optional in a prefab;
+leave one out and it takes the default shown.
+
+## Drawing
+
+Data only: the client draws them, a headless world ignores them. Each is
+placed by its entity's world transform. `color` is `#rrggbb` or `#rrggbbaa`.
+Higher `z` draws on top. `screen: true` places the entity in canvas
+coordinates, unaffected by the camera.
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `rect` | `size` | `Vec2` | `(16.0, 16.0)` | Width and height, centred on the entity. |
+| `circle` | `radius` | `Float` | `8.0` | Centred on the entity. |
+| `sprite` | `texture` | `Str` | `""` | Image path in the content directory. |
+| | `size` | `Vec2` | `(0.0, 0.0)` | Drawn size; `(0, 0)` uses the image's own. `color` tints it. |
+| `text` | `text` | `Str` | `""` | One line of text. |
+| | `size` | `Float` | `16.0` | Height in canvas units. |
+| | `align` | `Str` | `"center"` | `left`, `center` or `right` of the entity's position. |
+| `camera` | `zoom` | `Float` | `1.0` | The view is centred on this entity. With several cameras the lowest entity id is used; with none, the view is centred on the canvas. |
+
+`rect`, `circle`, `sprite` and `text` also have `color: Str` (default
+`"#ffffff"`), `z: Float` (default `0.0`) and `screen: Bool` (default
+`false`).
+
+## Movement and collision
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `motion` | `velocity` | `Vec2` | `(0.0, 0.0)` | Canvas units per second, in world space. |
+| `collider` | `size` | `Vec2` | `(16.0, 16.0)` | Width and height of a box. |
+| | `radius` | `Float` | `0.0` | Above 0, the collider is a circle of this radius and `size` is ignored. |
+| | `trigger` | `Bool` | `false` | Reports contact but blocks nothing and is never blocked. |
+| | `bounce` | `Bool` | `false` | When this entity's motion hits a solid, reflect its velocity. |
+| | `touching` | `List(Entity)` | `[]` | Kept by the engine: the colliders touching this one, ascending id. |
+
+| Event | Payload | Sent |
+| --- | --- | --- |
+| `collision` | `other: Entity`, `normal: Vec2` | to both entities when two colliders start touching |
+
+- **Movement.** Every step, each entity with `motion` and `transform` moves
+  by `velocity × dt()`. Velocity is in world space; the engine converts the
+  move into the entity's own `transform.position`.
+- **Shapes.** A collider is centred on its entity and scaled by its world
+  scale (a circle by the larger axis). Rotation is ignored: boxes stay
+  axis-aligned.
+- **Solids.** A collider that is not a `trigger` is solid. A moving solid is
+  swept along its whole path each step, so it cannot pass through another
+  solid however fast it goes or however thin the other is. Where it would
+  hit, it stops just short of the surface (0.01 units) and then:
+  - with `bounce: true` its velocity is reflected off the surface, at the
+    same speed, and it travels the rest of the step in the new direction;
+    `motion.velocity` is updated.
+  - with `bounce: false` it slides along the surface for the rest of the
+    step. `motion.velocity` is left as the script set it, so it keeps
+    pressing against the surface until a script changes it.
+
+  Up to 4 contacts are resolved per entity per step; time left after the
+  fourth is not travelled. An entity that starts a step overlapping a solid
+  is not pushed out; it is blocked only while moving deeper into it.
+- **What moves what.** Only an entity's own `motion` moves it. A moving
+  solid is blocked by every other solid, moving or not, and pushes nothing.
+  A solid without `motion` never moves: use one for walls and bricks.
+- **Triggers.** A `trigger` reports contact with any collider its path
+  crosses, or that crosses it, and changes neither entity's movement.
+- **Contact.** Two colliders are in contact during a step when a moving one
+  hits, crosses or ends the step touching the other (within 0.02 units).
+  Only pairs where at least one has `motion` are checked: two colliders
+  without `motion` never report each other.
+- **Events.** `collision` is sent once per contact, when it starts: not
+  again while the two stay in contact, and again after they part and meet
+  once more. It goes to both entities, lower id first. `other` is the other
+  entity; `normal` is the unit direction from the other entity towards this
+  one at the contact, so the two entities receive opposite normals. A ball
+  hitting a wall on its right gets `(-1, 0)`; the wall gets `(1, 0)`.
+- **Order.** Entities move one at a time in ascending id, each against
+  where the others are at that moment. Pairs' events are sent in ascending
+  order of their lower id, then higher id.
+
+## Timers
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `timer` | `interval` | `Float` | `1.0` | Seconds of game time between firings. |
+| | `repeat` | `Bool` | `false` | Fire every `interval` instead of once. |
+| | `running` | `Bool` | `true` | Counting. Set it to start or stop the timer. |
+| | `elapsed` | `Float` | `0.0` | Seconds counted towards the next firing. |
+
+| Event | Payload | Sent |
+| --- | --- | --- |
+| `timer` | none | to the timer's own entity when `interval` has passed |
+
+- Each step a running timer adds `dt()` to `elapsed`, counting the step it
+  was added in. It fires in the step `elapsed` reaches `interval`. At 60
+  steps a second, a timer in the starting scene with `interval: 0.5` fires
+  in step 30, when `time()` is 0.5.
+- A one-shot timer then sets `running` to `false` and `elapsed` to 0; set
+  `running` to `true` to run it again. A repeating timer keeps running and
+  fires every `interval`.
+- A timer fires at most once per step.
+- One timer per entity. For several, put each on a child entity.
+
+## The step
+
+The built-in systems run in step 5 (see the step order): first movement and
+collision, then timers. The `collision` and `timer` events they send are
+delivered in step 6 of the same step, collisions first. A handler that
+changes `motion.velocity` or `transform.position` there takes effect from
+the next step's movement.
+
+None of this needs a script. A behaviour only reacts to `collision` and
+`timer`; a game rarely needs a `tick` handler.
+
+## Example: Pong
+
+The ball bounces off the walls and paddles in the engine. Its script only
+serves it, speeds it up when a paddle hits it and serves it again after a
+goal. The goals are triggers that count the balls they see.
+
+```ron
+// ball.prefab.ron
+(
+    description: "The ball. The engine moves it and bounces it off walls and paddles.",
+    components: (
+        transform: (),
+        motion: (),
+        collider: (radius: 6.0, bounce: true),
+        circle: (radius: 6.0),
+        ball: (),                      // ball.component.ron: speed: Float, default 300.0
+    ),
+    behaviours: ["ball"],
+)
+```
+
+```ron
+// paddle.prefab.ron
+(
+    description: "A bat moved by `move` events and stopped by the walls.",
+    components: (
+        transform: (),
+        motion: (),
+        collider: (size: (12.0, 80.0)),
+        rect: (size: (12.0, 80.0)),
+        paddle: (),                    // paddle.component.ron: speed: Float, default 400.0
+    ),
+    behaviours: ["paddle"],
+)
+```
+
+```ron
+// wall.prefab.ron
+(
+    description: "A solid bar along the top or bottom of the court.",
+    components: (
+        transform: (),
+        collider: (size: (840.0, 8.0)),
+        rect: (size: (840.0, 8.0)),
+    ),
+)
+```
+
+```ron
+// goal.prefab.ron
+(
+    description: "A trigger behind a paddle: it reports the ball without stopping it.",
+    components: (
+        transform: (),
+        collider: (size: (8.0, 600.0), trigger: true),
+        goal: (),                      // goal.component.ron: points: Int
+    ),
+    behaviours: ["goal"],
+)
+```
+
+```ron
+// court.prefab.ron: the scene
+(
+    children: [
+        (prefab: "wall", components: (transform: (position: (0.0, 304.0)))),
+        (prefab: "wall", components: (transform: (position: (0.0, -304.0)))),
+        (prefab: "paddle", components: (transform: (position: (-360.0, 0.0)))),
+        (prefab: "paddle", components: (transform: (position: (360.0, 0.0)))),
+        (prefab: "goal", components: (transform: (position: (-412.0, 0.0)))),
+        (prefab: "goal", components: (transform: (position: (412.0, 0.0)))),
+        (prefab: "ball"),
+    ],
+)
+```
+
+```nybl
+// ball.behaviour.nybl
+components("transform", "motion", "ball")
+
+pub fn on_spawned(me, event) {
+    return serve(me)
+}
+
+pub fn on_collision(me, event) {
+    if get(event.other, "goal") != none {
+        me.transform.position = vec2(0.0, 0.0)
+        return serve(me)
+    }
+    if get(event.other, "paddle") != none {
+        // The engine has already bounced the ball; speed it up a little.
+        me.motion.velocity.x *= 1.05
+        me.motion.velocity.y *= 1.05
+    }
+    return me
+}
+
+// Send the ball towards a random side at a random angle.
+fn serve(me) {
+    let angle = random_range(-0.6, 0.6)
+    let direction = 1.0
+    if random() < 0.5 {
+        direction = -1.0
+    }
+    me.motion.velocity = vec2(direction * angle.cos() * me.ball.speed, angle.sin() * me.ball.speed)
+    return me
+}
+```
+
+The paddle's script sets its velocity when input changes, and the walls
+stop it:
+
+```nybl
+// paddle.behaviour.nybl; move.event.ron has direction: Float
+components("motion", "paddle")
+
+pub fn on_move(me, event) {
+    me.motion.velocity = vec2(0.0, event.direction * me.paddle.speed)
+    return me
+}
+```
+
+```nybl
+// goal.behaviour.nybl
+components("goal")
+
+pub fn on_collision(me, event) {
+    if get(event.other, "ball") != none {
+        me.goal.points += 1
+    }
+    return me
+}
+```

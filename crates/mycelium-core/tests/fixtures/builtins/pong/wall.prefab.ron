@@ -1,0 +1,8 @@
+(
+    description: "A solid bar along the top or bottom of the court.",
+    components: (
+        transform: (),
+        collider: (size: (840.0, 8.0)),
+        rect: (size: (840.0, 8.0)),
+    ),
+)

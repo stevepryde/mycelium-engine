@@ -1,0 +1,6 @@
+(
+    description: "The steps at which this entity's timer fired.",
+    fields: (
+        steps: (type: List(Int)),
+    ),
+)
