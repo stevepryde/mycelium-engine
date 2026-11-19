@@ -2,13 +2,29 @@
 
 An AI-first game engine. An AI agent builds a game while it runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and data, by pointing MCP at the running game, and ships it as a standalone executable for native or web. Rendering, input and transports come from [SGL](https://github.com/stevepryde/sgl). The model borrows ideas from [Mycelium Substrate](https://github.com/stevepryde/mycelium-substrate) without depending on it.
 
-This repository is a scaffold plus specs. SGL and Nybl are not dependencies yet.
+## Getting started
+
+```sh
+cargo install --path bins/myce     # the `myce` command
+myce new my-game                   # a game repository: shells, an empty game/, AGENTS.md
+cd my-game
+myce dev                           # build and run its dev host: MCP at http://127.0.0.1:7801/mcp
+```
+
+`myce new` depends on the engine's Git repository by default; `--engine <path>` uses a local
+checkout instead, and `--port <n>` picks the MCP port. Inside a game repository, `myce dev` (or
+plain `myce`) runs that repository's own dev shell, so the dev host matches the engine its
+`Cargo.lock` pins. Point a coding agent at the MCP URL (Claude Code reads the generated
+`.mcp.json`) and have it call `read_guide` with topic `overview`. The guides are in
+[`docs/guide/`](docs/guide/overview.md).
+
+## Repository
 
 - `specs/`: [architecture](specs/architecture.md), [world model](specs/world.md), [game projects](specs/projects.md), [authoring](specs/authoring.md), [multiplayer](specs/multiplayer.md) and [decisions](specs/decisions.md). Planned work is in GitHub [milestones](https://github.com/stevepryde/mycelium-engine/milestones) and issues.
 - `crates/`: the engine's libraries; see [architecture](specs/architecture.md#crates).
-- `bins/`: the `myce` command.
+- `bins/`: the `myce` command and the game template it writes.
+- `docs/guide/`: the guides an agent reads to make a game on this engine revision.
 
 ```sh
 cargo test --workspace
-cargo run -p myce
 ```

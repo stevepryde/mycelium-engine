@@ -1,0 +1,8 @@
+[workspace]
+members = ["shells/*"]
+resolver = "3"
+
+# The engine. Cargo.lock pins the exact revision; `cargo update -p mycelium-engine`
+# moves to a newer one.
+[workspace.dependencies]
+{{engine}}

@@ -1,3 +1,202 @@
-fn main() {
-    println!("myce {}", env!("CARGO_PKG_VERSION"));
+//! `myce`: creates a game repository, and runs a game repository's own dev host.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const USAGE: &str = "\
+usage:
+  myce new <dir> [--engine <path>] [--port <n>]   create a game repository
+  myce [dev]                                      run this game repository's dev host";
+
+/// The engine's Git repository, the default engine dependency of a new game.
+const ENGINE_GIT: &str = "https://github.com/stevepryde/mycelium-engine";
+
+/// The project file that marks a game repository's root.
+const PROJECT_FILE: &str = "myce.ron";
+
+const DEFAULT_PORT: u16 = 7801;
+
+/// The game template: each file's path in a new repository and its text, with
+/// `{{title}}`, `{{port}}` and `{{engine}}` still to fill in.
+const TEMPLATE: &[(&str, &str)] = &[
+    ("Cargo.toml", include_str!("../template/Cargo.toml.in")),
+    ("myce.ron", include_str!("../template/myce.ron")),
+    (".mcp.json", include_str!("../template/mcp.json")),
+    (".gitignore", include_str!("../template/gitignore")),
+    ("AGENTS.md", include_str!("../template/AGENTS.md.in")),
+    ("game/game.ron", include_str!("../template/game/game.ron")),
+    (
+        "game/main.prefab.ron",
+        include_str!("../template/game/main.prefab.ron"),
+    ),
+    (
+        "shells/client/Cargo.toml",
+        include_str!("../template/shells/client/Cargo.toml.in"),
+    ),
+    (
+        "shells/client/src/main.rs",
+        include_str!("../template/shells/client/src/main.rs"),
+    ),
+    (
+        "shells/dev/Cargo.toml",
+        include_str!("../template/shells/dev/Cargo.toml.in"),
+    ),
+    (
+        "shells/dev/src/main.rs",
+        include_str!("../template/shells/dev/src/main.rs"),
+    ),
+];
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("new") => parse_new(&args[1..]).and_then(|options| new(&options)),
+        None | Some("dev") if args.len() <= 1 => dev(),
+        Some("-h" | "--help" | "help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        _ => Err(USAGE.to_string()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("myce: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NewOptions {
+    dir: PathBuf,
+    engine: Option<PathBuf>,
+    port: u16,
+}
+
+fn parse_new(args: &[String]) -> Result<NewOptions, String> {
+    let mut dir = None;
+    let mut engine = None;
+    let mut port = DEFAULT_PORT;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--engine" => {
+                let path = args.next().ok_or("--engine needs a path")?;
+                engine = Some(PathBuf::from(path));
+            }
+            "--port" => {
+                let value = args.next().ok_or("--port needs a number")?;
+                port = value
+                    .parse()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| format!("--port {value}: not a port number"))?;
+            }
+            _ if arg.starts_with('-') || dir.is_some() => {
+                return Err(format!("unexpected `{arg}`\n{USAGE}"));
+            }
+            _ => dir = Some(PathBuf::from(arg)),
+        }
+    }
+    let dir = dir.ok_or_else(|| format!("`new` needs a directory\n{USAGE}"))?;
+    Ok(NewOptions { dir, engine, port })
+}
+
+/// Create a game repository at `options.dir` and `git init` it.
+fn new(options: &NewOptions) -> Result<(), String> {
+    let dir = &options.dir;
+    if dir.exists() {
+        let mut entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if entries.next().is_some() {
+            return Err(format!("{} is not empty", dir.display()));
+        }
+    }
+    let engine = match &options.engine {
+        None => format!(
+            "mycelium-engine = {{ git = \"{ENGINE_GIT}\" }}\n\
+             mycelium-dev = {{ git = \"{ENGINE_GIT}\" }}"
+        ),
+        Some(path) => {
+            let root = path
+                .canonicalize()
+                .map_err(|e| format!("--engine {}: {e}", path.display()))?;
+            let crate_path = |name: &str| toml_string(&root.join("crates").join(name));
+            format!(
+                "mycelium-engine = {{ path = {} }}\nmycelium-dev = {{ path = {} }}",
+                crate_path("mycelium-engine"),
+                crate_path("mycelium-dev"),
+            )
+        }
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let title = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let port = options.port.to_string();
+    for (path, text) in TEMPLATE {
+        let text = text
+            .replace("{{title}}", &escape(&title))
+            .replace("{{port}}", &port)
+            .replace("{{engine}}", &engine);
+        let path = dir.join(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let git = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&dir)
+        .status()
+        .map_err(|e| format!("git init: {e}"))?;
+    if !git.success() {
+        return Err(format!("git init failed in {}", dir.display()));
+    }
+    println!(
+        "Created {}. Start it with `myce dev` there; MCP at http://127.0.0.1:{port}/mcp",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Run the dev shell of the game repository containing the working directory.
+fn dev() -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("working directory: {e}"))?;
+    let root = find_root(&cwd).ok_or_else(|| {
+        format!("not in a game repository: no {PROJECT_FILE} here or above\n{USAGE}")
+    })?;
+    let mut cargo = Command::new("cargo");
+    cargo.args(["run", "--package", "dev"]).current_dir(root);
+    #[cfg(unix)]
+    {
+        // Become the dev host, so that signals reach it directly.
+        use std::os::unix::process::CommandExt;
+        Err(format!("cargo: {}", cargo.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cargo.status().map_err(|e| format!("cargo: {e}"))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+/// The nearest directory at or above `start` holding `myce.ron`.
+fn find_root(start: &Path) -> Option<&Path> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(PROJECT_FILE).is_file())
+}
+
+/// `text` with `\` and `"` escaped, for a RON or TOML basic string.
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn toml_string(path: &Path) -> String {
+    format!("\"{}\"", escape(&path.to_string_lossy()))
 }
