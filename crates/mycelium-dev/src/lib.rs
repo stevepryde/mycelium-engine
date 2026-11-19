@@ -1,7 +1,7 @@
 //! Dev host: MCP endpoint, process supervision, build and export.
 //!
-//! A game repository's dev shell calls [`run`] with the project root. See the crate README for
-//! the `myce.ron` format and the MCP tools.
+//! A game repository's dev shell calls [`main`] with the project root and its arguments. See
+//! the crate README for the `myce.ron` format, the MCP tools and export.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -13,12 +13,14 @@ use tokio::net::TcpListener;
 
 mod config;
 mod control;
+mod export;
 mod host;
 mod mcp;
 mod watch;
 pub mod web_export;
 
 pub use config::{PROJECT_FILE, ProjectConfig, RoleConfig};
+pub use export::{EXPORT_DIR, Exported, Target, export};
 
 /// A running dev host. Its servers and child processes live as long as the Tokio runtime
 /// that started it.
@@ -90,4 +92,41 @@ pub fn run(project_root: impl AsRef<Path>) -> std::io::Result<()> {
         eprintln!("mycelium-dev: MCP endpoint at http://{}/mcp", host.mcp_addr);
         tokio::signal::ctrl_c().await
     })
+}
+
+/// A dev shell's whole `main`: with no arguments, [`run`] the dev host; with `export <target>`,
+/// export the project for that target, print what was written and exit.
+pub fn main(
+    project_root: impl AsRef<Path>,
+    args: impl IntoIterator<Item = String>,
+) -> std::process::ExitCode {
+    let args: Vec<String> = args.into_iter().collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        [] => run(project_root).map_err(|e| e.to_string()),
+        ["export", target] => export_command(project_root.as_ref(), target),
+        _ => Err(format!("usage: dev [export <{}>]", Target::NAMES.join("|"))),
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn export_command(project_root: &Path, target: &str) -> Result<(), String> {
+    let target = Target::parse(target)?;
+    let root = project_root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", project_root.display()))?;
+    let config = ProjectConfig::load(&root).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let exported = runtime.block_on(export(&root, &config, target))?;
+    println!("{}", exported.dir.display());
+    for (file, bytes) in &exported.files {
+        println!("  {file}  {bytes} bytes");
+    }
+    Ok(())
 }

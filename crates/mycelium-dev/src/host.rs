@@ -170,7 +170,7 @@ impl Host {
 
     /// Build a role's shell with the `editor` feature and return its executable.
     pub async fn build(&self, role: &str) -> Result<PathBuf, String> {
-        build(&self.root, self.role(role)?).await
+        build(&self.root, self.role(role)?, Build::Editor).await
     }
 
     /// Build and start a new process in `role`. Returns its status once it has connected or
@@ -445,15 +445,24 @@ impl Host {
     }
 }
 
-async fn build(root: &Path, role: &RoleConfig) -> Result<PathBuf, String> {
+/// How a shell is built.
+#[derive(Clone, Copy)]
+pub enum Build {
+    /// With the `editor` feature, in the dev profile: what the dev host runs.
+    Editor,
+    /// Without features, in the release profile: what export ships.
+    Release,
+}
+
+/// Build a role's shell and return its executable, or the compiler's errors.
+pub async fn build(root: &Path, role: &RoleConfig, kind: Build) -> Result<PathBuf, String> {
     let mut cmd = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(root)
-        .args([
-            "build",
-            "--features",
-            "editor",
-            "--message-format=json-render-diagnostics",
-        ])
+        .args(["build", "--message-format=json-render-diagnostics"])
+        .args(match kind {
+            Build::Editor => &["--features", "editor"][..],
+            Build::Release => &["--release"],
+        })
         .args(["-p", &role.package]);
     if let Some(bin) = &role.bin {
         cmd.args(["--bin", bin]);

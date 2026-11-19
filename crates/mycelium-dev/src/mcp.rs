@@ -11,6 +11,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
+use crate::Target;
 use crate::host::Host;
 
 const INSTRUCTIONS: &str = "Mycelium dev host for one game project. Call `read_guide` with \
@@ -75,6 +76,15 @@ fn host_tools() -> Vec<Tool> {
             schema(json!({
                 "type": "object",
                 "properties": { "role": { "type": "string", "description": "Role to build; all roles if omitted." } },
+            })),
+        ),
+        Tool::new(
+            "export",
+            "Build a release of the game for one target, without the editor feature, into export/<target>/ in the project with the game bundle (game/ without tests) beside it. Builds that target only. Returns the directory and every file with its size, or the compiler's errors.",
+            schema(json!({
+                "type": "object",
+                "properties": { "target": { "type": "string", "enum": Target::NAMES } },
+                "required": ["target"],
             })),
         ),
         Tool::new(
@@ -166,6 +176,22 @@ impl McpHandler {
                 }
                 text(built.join("\n"))
             }
+            "export" => match str_arg("target").as_deref().map(Target::parse) {
+                Some(Ok(target)) => {
+                    json_result(crate::export(&host.root, &host.config, target).await.map(
+                        |exported| {
+                            json!({
+                                "dir": exported.dir,
+                                "files": exported.files.iter().map(|(path, bytes)| {
+                                    json!({ "path": path, "bytes": bytes })
+                                }).collect::<Vec<_>>(),
+                            })
+                        },
+                    ))
+                }
+                Some(Err(e)) => error(e),
+                None => error("`target` is required"),
+            },
             "read_guide" => {
                 let topic = str_arg("topic").unwrap_or_else(|| "overview".into());
                 match GUIDES.iter().find(|(name, _)| *name == topic) {

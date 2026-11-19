@@ -25,9 +25,20 @@ editor = ["mycelium-engine/editor"]
 mycelium-engine.workspace = true   # the game's Cargo.toml names the engine; Cargo.lock pins it
 ```
 
-`run(content_dir)` runs a standalone process until its window closes. The
-content directory is relative to the working directory; the dev host starts
-processes in the project root, so it is usually `"game"`. Settings come from
+`run(content_dir)` runs a standalone process until its window closes. Where
+it reads the game from:
+
+- Built without `editor` (an exported release, or `cargo run -p client`):
+  `game.bundle` beside the executable when there is one, so a release needs
+  no project directory. A bundle that cannot be read is an error, not a
+  reason to fall back to disk. Without a bundle it reads the content
+  directory, and fails if there is none.
+- Built with `editor` (under the dev host): always the content directory,
+  so edits reload.
+
+The content directory is relative to the working directory; the dev host
+starts processes in the project root, so it is usually `"game"`. Every
+content read, textures included, goes through one `ContentSource`. Settings come from
 `game.ron`: `title` names the window, `tick_rate` sets the fixed step,
 `canvas` sizes the canvas, `background` fills it and `actions` binds the
 input actions. `run` is native only for now.

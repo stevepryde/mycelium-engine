@@ -1,16 +1,20 @@
 # mycelium-dev
 
 The dev host: a game project's single MCP endpoint. It builds and supervises the game's
-processes and forwards game-side tools to them over the control channel. A game repository's
-dev shell is one line:
+processes, forwards game-side tools to them over the control channel and exports releases. A
+game repository's dev shell is one call:
 
 ```rust
-fn main() -> std::io::Result<()> {
-    mycelium_dev::run(".") // the project root, holding myce.ron
+fn main() -> std::process::ExitCode {
+    // The project root, holding myce.ron, and the shell's arguments.
+    mycelium_dev::main(".", std::env::args().skip(1))
 }
 ```
 
-It runs until Ctrl-C and kills the processes it started on exit.
+With no arguments it runs the dev host until Ctrl-C and kills the processes it started on
+exit. With `export <target>` it exports (see below), prints the output directory and each file
+with its size, and exits; `myce export <target>` runs this. `mycelium_dev::run(root)` is the
+dev host alone.
 
 ## `myce.ron`
 
@@ -57,6 +61,7 @@ Lifecycle, run by the dev host:
 | `restart_process` | Stop, rebuild and start again under the same id |
 | `rebuild` | Build one role or all, returning compiler errors |
 | `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
+| `export` | Export for one `target`, `native` or `web` (see below); returns the output directory and every file with its size, or the compiler's errors |
 | `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, embedded at build time from `docs/guide/` |
 
 The server's MCP instructions tell an agent to read the `overview` guide first.
@@ -70,6 +75,20 @@ arguments are in `mycelium-protocol`'s catalogue and the `workflow` guide.
 Every tool that targets a process takes an optional `process` id; it defaults to the only
 process, or the only running one. A process that has exited, has not connected, or does not
 implement the tool gives an error result saying so.
+
+## Export
+
+Export builds one target and nothing else: no tests or other checks.
+
+- `native`: `cargo build --release -p <package>` of the `standalone` role, without the
+  `editor` feature, then `export/native/` under the project root is replaced by the executable,
+  named after the project directory (`pong` for `examples/pong`), and `game.bundle` beside it.
+  The executable reads the bundle and needs nothing else from the project.
+- `web`: `web_export::export_web` for the `standalone` role's package, writing `export/web/`.
+
+`game.bundle` is `mycelium_core::pack_bundle` of `game/`, leaving out `*.test.nybl` files and
+names starting with `.`. A failed native build returns cargo's error output (its last 200
+lines) and leaves the previous export untouched. `export/` belongs in the game's `.gitignore`.
 
 ## Process environment
 

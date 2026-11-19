@@ -133,6 +133,123 @@ fn new_repository_runs_under_its_dev_host() {
     assert!(!stopped.contains("\"isError\":true"), "{stopped}");
 }
 
+/// `myce export native` with no dev host running, then the exported directory moved away from
+/// the project, the project deleted, and the executable run with a bare environment. It keeps
+/// running and never connects to a control channel it is pointed at, which an editor build of
+/// the same shell does.
+///
+/// Ignored by default, as `new_repository_runs_under_its_dev_host` (a release build of the
+/// engine, minutes from cold; two game windows open for a few seconds each).
+#[test]
+#[ignore]
+fn exported_build_runs_alone_and_opens_no_control_channel() {
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let scratch = Scratch::new("export");
+    let repo = scratch.0.join("paddle_game");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| engine.join("target"))
+        .join("myce-e2e");
+    let output = myce(
+        &[
+            "new",
+            repo.to_str().unwrap(),
+            "--engine",
+            engine.to_str().unwrap(),
+        ],
+        &scratch.0,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(MYCE)
+        .args(["export", "native"])
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = repo.join("export/native");
+    let mut files: Vec<_> = std::fs::read_dir(&exported)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    let exe_name = format!("paddle_game{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(files, ["game.bundle", exe_name.as_str()]);
+
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    control.set_nonblocking(true).unwrap();
+    let control_url = format!("ws://{}", control.local_addr().unwrap());
+
+    // The editor build of the same shell, as the dev host runs it, does connect.
+    let built = Command::new("cargo")
+        .args(["build", "-p", "client", "--features", "editor"])
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let editor = Command::new(target.join("debug/client"))
+        .current_dir(&repo)
+        .env("MYCELIUM_CONTROL_URL", &control_url)
+        .env("MYCELIUM_PROCESS_ID", "standalone-1")
+        .spawn()
+        .unwrap();
+    let editor = KillOnDrop(editor);
+    assert!(
+        accepted_within(&control, Duration::from_secs(30)),
+        "the editor build never connected"
+    );
+    drop(editor);
+
+    let shipped = scratch.0.join("elsewhere");
+    std::fs::create_dir(&shipped).unwrap();
+    for file in &files {
+        std::fs::copy(exported.join(file), shipped.join(file)).unwrap();
+    }
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    let game = Command::new(shipped.join(&exe_name))
+        .current_dir(&shipped)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("MYCELIUM_CONTROL_URL", &control_url)
+        .env("MYCELIUM_PROCESS_ID", "standalone-1")
+        .spawn()
+        .unwrap();
+    let mut game = KillOnDrop(game);
+    let connected = accepted_within(&control, Duration::from_secs(5));
+    let running = game.0.try_wait().unwrap();
+    assert!(running.is_none(), "the exported game exited: {running:?}");
+    assert!(
+        !connected,
+        "the exported game connected to the control channel"
+    );
+}
+
+/// Whether anything connects to `listener` within `limit`.
+fn accepted_within(listener: &TcpListener, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if listener.accept().is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()

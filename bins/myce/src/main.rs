@@ -6,7 +6,8 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "\
 usage:
   myce new <dir> [--engine <path>] [--port <n>]   create a game repository
-  myce [dev]                                      run this game repository's dev host";
+  myce [dev]                                      run this game repository's dev host
+  myce export <native|web>                        export this game repository to export/<target>/";
 
 /// The engine's Git repository, the default engine dependency of a new game.
 const ENGINE_GIT: &str = "https://github.com/stevepryde/mycelium-engine";
@@ -52,7 +53,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("new") => parse_new(&args[1..]).and_then(|options| new(&options)),
-        None | Some("dev") if args.len() <= 1 => dev(),
+        None | Some("dev") if args.len() <= 1 => dev_shell(&[]),
+        Some("export") if args.len() == 2 => dev_shell(&args),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             Ok(())
@@ -165,14 +167,18 @@ fn new(options: &NewOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// Run the dev shell of the game repository containing the working directory.
-fn dev() -> Result<(), String> {
+/// Run the dev shell of the game repository containing the working directory, with `args`:
+/// none runs its dev host, `export <target>` exports with the repository's pinned engine.
+fn dev_shell(args: &[String]) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("working directory: {e}"))?;
     let root = find_root(&cwd).ok_or_else(|| {
         format!("not in a game repository: no {PROJECT_FILE} here or above\n{USAGE}")
     })?;
     let mut cargo = Command::new("cargo");
-    cargo.args(["run", "--package", "dev"]).current_dir(root);
+    cargo
+        .args(["run", "--package", "dev", "--"])
+        .args(args)
+        .current_dir(root);
     #[cfg(unix)]
     {
         // Become the dev host, so that signals reach it directly.

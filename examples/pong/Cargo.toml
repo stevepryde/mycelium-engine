@@ -13,3 +13,8 @@ mycelium-dev = { path = "../../crates/mycelium-dev" }
 [profile.dev.package."*"]
 opt-level = 3
 debug = false
+
+# Export builds: the release profile's full optimisation, with symbols
+# stripped from the shipped executable.
+[profile.release]
+strip = true

@@ -1,0 +1,165 @@
+//! Export: a release build of the game for one target, with its bundle beside it.
+
+use std::path::{Path, PathBuf};
+
+use mycelium_core::{BUNDLE_FILE, ContentSource, DiskSource, pack_bundle};
+
+use crate::config::ProjectConfig;
+use crate::host::{Build, build};
+
+/// The role whose shell export builds.
+const ROLE: &str = "standalone";
+
+/// Where export writes, under the project root; one directory per target.
+pub const EXPORT_DIR: &str = "export";
+
+/// What export can build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The client executable for this machine.
+    Native,
+    /// A statically hostable browser build.
+    Web,
+}
+
+impl Target {
+    pub const NAMES: [&str; 2] = ["native", "web"];
+
+    pub fn parse(name: &str) -> Result<Target, String> {
+        match name {
+            "native" => Ok(Target::Native),
+            "web" => Ok(Target::Web),
+            _ => Err(format!(
+                "unknown target `{name}`; targets: {}",
+                Target::NAMES.join(", ")
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Target::Native => "native",
+            Target::Web => "web",
+        }
+    }
+}
+
+/// The result of an export.
+#[derive(Debug)]
+pub struct Exported {
+    pub dir: PathBuf,
+    /// Every file written, relative to `dir`, with its size in bytes.
+    pub files: Vec<(String, u64)>,
+}
+
+/// Export the project at `root` for `target` into `export/<target>/`, replacing what was
+/// there. Builds that target only; a failed build returns the compiler's errors.
+pub async fn export(
+    root: &Path,
+    config: &ProjectConfig,
+    target: Target,
+) -> Result<Exported, String> {
+    let role = config
+        .roles
+        .get(ROLE)
+        .ok_or_else(|| format!("myce.ron has no `{ROLE}` role, whose shell export builds"))?;
+    let bundle = pack_bundle(&Shipped(DiskSource::new(root.join("game"))))?;
+    let dir = root.join(EXPORT_DIR).join(target.name());
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    match target {
+        Target::Native => {
+            let exe = build(root, role, Build::Release).await?;
+            fresh_dir(&dir).map_err(io)?;
+            let name = format!("{}{}", game_name(root), std::env::consts::EXE_SUFFIX);
+            std::fs::copy(&exe, dir.join(&name)).map_err(io)?;
+            std::fs::write(dir.join(BUNDLE_FILE), &bundle).map_err(io)?;
+        }
+        Target::Web => {
+            fresh_dir(&dir).map_err(io)?;
+            // The browser build runs cargo synchronously; keep it off the async workers.
+            let (project, package, out) = (root.to_path_buf(), role.package.clone(), dir.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::web_export::export_web(&project, &package, &bundle, &out)
+            })
+            .await
+            .map_err(|e| format!("browser export stopped: {e}"))??;
+        }
+    }
+    let mut files = Vec::new();
+    list(&dir, "", &mut files).map_err(io)?;
+    files.sort();
+    Ok(Exported { dir, files })
+}
+
+/// The executable's name: the project directory's.
+fn game_name(root: &Path) -> String {
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "game".to_string())
+}
+
+fn fresh_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::create_dir_all(dir)
+}
+
+fn list(dir: &Path, prefix: &str, out: &mut Vec<(String, u64)>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            list(&entry.path(), &format!("{path}/"), out)?;
+        } else {
+            out.push((path, meta.len()));
+        }
+    }
+    Ok(())
+}
+
+/// The content a release ships: `game/` without its tests. Hidden files are already left out
+/// by [`DiskSource`].
+struct Shipped(DiskSource);
+
+impl ContentSource for Shipped {
+    fn list(&self) -> Result<Vec<String>, String> {
+        let mut files = self.0.list()?;
+        files.retain(|path| !path.ends_with(".test.nybl"));
+        Ok(files)
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        self.0.read(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mycelium_core::unpack_bundle;
+
+    use super::*;
+
+    #[test]
+    fn the_bundle_leaves_out_tests_and_hidden_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        for path in [
+            "game.ron",
+            "ball/ball.behaviour.nybl",
+            "ball/ball.test.nybl",
+            "rules.test.nybl",
+            ".notes",
+            ".cache/x.ron",
+        ] {
+            let path = game.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let bundle = pack_bundle(&Shipped(DiskSource::new(game))).unwrap();
+        let shipped = unpack_bundle(&bundle).unwrap().list().unwrap();
+        assert_eq!(shipped, ["ball/ball.behaviour.nybl", "game.ron"]);
+    }
+}

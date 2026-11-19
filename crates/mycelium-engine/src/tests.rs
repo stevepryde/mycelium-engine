@@ -106,6 +106,74 @@ fn drawing_components_are_drawn_where_the_world_places_them() {
     assert_eq!(bad.len(), 1, "a bad colour is reported once: {reports:?}");
 }
 
+/// Draw one frame of `game` headless, or `None` with no GPU.
+fn render(mut game: Game) -> Option<Capture> {
+    let mut client = match Headless::new(&game.config) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("skipped, no GPU: {e}");
+            return None;
+        }
+    };
+    client.advance(&mut game, Duration::ZERO);
+    client.advance(&mut game, Duration::ZERO);
+    Some(client.capture().unwrap())
+}
+
+#[test]
+fn a_game_read_from_its_bundle_draws_as_it_does_from_disk() {
+    let root = std::env::temp_dir().join(format!("mycelium-engine-bundle-{}", std::process::id()));
+    let content = root.join("game");
+    let release = root.join("release");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(content.join("art")).unwrap();
+    std::fs::create_dir_all(&release).unwrap();
+    const INK: [u8; 3] = [200, 40, 120];
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([INK[0], INK[1], INK[2], 255]))
+        .save(content.join("art/ship.png"))
+        .unwrap();
+    let files = [
+        (
+            "game.ron",
+            r##"(title: "bundled", start_scene: "scene", background: "#101418")"##,
+        ),
+        (
+            "scene.prefab.ron",
+            r##"(children: [
+                (components: (transform: (position: (100.0, 100.0)), sprite: (texture: "art/ship.png", size: (40.0, 40.0)))),
+                (components: (transform: (position: (300.0, 100.0)), rect: (size: (20.0, 20.0), color: "#00ff00"))),
+            ])"##,
+        ),
+    ];
+    for (path, text) in files {
+        std::fs::write(content.join(path), text).unwrap();
+    }
+
+    let disk = mycelium_core::DiskSource::new(&content);
+    let bundle = mycelium_core::pack_bundle(&disk).unwrap();
+    std::fs::write(release.join(mycelium_core::BUNDLE_FILE), bundle).unwrap();
+    let Some(from_disk) = render(Game::new(Arc::new(disk), "game/".into(), 7)) else {
+        return;
+    };
+
+    // Nothing left on disk but the bundle.
+    std::fs::remove_dir_all(&content).unwrap();
+    let source = crate::bundle_in(&release).unwrap().expect("a bundle");
+    let from_bundle = render(Game::new(Arc::new(source), "game/".into(), 7)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_near(&from_bundle, (100, 100), INK, "the sprite's texture");
+    assert_near(&from_bundle, (300, 100), [0, 255, 0], "the rect");
+    assert_eq!(
+        (from_bundle.width, from_bundle.height),
+        (from_disk.width, from_disk.height)
+    );
+    assert!(
+        from_bundle.rgba == from_disk.rgba,
+        "the bundled game draws different pixels"
+    );
+}
+
 #[cfg(feature = "editor")]
 mod editor {
     use std::sync::mpsc::Receiver;

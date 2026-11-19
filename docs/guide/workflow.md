@@ -49,6 +49,7 @@ Lifecycle, run by the dev host:
 | `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
 | `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic, oldest first. |
+| `export` | `target`: `native` or `web` | Build a release into `export/<target>/`. See [Export](#export). |
 
 Observe:
 
@@ -565,6 +566,20 @@ changed two fields:
   `resume` when done: it gives the person back the game and their controls.
 - **Fix a bug for good.** Write a game test that fails because of it, fix
   the script, and run the test.
+
+## Export
+
+`export` with `target` `native` (or `myce export native` in the
+repository, with no dev host or agent needed) builds the `standalone`
+role's shell in release mode without the `editor` feature and replaces
+`export/native/` with two files: the executable, named after the
+repository directory, and `game.bundle`, which is `game/` packed without
+`*.test.nybl` files and hidden files. Copy that directory anywhere and run
+the executable: it reads the bundle beside it, needs no project directory
+or Rust toolchain, and opens no control channel. `target` `web` writes a
+browser build to `export/web/`. Export builds only the target asked for and
+runs no tests: run `run_tests` first. A failed native build returns the
+compiler's errors and leaves the last export in place. `export/` is ignored by Git.
 
 ## Building a feature
 

@@ -25,16 +25,19 @@ use mycelium_core::{ContentSource, Diagnostic, DiagnosticKind, Settings, World};
 
 pub use mycelium_client::Error;
 
-/// Run the game whose content is in `content_dir`, as a standalone process,
-/// until its window closes. `content_dir` is relative to the working
-/// directory, which under the dev host is the project root (usually
+/// Run the game as a standalone process until its window closes.
+///
+/// A build without the `editor` feature reads `game.bundle` (the packed
+/// content that export writes) when it is beside the executable. Otherwise,
+/// and always in an editor build, it reads `content_dir`, relative to the
+/// working directory, which under the dev host is the project root (usually
 /// `"game"`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(content_dir: &str) -> Result<(), Error> {
     let label = content_label(content_dir);
-    let source = mycelium_core::DiskSource::new(content_dir);
+    let source = content(content_dir).map_err(Error::Platform)?;
     #[allow(unused_mut)]
-    let mut game = Game::new(Arc::new(source), label, seed());
+    let mut game = Game::new(source, label, seed());
     #[cfg(feature = "editor")]
     {
         let link = mycelium_editor::EditorLink::connect("standalone", &game.config.title);
@@ -42,6 +45,41 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
     }
     let config = game.config.clone();
     mycelium_client::run(config, game)
+}
+
+/// Where [`run`] reads the game from.
+#[cfg(not(target_arch = "wasm32"))]
+fn content(content_dir: &str) -> Result<Source, String> {
+    #[cfg(not(feature = "editor"))]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|error| format!("cannot locate the executable: {error}"))?;
+        let beside = exe.parent().unwrap_or(std::path::Path::new("."));
+        if let Some(bundle) = bundle_in(beside)? {
+            return Ok(Arc::new(bundle));
+        }
+        if !std::path::Path::new(content_dir).is_dir() {
+            return Err(format!(
+                "no {} beside {} and no content directory `{content_dir}`",
+                mycelium_core::BUNDLE_FILE,
+                exe.display()
+            ));
+        }
+    }
+    Ok(Arc::new(mycelium_core::DiskSource::new(content_dir)))
+}
+
+/// The game bundle in `dir`, if there is one.
+#[cfg(all(not(target_arch = "wasm32"), any(test, not(feature = "editor"))))]
+fn bundle_in(dir: &std::path::Path) -> Result<Option<mycelium_core::MemorySource>, String> {
+    let path = dir.join(mycelium_core::BUNDLE_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => mycelium_core::unpack_bundle(&bytes)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 /// The content directory as the dev host names files under it: `game/`.
