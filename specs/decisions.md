@@ -126,3 +126,6 @@ a new one instead of rewriting it.
 - **D-32** `canvas`, `tick_rate`, `start_scene` and `root` apply at start;
   every other setting applies on reload.
   *Why:* the window and step rate cannot change under a running loop.
+- **D-33** The bundle is one packed file, `game.bundle`, without test files.
+  *Why:* a browser fetches it in one request, and a directory would need a
+  listing file anyway.

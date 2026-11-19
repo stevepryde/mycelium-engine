@@ -45,13 +45,16 @@ provisional.
   builds with it; export builds without it ([ARCH-8](architecture.md)).
 - **PROJ-7** An editor build reads `game/` from disk. A release build reads a
   packed bundle and must run with no project directory, Rust toolchain or dev
-  host present.
+  host present. A build without `editor` reads `game.bundle` beside its
+  executable when there is one, and the content directory otherwise.
 - **PROJ-8** Export produces, for the selected target only: a native client
   executable, a statically hostable browser build, or a headless server
   executable, each with the game bundle beside it. One bundle format serves
   every target ([D-16](decisions.md)).
 - **PROJ-9** Export is a dev host operation, so the agent can drive it, and
-  must also run as a plain command without an agent.
+  must also run as a plain command without an agent: `myce export <target>`.
+  It writes `export/<target>/` in the game repository and builds nothing but
+  the selected target.
 - **PROJ-10** The command is `myce`. `myce new` creates a game repository
   from a template kept in the engine repository; the result builds and runs
   an empty game with no further edits. Inside a game repository, `myce` runs
@@ -72,5 +75,4 @@ provisional.
 ## Open questions
 
 - The template has no server shell yet; it arrives with multiplayer.
-- Bundle format: a directory or one packed file.
 - Cross-compiling native targets from one machine.
