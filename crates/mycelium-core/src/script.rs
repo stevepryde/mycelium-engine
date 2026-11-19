@@ -7,20 +7,29 @@
 //! through host functions that only record a request. Nothing reaches the
 //! world until the handler has returned normally.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use nybl::parser::{StmtKind, Visibility};
+use nybl::parser::StmtKind;
 use nybl::{NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, Value as Nv};
 use serde::Serialize;
 use sgl_core::SplitMix64;
 
 use crate::defs::{
-    BehaviourDef, Definitions, Overrides, REMOVED, RecordDef, SCENE_LOADED, SPAWNED, Settings, TICK,
+    AskDef, BehaviourDef, Definitions, ENGINE_EVENTS, FileKind, ModuleDef, Overrides, RecordDef,
+    Settings,
 };
+use crate::diagnostics::Diagnostic;
+use crate::project::Files;
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, FieldType, Value};
+use crate::wiring::{self, FileWiring, Program};
 use crate::world::State;
+
+/// The loaded behaviour scripts, by behaviour name. Each sits in a cell so
+/// that a running script can put an ask that another script answers.
+pub(crate) type Scripts = BTreeMap<String, RefCell<Script>>;
 
 /// Tracked memory one script instance may hold.
 const MAX_MEMORY: usize = 16 * 1024 * 1024;
@@ -33,6 +42,31 @@ const MAX_NESTING: u32 = 64;
 
 /// The module path Nybl records for structs the engine makes.
 const ENGINE_MODULE: &str = "mycelium";
+
+/// Most scripts that may be running at once: a handler and the answerers
+/// of the asks nested inside it. Nybl counts nesting per instance, and a
+/// host cannot share one budget between instances, so each running script
+/// may use the native stack `MAX_NESTING` allows on top of the scripts
+/// that are waiting for it. Four keeps the worst case, every one of them at
+/// its deepest when it asks, within a main thread's stack in an unoptimised
+/// build.
+const MAX_ASK_DEPTH: usize = 4;
+
+/// The host functions that would change the world, which a script may not
+/// call while it answers an ask. The random stream's position is part of
+/// the world.
+const CHANGES_THE_WORLD: [&str; 10] = [
+    "random",
+    "random_range",
+    "random_int",
+    "spawn",
+    "spawn_child",
+    "remove",
+    "send",
+    "send_to",
+    "set",
+    "load_scene",
+];
 
 /// One function a script can call.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -150,6 +184,21 @@ pub const HOST_API: &[HostFunction] = &[
         signature: "load_scene(prefab)",
         description: "Ask for the scene to be replaced when the next step starts.",
     },
+    HostFunction {
+        name: "ask",
+        signature: "ask(id, ask, params?) -> answer",
+        description: "Put a declared ask to one entity and get its answer now. `params` is `{field: value}`. The declared default comes back when no behaviour on the entity answers. The ask name must be a string literal.",
+    },
+    HostFunction {
+        name: "action_held",
+        signature: "action_held(action) -> Bool",
+        description: "Whether an input action declared in game.ron is held.",
+    },
+    HostFunction {
+        name: "action_value",
+        signature: "action_value(action) -> Float",
+        description: "The analog value of an input action: 1 or 0 for a key or button, the deflection for an axis.",
+    },
 ];
 
 /// The limits every script call runs under.
@@ -228,6 +277,25 @@ impl Failure {
     }
 }
 
+/// Something to report about a behaviour other than the failure of the
+/// handler that was called: an ask that was refused, or an answer that
+/// failed.
+pub(crate) struct Report {
+    pub behaviour: String,
+    /// The module the line is in; empty for the behaviour's own file.
+    pub module: String,
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+/// What one handler call came to.
+pub(crate) struct Outcome {
+    pub result: Result<Returned, Failure>,
+    /// What the script printed.
+    pub prints: Vec<String>,
+    pub reports: Vec<Report>,
+}
+
 /// What a handler that returned normally produced.
 pub(crate) struct Returned {
     /// The entity's declared components, as returned.
@@ -238,14 +306,13 @@ pub(crate) struct Returned {
     pub next_id: u64,
 }
 
-/// Why a script did not load: each problem's line and what it is.
-pub(crate) type LoadProblems = Vec<(Option<u32>, String)>;
-
 /// One loaded behaviour script.
 pub(crate) struct Script {
     instance: NyblInstance,
     /// Event name to the handler's entry and the line it is declared on.
     handlers: BTreeMap<String, (PreparedEntry, u32)>,
+    /// Ask name to the answering function's entry and its line.
+    answers: BTreeMap<String, (PreparedEntry, u32)>,
     /// Failures already reported, so each source location is reported once
     /// for as long as this script is loaded.
     reported: BTreeSet<(String, u32)>,
@@ -253,60 +320,67 @@ pub(crate) struct Script {
 
 impl Script {
     /// Load a behaviour script. Returns the script and what it declares, or
-    /// every problem found as (line, message).
+    /// every problem found.
     pub fn load(
         name: &str,
         file: &str,
         source: &str,
         defs: &Definitions,
-    ) -> Result<(Script, BehaviourDef), LoadProblems> {
+        files: &Files,
+    ) -> Result<(Script, BehaviourDef), Vec<Diagnostic>> {
+        let at = |line: Option<u32>, message: String| Diagnostic::content(file, line, message);
         let problem = |error: &NyblError| {
             let failure = Failure::from_nybl(error);
-            let message = match failure.module.as_str() {
-                "" => failure.message,
-                module => format!("in module `{module}`: {}", failure.message),
-            };
-            vec![(failure.line, message)]
+            vec![match defs.modules.get(&failure.module) {
+                Some(module) => Diagnostic::content(
+                    &module.file,
+                    failure.line,
+                    format!("{} (while loading behaviour `{name}`)", failure.message),
+                ),
+                None if failure.module.is_empty() => at(failure.line, failure.message),
+                None => at(
+                    failure.line,
+                    format!("in module `{}`: {}", failure.module, failure.message),
+                ),
+            }]
         };
         let statements = nybl::parse(source).map_err(|error| problem(&error))?;
         let mut problems = Vec::new();
-        let mut lines = BTreeMap::new();
         for statement in &statements {
-            match &statement.kind {
-                StmtKind::Let {
-                    name,
-                    is_const: false,
-                    ..
-                } => problems.push((
+            if let StmtKind::Let {
+                name,
+                is_const: false,
+                ..
+            } = &statement.kind
+            {
+                problems.push(at(
                     Some(statement.line),
                     format!(
                         "top-level `let {name}` is not allowed in a behaviour: state lives in components, where it survives reloads and saves. Use `const` for a constant"
                     ),
-                )),
-                StmtKind::FnDecl {
-                    name,
-                    visibility: Visibility::Public,
-                    ..
-                } => {
-                    lines.insert(name.clone(), statement.line);
-                }
-                _ => {}
+                ));
             }
+        }
+        let lines = wiring::public_functions(&statements);
+        let (read, unreadable) = wiring::read(&statements);
+        let imports = check_imports(&read, defs, files);
+        for (line, message) in unreadable.into_iter().chain(imports) {
+            problems.push(at(Some(line), message));
         }
         if !problems.is_empty() {
             return Err(problems);
         }
 
-        let mut host = Host::new(defs, None);
+        let mut host = Host::new(defs, None, None);
         let instance = NyblInstance::load(source, &mut host, &limits(&defs.settings))
             .map_err(|error| problem(&error))?;
 
         let mut components = Vec::new();
         for (component, line) in host.declared {
             if !defs.components.contains_key(&component) {
-                problems.push((Some(line), format!("unknown component `{component}`")));
+                problems.push(at(Some(line), format!("unknown component `{component}`")));
             } else if components.contains(&component) {
-                problems.push((
+                problems.push(at(
                     Some(line),
                     format!("component `{component}` is declared twice"),
                 ));
@@ -316,33 +390,49 @@ impl Script {
         }
 
         let mut handlers = BTreeMap::new();
+        let mut answers = BTreeMap::new();
         for entry in instance.entry_points() {
             let line = lines.get(entry.name()).copied();
-            let Some(event) = entry.name().strip_prefix("on_") else {
-                problems.push((
+            // What the function is for, and the two things it receives.
+            let (into, key, second) = if let Some(event) = entry.name().strip_prefix("on_") {
+                if !defs.events.contains_key(event) {
+                    problems.push(at(
+                        line,
+                        format!(
+                            "`{}` handles an event that is not declared: `{event}`",
+                            entry.name()
+                        ),
+                    ));
+                    continue;
+                }
+                (&mut handlers, event, "event")
+            } else if let Some(ask) = entry.name().strip_prefix("answer_") {
+                if !defs.asks.contains_key(ask) {
+                    problems.push(at(
+                        line,
+                        format!(
+                            "`{}` answers an ask that is not declared: `{ask}`",
+                            entry.name()
+                        ),
+                    ));
+                    continue;
+                }
+                (&mut answers, ask, "params")
+            } else {
+                problems.push(at(
                     line,
                     format!(
-                        "`pub fn {}` is not a handler: a handler is named `on_<event>`. Drop `pub` from a helper function",
+                        "`pub fn {}` is neither a handler, named `on_<event>`, nor an answer, named `answer_<ask>`. Drop `pub` from a helper function",
                         entry.name()
                     ),
                 ));
                 continue;
             };
-            if !defs.events.contains_key(event) {
-                problems.push((
-                    line,
-                    format!(
-                        "`{}` handles an event that is not declared: `{event}`",
-                        entry.name()
-                    ),
-                ));
-                continue;
-            }
             if entry.is_variadic() || entry.arity() != 2 {
-                problems.push((
+                problems.push(at(
                     line,
                     format!(
-                        "a handler takes two parameters: `pub fn {}(me, event)`",
+                        "it takes two parameters: `pub fn {}(me, {second})`",
                         entry.name()
                     ),
                 ));
@@ -350,26 +440,48 @@ impl Script {
             }
             match instance.prepare_entry(entry.name()) {
                 Ok(prepared) => {
-                    handlers.insert(event.to_string(), (prepared, line.unwrap_or(0)));
+                    into.insert(key.to_string(), (prepared, line.unwrap_or(0)));
                 }
-                Err(error) => problems.push((line, error.message)),
+                Err(error) => problems.push(at(line, error.message)),
             }
         }
         if !problems.is_empty() {
             return Err(problems);
+        }
+
+        let program = Program::new(&read, &defs.modules);
+        let mut sends = BTreeMap::new();
+        let mut puts = BTreeSet::new();
+        for event in handlers.keys() {
+            let (sent, put) = program.reach(&format!("on_{event}"));
+            sends.insert(event.clone(), sent);
+            puts.extend(put);
+        }
+        for ask in answers.keys() {
+            puts.extend(program.reach(&format!("answer_{ask}")).1);
         }
         let def = BehaviourDef {
             name: name.to_string(),
             file: file.to_string(),
             components,
             events: handlers.keys().cloned().collect(),
+            modules: program.modules,
+            sends,
+            answers: answers.keys().cloned().collect(),
+            puts,
         };
         let script = Script {
             instance,
             handlers,
+            answers,
             reported: BTreeSet::new(),
         };
         Ok((script, def))
+    }
+
+    /// The line `on_<event>` is declared on.
+    pub fn handler_line(&self, event: &str) -> Option<u32> {
+        self.handlers.get(event).map(|(_, line)| *line)
     }
 
     /// Whether this is the first report for a location since the script was
@@ -378,46 +490,162 @@ impl Script {
         self.reported.insert((module.to_string(), line))
     }
 
-    /// Run the handler for `event` on `entity`. Returns the outcome and
-    /// whatever the script printed.
-    pub fn call(
+    /// Run the handler for `event` on `entity`.
+    pub fn call<'a>(
         &mut self,
-        defs: &Definitions,
-        state: &State,
-        behaviour: &BehaviourDef,
+        defs: &'a Definitions,
+        state: &'a State,
+        scripts: &'a Scripts,
+        behaviour: &'a BehaviourDef,
         entity: EntityId,
         event: &Queued,
-    ) -> (Result<Returned, Failure>, Vec<String>) {
-        let Some((entry, line)) = self.handlers.get(&event.name) else {
-            return (
-                Err(Failure {
-                    module: String::new(),
-                    line: None,
-                    message: format!("no handler for `{}`", event.name),
+    ) -> Outcome {
+        let mut host = Host::new(defs, Some((state, scripts)), Some(&behaviour.name));
+        let result = match self.handlers.get(&event.name) {
+            None => Err(Failure {
+                module: String::new(),
+                line: None,
+                message: format!("no handler for `{}`", event.name),
+            }),
+            Some((entry, line)) => handler_arguments(defs, state, behaviour, entity, event)
+                .and_then(|arguments| self.instance.call_prepared(entry, &arguments, &mut host))
+                .map_err(|error| Failure::from_nybl(&error))
+                .and_then(|returned| {
+                    returned_components(defs, behaviour, &returned).map_err(|message| Failure {
+                        module: String::new(),
+                        line: Some(*line),
+                        message: format!("`on_{}` {message}", event.name),
+                    })
                 }),
-                Vec::new(),
-            );
         };
-        let mut host = Host::new(defs, Some(state));
-        let arguments = handler_arguments(defs, state, behaviour, entity, event);
-        let result = arguments
-            .and_then(|arguments| self.instance.call_prepared(entry, &arguments, &mut host))
-            .map_err(|error| Failure::from_nybl(&error))
-            .and_then(|returned| {
-                returned_components(defs, behaviour, &returned).map_err(|message| Failure {
-                    module: String::new(),
-                    line: Some(*line),
-                    message: format!("`on_{}` {message}", event.name),
-                })
-            })
-            .map(|components| Returned {
+        Outcome {
+            result: result.map(|components| Returned {
                 components,
                 effects: host.effects,
                 rng: host.rng,
                 next_id: host.next_id,
-            });
-        (result, host.prints)
+            }),
+            prints: host.prints,
+            reports: host.reports,
+        }
     }
+
+    /// Run `answer_<ask>` for `entity` inside the handler call `host`
+    /// serves. Returns the answer, checked against the ask's declaration.
+    fn answer(
+        &mut self,
+        host: &mut Host<'_>,
+        state: &State,
+        behaviour: &BehaviourDef,
+        entity: EntityId,
+        ask: &AskDef,
+        params: &[Value],
+    ) -> Result<Value, Failure> {
+        let name = &ask.params.name;
+        let Some((entry, line)) = self.answers.get(name) else {
+            return Err(Failure {
+                module: String::new(),
+                line: None,
+                message: format!("no answer for `{name}`"),
+            });
+        };
+        let returned = me_value(host.defs, state, behaviour, entity)
+            .and_then(|me| Ok([me, record_to_script(&ask.params, params)?]))
+            .and_then(|arguments| self.instance.call_prepared(entry, &arguments, host))
+            .map_err(|error| Failure::from_nybl(&error))?;
+        from_script(&returned, &ask.answer).map_err(|problem| Failure {
+            module: String::new(),
+            line: Some(*line),
+            message: format!("`answer_{name}` must return {}: {problem}", ask.answer),
+        })
+    }
+}
+
+/// Load a module: check that it holds no state and read its wiring.
+pub(crate) fn load_module(
+    name: &str,
+    file: &str,
+    source: &str,
+    files: &Files,
+) -> Result<ModuleDef, Vec<Diagnostic>> {
+    let at = |line: Option<u32>, message: String| Diagnostic::content(file, line, message);
+    let statements = nybl::parse(source).map_err(|error| {
+        let failure = Failure::from_nybl(&error);
+        vec![at(failure.line, failure.message)]
+    })?;
+    let mut problems = Vec::new();
+    for statement in &statements {
+        let message = match &statement.kind {
+            StmtKind::FnDecl { .. }
+            | StmtKind::MethodDecl { .. }
+            | StmtKind::Let { is_const: true, .. }
+            | StmtKind::Use { .. }
+            | StmtKind::PublicSurface { .. }
+            | StmtKind::StructDecl { .. }
+            | StmtKind::EnumDecl { .. } => continue,
+            StmtKind::Let { name, .. } => format!(
+                "top-level `let {name}` is not allowed in a module: a module holds no state. Use `const` for a constant"
+            ),
+            _ => "a module holds functions, constants and types only: this statement would run in every behaviour that imports it".to_string(),
+        };
+        problems.push(at(Some(statement.line), message));
+    }
+    let (read, unreadable) = wiring::read(&statements);
+    let mut imports = BTreeSet::new();
+    for (path, line) in &read.uses {
+        if nybl::stdlib::resolve(path).is_some() {
+            continue;
+        }
+        match files.has(FileKind::Module, path) {
+            true => {
+                imports.insert(path.clone());
+            }
+            false => problems.push(at(Some(*line), no_module(path, files))),
+        }
+    }
+    for (line, message) in unreadable {
+        problems.push(at(Some(line), message));
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    Ok(ModuleDef {
+        name: name.to_string(),
+        file: file.to_string(),
+        imports,
+        source: source.to_string(),
+        wiring: read,
+    })
+}
+
+/// Why `path` cannot be imported.
+fn no_module(path: &str, files: &Files) -> String {
+    if files.has(FileKind::Behaviour, path) {
+        format!(
+            "`{path}` is a behaviour, and a behaviour cannot be imported: behaviours reach each other through components, events and asks. Put shared functions in a module, a file named `<name>.module.nybl`"
+        )
+    } else {
+        format!(
+            "no module `{path}`: a module is a file named `{path}.module.nybl`. The engine provides std.math, std.iter, std.collections, std.string and std.json"
+        )
+    }
+}
+
+/// The imports of a behaviour script that cannot be followed, as (line,
+/// message).
+fn check_imports(read: &FileWiring, defs: &Definitions, files: &Files) -> Vec<(u32, String)> {
+    let mut problems = Vec::new();
+    for (path, line) in &read.uses {
+        if nybl::stdlib::resolve(path).is_some() || defs.modules.contains_key(path) {
+            continue;
+        }
+        let message = match files.path(FileKind::Module, path) {
+            Some(file) => format!("module `{path}` did not load: see the report for {file}"),
+            None => no_module(path, files),
+        };
+        problems.push((*line, message));
+    }
+    problems
 }
 
 /// The `me` and `event` values a handler receives.
@@ -428,6 +656,22 @@ fn handler_arguments(
     entity: EntityId,
     event: &Queued,
 ) -> Result<[Nv; 2], NyblError> {
+    let me = me_value(defs, state, behaviour, entity)?;
+    let payload = match defs.events.get(&event.name) {
+        Some(def) => record_to_script(def, &event.payload)?,
+        None => Nv::try_new_struct(ENGINE_MODULE.to_string(), event.name.clone(), Vec::new(), 0)?,
+    };
+    Ok([me, payload])
+}
+
+/// The `me` value for `entity`: its id and the components `behaviour`
+/// declares.
+fn me_value(
+    defs: &Definitions,
+    state: &State,
+    behaviour: &BehaviourDef,
+    entity: EntityId,
+) -> Result<Nv, NyblError> {
     let mut me = vec![("id".to_string(), Nv::Int(entity.0 as i64))];
     let components = state.entities.get(&entity).map(|entity| &entity.components);
     for name in &behaviour.components {
@@ -440,12 +684,7 @@ fn handler_arguments(
         };
         me.push((name.clone(), record));
     }
-    let me = Nv::try_new_struct(ENGINE_MODULE.to_string(), "me".to_string(), me, 0)?;
-    let payload = match defs.events.get(&event.name) {
-        Some(def) => record_to_script(def, &event.payload)?,
-        None => Nv::try_new_struct(ENGINE_MODULE.to_string(), event.name.clone(), Vec::new(), 0)?,
-    };
-    Ok([me, payload])
+    Nv::try_new_struct(ENGINE_MODULE.to_string(), "me".to_string(), me, 0)
 }
 
 /// Read the components a handler returned, checking every value against
@@ -606,27 +845,123 @@ fn partial_record(def: &RecordDef, value: &Nv) -> Result<Vec<(usize, Value)>, St
 /// and a list of requests to fill.
 struct Host<'a> {
     defs: &'a Definitions,
-    /// The world as it is now; `None` while the script is loading.
-    state: Option<&'a State>,
+    /// The world as it is now and its scripts; `None` while the script is
+    /// loading.
+    world: Option<(&'a State, &'a Scripts)>,
     /// Components named by `components(..)` while loading, with the line.
     declared: Vec<(String, u32)>,
     rng: u64,
     next_id: u64,
     effects: Vec<(Effect, u32)>,
     prints: Vec<String>,
+    /// The behaviours whose scripts are running: the handler's, then the
+    /// answerer of each ask being answered inside it.
+    running: Vec<&'a str>,
+    reports: Vec<Report>,
 }
 
 impl<'a> Host<'a> {
-    fn new(defs: &'a Definitions, state: Option<&'a State>) -> Self {
+    fn new(
+        defs: &'a Definitions,
+        world: Option<(&'a State, &'a Scripts)>,
+        behaviour: Option<&'a str>,
+    ) -> Self {
         Self {
             defs,
-            state,
+            world,
             declared: Vec::new(),
-            rng: state.map_or(0, |state| state.rng),
-            next_id: state.map_or(0, |state| state.next_id),
+            rng: world.map_or(0, |(state, _)| state.rng),
+            next_id: world.map_or(0, |(state, _)| state.next_id),
             effects: Vec::new(),
             prints: Vec::new(),
+            running: behaviour.into_iter().collect(),
+            reports: Vec::new(),
         }
+    }
+
+    /// Put `ask` to `target` and return the answer as a script value. An
+    /// ask that cannot be answered returns the declared default.
+    fn put(
+        &mut self,
+        target: EntityId,
+        ask: &'a AskDef,
+        params: &[Value],
+        line: u32,
+    ) -> Result<Nv, String> {
+        let name = &ask.params.name;
+        let answer = |value: &Value| to_script(value).map_err(|error| error.message);
+        let Some((state, scripts)) = self.world else {
+            return answer(&ask.default);
+        };
+        let defs = self.defs;
+        let mut answerers = state
+            .alive(target)
+            .into_iter()
+            .flat_map(|entity| &entity.behaviours)
+            .filter_map(|behaviour| defs.behaviours.get(behaviour))
+            .filter(|behaviour| behaviour.answers.contains(name));
+        let Some(answerer) = answerers.next() else {
+            return answer(&ask.default);
+        };
+        if let Some(second) = answerers.next() {
+            return Err(format!(
+                "entity {target} has two behaviours that answer `{name}`: `{}` and `{}`. At most one behaviour on an entity may answer an ask",
+                answerer.name, second.name
+            ));
+        }
+        let Some(script) = scripts.get(&answerer.name) else {
+            return answer(&ask.default);
+        };
+        if self.running.len() >= MAX_ASK_DEPTH {
+            let why = format!("asks are nested more than {MAX_ASK_DEPTH} scripts deep");
+            return self.refuse(ask, target, line, why);
+        }
+        // A script that is running stays borrowed for as long as it runs.
+        let Ok(mut script) = script.try_borrow_mut() else {
+            let why = format!(
+                "it would re-enter the script of `{}`, which is already running",
+                answerer.name
+            );
+            return self.refuse(ask, target, line, why);
+        };
+        self.running.push(&answerer.name);
+        let result = script.answer(self, state, answerer, target, ask, params);
+        self.running.pop();
+        match result {
+            Ok(value) => answer(&value),
+            Err(failure) => {
+                self.reports.push(Report {
+                    behaviour: answerer.name.clone(),
+                    module: failure.module,
+                    line: failure.line,
+                    message: format!(
+                        "{} (while answering `{name}`; the default answer was returned)",
+                        failure.message
+                    ),
+                });
+                answer(&ask.default)
+            }
+        }
+    }
+
+    /// Report an ask that was not put, and return its default answer.
+    fn refuse(
+        &mut self,
+        ask: &AskDef,
+        target: EntityId,
+        line: u32,
+        why: String,
+    ) -> Result<Nv, String> {
+        self.reports.push(Report {
+            behaviour: self.running.last().copied().unwrap_or_default().to_string(),
+            module: String::new(),
+            line: Some(line),
+            message: format!(
+                "ask `{}` put to entity {target} was refused: {why}. The default answer was returned",
+                ask.params.name
+            ),
+        });
+        to_script(&ask.default).map_err(|error| error.message)
     }
 
     fn dispatch(&mut self, name: &str, args: &[Nv], line: u32) -> Result<Option<Nv>, String> {
@@ -663,7 +998,7 @@ impl<'a> Host<'a> {
             }
         };
 
-        let Some(state) = self.state else {
+        let Some((state, _)) = self.world else {
             if !HOST_API.iter().any(|function| function.name == name) {
                 return Ok(None);
             }
@@ -713,7 +1048,7 @@ impl<'a> Host<'a> {
                 .events
                 .get(name)
                 .ok_or_else(|| format!("unknown event `{name}`"))?;
-            if [TICK, SPAWNED, REMOVED, SCENE_LOADED].contains(&name) {
+            if ENGINE_EVENTS.contains(&name) {
                 return Err(format!("`{name}` is sent by the engine only"));
             }
             let mut payload = def.defaults();
@@ -887,6 +1222,42 @@ impl<'a> Host<'a> {
                 self.effects.push((Effect::LoadScene(prefab(0)?), line));
                 Nv::None
             }
+            "ask" => {
+                count(2, 3)?;
+                let target = entity(0)?;
+                let name = text(1)?;
+                let ask = defs
+                    .asks
+                    .get(name)
+                    .ok_or_else(|| format!("unknown ask `{name}`"))?;
+                let mut params = ask.params.defaults();
+                if let Some(given) = args.get(2) {
+                    for (field, value) in partial_record(&ask.params, given)? {
+                        params[field] = value;
+                    }
+                }
+                self.put(target, ask, &params, line)?
+            }
+            "action_held" | "action_value" => {
+                count(1, 1)?;
+                let action = text(0)?;
+                if !defs.settings.actions.contains_key(action) {
+                    let declared: Vec<&str> =
+                        defs.settings.actions.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "unknown action `{action}`; game.ron declares: {}",
+                        match declared.is_empty() {
+                            true => "(none)".to_string(),
+                            false => declared.join(", "),
+                        }
+                    ));
+                }
+                let action = state.actions.get(action).copied().unwrap_or_default();
+                match name {
+                    "action_held" => Nv::Bool(action.held),
+                    _ => Nv::Number(action.value),
+                }
+            }
             _ => return Ok(None),
         };
         Ok(Some(result))
@@ -895,6 +1266,16 @@ impl<'a> Host<'a> {
 
 impl NyblHost for Host<'_> {
     fn call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
+        if self.running.len() > 1 && CHANGES_THE_WORLD.contains(&name) {
+            // Fatal, so that the answering script cannot catch it and carry
+            // on as though the change had been made.
+            return Some(Err(NyblError::fatal(
+                format!(
+                    "`{name}` is refused while answering an ask: answering must not change the world. Return the answer and let the asker send an event"
+                ),
+                line,
+            )));
+        }
         self.dispatch(name, args, line)
             .map_err(|message| NyblError::runtime(message, line))
             .transpose()
@@ -913,6 +1294,13 @@ impl NyblHost for Host<'_> {
     }
 
     fn resolve_module(&mut self, name: &str) -> Option<Result<String, NyblError>> {
-        nybl::stdlib::resolve(name).map(|source| Ok(source.to_string()))
+        nybl::stdlib::resolve(name)
+            .or_else(|| {
+                self.defs
+                    .modules
+                    .get(name)
+                    .map(|module| module.source.as_str())
+            })
+            .map(|source| Ok(source.to_string()))
     }
 }

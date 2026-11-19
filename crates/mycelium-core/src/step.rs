@@ -19,7 +19,7 @@
 
 use serde::Serialize;
 
-use crate::defs::{REMOVED, TICK};
+use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, REMOVED, TICK};
 use crate::diagnostics::DiagnosticKind;
 use crate::script::Effect;
 use crate::value::{EntityId, Value};
@@ -84,6 +84,45 @@ impl World {
         }
         self.enqueue(event, target, values, None);
         Ok(())
+    }
+
+    /// Set an input action's state, before a step. `held` is whether it
+    /// counts as pressed and `value` its analog value. The state stays as
+    /// set until it is set again. When `held` changes, `action_pressed` or
+    /// `action_released` is queued for every entity, to be delivered in the
+    /// next step. An action `game.ron` does not declare is reported and
+    /// ignored.
+    pub fn set_action(&mut self, action: &str, held: bool, value: f64) {
+        let problem = if !self.defs.settings.actions.contains_key(action) {
+            Some("is not declared: add it to `actions` in game.ron")
+        } else if !value.is_finite() {
+            Some("was given a value that is not a finite number")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.diagnostics.push(
+                DiagnosticKind::Input,
+                "game.ron",
+                None,
+                format!("input action `{action}` {problem}"),
+            );
+            return;
+        }
+        let state = self.state.actions.entry(action.to_string()).or_default();
+        let was_held = std::mem::replace(&mut state.held, held);
+        state.value = value;
+        if was_held != held {
+            let event = if held {
+                ACTION_PRESSED
+            } else {
+                ACTION_RELEASED
+            };
+            if self.defs.handled(event) {
+                let payload = vec![Value::Str(action.to_string())];
+                self.enqueue(event, Target::Broadcast, payload, None);
+            }
+        }
     }
 
     /// Advance the simulation by one fixed step.
@@ -272,16 +311,28 @@ impl World {
     fn run_handler(&mut self, id: EntityId, behaviour: &str, event: &Queued, link: usize) {
         let (Some(def), Some(script)) = (
             self.defs.behaviours.get(behaviour),
-            self.scripts.get_mut(behaviour),
+            self.scripts.get(behaviour),
         ) else {
             return;
         };
-        let (result, prints) = script.call(&self.defs, &self.state, def, id, event);
-        for message in prints {
+        let outcome =
+            script
+                .borrow_mut()
+                .call(&self.defs, &self.state, &self.scripts, def, id, event);
+        for message in outcome.prints {
             self.diagnostics
                 .push(DiagnosticKind::Log, &def.file, None, message);
         }
-        match result {
+        for report in outcome.reports {
+            self.report(
+                &report.behaviour,
+                &report.module,
+                report.line,
+                DiagnosticKind::Script,
+                report.message,
+            );
+        }
+        match outcome.result {
             Ok(returned) => {
                 self.state.rng = returned.rng;
                 self.state.next_id = returned.next_id;
@@ -390,8 +441,8 @@ impl World {
     ) {
         let first = self
             .scripts
-            .get_mut(behaviour)
-            .is_none_or(|script| script.first_report(module, line.unwrap_or(0)));
+            .get(behaviour)
+            .is_none_or(|script| script.borrow_mut().first_report(module, line.unwrap_or(0)));
         if !first {
             return;
         }
@@ -401,7 +452,13 @@ impl World {
                 .behaviours
                 .get(behaviour)
                 .map_or("", |def| def.file.as_str()),
-            module => module,
+            // A game module is reported by its file; an engine module has
+            // none, and keeps its name.
+            module => self
+                .defs
+                .modules
+                .get(module)
+                .map_or(module, |def| def.file.as_str()),
         };
         self.diagnostics.push(kind, file, line, message);
     }

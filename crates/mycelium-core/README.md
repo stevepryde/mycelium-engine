@@ -1,8 +1,8 @@
 # mycelium-core
 
-The world, its definitions, project loading, Nybl behaviour hosting and the
-fixed step. No window, renderer, clock or socket; builds for
-`wasm32-unknown-unknown`.
+The world, its definitions, project loading and hot reload, Nybl behaviour
+hosting and the fixed step. No window, renderer, clock, socket or file
+watching; builds for `wasm32-unknown-unknown`.
 
 This file is the reference for what goes in a game's content directory and
 how the engine runs it.
@@ -19,8 +19,8 @@ however you like.
 | `<name>.event.ron` | Event declaration | event `<name>` |
 | `<name>.prefab.ron` | Prefab (a scene is a prefab) | prefab `<name>` |
 | `<name>.behaviour.nybl` | Behaviour script | behaviour `<name>` |
-| `<name>.ask.ron` | Ask declaration | reserved, not loaded yet |
-| `<name>.module.nybl` | Shared Nybl module | reserved, not loaded yet |
+| `<name>.ask.ron` | Ask declaration | ask `<name>` |
+| `<name>.module.nybl` | Shared Nybl module | module `<name>` |
 
 - A name is lower snake case (`a-z`, `0-9`, `_`, starting with a letter) and
   not a Nybl keyword.
@@ -28,13 +28,14 @@ however you like.
   different folders is an error.
 - Any other `.ron` or `.nybl` file is reported. Files with other extensions
   are assets and are ignored here.
-- The engine declares the component `transform` and the events `tick`,
-  `spawned`, `removed` and `scene_loaded`. A game cannot redeclare them, and
-  cannot name a component `id`.
+- The engine declares the component `transform`, the drawing components and
+  the events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`
+  and `action_released`. A game cannot redeclare anything the engine
+  declares, and cannot name a component `id`.
 
-Load order is settings, components, events, behaviours, prefabs. A file that
-cannot be loaded is reported with its file, and its line where there is one,
-and left out; the rest of the game still loads.
+Load order is settings, components, events, asks, modules, behaviours,
+prefabs. A file that cannot be loaded is reported with its file, and its
+line where there is one, and left out; the rest of the game still loads.
 
 ## `game.ron`
 
@@ -49,8 +50,19 @@ Every field is optional. Unknown fields are an error.
     max_event_chain: 64,         // longest chain one event may cause in a step
     max_events_per_step: 10000,  // most events one step delivers
     max_script_steps: 100000,    // interpreter steps one script call may take
+    canvas: (960, 540),          // logical canvas (width, height), 1 to 16384
+    background: "#000000",       // canvas background, #rrggbb
+    actions: (                   // input actions: name to what is bound to it
+        move_up: ["KeyW", "ArrowUp"],
+        fire: ["Space", "GamepadSouth"],
+    ),
 )
 ```
+
+The values shown are the defaults; `title`, `start_scene`, `root` and
+`actions` default to empty. `canvas` and `background` are for the client:
+core only stores them. An action name is lower snake case. Binding names are
+kept exactly as written; the client decides what each means.
 
 ## Field types
 
@@ -114,6 +126,8 @@ Engine events:
 | `spawned` | none | to each entity built from a prefab, parent before child |
 | `removed` | none | to an entity being removed and each descendant, children first |
 | `scene_loaded` | `scene: Str` | to every entity, after a scene's entities exist |
+| `action_pressed` | `action: Str` | to every entity, when an input action becomes held |
+| `action_released` | `action: Str` | to every entity, when an input action stops being held |
 
 Scripts cannot send engine events. While an entity handles `removed` it
 still has its components and may make requests; it hears no other event,
@@ -180,7 +194,8 @@ pub fn on_move(me, event) {
 - `components(..)`, once at the top, names the components the handlers
   receive. Each must be declared.
 - A handler is `pub fn on_<event>(me, event)`. `<event>` must be a declared
-  event. Any other `pub fn` is an error; helper functions are plain `fn`.
+  event. An answer is `pub fn answer_<ask>(me, params)`; see Asks. Any other
+  `pub fn` is an error; helper functions are plain `fn`.
 - `me` holds `me.id` (the entity's id) and one field per component named in
   `components(..)`: `me.paddle.speed`. No other component is visible in
   `me`.
@@ -195,10 +210,16 @@ pub fn on_move(me, event) {
 - Top-level `let` is an error: all state lives in components. Use `const`
   for constants.
 - `use std.math`, `std.iter`, `std.collections`, `std.string` and `std.json`
-  are available. Nybl's own `rand` is disabled; use the functions below.
+  are available, and `use <name>` imports the game module `<name>`; see
+  Modules. `use` belongs at the top level of the file. Nybl's own `rand` is
+  disabled; use the functions below.
+- Event and ask names are string literals: `send("hit")`, never
+  `send(name)`. A computed name in `send`, `send_to` or `ask` fails to load,
+  with its line. See Wiring.
 - Limits per call: `max_script_steps` interpreter steps, 16 MiB of memory,
   and Nybl's nesting budget of 64, which stops deep recursion. A call that
-  exceeds one fails like any other failing handler.
+  exceeds one fails like any other failing handler. An answer is a call of
+  its own, with its own limits.
 
 ### Host API
 
@@ -229,10 +250,13 @@ line.
 | `send_to(id, event, payload?)` | Queues an event for one entity. |
 | `set(id, component, field, value)` | Requests a change to one field of another entity. |
 | `load_scene(prefab)` | Requests a scene change at the start of the next step. |
+| `ask(id, ask, params?) -> answer` | Puts an ask to one entity and returns its answer at once. See Asks. |
+| `action_held(action) -> Bool` | Whether an input action is held. |
+| `action_value(action) -> Float` | An input action's analog value. |
 | `print(value)` | Reported as a `Log` diagnostic. |
 
-`payload` is `{"field": value}`; fields left out take their declared
-defaults. `overrides` is `{"component": {"field": value}}`.
+`payload` and `params` are `{"field": value}`; fields left out take their
+declared defaults. `overrides` is `{"component": {"field": value}}`.
 
 `spawn`, `remove`, `send`, `send_to`, `set` and `load_scene` are requests.
 Inside the handler the world is still as it was when the handler started:
@@ -241,6 +265,152 @@ id is known. When the handler returns normally, its returned components are
 written first and then its requests are applied in the order it made them.
 `set` on an entity that is gone, and `remove` of one that is gone, do
 nothing.
+
+## Asks
+
+An ask is a typed question put to one entity, answered inside the same
+handler call. Answering changes nothing.
+
+```ron
+// damage.ask.ron
+(
+    description: "What a hit of `amount` would cost this entity.",
+    params: (
+        amount: (type: Int, default: 1),
+    ),
+    answer: (type: Int, default: 0),
+)
+```
+
+`params` is optional and `answer` is required. The answer's `default`, the
+zero of its type if not given, is what comes back when the ask cannot be
+answered. An ask with several values answers a `List(..)`.
+
+```nybl
+// armour.behaviour.nybl: answers
+components("armour")
+
+pub fn answer_damage(me, params) {
+    return params.amount - me.armour.rating
+}
+```
+
+```nybl
+// sword.behaviour.nybl: puts
+pub fn on_swing(me, event) {
+    let cost = ask(event.target, "damage", {"amount": 10})
+    send_to(event.target, "hit", {"amount": cost})
+    return me
+}
+```
+
+- An answer is `pub fn answer_<ask>(me, params)` and returns the answer.
+  `me` is as in a handler; `params` holds the ask's parameters. Do not name
+  the second parameter `ask`: it would hide the `ask` function.
+- `ask(id, name, params?)` returns the answer of the one behaviour on that
+  entity that answers `name`. It returns the default when no behaviour on
+  the entity answers, or the entity is gone.
+- Two behaviours on one entity answering the same ask is an error: the
+  asking handler fails at the `ask`.
+- **Answering must not change the world.** While a script answers, `spawn`,
+  `spawn_child`, `remove`, `send`, `send_to`, `set`, `load_scene`, `random`,
+  `random_range` and `random_int` are refused: the answer fails at that
+  line and cannot catch the failure. `me` is a copy that is never written
+  back. To change something, answer, and let the asker send an event.
+- An answer that fails, or returns a value that is not the answer's type,
+  is reported against the answering script, once per line, and the asker
+  receives the default.
+- An answer may put asks of its own to other scripts. An ask that would
+  re-enter a script that is already running is refused: it is reported at
+  the `ask` and returns the default. One script serves every entity its
+  behaviour is attached to, so a behaviour cannot ask another entity for
+  something that same behaviour answers. At most 4 scripts run at once: a
+  handler and three answers nested inside it. A deeper ask is refused the
+  same way.
+- The world an answer reads is the world as the asking handler found it.
+  The asker's own changes are not visible until it returns.
+
+## Modules
+
+A module is a Nybl file of functions, constants and types that behaviours
+share.
+
+```nybl
+// steering.module.nybl
+use std.math
+
+const MAX_TURN = 0.1
+
+fn turn_towards(angle, goal) {
+    return angle + clamp(goal - angle, -MAX_TURN, MAX_TURN)
+}
+```
+
+```nybl
+// ship.behaviour.nybl
+use steering
+```
+
+- `use <name>` imports `<name>.module.nybl`, wherever the file is. Nybl's
+  forms apply: `use steering`, `use steering.{turn_towards}`,
+  `use steering as s`. A module may import modules.
+- A behaviour can never be imported. Behaviours reach each other only
+  through components, events and asks.
+- A module holds no state. Its top level takes `fn`, `const`, `struct`,
+  `enum`, methods and `use`. A top-level `let`, or any other statement that
+  would run on import, is an error.
+- A module's functions may call the host API. They run as part of the
+  behaviour that called them.
+- Each behaviour has its own copy of every module it imports. A failure
+  inside a module is reported at the module's file and line.
+
+## Wiring
+
+The engine reads each behaviour's wiring from its script and the modules it
+imports, directly or through another module:
+
+- the events it handles: its `on_<event>` functions;
+- the events each handler may send: the `send` and `send_to` calls in the
+  handler and in every function it may reach;
+- the asks it answers: its `answer_<ask>` functions;
+- the asks it puts: the `ask` calls its handlers and answers may reach.
+
+Reach is by name: a function that mentions a name may reach every function,
+method and constant of that name in the script and its modules. The wiring
+can therefore hold more than a run would do, never less.
+
+`World::definitions().behaviours` holds each behaviour's side (`events`,
+`sends` by handled event, `answers`, `puts`, `modules`). `World::wiring()`
+turns it round: for each event who handles and sends it, for each ask who
+answers and puts it, and the cycles.
+
+A cycle is a run of events that can cause each other without end: `ping`
+is handled by a behaviour whose handler sends `pong`, whose handler sends
+`ping`. A handler that sends its own event is a cycle of one step. A cycle
+is allowed; the loop bounds below stop it at run time. When a load or a
+reload makes a cycle possible it is reported once, as a `Wiring`
+diagnostic naming each event and the behaviour that carries it to the
+next, at the handler of a script that was just loaded. For every send that
+lies on a cycle, the shortest cycle through it is listed.
+
+## Input actions
+
+Scripts read input as named actions, never keys or buttons. `game.ron`
+declares the actions and what is bound to each. The client turns bindings
+into calls to `World::set_action(action, held, value)` before each step.
+
+- An action's state is world state: whether it is held, and its analog
+  value (1 or 0 for a key or button, the deflection for an axis). It stays
+  as set until it is set again.
+- When `held` changes, `action_pressed` or `action_released` is sent to
+  every entity, with the action's name in `event.action`. They are
+  delivered at the start of the next step, before `tick`, in the order the
+  changes were made.
+- `action_held(name)` and `action_value(name)` read the state from any
+  handler or answer.
+- An action that `game.ron` does not declare is an error in a script, at
+  the line that names it. Set from the app, it is reported as an `Input`
+  diagnostic and ignored.
 
 ## Events and delivery
 
@@ -271,7 +441,8 @@ One call to `World::step` is one fixed step of `1 / tick_rate` seconds:
 1. The tick counter advances.
 2. A scene change requested by a script during the previous step is applied.
 3. `tick` is queued, behind any event queued since the previous step
-   (events from outside, then the scene change's events).
+   (events from outside and input action events, then the scene change's
+   events).
 4. The queue is delivered until it is empty.
 5. Engine systems (Rust) run, in the order they were added.
 6. The queue is delivered until it is empty again.
@@ -293,6 +464,90 @@ Each has a `kind`, `file` (path in the content directory), `line` and
 | `Script` | A handler failed, or a request could not be carried out. |
 | `EventDropped` | An event was dropped at a loop bound. |
 | `Log` | A script called `print`. |
+| `Wiring` | A load or reload made a cycle in the event wiring possible. |
+| `Input` | The app set an input action that `game.ron` does not declare, or gave it a value that is not finite. |
+
+## Hot reload
+
+`World::reload(source, changed)` brings a running world to what the content
+files now say. `changed` lists the paths, relative to the content root, of
+files created, modified or deleted. Core does not watch files: the app
+calls `reload` between two steps.
+
+What is loaded again is what derives from the change, and nothing else:
+
+| Changed | Loaded again |
+| --- | --- |
+| A behaviour script | That behaviour. |
+| A module | The module and every behaviour that imports it, directly or through another module. |
+| A component | The component and the prefabs that give it values. Behaviours are not. |
+| An event or ask | The declaration. Behaviours are not. |
+| A prefab | The prefab. |
+| `game.ron` | The settings, and every behaviour if `max_script_steps` changed. |
+
+Entities keep their state. A behaviour that is loaded again starts with no
+memory of what it has reported.
+
+**A file that fails changes nothing.** A parse error, invalid data or a
+script that does not load leaves the last version that loaded running, and
+is reported with its file and line. Nothing of it is applied. Other files
+of the same reload are not held back by it.
+
+- A failed file is tried again on every later reload, so it loads as soon
+  as what it was waiting for arrives, without being saved again.
+- A deleted file takes its definition with it only once nothing loaded
+  uses it. Until then the definition stays, and each use is reported: a
+  behaviour that declares, handles, answers or imports it, a prefab that
+  uses, attaches or starts from it. Deleting `game.ron` keeps the settings.
+- `start_scene` and `root` in a reloaded `game.ron` take effect at the next
+  start. A reload does not change scene.
+
+`reload` returns a `ReloadReport`:
+
+- `reloaded`: each definition now running from new content, as `kind`,
+  `name`, `file` and `removed`, in load order.
+- `failed`: every file whose present content is not what is running, with
+  why, as diagnostics. This is the whole list after the reload, not only
+  what this reload added. A failure is also queued for
+  `drain_diagnostics` when it is news: its file was just changed, or it
+  differs from that file's failure before.
+
+### Live state under a changed definition
+
+One rule, field by field. `authored` is the value an entity's prefab gives
+a field, with defaults filled in.
+
+1. A field that still holds its authored value follows the prefab to the
+   new authored value.
+2. A field the game has changed keeps its value, if a field of that name
+   remains and the value fits its type as now declared. An `Int` fits a
+   `Float`.
+3. Any other field takes the new authored value, or the declared default
+   for an entity that no prefab accounts for.
+
+So when a **component changes shape**: an added field takes its default, a
+removed field is dropped, a retyped field keeps a value that still fits and
+otherwise takes the default, and a renamed field is a removed field and an
+added one. A changed default reaches the prefab-built entities that never
+changed that field. An event waiting in the queue keeps the payload values
+that still fit, and takes defaults for the rest.
+
+When a **prefab is edited**, every entity built from it, alone or as part
+of another prefab or the loaded scene, is brought to the edit:
+
+- Fields follow rules 1 to 3: an edited size or colour shows at once, and a
+  position the game has moved, or a score, stays.
+- A component the prefab gained is added; one it lost is removed, with its
+  values. This includes the components a behaviour declares.
+- The entity's behaviours become the prefab's.
+- Children are matched by position in `children`. A child the prefab
+  gained is built and receives `spawned`. A child the prefab lost is
+  removed and receives `removed`. A child the game removed is not built
+  again. Add new children at the end to leave the others matched.
+- Values given to `spawn` as overrides count as changes by the game.
+
+An entity made in code is not accounted for by any prefab: rule 2 and the
+defaults apply to it.
 
 ## Embedding
 
@@ -310,10 +565,12 @@ for report in world.drain_diagnostics() { /* show it */ }
 
 - Read: `entities`, `entities_with(&["sprite", "transform"])`, `component`,
   `field`, `transform`, `world_transform`, `parent`, `children`,
-  `behaviours`, `entity_info` (serialises to plain JSON), `definitions`,
-  `HOST_API`.
-- Write: `send`, `spawn`, `remove`, `load_scene`, `create_entity`,
-  `insert_component`, `set_field`.
+  `behaviours`, `entity_info` (serialises to plain JSON), `definitions`
+  (settings, components, events, asks, modules, prefabs, behaviours),
+  `wiring`, `HOST_API`.
+- Write: `send`, `set_action`, `spawn`, `remove`, `load_scene`,
+  `create_entity`, `insert_component`, `set_field`.
+- Reload: `reload(&source, &changed_paths)`, between steps.
 - Content is read through `ContentSource`: `DiskSource` for a directory,
   `MemorySource` for files held in memory.
 - A `World` is not `Send`: Nybl values are reference counted.

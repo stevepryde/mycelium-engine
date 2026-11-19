@@ -1,11 +1,11 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
-use mycelium_core::{Diagnostic, EntityId, MemorySource, Value, World};
+use mycelium_core::{Diagnostic, DiagnosticKind, EntityId, MemorySource, Value, World};
 
-/// A world loaded from in-memory files, with whatever it reported while
-/// loading. A `game.ron` of all defaults is added unless one is given.
-pub fn load(files: &[(&str, &str)]) -> (World, Vec<Diagnostic>) {
+/// In-memory content. A `game.ron` of all defaults is added unless one is
+/// given.
+pub fn source(files: &[(&str, &str)]) -> MemorySource {
     let mut source = MemorySource::new();
     if !files.iter().any(|(path, _)| *path == "game.ron") {
         source = source.with("game.ron", "()");
@@ -13,15 +13,23 @@ pub fn load(files: &[(&str, &str)]) -> (World, Vec<Diagnostic>) {
     for (path, content) in files {
         source = source.with(path, *content);
     }
+    source
+}
+
+/// A world loaded from in-memory files, with whatever it reported while
+/// loading.
+pub fn load(files: &[(&str, &str)]) -> (World, Vec<Diagnostic>) {
     let mut world = World::new(1);
-    world.load_project(&source);
+    world.load_project(&source(files));
     let diagnostics = world.drain_diagnostics();
     (world, diagnostics)
 }
 
-/// As [`load`], for content that must load without a single report.
+/// As [`load`], for content that must load without a single failure. A
+/// cycle in the event wiring is a note, not a failure.
 pub fn load_clean(files: &[(&str, &str)]) -> World {
-    let (world, diagnostics) = load(files);
+    let (world, mut diagnostics) = load(files);
+    diagnostics.retain(|report| report.kind != DiagnosticKind::Wiring);
     assert_eq!(diagnostics, [], "the content should load cleanly");
     world
 }

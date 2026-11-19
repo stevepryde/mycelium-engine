@@ -7,7 +7,7 @@ use sgl_core::math::Vec2;
 
 use crate::defs::{Definitions, Overrides, PrefabNode, REMOVED, RecordDef, SPAWNED, TRANSFORM};
 use crate::diagnostics::{Diagnostic, Diagnostics};
-use crate::script::Script;
+use crate::script::Scripts;
 use crate::step::{Link, Queued, Target};
 use crate::value::{EntityId, Value};
 
@@ -21,6 +21,9 @@ pub(crate) struct Entity {
     pub children: Vec<EntityId>,
     /// The prefab this entity was built from.
     pub prefab: Option<String>,
+    /// Where it sits in what was built with it, so that an edit to the
+    /// prefab can find it again. `None` for an entity made in code.
+    pub origin: Option<Origin>,
     /// Attached behaviours, in attachment order.
     pub behaviours: Vec<String>,
     /// Component name to field values, in the declaration's field order.
@@ -28,6 +31,21 @@ pub(crate) struct Entity {
     /// Removed during this step: hidden from everything but its `removed`
     /// event, and deleted when the step ends.
     pub removing: bool,
+}
+
+/// An entity's place in one build of a prefab: the entity the build began
+/// at, and the position among its siblings at each level down from there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct Origin {
+    pub root: EntityId,
+    pub path: Vec<u32>,
+}
+
+/// One input action as the app last set it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct Action {
+    pub held: bool,
+    pub value: f64,
 }
 
 /// Everything that persists from one step to the next. Script instances and
@@ -46,6 +64,8 @@ pub(crate) struct State {
     pub rng: u64,
     /// Events waiting for the next delivery.
     pub queue: VecDeque<Queued>,
+    /// Input actions that have been set, by name.
+    pub actions: BTreeMap<String, Action>,
 }
 
 impl State {
@@ -127,7 +147,7 @@ pub trait System {
 /// A running game: definitions, script instances and the entities.
 pub struct World {
     pub(crate) defs: Definitions,
-    pub(crate) scripts: BTreeMap<String, Script>,
+    pub(crate) scripts: Scripts,
     pub(crate) state: State,
     pub(crate) systems: Vec<Box<dyn System>>,
     pub(crate) diagnostics: Diagnostics,
@@ -135,6 +155,9 @@ pub struct World {
     pub(crate) chain: Vec<Link>,
     /// Events delivered so far in the step in progress.
     pub(crate) delivered: u32,
+    /// The content files whose present text is not what is running, each
+    /// with why. A reload tries them again.
+    pub(crate) stale: BTreeMap<String, Vec<Diagnostic>>,
 }
 
 impl World {
@@ -152,6 +175,7 @@ impl World {
             tick: 0,
             rng: seed,
             queue: VecDeque::new(),
+            actions: BTreeMap::new(),
         };
         state.entities.insert(root, Entity::new(None));
         let mut world = Self {
@@ -162,6 +186,7 @@ impl World {
             diagnostics: Diagnostics::default(),
             chain: Vec::new(),
             delivered: 0,
+            stale: BTreeMap::new(),
         };
         crate::builtins::install(&mut world);
         world
@@ -197,8 +222,8 @@ impl World {
         self.diagnostics.drain()
     }
 
-    /// Everything declared: settings, components, events, prefabs and
-    /// behaviours.
+    /// Everything declared: settings, components, events, asks, modules,
+    /// prefabs and behaviours.
     pub fn definitions(&self) -> &Definitions {
         &self.defs
     }
@@ -479,16 +504,18 @@ impl World {
         overrides: &Overrides,
         cause: Option<Cause<'_>>,
     ) {
-        let mut builder = Builder {
-            defs: &self.defs,
-            state: &mut self.state,
-            created: vec![id],
-            path: Vec::new(),
-            too_deep: false,
+        let Some((authored, too_deep)) = expand(&self.defs, prefab) else {
+            return;
         };
-        builder.apply_prefab(id, prefab, 0);
-        builder.apply_components(id, overrides);
-        let (created, too_deep) = (builder.created, builder.too_deep);
+        let mut created = vec![id];
+        let origin = Origin {
+            root: id,
+            path: Vec::new(),
+        };
+        self.state.instantiate(id, &authored, &origin, &mut created);
+        if let Some(entity) = self.state.entities.get_mut(&id) {
+            apply_components(&self.defs, &mut entity.components, overrides);
+        }
         if too_deep {
             let file = self
                 .defs
@@ -524,7 +551,7 @@ impl World {
     }
 
     /// Whether a behaviour attached to `id` handles `event`.
-    fn handles(&self, id: EntityId, event: &str) -> bool {
+    pub(crate) fn handles(&self, id: EntityId, event: &str) -> bool {
         self.state.entities.get(&id).is_some_and(|entity| {
             entity.behaviours.iter().any(|name| {
                 self.defs
@@ -577,6 +604,7 @@ impl Entity {
             parent,
             children: Vec::new(),
             prefab: None,
+            origin: None,
             behaviours: Vec::new(),
             components: BTreeMap::new(),
             removing: false,
@@ -591,11 +619,39 @@ impl State {
         id
     }
 
-    fn insert(&mut self, id: EntityId, parent: Option<EntityId>) {
+    pub(crate) fn insert(&mut self, id: EntityId, parent: Option<EntityId>) {
         if let Some(parent) = parent.and_then(|id| self.entities.get_mut(&id)) {
             parent.children.push(id);
         }
         self.entities.insert(id, Entity::new(parent));
+    }
+
+    /// Make `id` the entity `authored` describes, creating its children
+    /// below it. Every entity created is added to `created`, parent before
+    /// child.
+    pub(crate) fn instantiate(
+        &mut self,
+        id: EntityId,
+        authored: &Authored,
+        origin: &Origin,
+        created: &mut Vec<EntityId>,
+    ) {
+        if let Some(entity) = self.entities.get_mut(&id) {
+            entity.prefab = authored.prefab.clone();
+            entity.origin = Some(origin.clone());
+            entity.components.extend(authored.components.clone());
+            for behaviour in &authored.behaviours {
+                if !entity.behaviours.contains(behaviour) {
+                    entity.behaviours.push(behaviour.clone());
+                }
+            }
+        }
+        for (index, child) in authored.children.iter().enumerate() {
+            let child_id = self.allocate();
+            self.insert(child_id, Some(id));
+            created.push(child_id);
+            self.instantiate(child_id, child, &origin.child(index), created);
+        }
     }
 
     /// Mark `id` and its descendants, listing each newly marked entity after
@@ -630,19 +686,78 @@ fn local_transform(entity: &Entity) -> Option<Transform> {
     })
 }
 
-/// Turns prefab nodes into entities.
-struct Builder<'a> {
+impl Origin {
+    /// The place of this entity's child at `index`.
+    pub(crate) fn child(&self, index: usize) -> Origin {
+        let mut path = self.path.clone();
+        path.push(index as u32);
+        Origin {
+            root: self.root,
+            path,
+        }
+    }
+}
+
+/// The entity a prefab describes once every prefab it names has been
+/// applied: what its files say it is, before the game changes anything.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Authored {
+    /// The outermost prefab applied to this entity.
+    pub prefab: Option<String>,
+    /// Component name to field values, in the declaration's field order.
+    pub components: BTreeMap<String, Vec<Value>>,
+    /// Behaviours, in attachment order.
+    pub behaviours: Vec<String>,
+    pub children: Vec<Authored>,
+}
+
+/// Work out the entity `prefab` describes, and whether it nests entities
+/// too deep for all of them to be included. `None` for an unknown prefab.
+pub(crate) fn expand(defs: &Definitions, prefab: &str) -> Option<(Authored, bool)> {
+    let (name, _) = defs.prefabs.get_key_value(prefab)?;
+    let mut expander = Expander {
+        defs,
+        path: Vec::new(),
+        too_deep: false,
+    };
+    let mut authored = Authored::default();
+    expander.apply_prefab(&mut authored, name, 0);
+    Some((authored, expander.too_deep))
+}
+
+/// Lay component values over a set of components: each named component is
+/// added with its defaults if absent, then each field given is set.
+pub(crate) fn apply_components(
+    defs: &Definitions,
+    components: &mut BTreeMap<String, Vec<Value>>,
+    given: &Overrides,
+) {
+    for (name, fields) in given {
+        let Some(def) = defs.components.get(name) else {
+            continue;
+        };
+        let values = components
+            .entry(name.clone())
+            .or_insert_with(|| def.defaults());
+        for (index, value) in fields {
+            if let Some(slot) = values.get_mut(*index) {
+                *slot = value.clone();
+            }
+        }
+    }
+}
+
+/// Turns prefab nodes into authored entities.
+struct Expander<'a> {
     defs: &'a Definitions,
-    state: &'a mut State,
-    created: Vec<EntityId>,
     /// The prefabs being applied, outermost first, to stop a prefab that
     /// contains itself.
     path: Vec<&'a str>,
     too_deep: bool,
 }
 
-impl<'a> Builder<'a> {
-    fn apply_prefab(&mut self, id: EntityId, prefab: &'a str, depth: u32) {
+impl<'a> Expander<'a> {
+    fn apply_prefab(&mut self, out: &mut Authored, prefab: &'a str, depth: u32) {
         let Some(def) = self.defs.prefabs.get(prefab) else {
             return;
         };
@@ -650,70 +765,43 @@ impl<'a> Builder<'a> {
             return;
         }
         self.path.push(prefab);
-        self.apply_node(id, &def.root, depth);
+        self.apply_node(out, &def.root, depth);
         self.path.pop();
-        if let Some(entity) = self.state.entities.get_mut(&id) {
-            entity.prefab = Some(prefab.to_string());
-        }
+        out.prefab = Some(prefab.to_string());
     }
 
-    fn apply_node(&mut self, id: EntityId, node: &'a PrefabNode, depth: u32) {
+    fn apply_node(&mut self, out: &mut Authored, node: &'a PrefabNode, depth: u32) {
         if depth > MAX_PREFAB_DEPTH {
             self.too_deep = true;
             return;
         }
         if let Some(prefab) = &node.prefab {
-            self.apply_prefab(id, prefab, depth + 1);
+            self.apply_prefab(out, prefab, depth + 1);
         }
-        self.apply_components(id, &node.components);
+        apply_components(self.defs, &mut out.components, &node.components);
         for behaviour in &node.behaviours {
-            self.attach(id, behaviour);
+            self.attach(out, behaviour);
         }
         for child in &node.children {
-            let child_id = self.state.allocate();
-            self.state.insert(child_id, Some(id));
-            self.created.push(child_id);
-            self.apply_node(child_id, child, depth + 1);
-        }
-    }
-
-    fn apply_components(&mut self, id: EntityId, components: &Overrides) {
-        let Some(entity) = self.state.entities.get_mut(&id) else {
-            return;
-        };
-        for (name, fields) in components {
-            let Some(def) = self.defs.components.get(name) else {
-                continue;
-            };
-            let values = entity
-                .components
-                .entry(name.clone())
-                .or_insert_with(|| def.defaults());
-            for (index, value) in fields {
-                if let Some(slot) = values.get_mut(*index) {
-                    *slot = value.clone();
-                }
-            }
+            let mut authored = Authored::default();
+            self.apply_node(&mut authored, child, depth + 1);
+            out.children.push(authored);
         }
     }
 
     /// Attach a behaviour, giving the entity any component the behaviour
     /// needs and the entity lacks.
-    fn attach(&mut self, id: EntityId, behaviour: &str) {
-        let Some(entity) = self.state.entities.get_mut(&id) else {
-            return;
-        };
-        if entity.behaviours.iter().any(|name| name == behaviour) {
+    fn attach(&mut self, out: &mut Authored, behaviour: &str) {
+        if out.behaviours.iter().any(|name| name == behaviour) {
             return;
         }
-        entity.behaviours.push(behaviour.to_string());
+        out.behaviours.push(behaviour.to_string());
         let Some(def) = self.defs.behaviours.get(behaviour) else {
             return;
         };
         for component in &def.components {
             if let Some(component_def) = self.defs.components.get(component) {
-                entity
-                    .components
+                out.components
                     .entry(component.clone())
                     .or_insert_with(|| component_def.defaults());
             }

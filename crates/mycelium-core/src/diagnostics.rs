@@ -18,6 +18,11 @@ pub enum DiagnosticKind {
     EventDropped,
     /// A script called `print`.
     Log,
+    /// A change made a cycle in the event wiring possible.
+    Wiring,
+    /// The app set an input action that `game.ron` does not declare, or
+    /// gave it a value that is not finite.
+    Input,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -28,6 +33,18 @@ pub struct Diagnostic {
     pub file: String,
     pub line: Option<u32>,
     pub message: String,
+}
+
+impl Diagnostic {
+    /// A report that a content file could not be loaded.
+    pub(crate) fn content(file: &str, line: Option<u32>, message: impl Into<String>) -> Self {
+        Self {
+            kind: DiagnosticKind::Content,
+            file: file.to_string(),
+            line: line.filter(|line| *line > 0),
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -44,16 +61,20 @@ impl Diagnostics {
         line: Option<u32>,
         message: impl Into<String>,
     ) {
-        if self.pending.len() >= MAX_PENDING {
-            self.overflow += 1;
-            return;
-        }
-        self.pending.push(Diagnostic {
+        self.report(Diagnostic {
             kind,
             file: file.to_string(),
             line: line.filter(|line| *line > 0),
             message: message.into(),
         });
+    }
+
+    pub fn report(&mut self, diagnostic: Diagnostic) {
+        if self.pending.len() >= MAX_PENDING {
+            self.overflow += 1;
+            return;
+        }
+        self.pending.push(diagnostic);
     }
 
     pub fn drain(&mut self) -> Vec<Diagnostic> {

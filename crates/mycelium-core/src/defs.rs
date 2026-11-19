@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::ron::{self, Node};
 use crate::value::{FieldType, Value};
+use crate::wiring::FileWiring;
 
 /// The built-in transform component.
 pub const TRANSFORM: &str = "transform";
@@ -21,6 +22,22 @@ pub const SPAWNED: &str = "spawned";
 pub const REMOVED: &str = "removed";
 /// Engine event: broadcast after a scene is loaded. Payload `scene`.
 pub const SCENE_LOADED: &str = "scene_loaded";
+/// Engine event: broadcast when an input action becomes held. Payload
+/// `action`.
+pub const ACTION_PRESSED: &str = "action_pressed";
+/// Engine event: broadcast when an input action stops being held. Payload
+/// `action`.
+pub const ACTION_RELEASED: &str = "action_released";
+
+/// The events only the engine sends.
+pub(crate) const ENGINE_EVENTS: [&str; 6] = [
+    TICK,
+    SPAWNED,
+    REMOVED,
+    SCENE_LOADED,
+    ACTION_PRESSED,
+    ACTION_RELEASED,
+];
 
 /// What a content file is, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -139,33 +156,11 @@ impl RecordDef {
         fields_key: &str,
     ) -> Result<Self, ron::Error> {
         let top = node.as_struct(&["description", fields_key])?;
-        let mut fields = Vec::new();
-        if let Some(declared) = top.get(fields_key) {
-            for field in declared.as_fields()? {
-                check_name(&field.name).map_err(|message| ron::Error::new(field.line, message))?;
-                let spec = field.value.as_struct(&["type", "default"])?;
-                let Some(ty) = spec.get("type") else {
-                    return Err(field
-                        .value
-                        .error(format!("field `{}` needs a `type`", field.name)));
-                };
-                let ty = FieldType::from_ron(ty)?;
-                let default = match spec.get("default") {
-                    Some(default) => ty.value_from_ron(default)?,
-                    None => ty.zero(),
-                };
-                fields.push(FieldDef {
-                    name: field.name.clone(),
-                    ty,
-                    default,
-                });
-            }
-        }
         Ok(Self {
             name: name.to_string(),
             description: description(&top)?,
             file: Some(file.to_string()),
-            fields,
+            fields: fields_from_ron(top.get(fields_key))?,
         })
     }
 
@@ -204,11 +199,89 @@ impl RecordDef {
     }
 }
 
+/// Read `(name: (type: T, default: v), ..)`.
+fn fields_from_ron(declared: Option<&Node>) -> Result<Vec<FieldDef>, ron::Error> {
+    let mut fields = Vec::new();
+    for field in declared.map(Node::as_fields).transpose()?.unwrap_or(&[]) {
+        check_name(&field.name).map_err(|message| ron::Error::new(field.line, message))?;
+        let (ty, default) = typed_default(&field.value, &format!("field `{}`", field.name))?;
+        fields.push(FieldDef {
+            name: field.name.clone(),
+            ty,
+            default,
+        });
+    }
+    Ok(fields)
+}
+
+/// Read `(type: T, default: v)`. Without a default, the type's zero.
+fn typed_default(node: &Node, what: &str) -> Result<(FieldType, Value), ron::Error> {
+    let spec = node.as_struct(&["type", "default"])?;
+    let Some(ty) = spec.get("type") else {
+        return Err(node.error(format!("{what} needs a `type`")));
+    };
+    let ty = FieldType::from_ron(ty)?;
+    let default = match spec.get("default") {
+        Some(default) => ty.value_from_ron(default)?,
+        None => ty.zero(),
+    };
+    Ok((ty, default))
+}
+
 fn description(top: &ron::Struct<'_>) -> Result<String, ron::Error> {
     match top.get("description") {
         Some(node) => Ok(node.as_str()?.to_string()),
         None => Ok(String::new()),
     }
+}
+
+/// A declared question: typed parameters, and a typed answer with the
+/// answer given when nothing on the entity answers.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AskDef {
+    /// The ask's name, description and file, with its parameters as fields.
+    pub params: RecordDef,
+    /// The type of the answer.
+    pub answer: FieldType,
+    /// The answer when no behaviour on the entity answers, or the answer
+    /// could not be had.
+    pub default: Value,
+}
+
+impl AskDef {
+    /// Read `(description: "..", params: (name: (type: T, default: v), ..),
+    /// answer: (type: T, default: v))`.
+    pub(crate) fn from_ron(name: &str, file: &str, node: &Node) -> Result<Self, ron::Error> {
+        let top = node.as_struct(&["description", "params", "answer"])?;
+        let Some(answer) = top.get("answer") else {
+            return Err(node.error("an ask needs an `answer: (type: .., default: ..)`"));
+        };
+        let (answer, default) = typed_default(answer, "`answer`")?;
+        Ok(Self {
+            params: RecordDef {
+                name: name.to_string(),
+                description: description(&top)?,
+                file: Some(file.to_string()),
+                fields: fields_from_ron(top.get("params"))?,
+            },
+            answer,
+            default,
+        })
+    }
+}
+
+/// A shared Nybl module: functions, constants and types that behaviours
+/// import with `use <name>`. It holds no state.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ModuleDef {
+    pub name: String,
+    pub file: String,
+    /// The game modules it imports itself.
+    pub imports: BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) source: String,
+    #[serde(skip)]
+    pub(crate) wiring: FileWiring,
 }
 
 /// `game.ron`.
@@ -227,7 +300,17 @@ pub struct Settings {
     pub max_events_per_step: u32,
     /// Interpreter steps one script call may take.
     pub max_script_steps: u64,
+    /// Input actions: each action's name with the names of what is bound to
+    /// it, as written. The client decides what a binding name means.
+    pub actions: BTreeMap<String, Vec<String>>,
+    /// The logical canvas the game draws on, as (width, height) in pixels.
+    pub canvas: (u32, u32),
+    /// The canvas background, as `#rrggbb`.
+    pub background: String,
 }
+
+/// The largest canvas side `game.ron` may ask for.
+const MAX_CANVAS: i64 = 16_384;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -239,6 +322,9 @@ impl Default for Settings {
             max_event_chain: 64,
             max_events_per_step: 10_000,
             max_script_steps: 100_000,
+            actions: BTreeMap::new(),
+            canvas: (960, 540),
+            background: "#000000".to_string(),
         }
     }
 }
@@ -253,6 +339,9 @@ impl Settings {
             "max_event_chain",
             "max_events_per_step",
             "max_script_steps",
+            "actions",
+            "canvas",
+            "background",
         ])?;
         let mut settings = Settings::default();
         let text = |key: &str| top.get(key).map(|node| node.as_str().map(str::to_string));
@@ -278,6 +367,39 @@ impl Settings {
         }
         if let Some(value) = count("max_script_steps", i64::MAX) {
             settings.max_script_steps = value? as u64;
+        }
+        if let Some(actions) = top.get("actions") {
+            for action in actions.as_fields()? {
+                check_name(&action.name)
+                    .map_err(|message| ron::Error::new(action.line, message))?;
+                let bindings = action
+                    .value
+                    .as_list()?
+                    .iter()
+                    .map(|binding| binding.as_str().map(str::to_string))
+                    .collect::<Result<_, _>>()?;
+                settings.actions.insert(action.name.clone(), bindings);
+            }
+        }
+        if let Some(canvas) = top.get("canvas") {
+            let side = |node: &Node| match node.as_int()? {
+                value if (1..=MAX_CANVAS).contains(&value) => Ok(value as u32),
+                _ => Err(node.error(format!("a canvas side must be between 1 and {MAX_CANVAS}"))),
+            };
+            settings.canvas = match &canvas.kind {
+                ron::Kind::Tuple(None, sides) if sides.len() == 2 => {
+                    (side(&sides[0])?, side(&sides[1])?)
+                }
+                _ => return Err(canvas.error("expected `canvas: (width, height)`")),
+            };
+        }
+        if let Some(background) = top.get("background") {
+            let colour = background.as_str()?;
+            let hex = colour.strip_prefix('#').unwrap_or("");
+            if hex.len() != 6 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                return Err(background.error("expected `background: \"#rrggbb\"`"));
+            }
+            settings.background = colour.to_string();
         }
         Ok(settings)
     }
@@ -401,6 +523,14 @@ pub struct BehaviourDef {
     pub components: Vec<String>,
     /// The events it handles.
     pub events: BTreeSet<String>,
+    /// The game modules it imports, directly or through another module.
+    pub modules: BTreeSet<String>,
+    /// For each event it handles, the events that handler may send.
+    pub sends: BTreeMap<String, BTreeSet<String>>,
+    /// The asks it answers.
+    pub answers: BTreeSet<String>,
+    /// The asks it puts to entities.
+    pub puts: BTreeSet<String>,
 }
 
 /// Everything a loaded game declares, plus what the engine declares.
@@ -409,6 +539,8 @@ pub struct Definitions {
     pub settings: Settings,
     pub components: BTreeMap<String, RecordDef>,
     pub events: BTreeMap<String, RecordDef>,
+    pub asks: BTreeMap<String, AskDef>,
+    pub modules: BTreeMap<String, ModuleDef>,
     pub prefabs: BTreeMap<String, PrefabDef>,
     pub behaviours: BTreeMap<String, BehaviourDef>,
 }
@@ -447,6 +579,16 @@ impl Definitions {
                 SCENE_LOADED,
                 "Broadcast after a scene is loaded. `scene` is its prefab name.",
                 vec![("scene", FieldType::Str, Value::Str(String::new()))],
+            ),
+            RecordDef::builtin(
+                ACTION_PRESSED,
+                "Broadcast when an input action becomes held. `action` is its name.",
+                vec![("action", FieldType::Str, Value::Str(String::new()))],
+            ),
+            RecordDef::builtin(
+                ACTION_RELEASED,
+                "Broadcast when an input action stops being held. `action` is its name.",
+                vec![("action", FieldType::Str, Value::Str(String::new()))],
             ),
         ] {
             defs.events.insert(event.name.clone(), event);

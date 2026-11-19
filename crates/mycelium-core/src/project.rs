@@ -1,16 +1,234 @@
 //! Loading a game from its content directory.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::defs::{
-    FileKind, PrefabDef, REMOVED, RecordDef, SCENE_LOADED, SPAWNED, Settings, TICK, TRANSFORM,
+    AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, PrefabDef, RecordDef, Settings,
     check_name, check_prefab_references,
 };
-use crate::diagnostics::DiagnosticKind;
-use crate::ron::{self, Node};
-use crate::script::Script;
+use crate::diagnostics::{Diagnostic, DiagnosticKind};
+use crate::ron;
+use crate::script::{Script, load_module};
 use crate::source::ContentSource;
+use crate::wiring;
 use crate::world::World;
+
+/// The order definitions load in: each kind after the kinds it refers to.
+pub(crate) const LOAD_ORDER: [FileKind; 7] = [
+    FileKind::Settings,
+    FileKind::Component,
+    FileKind::Event,
+    FileKind::Ask,
+    FileKind::Module,
+    FileKind::Behaviour,
+    FileKind::Prefab,
+];
+
+/// The content files, by what each defines.
+pub(crate) struct Files {
+    /// Kind, then definition name, to the path of the file that defines it.
+    defined: BTreeMap<FileKind, BTreeMap<String, String>>,
+    /// The files that cannot be used, each with why.
+    pub rejected: Vec<(String, String)>,
+}
+
+impl Files {
+    /// Decide what each file is from its name. Where two files define the
+    /// same thing, the first path in order does.
+    pub fn index(mut paths: Vec<String>) -> Self {
+        paths.sort();
+        let mut files = Self {
+            defined: BTreeMap::new(),
+            rejected: Vec::new(),
+        };
+        for path in paths {
+            let Some((kind, name)) = FileKind::of(&path) else {
+                if path.ends_with(".ron") || path.ends_with(".nybl") {
+                    let why = "the file name does not say what this is; expected game.ron, <name>.component.ron, <name>.event.ron, <name>.ask.ron, <name>.prefab.ron, <name>.behaviour.nybl or <name>.module.nybl";
+                    files.rejected.push((path, why.to_string()));
+                }
+                continue;
+            };
+            if let Err(problem) = check_name(name) {
+                files.rejected.push((path, problem));
+                continue;
+            }
+            let of_kind = files.defined.entry(kind).or_default();
+            if let Some(first) = of_kind.get(name) {
+                let why = format!(
+                    "`{name}` is already defined by {first}; names are unique across the whole game"
+                );
+                files.rejected.push((path, why));
+                continue;
+            }
+            of_kind.insert(name.to_string(), path);
+        }
+        files
+    }
+
+    /// The path of the file that defines `name`.
+    pub fn path(&self, kind: FileKind, name: &str) -> Option<&str> {
+        Some(self.defined.get(&kind)?.get(name)?.as_str())
+    }
+
+    pub fn has(&self, kind: FileKind, name: &str) -> bool {
+        self.path(kind, name).is_some()
+    }
+
+    /// The name and path of every definition of one kind, in name order.
+    pub fn of(&self, kind: FileKind) -> impl Iterator<Item = (&str, &str)> {
+        self.defined
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .map(|(name, path)| (name.as_str(), path.as_str()))
+    }
+
+    /// The names of the prefabs that have a file, loaded or not.
+    pub fn prefabs(&self) -> BTreeSet<String> {
+        self.of(FileKind::Prefab)
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+}
+
+/// One definition read from its file.
+pub(crate) enum Loaded {
+    Settings(Settings),
+    Component(RecordDef),
+    Event(RecordDef),
+    Ask(AskDef),
+    Module(ModuleDef),
+    Behaviour(Box<Script>, BehaviourDef),
+    Prefab(PrefabDef),
+}
+
+/// Why a file did not load.
+pub(crate) type Problems = Vec<Diagnostic>;
+
+/// Read the definition `name` of `kind` from `path`, against what `defs`
+/// already holds. Returns it with any problem that does not stop it being
+/// used, or the problems that do.
+pub(crate) fn read(
+    source: &dyn ContentSource,
+    files: &Files,
+    defs: &Definitions,
+    kind: FileKind,
+    name: &str,
+    path: &str,
+) -> Result<(Loaded, Problems), Problems> {
+    let fail = |line: Option<u32>, message: String| vec![Diagnostic::content(path, line, message)];
+    let at = |error: ron::Error| fail(Some(error.line), error.message);
+    let text = || {
+        let bytes = source.read(path).map_err(|problem| fail(None, problem))?;
+        String::from_utf8(bytes).map_err(|_| fail(None, "the file is not UTF-8 text".to_string()))
+    };
+    let node = || ron::parse(&text()?).map_err(at);
+    let engine = || fail(None, format!("`{name}` is declared by the engine"));
+    let mut doubts = Vec::new();
+    let loaded = match kind {
+        FileKind::Settings => {
+            let node = node()?;
+            let settings = Settings::from_ron(&node).map_err(at)?;
+            for (key, prefab) in [
+                ("root", &settings.root),
+                ("start_scene", &settings.start_scene),
+            ] {
+                // A prefab file that failed to load has its own report.
+                if let Some(prefab) = prefab
+                    && !files.has(FileKind::Prefab, prefab)
+                {
+                    let line = node
+                        .as_fields()
+                        .ok()
+                        .and_then(|fields| fields.iter().find(|field| field.name == key))
+                        .map(|field| field.line);
+                    doubts.push(Diagnostic::content(
+                        path,
+                        line,
+                        format!("`{key}` names an unknown prefab `{prefab}`"),
+                    ));
+                }
+            }
+            Loaded::Settings(settings)
+        }
+        FileKind::Component => {
+            let by_engine = |def: &RecordDef| def.file.is_none();
+            if name == "id" || defs.components.get(name).is_some_and(by_engine) {
+                return Err(engine());
+            }
+            Loaded::Component(RecordDef::from_ron(name, path, &node()?, "fields").map_err(at)?)
+        }
+        FileKind::Event => {
+            if defs.events.get(name).is_some_and(|def| def.file.is_none()) {
+                return Err(engine());
+            }
+            Loaded::Event(RecordDef::from_ron(name, path, &node()?, "payload").map_err(at)?)
+        }
+        FileKind::Ask => Loaded::Ask(AskDef::from_ron(name, path, &node()?).map_err(at)?),
+        FileKind::Module => Loaded::Module(load_module(name, path, &text()?, files)?),
+        FileKind::Behaviour => {
+            let (script, def) = Script::load(name, path, &text()?, defs, files)?;
+            Loaded::Behaviour(Box::new(script), def)
+        }
+        FileKind::Prefab => {
+            let def = PrefabDef::from_ron(name, path, &node()?, &defs.components).map_err(at)?;
+            def.root.walk(&mut |node| {
+                for behaviour in &node.behaviours {
+                    // A behaviour whose file failed to load has its own
+                    // report.
+                    let known = files.has(FileKind::Behaviour, behaviour)
+                        || defs.behaviours.contains_key(behaviour);
+                    if !known {
+                        doubts.push(Diagnostic::content(
+                            path,
+                            Some(node.line),
+                            format!("unknown behaviour `{behaviour}`"),
+                        ));
+                    }
+                }
+            });
+            Loaded::Prefab(def)
+        }
+    };
+    Ok((loaded, doubts))
+}
+
+impl Loaded {
+    /// Whether `defs` already holds exactly this under `name`. A script is
+    /// never the same as the one running: it is a new instance.
+    pub fn is_held(&self, defs: &Definitions, name: &str) -> bool {
+        match self {
+            Loaded::Settings(settings) => defs.settings == *settings,
+            Loaded::Component(def) => defs.components.get(name) == Some(def),
+            Loaded::Event(def) => defs.events.get(name) == Some(def),
+            Loaded::Ask(def) => defs.asks.get(name) == Some(def),
+            Loaded::Module(def) => defs.modules.get(name) == Some(def),
+            Loaded::Behaviour(..) => false,
+            Loaded::Prefab(def) => defs.prefabs.get(name) == Some(def),
+        }
+    }
+
+    /// Put this into `defs` under `name`. Returns the script of a
+    /// behaviour.
+    pub fn install(self, defs: &mut Definitions, name: &str) -> Option<Script> {
+        let name = name.to_string();
+        match self {
+            Loaded::Settings(settings) => defs.settings = settings,
+            Loaded::Component(def) => drop(defs.components.insert(name, def)),
+            Loaded::Event(def) => drop(defs.events.insert(name, def)),
+            Loaded::Ask(def) => drop(defs.asks.insert(name, def)),
+            Loaded::Module(def) => drop(defs.modules.insert(name, def)),
+            Loaded::Prefab(def) => drop(defs.prefabs.insert(name, def)),
+            Loaded::Behaviour(script, def) => {
+                defs.behaviours.insert(name, def);
+                return Some(*script);
+            }
+        }
+        None
+    }
+}
 
 impl World {
     /// Load a game's content: settings, definitions, behaviours and prefabs,
@@ -21,243 +239,116 @@ impl World {
     /// else still loads, so one bad file does not take the game down.
     /// Returns whether every file loaded cleanly.
     pub fn load_project(&mut self, source: &dyn ContentSource) -> bool {
-        let mut loader = Loader {
-            world: self,
-            source,
-            clean: true,
-        };
-        loader.load();
-        loader.clean
-    }
-}
-
-struct Loader<'a> {
-    world: &'a mut World,
-    source: &'a dyn ContentSource,
-    clean: bool,
-}
-
-impl Loader<'_> {
-    fn fail(&mut self, file: &str, line: Option<u32>, message: impl Into<String>) {
-        self.clean = false;
-        self.world
-            .diagnostics
-            .push(DiagnosticKind::Content, file, line, message);
-    }
-
-    fn fail_at(&mut self, file: &str, error: ron::Error) {
-        self.fail(file, Some(error.line), error.message);
-    }
-
-    fn text(&mut self, file: &str) -> Option<String> {
-        let bytes = match self.source.read(file) {
-            Ok(bytes) => bytes,
+        let files = match source.list() {
+            Ok(paths) => Files::index(paths),
             Err(problem) => {
-                self.fail(file, None, problem);
-                return None;
+                self.diagnostics
+                    .push(DiagnosticKind::Content, "", None, problem);
+                return false;
             }
         };
-        match String::from_utf8(bytes) {
-            Ok(text) => Some(text),
-            Err(_) => {
-                self.fail(file, None, "the file is not UTF-8 text");
-                None
-            }
+        let mut failed: BTreeMap<String, Problems> = BTreeMap::new();
+        for (path, why) in &files.rejected {
+            let problem = Diagnostic::content(path, None, why.as_str());
+            failed.insert(path.clone(), vec![problem]);
         }
-    }
-
-    fn ron(&mut self, file: &str) -> Option<Node> {
-        let text = self.text(file)?;
-        match ron::parse(&text) {
-            Ok(node) => Some(node),
-            Err(error) => {
-                self.fail_at(file, error);
-                None
-            }
+        if !files.has(FileKind::Settings, "game") {
+            failed.insert("game.ron".to_string(), vec![no_settings()]);
         }
-    }
-
-    fn load(&mut self) {
-        let mut paths = match self.source.list() {
-            Ok(paths) => paths,
-            Err(problem) => {
-                self.fail("", None, problem);
-                return;
-            }
-        };
-        paths.sort();
-        let files = self.classify(&paths);
-        let of = |kind: FileKind| {
-            files
-                .iter()
-                .filter(move |(_, file_kind, _)| *file_kind == kind)
-                .map(|(name, _, path)| (name.as_str(), path.as_str()))
-        };
-
-        let settings = match of(FileKind::Settings).next() {
-            Some((_, path)) => self.ron(path),
-            None => {
-                self.fail("game.ron", None, "the content directory has no game.ron");
-                None
-            }
-        };
-        if let Some(node) = &settings {
-            match Settings::from_ron(node) {
-                Ok(settings) => self.world.defs.settings = settings,
-                Err(error) => self.fail_at("game.ron", error),
-            }
-        }
-
-        for (name, path) in of(FileKind::Component) {
-            if name == TRANSFORM || name == "id" {
-                self.fail(path, None, format!("`{name}` is declared by the engine"));
-            } else if let Some(node) = self.ron(path) {
-                match RecordDef::from_ron(name, path, &node, "fields") {
-                    Ok(def) => {
-                        self.world.defs.components.insert(name.to_string(), def);
-                    }
-                    Err(error) => self.fail_at(path, error),
-                }
-            }
-        }
-
-        for (name, path) in of(FileKind::Event) {
-            if [TICK, SPAWNED, REMOVED, SCENE_LOADED].contains(&name) {
-                self.fail(path, None, format!("`{name}` is declared by the engine"));
-            } else if let Some(node) = self.ron(path) {
-                match RecordDef::from_ron(name, path, &node, "payload") {
-                    Ok(def) => {
-                        self.world.defs.events.insert(name.to_string(), def);
-                    }
-                    Err(error) => self.fail_at(path, error),
-                }
-            }
-        }
-
-        for (name, path) in of(FileKind::Behaviour) {
-            let Some(text) = self.text(path) else {
-                continue;
-            };
-            match Script::load(name, path, &text, &self.world.defs) {
-                Ok((script, def)) => {
-                    self.world.scripts.insert(name.to_string(), script);
-                    self.world.defs.behaviours.insert(name.to_string(), def);
-                }
-                Err(problems) => {
-                    for (line, message) in problems {
-                        self.fail(path, line, message);
-                    }
-                }
-            }
-        }
-
-        let behaviour_files: BTreeSet<&str> =
-            of(FileKind::Behaviour).map(|(name, _)| name).collect();
-        for (name, path) in of(FileKind::Prefab) {
-            let Some(node) = self.ron(path) else {
-                continue;
-            };
-            match PrefabDef::from_ron(name, path, &node, &self.world.defs.components) {
-                Ok(def) => {
-                    let mut unknown = Vec::new();
-                    def.root.walk(&mut |node| {
-                        for behaviour in &node.behaviours {
-                            if !behaviour_files.contains(behaviour.as_str()) {
-                                unknown
-                                    .push((node.line, format!("unknown behaviour `{behaviour}`")));
-                            }
+        for kind in LOAD_ORDER {
+            for (name, path) in files.of(kind) {
+                let problems = match read(source, &files, &self.defs, kind, name, path) {
+                    Ok((loaded, doubts)) => {
+                        if let Some(script) = loaded.install(&mut self.defs, name) {
+                            self.scripts.insert(name.to_string(), RefCell::new(script));
                         }
-                    });
-                    for (line, message) in unknown {
-                        self.fail(path, Some(line), message);
+                        doubts
                     }
-                    self.world.defs.prefabs.insert(name.to_string(), def);
+                    Err(problems) => problems,
+                };
+                if !problems.is_empty() {
+                    failed.insert(path.to_string(), problems);
                 }
-                Err(error) => self.fail_at(path, error),
             }
         }
-        let prefab_files: BTreeSet<String> = of(FileKind::Prefab)
-            .map(|(name, _)| name.to_string())
-            .collect();
-        for (file, line, message) in
-            check_prefab_references(&self.world.defs.prefabs, &prefab_files)
-        {
-            self.fail(&file, Some(line), message);
+        for (file, line, message) in check_prefab_references(&self.defs.prefabs, &files.prefabs()) {
+            let problem = Diagnostic::content(&file, Some(line), message);
+            failed.entry(file).or_default().push(problem);
         }
 
-        let root = self.start_prefab(settings.as_ref(), "root", &prefab_files);
+        let usable = |prefab: &Option<String>| {
+            prefab
+                .clone()
+                .filter(|prefab| self.defs.prefabs.contains_key(prefab))
+        };
+        let (root, scene) = (
+            usable(&self.defs.settings.root),
+            usable(&self.defs.settings.start_scene),
+        );
         if let Some(prefab) = root {
-            let id = self.world.state.root;
-            self.world.build_onto(id, &prefab, &Vec::new(), None);
+            let id = self.state.root;
+            self.build_onto(id, &prefab, &Vec::new(), None);
         }
-        let scene = self.start_prefab(settings.as_ref(), "start_scene", &prefab_files);
         if let Some(prefab) = scene {
-            let _ = self.world.load_scene(&prefab);
+            let _ = self.load_scene(&prefab);
+        }
+
+        self.report_failures(&failed, |_| true);
+        self.report_cycles(&BTreeSet::new(), &BTreeSet::new());
+        let clean = failed.is_empty();
+        self.stale = failed;
+        clean
+    }
+
+    /// Queue the reports in `failed` whose file `wanted` picks, each once.
+    pub(crate) fn report_failures(
+        &mut self,
+        failed: &BTreeMap<String, Problems>,
+        wanted: impl Fn(&str) -> bool,
+    ) {
+        let mut reported = BTreeSet::new();
+        for (path, problems) in failed {
+            if !wanted(path) {
+                continue;
+            }
+            for problem in problems {
+                if reported.insert((&problem.file, problem.line, &problem.message)) {
+                    self.diagnostics.report(problem.clone());
+                }
+            }
         }
     }
 
-    /// The prefab `game.ron` names under `key`, if it can be used.
-    fn start_prefab(
+    /// Report each cycle in the event wiring that is not in `before`, at
+    /// the handler of one of its steps: one in `loaded`, the behaviours
+    /// just loaded, where there is one.
+    pub(crate) fn report_cycles(
         &mut self,
-        settings: Option<&Node>,
-        key: &str,
-        prefab_files: &BTreeSet<String>,
-    ) -> Option<String> {
-        let defs = &self.world.defs;
-        let name = match key {
-            "root" => defs.settings.root.clone()?,
-            _ => defs.settings.start_scene.clone()?,
-        };
-        if defs.prefabs.contains_key(&name) {
-            return Some(name);
-        }
-        // A prefab file that failed to load has already been reported.
-        if !prefab_files.contains(&name) {
-            let line = settings
-                .and_then(|node| node.as_fields().ok())
-                .and_then(|fields| fields.iter().find(|field| field.name == key))
-                .map(|field| field.line);
-            self.fail(
-                "game.ron",
+        before: &BTreeSet<wiring::WiringCycle>,
+        loaded: &BTreeSet<String>,
+    ) {
+        for cycle in wiring::cycles(&self.defs.behaviours).difference(before) {
+            let step = cycle
+                .steps
+                .iter()
+                .find(|step| loaded.contains(&step.behaviour))
+                .unwrap_or(&cycle.steps[0]);
+            let file = self.defs.behaviours.get(&step.behaviour);
+            let line = self
+                .scripts
+                .get(&step.behaviour)
+                .and_then(|script| script.borrow().handler_line(&step.event));
+            self.diagnostics.push(
+                DiagnosticKind::Wiring,
+                file.map_or("", |def: &BehaviourDef| def.file.as_str()),
                 line,
-                format!("`{key}` names an unknown prefab `{name}`"),
+                cycle.describe(),
             );
         }
-        None
     }
+}
 
-    /// Decide what each file is from its name. Returns (definition name,
-    /// kind, path) for every file to load, reporting names that cannot be
-    /// used.
-    fn classify(&mut self, paths: &[String]) -> Vec<(String, FileKind, String)> {
-        let mut files = Vec::new();
-        let mut seen: BTreeMap<(FileKind, &str), &str> = BTreeMap::new();
-        for path in paths {
-            let Some((kind, name)) = FileKind::of(path) else {
-                if path.ends_with(".ron") || path.ends_with(".nybl") {
-                    self.fail(
-                        path,
-                        None,
-                        "the file name does not say what this is; expected game.ron, <name>.component.ron, <name>.event.ron, <name>.ask.ron, <name>.prefab.ron, <name>.behaviour.nybl or <name>.module.nybl",
-                    );
-                }
-                continue;
-            };
-            if let Err(problem) = check_name(name) {
-                self.fail(path, None, problem);
-                continue;
-            }
-            if let Some(first) = seen.get(&(kind, name)) {
-                self.fail(
-                    path,
-                    None,
-                    format!("`{name}` is already defined by {first}; names are unique across the whole game"),
-                );
-                continue;
-            }
-            seen.insert((kind, name), path);
-            files.push((name.to_string(), kind, path.clone()));
-        }
-        files
-    }
+/// The report for a content directory without a `game.ron`.
+pub(crate) fn no_settings() -> Diagnostic {
+    Diagnostic::content("game.ron", None, "the content directory has no game.ron")
 }
