@@ -21,7 +21,7 @@ revision `Cargo.lock` pins.
   unless the game needs a Rust host function.
 - All state is component data. A handler returns `me`; scripts have no
   top-level `let`.
-- Check your work through MCP (`read_logs`, `screenshot`, `inspect_entity`,
-  `run_tests`) after every change. A file that fails to load leaves the old
-  version running.
+- Check your work through MCP (`reload_status`, `read_logs`, `screenshot`,
+  `inspect_entity`, `run_tests`) after every change. A file that fails to
+  load leaves the old version running.
 - Keep `Cargo.lock` committed: it pins the engine.

@@ -28,6 +28,7 @@ my-game/
   myce.ron          dev host settings: MCP port, the roles it can start
   .mcp.json         Claude Code's MCP configuration for this project
   AGENTS.md         short notes for agents
+  CLAUDE.md         `@AGENTS.md`, so Claude Code reads the same notes
   shells/
     client/         the game executable: calls the engine with `game`
     dev/            the dev host: this project's MCP server
@@ -51,10 +52,10 @@ them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
 3. Edit files under `game/` with your own file tools. Each saved change is
    applied to the running game between two steps, keeping the world's state.
    There are no file tools in MCP.
-4. Check: `read_logs` with `errors_only` for load and script errors,
-   `screenshot` to see it, `inspect_entity` and `query_entities` for state,
-   `run_tests` for the game's tests. Drive it with `inject_input`, `pause`
-   and `step`.
+4. Check: `reload_status` for what the save loaded and which files fail,
+   `read_logs` with `errors_only` for script errors, `screenshot` to see
+   it, `inspect_entity` and `query_entities` for state, `run_tests` for the
+   game's tests. Drive it with `inject_input`, `pause` and `step`.
 5. Repeat. A file that fails to load changes nothing: the last version that
    loaded keeps running, and the error names the file and line.
 
@@ -76,7 +77,7 @@ when missed.
   `load_scene` happen after the handler returns. Inside it, `get` shows the
   world as it was when the handler started.
 - **Event and ask names are literal strings.** `send("hit")`, never
-  `send(name)`. A computed name fails to load.
+  `send(name)`. A behaviour or module with a computed name fails to load.
 - **Behaviours never import behaviours.** They share code through modules
   (`<name>.module.nybl`) and reach each other only through component data,
   events and asks.
@@ -92,7 +93,11 @@ when missed.
 - **Where (0, 0) is depends on the camera.** With a `camera` entity the
   view is centred on it; the template's start scene has one at (0, 0), so
   the visible area of a 960 x 540 canvas is x -480..480, y -270..270.
-  Without a camera, (0, 0) is the top-left corner of the window.
+  Without a camera, world (0, 0) is the top-left corner of the canvas and
+  the view is x 0..960, y 0..540.
+- **Some settings need a restart.** `canvas`, `tick_rate`, `start_scene`
+  and `root` in `game.ron` apply only when the game starts: call
+  `restart_process` after changing them.
 - **Prefer engine systems to `tick` handlers.** Movement, collision, timers
   and drawing run in Rust. Set a velocity once rather than moving an entity
   every tick.

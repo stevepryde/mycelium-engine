@@ -37,11 +37,11 @@ Lifecycle, run by the dev host:
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
 | `list_processes` | | See the roles and every process: id, role, running or exited, pid, connected. |
-| `start_process` | `role` | Build and start a game. Returns once it has connected, or with the compiler errors. |
-| `stop_process` | `process` | Kill a game. |
-| `restart_process` | `process` | Stop, rebuild and start again under the same id. Needed after changing `shells/`, `Cargo.toml`, or `start_scene`/`root` in `game.ron`. |
+| `start_process` | `role` | Build and start a game under a new id. Returns once it has connected (or after 10 s), or with the compiler errors. |
+| `stop_process` | `process` | Kill a game. Its logs stay readable. |
+| `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
-| `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic. **Check this after every save.** |
+| `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic, oldest first. |
 
 Observe:
 
@@ -52,7 +52,7 @@ Observe:
 | `inspect_entity` | `entity` | Read one entity: every component and value, parent, children, behaviours, world transform. |
 | `scene_info` | | Current scene and its entity, start scene, root entity, tick, paused, every prefab. |
 | `performance` | | Tick, paused, entity count, fps, mean and max frame and step times. |
-| `read_trace` | `limit` (default 100) | Read the most recent events, the handlers that ran and what they changed. |
+| `read_trace` | `entity`, `event`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed. |
 
 Control:
 
@@ -60,25 +60,26 @@ Control:
 | --- | --- | --- |
 | `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. |
 | `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps. It returns at once; the next tool call sees the steps done. |
-| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play: `press` holds an action until `release`; `tap` holds it for the next step only, even if that step comes later from `step`. |
+| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play: `press` holds an action until `release`; `tap` holds it for the next step only, even if that step comes later from `step`. An undeclared action is an error result. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
-| `load_scene` | `scene` | Replace the scene with a prefab now. |
-| `spawn_prefab` | `prefab`, `x`, `y` | Spawn one prefab under the scene, at `x`, `y` relative to it if given. Returns its id. |
+| `load_scene` | `scene` | Replace the scene with a prefab now. Returns the new scene entity's id. |
+| `spawn_prefab` | `prefab`, `x`, `y` | Spawn one prefab under the scene, at `x`, `y` relative to it if given (else where the prefab puts it). Returns its id. |
 
 Isolate:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `snapshot_world` | | Keep the world's state in the game process's memory; returns a snapshot id. |
-| `restore_world` | `snapshot` | Put the world back to a snapshot. |
+| `snapshot_world` | `name` (default `s1`, `s2`, ...) | Keep the world's state in the game process's memory under that name. |
+| `restore_world` | `snapshot` (default the latest) | Put the world back to a snapshot. |
 | `run_tests` | `filter` | Run the game tests headless, each in a world of its own. The running world is untouched. |
 
 Reference:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `describe_game` | | Read what the running game declares: components, events, input actions, the host API. |
-| `read_guide` | `topic` | Read these guides: `overview`, `world`, `builtins`, `workflow`. |
+| `reload_status` | | What the last reload loaded, the settings that need a restart, and every file that fails to load now. **Call it after every save.** |
+| `describe_game` | | Read what the loaded content declares, with each behaviour's wiring, and the host and test APIs. |
+| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `workflow`. |
 
 **Tools change only the running world.** What `eval`, `spawn_prefab`,
 `load_scene`, `inject_input` and `restore_world` do is never saved and is
@@ -98,9 +99,10 @@ state. Only what derives from the change loads again:
 | A component | The component and the prefabs that give it values. |
 | An event or ask | The declaration. |
 | A prefab | The prefab, and every entity built from it is brought to the edit. |
-| `game.ron` | The settings, and every behaviour if `max_script_steps` changed. |
+| `game.ron` | The settings that apply live (topic `world`), and every behaviour if `max_script_steps` changed. |
 
-A behaviour that loads again forgets which failures it has reported.
+A save that changes no definition reloads nothing. A behaviour that loads
+again forgets which failures it has reported.
 
 **A file that fails changes nothing.** A parse error, invalid data or a
 script that does not load leaves the last version that loaded running. It
@@ -113,16 +115,44 @@ Other files saved with it are not held back.
   with, the files that use them.
 - A deleted file takes its definition with it only once nothing uses it.
   Until then the definition stays and each use is reported.
-- `start_scene` and `root` take effect at the next start; a reload never
-  changes scene. Use `load_scene` to switch now.
+- A reload never changes scene, and never applies `canvas`, `tick_rate`,
+  `start_scene` or `root`: `restart_process` for those, or `load_scene` to
+  switch scene now.
 - A reload does not touch `shells/`, `Cargo.toml` or `myce.ron`: those need
   `restart_process` (or a dev host restart for `myce.ron`).
 
-**Did it load?** After each save, call `read_logs` with `errors_only`. A
-file that failed shows as a `Content` entry naming the file and line; a
-script that loaded but fails when it runs shows as `Script`. Nothing new
-means it loaded. Then confirm the effect: `inspect_entity` for values,
-`screenshot` for looks, `describe_game` for declarations.
+**Did it load?** After each save, call `reload_status`. A tool call made
+after a save always sees that save applied.
+
+```json
+{
+  "failing": [
+    "game/paddle/paddle.behaviour.nybl:8: Expected `)` but found `}`"
+  ],
+  "last_reload": {
+    "changed": ["game/game.ron", "game/paddle/paddle.behaviour.nybl"],
+    "reloaded": ["settings `game`"],
+    "settings_applied": ["title", "actions"],
+    "settings_need_restart": ["canvas"],
+    "tick": 4327
+  },
+  "recent_reports": [
+    "tick 4327: Content game/paddle/paddle.behaviour.nybl:8: Expected `)` but found `}`"
+  ],
+  "reloads": 6
+}
+```
+
+- `failing` is every file that does not load now, each still running its
+  last good version. Empty means everything on disk is loaded.
+- `last_reload` is the latest reload: the files it saw change, the
+  definitions it loaded again, and which changed `game.ron` settings it
+  applied or left for a restart.
+- `recent_reports` are the last 20 diagnostics other than prints, with
+  their tick and kind: a `Script` entry is a handler failing at run time.
+
+Then confirm the effect: `inspect_entity` for values, `screenshot` for
+looks, `describe_game` for declarations.
 
 ### Live state under a changed definition
 
@@ -151,20 +181,27 @@ scene again, or `restart_process`.
 
 ## Diagnostics
 
-Everything the game reports reaches `read_logs`, with a kind, file, line
-and message:
+Every report has a kind, a file, a line and a message:
 
-| Kind | Means |
-| --- | --- |
-| `Content` | A file could not be loaded. |
-| `Script` | A handler or answer failed, or a request could not be carried out. |
-| `EventDropped` | An event was dropped at a loop bound; the chain of event names is given. |
-| `Log` | A script called `print`. |
-| `Wiring` | A change made a cycle in the event wiring possible. |
-| `Input` | An input action was set that `game.ron` does not declare. |
+| Kind | Means | In `read_logs` |
+| --- | --- | --- |
+| `Content` | A file could not be loaded. | `error` |
+| `Script` | A handler or answer failed, or a request could not be carried out. | `error` |
+| `EventDropped` | An event was dropped at a loop bound; the chain of event names is given. | `warning` |
+| `Wiring` | A change made a cycle in the event wiring possible. | `warning` |
+| `Log` | A script called `print`. | `[info]` |
 
-The engine also reports drawing problems (a bad colour, a missing texture)
-and unknown binding names, once each.
+`read_logs` shows a diagnostic as one line, `warning` likewise:
+
+```text
+error game/ball/ball.behaviour.nybl:17: Can't read field `x` on none
+```
+
+`errors_only` keeps those lines and process exits. Prints show as
+`[info] <value>`, the dev host's own lines as `[host] ...`, and the game's
+raw output as `[stderr] ...`, which repeats each diagnostic and print with
+its kind. The engine also reports
+drawing problems (a bad colour, a missing texture) once each.
 
 ## Game tests
 
@@ -242,9 +279,9 @@ pub fn test_the_paddle_sends_the_ball_up() {
   error, and cannot catch either. One failing test, or one test file that
   does not load, never stops the others.
 - A test has the host API of a behaviour, without `components` and `me`.
-  **Its requests happen at once:** `spawn` returns an entity that exists,
-  `set` has changed the field and `load_scene` has loaded the scene when
-  the call returns. Events, including `spawned`, are delivered by the next
+  `tick()` is 0 until the first `step`. **Its requests happen at once:**
+  `spawn` returns an entity that exists, `set` has changed the field and
+  `load_scene` has loaded the scene when the call returns. Events, including `spawned`, are delivered by the next
   `step`. `set`, `remove` and `send_to` on an entity that does not exist,
   and `set` on an entity without that component, fail at that line.
 - `max_script_steps` applies to the test function itself, not to the
@@ -261,16 +298,39 @@ Test-only functions:
 | `assert_eq(actual, expected)` | Fails unless equal as `==` has it: `1 == 1.0`, records and lists field by field. |
 | `assert_near(actual, expected, tolerance)` | Fails unless two numbers are within `tolerance`. Use it for anything computed from floats. |
 
-The report lists each test as `name` (`<file>::<function>`), `file`, `line`,
-`passed`, `failure` (`file`, `line`, `message`, and for an assertion
-`expected` and `actual`) and `diagnostics` (what its world reported, such as
-a handler that failed, and its `print`s; a test with diagnostics still
-passes if its assertions hold). `problems` lists test files that could not
-run. `content` is what loading the game reported.
+The report, with empty fields left out (here after the paddle was
+widened to 240, one of the four tests shown):
+
+```json
+{
+  "passed": 3, "failed": 1,
+  "tests": [
+    {
+      "name": "paddle::test_aim_runs_across_the_paddle",
+      "at": "game/paddle/paddle.test.nybl:13",
+      "passed": false,
+      "failure": {
+        "at": "game/paddle/paddle.test.nybl:16",
+        "message": "assert_eq failed: expected 0.5, found 0.25",
+        "expected": 0.5, "actual": 0.25
+      }
+    }
+  ],
+  "problems": ["game/ball/ball.test.nybl:3: Expected a name but found `{`"]
+}
+```
+
+- `at` is where the test function starts; `failure.at` where it failed.
+  An error that is not an assertion has only `at` and `message`.
+- `diagnostics` is what the test's world reported: a handler that failed,
+  and its `print`s as `<file>: <value>`. A test with diagnostics still
+  passes if its assertions hold.
+- `problems` lists test files that could not load; their tests do not run.
+- `content` is what loading the game reported, such as a wiring cycle.
 
 Write a test for each rule a behaviour implements, before or with the
-behaviour. A failing test with a `Script` diagnostic usually means the
-handler under test failed, not the assertion.
+behaviour. A failing test whose diagnostics name a behaviour's line
+usually means the handler under test failed, not the assertion.
 
 ## Eval
 
@@ -278,7 +338,11 @@ handler under test failed, not the assertion.
 returns the value of its last expression as JSON, with what it printed.
 
 ```nybl
-get(find("score")[0], "score")             // {"hits": 3, "misses": 1}
+get(find("score")[0], "score")
+```
+
+```json
+{ "value": { "hits": 3, "misses": 1 }, "output": [] }
 ```
 
 ```nybl
@@ -291,16 +355,20 @@ set(ball, "motion", "velocity", vec2(0.0, -300.0))
 - Its requests are carried out at once when it ends normally, in order;
   while it runs, `get` shows the world as it was. `load_scene` loads the
   scene then. Events it sends are delivered by the next step.
-- A snippet that fails changes nothing and returns the line, message and
-  output so far. A request naming what is not there fails at its line.
+- A snippet that fails changes nothing and gives an error result:
+  `eval failed at line 2, nothing changed: <message>`, then what it printed
+  so far. A request naming what is not there fails at its line.
 - Nothing it declares outlives it, and nothing it changes is saved.
 
 ## Snapshots
 
-`snapshot_world` keeps the whole world state and returns an id;
-`restore_world` with that id puts it back. Restoring and stepping gives
-exactly the world that stepping the original gave: the same entities,
-values, random draws and events, step after step.
+`snapshot_world` keeps the whole world state in the game process under a
+name (`{"name": "before_jump"}`, or `s1`, `s2`, ... by default; a name in
+use is replaced). It holds the latest 16 and loses them when the process
+exits. `restore_world` puts one back (`{"snapshot": "before_jump"}`, or the
+latest). Restoring and stepping gives exactly the world that stepping the
+original gave: the same entities, values, random draws and events, step
+after step.
 
 A snapshot holds world state only: entities, components, the queued events,
 input action state, the tick and the random stream's position. Definitions
@@ -310,36 +378,54 @@ and the world left as it was, when the snapshot no longer fits what is
 loaded: a component or field no longer declared, or a value no longer of its
 field's type; a queued event not declared or not fitting; a behaviour not
 loaded; an input action no longer declared; a pending scene that is not a
-loaded prefab. A prefab edited since does not stop a restore; its entities
-come back as they were.
+loaded prefab. The error result names what does not fit:
+
+```text
+snapshot `before` no longer fits what is loaded; the world is unchanged: entity 12: score.hits: expected Str, found 3
+```
+
+A prefab edited since does not stop a restore; its entities come back as
+they were.
 
 ## The trace
 
-`read_trace` returns recent events, oldest first. Each entry is one
-delivered event, the handlers that ran for it and what each changed. Here
-the ball's `collision` handler (event 4, `ball.behaviour.nybl` line 17)
-sent `hit`, and the score's handler changed two fields:
+`read_trace` returns the most recent events, oldest first: the last
+`limit` (default 20) of those that match its filters, and `matching`, how
+many matched. Each entry is one delivered event, the handlers that ran for
+it and what each changed. Empty fields are left out. Here,
+with `{"event": "hit", "limit": 1}`, the ball's `collision` handler (event
+47, `ball.behaviour.nybl` line 18) sent `hit`, and the score's handler
+changed two fields:
 
 ```json
 {
-  "id": 5, "tick": 101, "event": "hit", "target": null, "payload": {},
-  "cause": { "id": 4, "event": "collision", "entity": 9, "behaviour": "ball", "line": 17 },
-  "handlers": [
+  "matching": 4,
+  "events": [
     {
-      "entity": 10, "behaviour": "score",
-      "changes": [
-        { "entity": 10, "component": "score", "field": "hits", "old": 0, "new": 1 },
-        { "entity": 10, "component": "text", "field": "text", "old": "hits 0  misses 0", "new": "hits 1  misses 0" }
-      ],
-      "spawned": [], "removed": [], "sent": [], "scene": null, "failures": []
+      "id": 48, "tick": 4314, "event": "hit",
+      "cause": { "id": 47, "event": "collision", "entity": 20, "behaviour": "ball", "line": 18 },
+      "handlers": [
+        {
+          "entity": 21, "behaviour": "score",
+          "changes": [
+            { "entity": 21, "component": "score", "field": "hits", "old": 0, "new": 1 },
+            { "entity": 21, "component": "text", "field": "text", "old": "hits 0  misses 2", "new": "hits 1  misses 2" }
+          ]
+        }
+      ]
     }
   ]
 }
 ```
 
-- `target` is the addressed entity, `null` for a broadcast.
+- Filters: `event` keeps events of that name; `entity` keeps events sent
+  to that entity or with a handler that touched it, and only those
+  handlers; `changed` (`"score"` or `"score.hits"`) keeps handlers that
+  changed that component or field, and the events that have one.
+- `target` is the addressed entity; absent for a broadcast. `payload` is
+  absent when empty.
 - `cause` is the handler that sent the event: the event it was handling,
-  its entity, behaviour and script line. It is `null` for events from the
+  its entity, behaviour and script line. It is absent for events from the
   engine or from tools: `tick`, input, a scene change, eval.
 - `changes` are the fields a handler changed, old to new: its own through
   the returned `me`, others through `set`. `spawned`, `removed`, `sent` and
@@ -347,25 +433,28 @@ sent `hit`, and the score's handler changed two fields:
 - `failures` holds every failure inside the handler: its own error, a
   failed or refused ask, a request that could not be carried out, an event
   dropped at a bound. A failed handler has no changes or requests.
-- An event nothing handled appears with no handlers.
+- An event nothing handled appears without `handlers`. `tick`,
+  `action_pressed` and `action_released` are only sent, and so only
+  traced, while some behaviour handles them.
 - Not traced: what engine systems (movement, collision, timers), eval and
   the tools change. The trace holds about 4,096 records; older events drop
   off whole.
 
 ## Debugging
 
-- **Nothing changed after a save.** `read_logs` with `errors_only`: a
-  `Content` error means the file did not load and the old version still
-  runs. No error: check the file is under `game/` and its name has the
-  right kind suffix, then `describe_game` to see what is loaded.
+- **Nothing changed after a save.** `reload_status`: a file in `failing`
+  did not load and its old version still runs. A file missing from
+  `last_reload.changed` was not seen: check it is under `game/` and its
+  name has the right kind suffix. A setting in `settings_need_restart`
+  needs `restart_process`.
 - **A handler does not run.** The event must be declared, the function must
   be `pub fn on_<event>(me, event)`, the behaviour must be attached to the
   entity (`inspect_entity` shows `behaviours`), and an addressed event must
   go to that exact entity. `read_trace` shows whether the event was
   delivered and which handlers ran.
-- **A handler runs but nothing changes.** It failed (look for `Script` in
-  `read_logs`: a failed handler changes nothing), or it did not return
-  `me`, or it changed a copy (`let p = me.transform.position` then `p.x =
+- **A handler runs but nothing changes.** It failed (an `error` line for
+  its script in `read_logs`, `failures` in `read_trace`: a failed handler
+  changes nothing), or it changed a copy (`let p = me.transform.position` then `p.x =
   ..` changes only `p`; assign `me.transform.position = p`).
 - **Which handler changed this field?** `read_trace`, and look for the
   field in `changes`. If no handler did, an engine system did: `motion`
@@ -375,14 +464,14 @@ sent `hit`, and the score's handler changed two fields:
   event `id`.
 - **Nothing is visible.** `screenshot`; then `query_entities` to see the
   entity exists; `inspect_entity` for its world transform. Check it has a
-  drawing component, that its position is in view (with the template's
-  camera at (0, 0), x -480..480 and y -270..270 on a 960 x 540 canvas), its
+  drawing component, that its position is in view (topic `builtins`,
+  camera: without a camera entity, (0, 0) is the top-left corner), its
   colour is valid and its `z` is not under something else.
 - **Something passes through a wall.** Both need `collider`; the mover needs
   `motion`, and neither may be a `trigger`. A collider without `motion` on
   either side reports nothing.
-- **Events dropped.** `EventDropped` names the chain: a handler sends an
-  event that leads back to itself. Break the cycle or guard it with
+- **Events dropped.** The `warning ... dropped` line names the chain: a
+  handler sends an event that leads back to itself. Break the cycle or guard it with
   component state.
 - **Reproduce a bug exactly.** `pause`, `snapshot_world`, then `step` with
   `inject_input` until it happens, reading `read_trace` as you go.
@@ -395,15 +484,19 @@ sent `hit`, and the score's handler changed two fields:
 
 The paddle game was built in this order, checking after each step:
 
-1. Declare data: `paddle.component.ron`, then the prefab, then add it to the
-   scene. `read_logs`, `screenshot`: the paddle shows.
-2. Declare the actions in `game.ron`, write `paddle.behaviour.nybl` and
-   `paddle.test.nybl`. `run_tests` with filter `paddle::`; then
+1. The scene and the paddle: the actions and `start_scene: "court"` in
+   `game.ron`; `paddle.component.ron`, `aim.ask.ron`,
+   `paddle.behaviour.nybl`, then the paddle prefab (a prefab naming a
+   behaviour that is not loaded yet fails); a `court.prefab.ron` holding
+   the camera and the paddle. `reload_status`, then `load_scene` `court`
+   (a changed `start_scene` waits for a restart), `screenshot`: the paddle
+   shows.
+2. `paddle.test.nybl`. `run_tests` with filter `paddle::`; then
    `inject_input` `right` with `press`, `step` 30, `inspect_entity`, and
    `release`.
 3. Walls, then the ball and its serve: `screenshot` a few times while it
    runs, or `pause` and `step`.
-4. Events `hit` and `missed`, the score, the pit, the ask and the module,
-   with `ball.test.nybl`. `run_tests`.
+4. Events `hit` and `missed`, the score, the pit and the module, with
+   `ball.test.nybl`. `run_tests`.
 
 Commit when the tests pass and the game looks right.

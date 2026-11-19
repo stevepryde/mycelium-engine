@@ -20,15 +20,14 @@ It runs until Ctrl-C and kills the processes it started on exit.
     mcp_port: 7801,
     // Processes the dev host can start, by role name.
     roles: {
-        "standalone": (package: "client", args: ["--role", "standalone"]),
-        "client": (package: "client", args: ["--role", "client"]),
-        "server": (package: "server"),
+        "standalone": (package: "client"),
     },
 )
 ```
 
 Each role is built with `cargo build -p <package> --features editor` in the project root
-and its executable is run with `args`, from the project root. `bin: Some("name")` picks the
+and its executable is run from the project root. A role may also give `args: [..]`, passed to
+the executable (the template's client takes none), and `bin: Some("name")`, which picks the
 binary when a package has several.
 
 ## Connecting an agent
@@ -53,11 +52,11 @@ Lifecycle, run by the dev host:
 | Tool | Does |
 | --- | --- |
 | `list_processes` | Roles from `myce.ron`, and every process: id, role, running or exited, pid, connected |
-| `start_process` | Build a role and start a new process (`role`); returns once it has connected |
-| `stop_process` | Kill a process |
+| `start_process` | Build a role and start a new process (`role`); returns once it has connected, or after 10 s |
+| `stop_process` | Kill a process; its logs stay readable |
 | `restart_process` | Stop, rebuild and start again under the same id |
 | `rebuild` | Build one role or all, returning compiler errors |
-| `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, `errors_only`) |
+| `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
 | `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, embedded at build time from `docs/guide/` |
 
 The server's MCP instructions tell an agent to read the `overview` guide first.
@@ -65,7 +64,8 @@ The server's MCP instructions tell an agent to read the `overview` guide first.
 Game-side tools, forwarded to a process (declared in `mycelium-protocol`, listed even with no
 game running): `screenshot`, `query_entities`, `inspect_entity`, `scene_info`, `performance`,
 `read_trace`, `pause`, `resume`, `step`, `inject_input`, `eval`, `load_scene`, `spawn_prefab`,
-`snapshot_world`, `restore_world`, `run_tests`, `describe_game`, `reload_status`.
+`snapshot_world`, `restore_world`, `run_tests`, `describe_game`, `reload_status`. Their
+arguments are in `mycelium-protocol`'s catalogue and the `workflow` guide.
 
 Every tool that targets a process takes an optional `process` id; it defaults to the only
 process, or the only running one. A process that has exited, has not connected, or does not
