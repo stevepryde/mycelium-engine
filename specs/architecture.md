@@ -9,8 +9,10 @@ AI coding agents author the engine and the games; the owner steers. Nothing
 may depend on a person performing a step in a GUI ([D-8](decisions.md)).
 
 Related contracts: [world model](world.md), [projects](projects.md),
-[authoring](authoring.md), [multiplayer](multiplayer.md). Order of work:
-[roadmap](roadmap.md).
+[authoring](authoring.md), [multiplayer](multiplayer.md). Planned work is
+tracked in GitHub
+[milestones](https://github.com/stevepryde/mycelium-engine/milestones) and
+issues, not in these files.
 
 ## Requirements
 
