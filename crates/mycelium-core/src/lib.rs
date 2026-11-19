@@ -17,6 +17,7 @@
 //! what a reload does, and those tools.
 
 pub mod builtins;
+mod bundle;
 mod defs;
 mod diagnostics;
 mod eval;
@@ -33,6 +34,7 @@ mod value;
 mod wiring;
 mod world;
 
+pub use bundle::{BUNDLE_FILE, pack_bundle, unpack_bundle};
 pub use defs::{
     ACTION_PRESSED, ACTION_RELEASED, AskDef, BehaviourDef, Definitions, FieldDef, FileKind,
     ModuleDef, Overrides, PrefabDef, PrefabNode, REMOVED, RecordDef, SCENE_LOADED, SPAWNED,
