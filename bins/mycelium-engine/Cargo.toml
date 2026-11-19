@@ -1,0 +1,8 @@
+[package]
+name = "mycelium-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mycelium-core.workspace = true
