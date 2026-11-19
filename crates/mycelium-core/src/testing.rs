@@ -1,0 +1,431 @@
+//! Game tests: `<name>.test.nybl` files, run headless.
+//!
+//! Each `pub fn test_<name>()` runs in a world of its own, made new for it
+//! from the game's content and holding nothing but the bare root entity
+//! until the test puts something in. The test drives that world through
+//! the test host API: the host API a handler has, with every request
+//! carried out at once, plus stepping, input, the seed and assertions.
+//!
+//! A test that calls `step` is one more script on the native stack than a
+//! game ever has: the test, a handler and the answers nested inside it. All
+//! five at their deepest measured under 4 MiB in an unoptimised build, so
+//! run tests on a thread with a main thread's stack, as the game runs.
+
+use std::collections::BTreeMap;
+
+use nybl::value::values_equal;
+use nybl::{NyblError, NyblHost, Value as Nv};
+use serde::Serialize;
+use serde_json::Value as Json;
+
+use crate::defs::check_name;
+use crate::diagnostics::{Diagnostic, DiagnosticKind};
+use crate::script::{self, Failure, HOST_API, HostFunction};
+use crate::source::ContentSource;
+use crate::wiring;
+use crate::world::World;
+
+/// The seed every test's world starts from. A test changes it with
+/// `seed(n)`.
+const TEST_SEED: u64 = 1;
+
+/// Most steps one `step(n)` call may take, so that a mistyped count ends
+/// in a failed test and not a runner that never returns.
+const MAX_STEPS: i64 = 100_000;
+
+/// What a test can call on top of [`HOST_API`].
+pub const TEST_API: &[HostFunction] = &[
+    HostFunction {
+        name: "step",
+        signature: "step(n?)",
+        description: "Advance the world by n fixed steps; one when n is left out.",
+    },
+    HostFunction {
+        name: "set_action",
+        signature: "set_action(action, held, value?)",
+        description: "Set an input action declared in game.ron, as the client does before a step. `value` is its analog value: 1 when held and 0 when not, if left out.",
+    },
+    HostFunction {
+        name: "seed",
+        signature: "seed(n)",
+        description: "Restart the world's random stream from seed n. Every test starts from seed 1.",
+    },
+    HostFunction {
+        name: "assert",
+        signature: "assert(condition, message?)",
+        description: "Fail the test unless `condition` is true.",
+    },
+    HostFunction {
+        name: "assert_eq",
+        signature: "assert_eq(actual, expected)",
+        description: "Fail the test unless the two values are equal, as `==` has it.",
+    },
+    HostFunction {
+        name: "assert_near",
+        signature: "assert_near(actual, expected, tolerance)",
+        description: "Fail the test unless two numbers are within `tolerance` of each other.",
+    },
+];
+
+/// What a run of game tests came to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TestReport {
+    /// Every test that ran, by file and then in the order the file declares
+    /// them.
+    pub tests: Vec<TestResult>,
+    /// The test files that could not be run, each with why.
+    pub problems: Vec<Diagnostic>,
+    /// What loading the game's content reported: the same for every test,
+    /// so it is given once. Empty when no test ran.
+    pub content: Vec<Diagnostic>,
+}
+
+/// One test function's run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TestResult {
+    /// `<file name>::<function>`: `paddle::test_moves_up` for
+    /// `test_moves_up` in `paddle.test.nybl`.
+    pub name: String,
+    pub file: String,
+    /// The line the test function is declared on.
+    pub line: u32,
+    pub passed: bool,
+    /// Why it did not pass.
+    pub failure: Option<TestFailure>,
+    /// What the test's world reported while it ran, and what the test
+    /// printed.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Why a test did not pass: an assertion that did not hold, or an error.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TestFailure {
+    /// The file the failing line is in: the test file, or a module.
+    pub file: String,
+    pub line: Option<u32>,
+    pub message: String,
+    /// What an assertion expected, as plain JSON; `None` for an error.
+    pub expected: Option<Json>,
+    /// What the assertion found.
+    pub actual: Option<Json>,
+}
+
+/// The test name of a content path: `paddle` for `ai/paddle.test.nybl`.
+pub(crate) fn test_name(path: &str) -> Option<&str> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.strip_suffix(".test.nybl")
+}
+
+/// Run a game's tests: every `pub fn test_*` in every `<name>.test.nybl`,
+/// or only those whose name, as `<file name>::<function>`, contains
+/// `filter`.
+///
+/// Each test runs in a new world loaded from `source`. A test that fails
+/// or errors is reported and the rest still run.
+pub fn run_tests(source: &dyn ContentSource, filter: Option<&str>) -> TestReport {
+    let mut report = TestReport {
+        tests: Vec::new(),
+        problems: Vec::new(),
+        content: Vec::new(),
+    };
+    let mut paths = match source.list() {
+        Ok(paths) => paths,
+        Err(problem) => {
+            report.problems.push(Diagnostic::content("", None, problem));
+            return report;
+        }
+    };
+    paths.sort();
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut loaded = false;
+    for path in &paths {
+        let Some(name) = test_name(path) else {
+            continue;
+        };
+        let problem = match (check_name(name), seen.get(name)) {
+            (Err(problem), _) => Some(problem),
+            (Ok(()), Some(first)) => Some(format!(
+                "`{name}` is already defined by {first}; names are unique across the whole game"
+            )),
+            (Ok(()), None) => None,
+        };
+        if let Some(problem) = problem {
+            report
+                .problems
+                .push(Diagnostic::content(path, None, problem));
+            continue;
+        }
+        seen.insert(name, path);
+        let file = TestFile { source, path, name };
+        if let Err(problems) = file.run(filter, &mut report, &mut loaded) {
+            report.problems.extend(problems);
+        }
+    }
+    report
+}
+
+/// One test file being run.
+struct TestFile<'a> {
+    source: &'a dyn ContentSource,
+    path: &'a str,
+    name: &'a str,
+}
+
+impl TestFile<'_> {
+    /// Run the file's tests that `filter` picks, adding each to `report`.
+    /// Returns why the file cannot be run, if it cannot.
+    fn run(
+        &self,
+        filter: Option<&str>,
+        report: &mut TestReport,
+        loaded: &mut bool,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let at = |line: Option<u32>, message: String| Diagnostic::content(self.path, line, message);
+        let bytes = self
+            .source
+            .read(self.path)
+            .map_err(|problem| vec![at(None, problem)])?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| vec![at(None, "the file is not UTF-8 text".to_string())])?;
+        let statements = nybl::parse(&text).map_err(|error| {
+            let failure = Failure::from_nybl(&error);
+            vec![at(failure.line, failure.message)]
+        })?;
+        let mut problems = Vec::new();
+        let stray = script::top_level_statements(
+            &statements,
+            "a test file",
+            "every test starts from nothing",
+            "put it inside a test function",
+        );
+        for (line, message) in stray {
+            problems.push(at(Some(line), message));
+        }
+        let mut tests: Vec<(u32, String)> = Vec::new();
+        for (function, line) in wiring::public_functions(&statements) {
+            if function.starts_with("test_") {
+                tests.push((line, function));
+            } else {
+                problems.push(at(
+                    Some(line),
+                    format!(
+                        "`pub fn {function}` is not a test: a test is named `test_<name>`. Drop `pub` from a helper function"
+                    ),
+                ));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        tests.sort();
+
+        for (line, function) in tests {
+            let name = format!("{}::{function}", self.name);
+            if filter.is_some_and(|filter| !name.contains(filter)) {
+                continue;
+            }
+            let mut world = World::new(TEST_SEED);
+            world.load_content(self.source, false);
+            let loading = world.drain_diagnostics();
+            if !std::mem::replace(loaded, true) {
+                report.content = loading;
+            }
+            // The file as a whole failing to load is the file's problem,
+            // not each test's.
+            let mut instance = script::load_functions(&world.defs, &text)
+                .map_err(|failure| vec![self.located(&world, &failure)])?;
+            let mut host = TestHost {
+                world: &mut world,
+                file: self.path,
+                compared: None,
+            };
+            let result = instance.call(&function, &[], &mut host);
+            let compared = host.compared.take();
+            let failure = result.err().map(|error| {
+                let located = self.located(&world, &Failure::from_nybl(&error));
+                let (expected, actual) = compared.unzip();
+                TestFailure {
+                    file: located.file,
+                    line: located.line,
+                    message: located.message,
+                    expected,
+                    actual,
+                }
+            });
+            report.tests.push(TestResult {
+                name,
+                file: self.path.to_string(),
+                line,
+                passed: failure.is_none(),
+                failure,
+                diagnostics: world.drain_diagnostics(),
+            });
+        }
+        Ok(())
+    }
+
+    /// A failure with the file its line is in: this file, or the module it
+    /// happened in.
+    fn located(&self, world: &World, failure: &Failure) -> Diagnostic {
+        let file = match world.defs.modules.get(&failure.module) {
+            Some(module) => module.file.as_str(),
+            None => self.path,
+        };
+        Diagnostic::content(file, failure.line, failure.message.as_str())
+    }
+}
+
+/// What a test function can reach: its world, to drive as well as read.
+struct TestHost<'a> {
+    world: &'a mut World,
+    /// The test file, for what the test prints and for requests that
+    /// cannot be carried out.
+    file: &'a str,
+    /// What the assertion that failed compared: expected, then actual.
+    compared: Option<(Json, Json)>,
+}
+
+impl TestHost<'_> {
+    /// Serve one of the functions only a test has. `None` for any other.
+    fn test_call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
+        let function = TEST_API.iter().find(|function| function.name == name)?;
+        let usage = || NyblError::runtime(format!("usage: {}", function.signature), line);
+        let number = |value: &Nv| match value {
+            Nv::Number(value) => Some(*value),
+            Nv::Int(value) => Some(*value as f64),
+            _ => None,
+        };
+        // A failed assertion is fatal, so that the test cannot catch it and
+        // pass.
+        let mut fail = |message: String, expected: Json, actual: Json| {
+            self.compared = Some((expected, actual));
+            Err(NyblError::fatal(message, line))
+        };
+        Some(match (name, args) {
+            ("step", []) => {
+                self.world.step();
+                Ok(Nv::None)
+            }
+            ("step", [Nv::Int(steps)]) if (1..=MAX_STEPS).contains(steps) => {
+                for _ in 0..*steps {
+                    self.world.step();
+                }
+                Ok(Nv::None)
+            }
+            ("step", [Nv::Int(_)]) => Err(NyblError::runtime(
+                format!("step(n) takes between 1 and {MAX_STEPS} steps"),
+                line,
+            )),
+            ("set_action", [Nv::Str(action), Nv::Bool(held), rest @ ..]) if rest.len() <= 1 => {
+                let value = match rest.first() {
+                    Some(value) => number(value).filter(|value| value.is_finite()),
+                    None => Some(f64::from(u8::from(*held))),
+                };
+                let declared = self
+                    .world
+                    .defs
+                    .settings
+                    .actions
+                    .contains_key(action.as_str());
+                match (declared, value) {
+                    (false, _) => Err(NyblError::runtime(
+                        format!("unknown action `{action}`: add it to `actions` in game.ron"),
+                        line,
+                    )),
+                    (true, None) => Err(usage()),
+                    (true, Some(value)) => {
+                        self.world.set_action(action.as_str(), *held, value);
+                        Ok(Nv::None)
+                    }
+                }
+            }
+            ("seed", [Nv::Int(seed)]) => {
+                self.world.state.rng = *seed as u64;
+                Ok(Nv::None)
+            }
+            ("assert", [Nv::Bool(true)] | [Nv::Bool(true), Nv::Str(_)]) => Ok(Nv::None),
+            ("assert", [found] | [found, Nv::Str(_)]) => {
+                let message = match args.get(1) {
+                    Some(Nv::Str(message)) => format!("assertion failed: {message}"),
+                    _ => "assertion failed".to_string(),
+                };
+                fail(message, Json::Bool(true), script::to_json(found))
+            }
+            ("assert_eq", [actual, expected]) => match values_equal(actual, expected) {
+                true => Ok(Nv::None),
+                false => fail(
+                    format!(
+                        "assert_eq failed: expected {}, found {}",
+                        expected.inspect(),
+                        actual.inspect()
+                    ),
+                    script::to_json(expected),
+                    script::to_json(actual),
+                ),
+            },
+            ("assert_near", [actual, expected, tolerance]) => {
+                let (Some(found), Some(wanted), Some(within)) =
+                    (number(actual), number(expected), number(tolerance))
+                else {
+                    return Some(Err(usage()));
+                };
+                // Written so that a NaN fails.
+                match (found - wanted).abs() <= within {
+                    true => Ok(Nv::None),
+                    false => fail(
+                        format!(
+                            "assert_near failed: expected {} within {}, found {}",
+                            expected.inspect(),
+                            tolerance.inspect(),
+                            actual.inspect()
+                        ),
+                        script::to_json(expected),
+                        script::to_json(actual),
+                    ),
+                }
+            }
+            _ => Err(usage()),
+        })
+    }
+}
+
+impl NyblHost for TestHost<'_> {
+    fn call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
+        if let Some(result) = self.test_call(name, args, line) {
+            return Some(result);
+        }
+        // The host API a handler has, each request carried out at once.
+        let world = &mut *self.world;
+        let (result, requests) =
+            script::call_outside(&world.defs, &world.state, &world.scripts, name, args, line);
+        let result = result?;
+        if result.is_ok() {
+            for message in world.carry_out(requests, self.file) {
+                self.on_print(&message);
+            }
+        }
+        Some(result)
+    }
+
+    fn on_print(&mut self, message: &str) {
+        self.world
+            .diagnostics
+            .push(DiagnosticKind::Log, self.file, None, message);
+    }
+
+    fn function_hint(&self) -> &str {
+        static HINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        HINT.get_or_init(|| {
+            let names: Vec<&str> = TEST_API
+                .iter()
+                .chain(HOST_API)
+                .map(|function| function.name)
+                .collect();
+            format!("a test can call: {}", names.join(", "))
+        })
+    }
+
+    fn resolve_module(&mut self, name: &str) -> Option<Result<String, NyblError>> {
+        script::module_source(&self.world.defs, name).map(Ok)
+    }
+}

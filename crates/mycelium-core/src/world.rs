@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sgl_core::math::Vec2;
 
 use crate::defs::{Definitions, Overrides, PrefabNode, REMOVED, RecordDef, SPAWNED, TRANSFORM};
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::script::Scripts;
 use crate::step::{Link, Queued, Target};
+use crate::trace::Trace;
 use crate::value::{EntityId, Value};
 
 /// Deepest an entity may sit below the entity a prefab is spawned as.
@@ -35,14 +36,16 @@ pub(crate) struct Entity {
 
 /// An entity's place in one build of a prefab: the entity the build began
 /// at, and the position among its siblings at each level down from there.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Origin {
     pub root: EntityId,
     pub path: Vec<u32>,
 }
 
 /// One input action as the app last set it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Action {
     pub held: bool,
     pub value: f64,
@@ -158,6 +161,8 @@ pub struct World {
     /// The content files whose present text is not what is running, each
     /// with why. A reload tries them again.
     pub(crate) stale: BTreeMap<String, Vec<Diagnostic>>,
+    /// The record of recent activity, while the app has it switched on.
+    pub(crate) trace: Option<Trace>,
 }
 
 impl World {
@@ -187,6 +192,7 @@ impl World {
             chain: Vec::new(),
             delivered: 0,
             stale: BTreeMap::new(),
+            trace: None,
         };
         crate::builtins::install(&mut world);
         world
@@ -590,10 +596,11 @@ impl World {
 }
 
 /// The handler call an effect came from: the event being handled, and the
-/// behaviour and script line that asked.
+/// entity, behaviour and script line that asked.
 #[derive(Clone, Copy)]
 pub(crate) struct Cause<'a> {
     pub link: usize,
+    pub entity: EntityId,
     pub behaviour: &'a str,
     pub line: u32,
 }

@@ -1,0 +1,310 @@
+//! Snapshot and restore: the whole world as JSON, at a step boundary.
+//!
+//! A snapshot holds everything that persists from one step to the next and
+//! nothing else: the entities with their components, hierarchy, behaviours
+//! and the prefab each was built from, the scene, the tick, the random
+//! stream's position, input actions and the events waiting to be delivered.
+//! Definitions and scripts are not in it. They come from content, so a
+//! snapshot is restored into a world that has the same content loaded.
+//!
+//! Values are written by field name and read back against the loaded
+//! declarations, which is also how a snapshot that no longer fits them is
+//! found out.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
+
+use crate::defs::RecordDef;
+use crate::step::{Queued, Target};
+use crate::value::{EntityId, FieldType, Value};
+use crate::world::{Action, Entity, Origin, State, World};
+
+/// The snapshot format this build writes and reads.
+const FORMAT: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    format: u32,
+    tick: u64,
+    /// The random stream's position.
+    rng: u64,
+    /// The id the next entity will take.
+    next_id: u64,
+    root: EntityId,
+    scene: Option<EntityId>,
+    scene_name: Option<String>,
+    /// A scene change a script asked for, applied when the next step starts.
+    pending_scene: Option<String>,
+    actions: BTreeMap<String, Action>,
+    /// The events waiting to be delivered, first in first.
+    queue: Vec<SavedEvent>,
+    entities: Vec<SavedEntity>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedEvent {
+    name: String,
+    /// The entity it is addressed to; `null` for a broadcast.
+    target: Option<EntityId>,
+    payload: Map<String, Json>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedEntity {
+    id: EntityId,
+    parent: Option<EntityId>,
+    children: Vec<EntityId>,
+    prefab: Option<String>,
+    /// Its place in the build of the prefab it came from, which a reload
+    /// uses to bring it to an edit of that prefab.
+    origin: Option<Origin>,
+    behaviours: Vec<String>,
+    /// Component name to field name to value.
+    components: BTreeMap<String, Map<String, Json>>,
+    /// Removed since the last step, and deleted when the next one ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removing: bool,
+}
+
+impl World {
+    /// The whole world as JSON. Take it between steps: with
+    /// [`World::restore`] it gives back a world that steps exactly as this
+    /// one will.
+    pub fn snapshot(&self) -> String {
+        let state = &self.state;
+        let entities = state
+            .entities
+            .iter()
+            .map(|(id, entity)| SavedEntity {
+                id: *id,
+                parent: entity.parent,
+                children: entity.children.clone(),
+                prefab: entity.prefab.clone(),
+                origin: entity.origin.clone(),
+                behaviours: entity.behaviours.clone(),
+                components: entity
+                    .components
+                    .iter()
+                    .filter_map(|(name, values)| {
+                        let def = self.defs.components.get(name)?;
+                        Some((name.clone(), record_to_json(def, values)))
+                    })
+                    .collect(),
+                removing: entity.removing,
+            })
+            .collect();
+        let queue = state
+            .queue
+            .iter()
+            .filter_map(|queued| {
+                let def = self.defs.events.get(&queued.name)?;
+                Some(SavedEvent {
+                    name: queued.name.clone(),
+                    target: match queued.target {
+                        Target::Entity(id) => Some(id),
+                        Target::Broadcast => None,
+                    },
+                    payload: record_to_json(def, &queued.payload),
+                })
+            })
+            .collect();
+        let snapshot = Snapshot {
+            format: FORMAT,
+            tick: state.tick,
+            rng: state.rng,
+            next_id: state.next_id,
+            root: state.root,
+            scene: state.scene,
+            scene_name: state.scene_name.clone(),
+            pending_scene: state.pending_scene.clone(),
+            actions: state.actions.clone(),
+            queue,
+            entities,
+        };
+        serde_json::to_string(&snapshot).expect("a snapshot is plain data with string keys")
+    }
+
+    /// Replace the world's state with a snapshot's. Call it between steps,
+    /// on a world that has the content loaded the snapshot was taken under.
+    ///
+    /// A snapshot that does not fit what is loaded is refused with the
+    /// reason, and the world is left exactly as it was: a component, event,
+    /// behaviour, input action or pending scene that is not declared, or a
+    /// value that is missing, unknown or of the wrong type for its field.
+    pub fn restore(&mut self, snapshot: &str) -> Result<(), String> {
+        let snapshot: Snapshot = serde_json::from_str(snapshot)
+            .map_err(|error| format!("the snapshot cannot be read: {error}"))?;
+        if snapshot.format != FORMAT {
+            return Err(format!(
+                "the snapshot is in format {}, and this engine reads format {FORMAT}",
+                snapshot.format
+            ));
+        }
+        let defs = &self.defs;
+
+        let mut entities = BTreeMap::new();
+        for saved in snapshot.entities {
+            let id = saved.id;
+            if id.0 == 0 || id.0 >= snapshot.next_id {
+                return Err(format!(
+                    "entity {id}: its id is not below next_id, {}",
+                    snapshot.next_id
+                ));
+            }
+            for behaviour in &saved.behaviours {
+                if !defs.behaviours.contains_key(behaviour) {
+                    return Err(format!(
+                        "entity {id}: behaviour `{behaviour}` is not loaded"
+                    ));
+                }
+            }
+            let mut components = BTreeMap::new();
+            for (name, fields) in &saved.components {
+                let def = defs
+                    .components
+                    .get(name)
+                    .ok_or_else(|| format!("entity {id}: component `{name}` is not declared"))?;
+                let values =
+                    record_from_json(def, fields).map_err(|why| format!("entity {id}: {why}"))?;
+                components.insert(name.clone(), values);
+            }
+            let entity = Entity {
+                parent: saved.parent,
+                children: saved.children,
+                prefab: saved.prefab,
+                origin: saved.origin,
+                behaviours: saved.behaviours,
+                components,
+                removing: saved.removing,
+            };
+            if entities.insert(id, entity).is_some() {
+                return Err(format!("entity {id} is in the snapshot twice"));
+            }
+        }
+        if !entities.contains_key(&snapshot.root) {
+            return Err(format!(
+                "the root entity, {}, is not in the snapshot",
+                snapshot.root
+            ));
+        }
+
+        let mut queue = VecDeque::new();
+        for saved in snapshot.queue {
+            let name = &saved.name;
+            let def = defs
+                .events
+                .get(name)
+                .ok_or_else(|| format!("queued event `{name}` is not declared"))?;
+            let payload = record_from_json(def, &saved.payload)
+                .map_err(|why| format!("queued event: {why}"))?;
+            queue.push_back(Queued {
+                name: saved.name,
+                target: saved.target.map_or(Target::Broadcast, Target::Entity),
+                payload,
+                link: None,
+            });
+        }
+        if let Some(name) = snapshot
+            .actions
+            .keys()
+            .find(|name| !defs.settings.actions.contains_key(*name))
+        {
+            return Err(format!("input action `{name}` is not declared in game.ron"));
+        }
+        if let Some(prefab) = &snapshot.pending_scene
+            && !defs.prefabs.contains_key(prefab)
+        {
+            return Err(format!(
+                "the pending scene, `{prefab}`, is not a loaded prefab"
+            ));
+        }
+
+        // Everything fits. From here on nothing can fail.
+        self.state = State {
+            entities,
+            next_id: snapshot.next_id,
+            root: snapshot.root,
+            scene: snapshot.scene,
+            scene_name: snapshot.scene_name,
+            pending_scene: snapshot.pending_scene,
+            tick: snapshot.tick,
+            rng: snapshot.rng,
+            queue,
+            actions: snapshot.actions,
+        };
+        self.chain.clear();
+        self.delivered = 0;
+        Ok(())
+    }
+}
+
+/// A record's values by field name.
+fn record_to_json(def: &RecordDef, values: &[Value]) -> Map<String, Json> {
+    def.fields
+        .iter()
+        .zip(values)
+        .map(|(field, value)| {
+            let json = serde_json::to_value(value).unwrap_or(Json::Null);
+            (field.name.clone(), json)
+        })
+        .collect()
+}
+
+/// Read a record written by field name: every declared field, and no other.
+fn record_from_json(def: &RecordDef, fields: &Map<String, Json>) -> Result<Vec<Value>, String> {
+    let name = &def.name;
+    if let Some(unknown) = fields.keys().find(|field| def.field_index(field).is_none()) {
+        return Err(format!(
+            "`{name}` has no field `{unknown}`; its fields are: {}",
+            def.field_names()
+        ));
+    }
+    def.fields
+        .iter()
+        .map(|field| {
+            let json = fields
+                .get(&field.name)
+                .ok_or_else(|| format!("`{name}` is missing its field `{}`", field.name))?;
+            value_from_json(json, &field.ty).map_err(|why| format!("{name}.{}: {why}", field.name))
+        })
+        .collect()
+}
+
+/// Read one value as a `ty`. The declared type decides the reading: a
+/// number is an entity id for an `Entity` field.
+fn value_from_json(json: &Json, ty: &FieldType) -> Result<Value, String> {
+    let number = |json: &Json| json.as_f64();
+    let read = match (ty, json) {
+        (FieldType::Bool, Json::Bool(value)) => Some(Value::Bool(*value)),
+        (FieldType::Int, json) => json.as_i64().map(Value::Int),
+        (FieldType::Float, json) => number(json).map(Value::Float),
+        (FieldType::Str, Json::String(value)) => Some(Value::Str(value.clone())),
+        (FieldType::Vec2, Json::Object(map)) if map.len() == 2 => map
+            .get("x")
+            .and_then(number)
+            .zip(map.get("y").and_then(number))
+            .map(|(x, y)| Value::Vec2(x, y)),
+        (FieldType::Entity, Json::Null) => Some(Value::Entity(None)),
+        (FieldType::Entity, json) => json
+            .as_u64()
+            .filter(|id| *id > 0)
+            .map(|id| Value::Entity(Some(EntityId(id)))),
+        (FieldType::List(item), Json::Array(items)) => {
+            return items
+                .iter()
+                .map(|json| value_from_json(json, item))
+                .collect::<Result<_, _>>()
+                .map(Value::List);
+        }
+        _ => None,
+    };
+    match read {
+        Some(value) => ty.check(value),
+        None => Err(format!("expected {ty}, found {json}")),
+    }
+}

@@ -44,8 +44,11 @@ impl Files {
         };
         for path in paths {
             let Some((kind, name)) = FileKind::of(&path) else {
-                if path.ends_with(".ron") || path.ends_with(".nybl") {
-                    let why = "the file name does not say what this is; expected game.ron, <name>.component.ron, <name>.event.ron, <name>.ask.ron, <name>.prefab.ron, <name>.behaviour.nybl or <name>.module.nybl";
+                // A test file is run by the test runner and is no part of
+                // the game.
+                let test = crate::testing::test_name(&path).is_some();
+                if !test && (path.ends_with(".ron") || path.ends_with(".nybl")) {
+                    let why = "the file name does not say what this is; expected game.ron, <name>.component.ron, <name>.event.ron, <name>.ask.ron, <name>.prefab.ron, <name>.behaviour.nybl, <name>.module.nybl or <name>.test.nybl";
                     files.rejected.push((path, why.to_string()));
                 }
                 continue;
@@ -239,6 +242,13 @@ impl World {
     /// else still loads, so one bad file does not take the game down.
     /// Returns whether every file loaded cleanly.
     pub fn load_project(&mut self, source: &dyn ContentSource) -> bool {
+        self.load_content(source, true)
+    }
+
+    /// Load a game's content. With `start`, build the root entity from its
+    /// prefab and load the start scene; without, the world holds the bare
+    /// root entity and nothing else.
+    pub(crate) fn load_content(&mut self, source: &dyn ContentSource, start: bool) -> bool {
         let files = match source.list() {
             Ok(paths) => Files::index(paths),
             Err(problem) => {
@@ -279,7 +289,7 @@ impl World {
         let usable = |prefab: &Option<String>| {
             prefab
                 .clone()
-                .filter(|prefab| self.defs.prefabs.contains_key(prefab))
+                .filter(|prefab| start && self.defs.prefabs.contains_key(prefab))
         };
         let (root, scene) = (
             usable(&self.defs.settings.root),

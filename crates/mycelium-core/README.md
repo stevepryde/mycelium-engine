@@ -1,11 +1,12 @@
 # mycelium-core
 
 The world, its definitions, project loading and hot reload, Nybl behaviour
-hosting and the fixed step. No window, renderer, clock, socket or file
-watching; builds for `wasm32-unknown-unknown`.
+hosting and the fixed step; and the tools for checking a game: snapshot and
+restore, game tests, eval and the trace. No window, renderer, clock, socket
+or file watching; builds for `wasm32-unknown-unknown`.
 
-This file is the reference for what goes in a game's content directory and
-how the engine runs it.
+This file is the reference for what goes in a game's content directory, how
+the engine runs it and how it is checked.
 
 ## Files
 
@@ -21,6 +22,7 @@ however you like.
 | `<name>.behaviour.nybl` | Behaviour script | behaviour `<name>` |
 | `<name>.ask.ron` | Ask declaration | ask `<name>` |
 | `<name>.module.nybl` | Shared Nybl module | module `<name>` |
+| `<name>.test.nybl` | Game tests | the tests of `<name>` |
 
 - A name is lower snake case (`a-z`, `0-9`, `_`, starting with a letter) and
   not a Nybl keyword.
@@ -28,6 +30,9 @@ however you like.
   different folders is an error.
 - Any other `.ron` or `.nybl` file is reported. Files with other extensions
   are assets and are ignored here.
+- A test file is never part of the game: a world that is played does not
+  load it, report it or reload it. Only the test runner reads it. See Game
+  tests.
 - The engine declares the component `transform`, the drawing components and
   the events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`
   and `action_released`. A game cannot redeclare anything the engine
@@ -549,6 +554,233 @@ of another prefab or the loaded scene, is brought to the edit:
 An entity made in code is not accounted for by any prefab: rule 2 and the
 defaults apply to it.
 
+## Snapshot and restore
+
+`World::snapshot()` returns the whole world as one line of JSON.
+`World::restore(&snapshot)` replaces a world's state with it. Both are
+called between steps.
+
+**Restoring and stepping gives exactly the world that stepping the original
+gives**: the same entities, values, random draws and events, step after
+step.
+
+A snapshot holds everything that persists from one step to the next:
+
+| Field | Holds |
+| --- | --- |
+| `format` | `1`. |
+| `tick` | Steps taken. |
+| `rng` | The random stream's position. |
+| `next_id` | The id the next entity takes. Ids are never reused. |
+| `root`, `scene`, `scene_name` | The root entity, the scene entity and the scene's prefab. |
+| `pending_scene` | A scene change a handler asked for, due when the next step starts. |
+| `actions` | Each input action that has been set: `held` and `value`. |
+| `queue` | The events waiting for the next step, in order: `name`, `target` (an entity id, or `null` for a broadcast) and `payload`. |
+| `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. |
+
+Component and payload values are written by field name, as
+`{"component": {"field": value}}`: a `Vec2` as `{"x", "y"}`, an `Entity` as
+its id or `null`. `prefab` and `origin` are what the entity was built from
+and its place in that build, which is how a later prefab edit finds it.
+
+Definitions and scripts are not in a snapshot. They come from content, so
+a snapshot is restored into a world that has the same content loaded,
+whatever seed it was created with and whatever it has done since. The
+trace and undrained diagnostics are not world state and are left alone.
+
+**A snapshot that no longer fits what is loaded is refused.** `restore`
+returns the reason and the world is exactly as it was. It does not fit
+when:
+
+- an entity has a component that is not declared, or the component's
+  fields are not exactly the declared ones, or a value is not of its
+  field's type;
+- a queued event is not declared, or its payload does not fit likewise;
+- an entity has a behaviour that is not loaded;
+- an input action is not declared in `game.ron`;
+- the pending scene is not a loaded prefab.
+
+A prefab that has been edited or deleted since does not stop a restore:
+the entities come back as they were, and are not brought to the edit.
+
+## Game tests
+
+A test file is `<name>.test.nybl`, anywhere in the content directory. Each
+`pub fn test_<something>()` in it is one test.
+
+Take a paddle that climbs at `speed` units a second while the action `up`
+is held and counts presses, in a game that steps 60 times a second:
+
+```nybl
+// paddle.test.nybl
+pub fn test_holding_up_climbs() {
+    let paddle = spawn("paddle")
+    set_action("up", true)
+    step(30)
+    assert_eq(get(paddle, "paddle").presses, 1)
+    assert_near(get(paddle, "transform").position.y, 60.0, 0.000001)
+
+    set_action("up", false)
+    send_to(paddle, "shove", {"by": 2.5})
+    step()
+    assert_eq(get(paddle, "transform").position.x, 2.5)
+}
+```
+
+- **Each test runs in a world of its own**, made new for it from the game's
+  content. It holds the bare root entity and nothing else: the `root`
+  prefab is not built and `start_scene` is not loaded. The test puts in
+  what it needs with `spawn` or `load_scene`. Nothing carries over from one
+  test to the next.
+- A test takes no parameters. A helper is a plain `fn`; any other `pub fn`
+  is an error. The top level holds `fn`, `const`, `struct`, `enum`,
+  methods and `use`: a top-level `let`, or any other statement, is an
+  error. `use` imports the game's modules and `std` as in a behaviour.
+- A test's name is `<file name>::<function>`: `paddle::test_holding_up_climbs`.
+  File names are unique across the game, like every other kind.
+- Every test world starts from seed 1, so a test gives the same result
+  every run. `seed(n)` sets another.
+- A test fails at the first assertion that does not hold, or the first
+  error. It cannot catch either with `try_call`. One failing test, or one
+  test file that does not load, never stops the others.
+- The limits per call apply to a test as to a handler: `max_script_steps`
+  interpreter steps for the test function itself, not counting the
+  handlers that run inside `step`.
+
+### Test host API
+
+A test has the whole host API of a behaviour except `components`, and no
+`me`. Unlike in a handler, **every request is carried out at once**:
+`spawn` returns the id of an entity that exists, `set` has changed the
+field and `load_scene` has loaded the scene when the call returns. As in a
+game, `spawned` and the events a test sends are delivered by the next
+`step`, and a removed entity is hidden at once and deleted when the next
+step ends.
+
+A request that names what is not there fails at its line instead of doing
+nothing: `set`, `remove` and `send_to` on an entity that does not exist,
+`set` on an entity without that component.
+
+On top of that (`TEST_API`):
+
+| Function | Does |
+| --- | --- |
+| `step(n?)` | Advances the world by `n` fixed steps, from 1 to 100,000; one if left out. |
+| `set_action(action, held, value?)` | Sets an input action declared in `game.ron`, as the client does. `value` defaults to 1 when held and 0 when not. |
+| `seed(n)` | Restarts the random stream from seed `n`. |
+| `assert(condition, message?)` | Fails unless `condition` is `true`. |
+| `assert_eq(actual, expected)` | Fails unless the two are equal, as `==` has it: `1 == 1.0`, and records and lists compare field by field. |
+| `assert_near(actual, expected, tolerance)` | Fails unless two numbers are within `tolerance`. Use it for anything computed from floats. |
+
+### Running tests
+
+```rust
+let report = mycelium_core::run_tests(&DiskSource::new("game"), None);
+```
+
+`run_tests(source, filter)` runs every test, or with `Some(text)` those
+whose name contains `text`: `"paddle::"` for one file,
+`"paddle::test_holding_up_climbs"` for one test. It returns a `TestReport`,
+which serialises to plain JSON:
+
+- `tests`: one `TestResult` per test that ran, by file path and then in the
+  order the file declares them: `name`, `file`, `line`, `passed`, `failure`
+  and `diagnostics`.
+- `failure`: `file`, `line` and `message` of the assertion or error. For an
+  assertion, `expected` and `actual` hold the two values as JSON; for
+  `assert`, `true` and what it was given. An error has neither. `file` is
+  the test file, or the module the line is in.
+- `diagnostics`: what the test's world reported while the test ran, such
+  as a handler that failed, and what the test printed, as `Log`. A test
+  with diagnostics still passes if its assertions hold.
+- `problems`: the test files that could not be run, each with why and its
+  line. None of that file's tests ran.
+- `content`: what loading the game's content reported, once for the whole
+  run.
+
+## Eval
+
+`World::eval(source)` evaluates a Nybl snippet against the live world,
+between steps.
+
+```rust
+let read = world.eval(r#"get(root(), "score")"#)?;
+// read.value == json!({"left": 3, "right": 0})
+world.eval(r#"set(root(), "score", "right", 5)"#)?;
+```
+
+- The snippet has the host API of a behaviour except `components`, and no
+  `me`. It may `use` the game's modules.
+- It returns the value of its last expression as plain JSON, `null` if it
+  does not end in one, and what it printed, as `output`. A record is an
+  object, a `Vec2` is `{"x", "y"}`, an entity is its id.
+- As in a handler, its requests change nothing while it runs: `get` shows
+  the world as it was. When it ends normally they are carried out at once,
+  in the order it made them. `load_scene` loads the scene then, not at the
+  next step. Events it sends are delivered by the next step.
+- **A snippet that fails changes nothing**: no request of it is carried
+  out and no random number is consumed. It returns an `EvalError` with the
+  `line`, the `message` and the `output` so far.
+- A request that names what is not there fails at its line, as in a test.
+- Nothing it declares outlives it. The limits per call apply.
+
+## Trace
+
+The trace is a record of recent events, the handlers that ran for each,
+and what each handler changed and asked for. It answers "which handler
+changed this field" and "what caused this event".
+
+It is off in a new world, and then costs nothing but a check per handler.
+`World::set_tracing(true)` switches it on; `set_tracing(false)` switches
+it off and discards it. `World::trace(entity, event)` returns it, oldest
+event first, as plain data that serialises to JSON.
+
+```json
+{
+  "id": 2, "tick": 1, "event": "score_up", "target": 1,
+  "payload": { "amount": 2 },
+  "cause": { "id": 1, "event": "press", "entity": 4, "behaviour": "button", "line": 2 },
+  "handlers": [
+    {
+      "entity": 1, "behaviour": "scorekeeper",
+      "changes": [
+        { "entity": 1, "component": "score", "field": "total", "old": 0, "new": 2 }
+      ],
+      "spawned": [], "removed": [], "sent": [], "scene": null, "failures": []
+    }
+  ]
+}
+```
+
+- One entry is one delivered event: its `id` (counting up from 1 since
+  tracing was switched on), `tick`, name, `target` (`null` for a
+  broadcast) and `payload`. An event nothing handled is there with no
+  handlers.
+- `cause` is the handler that caused it: the `id` and name of the event
+  that handler was handling, its entity and behaviour, and the script line
+  that asked. It is set for an event a handler sent, and for the `spawned`
+  and `removed` its requests led to. It is `null` for an event from the
+  engine or the app: `tick`, input, a scene change, `World::send`, eval.
+- `handlers` are the handlers that ran, in order. `changes` are the fields
+  a handler changed, old to new: its own entity's through the `me` it
+  returned, another entity's through `set`. `spawned`, `removed`, `sent`
+  and `scene` are what it asked for.
+- `failures` are diagnostics: the handler's own failure, an answer that
+  failed or an ask that was refused inside it, a request that could not be
+  carried out, an event dropped at a loop bound. Every failure is there,
+  not only the first per line. A handler that failed has no changes or
+  requests.
+- `trace(Some(entity), ..)` keeps the events addressed to that entity or
+  with a handler that touched it: ran on it, changed it, spawned it or a
+  child of it, removed it or sent it an event. Of each event it keeps
+  those handlers only. `trace(.., Some(name))` keeps the events of that
+  name.
+- The trace holds 4,096 records (`TRACE_CAPACITY`), an event and a handler
+  run counting one each. Past that the oldest events are dropped whole;
+  the newest event is always kept.
+- What engine systems, eval and the Rust write API change is not traced.
+  The trace is not world state: a snapshot does not hold it.
+
 ## Embedding
 
 ```rust
@@ -567,10 +799,12 @@ for report in world.drain_diagnostics() { /* show it */ }
   `field`, `transform`, `world_transform`, `parent`, `children`,
   `behaviours`, `entity_info` (serialises to plain JSON), `definitions`
   (settings, components, events, asks, modules, prefabs, behaviours),
-  `wiring`, `HOST_API`.
+  `wiring`, `HOST_API`, `TEST_API`.
 - Write: `send`, `set_action`, `spawn`, `remove`, `load_scene`,
   `create_entity`, `insert_component`, `set_field`.
 - Reload: `reload(&source, &changed_paths)`, between steps.
+- Check: `snapshot` and `restore`, `eval`, `set_tracing` and `trace`, all
+  between steps; `run_tests(&source, filter)`, which makes its own worlds.
 - Content is read through `ContentSource`: `DiskSource` for a directory,
   `MemorySource` for files held in memory.
 - A `World` is not `Send`: Nybl values are reference counted.

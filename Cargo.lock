@@ -1537,6 +1537,7 @@ version = "0.1.0"
 dependencies = [
  "nybl-lang",
  "serde",
+ "serde_json",
  "sgl-core",
 ]
 

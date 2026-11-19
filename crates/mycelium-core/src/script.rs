@@ -12,8 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use nybl::parser::StmtKind;
-use nybl::{NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, Value as Nv};
+use nybl::{
+    NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt, Value as Nv,
+};
 use serde::Serialize;
+use serde_json::Value as Json;
 use sgl_core::SplitMix64;
 
 use crate::defs::{
@@ -51,6 +54,10 @@ const ENGINE_MODULE: &str = "mycelium";
 /// its deepest when it asks, within a main thread's stack in an unoptimised
 /// build.
 const MAX_ASK_DEPTH: usize = 4;
+
+/// Stands in `Host::running` for a caller that is not a behaviour: an eval
+/// snippet or a game test.
+const OUTSIDE: &str = "";
 
 /// The host functions that would change the world, which a script may not
 /// call while it answers an ask. The random stream's position is part of
@@ -258,7 +265,7 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    fn from_nybl(error: &NyblError) -> Self {
+    pub(crate) fn from_nybl(error: &NyblError) -> Self {
         let module = error
             .source_context
             .as_ref()
@@ -574,21 +581,14 @@ pub(crate) fn load_module(
         vec![at(failure.line, failure.message)]
     })?;
     let mut problems = Vec::new();
-    for statement in &statements {
-        let message = match &statement.kind {
-            StmtKind::FnDecl { .. }
-            | StmtKind::MethodDecl { .. }
-            | StmtKind::Let { is_const: true, .. }
-            | StmtKind::Use { .. }
-            | StmtKind::PublicSurface { .. }
-            | StmtKind::StructDecl { .. }
-            | StmtKind::EnumDecl { .. } => continue,
-            StmtKind::Let { name, .. } => format!(
-                "top-level `let {name}` is not allowed in a module: a module holds no state. Use `const` for a constant"
-            ),
-            _ => "a module holds functions, constants and types only: this statement would run in every behaviour that imports it".to_string(),
-        };
-        problems.push(at(Some(statement.line), message));
+    let stray = top_level_statements(
+        &statements,
+        "a module",
+        "a module holds no state",
+        "this statement would run in every behaviour that imports it",
+    );
+    for (line, message) in stray {
+        problems.push(at(Some(line), message));
     }
     let (read, unreadable) = wiring::read(&statements);
     let mut imports = BTreeSet::new();
@@ -616,6 +616,35 @@ pub(crate) fn load_module(
         source: source.to_string(),
         wiring: read,
     })
+}
+
+/// The top-level statements of a file that may hold only functions,
+/// constants and types, as (line, message). `what` names the kind of file;
+/// `no_let` and `no_code` say why it holds nothing else.
+pub(crate) fn top_level_statements(
+    statements: &[Stmt],
+    what: &str,
+    no_let: &str,
+    no_code: &str,
+) -> Vec<(u32, String)> {
+    let mut problems = Vec::new();
+    for statement in statements {
+        let message = match &statement.kind {
+            StmtKind::FnDecl { .. }
+            | StmtKind::MethodDecl { .. }
+            | StmtKind::Let { is_const: true, .. }
+            | StmtKind::Use { .. }
+            | StmtKind::PublicSurface { .. }
+            | StmtKind::StructDecl { .. }
+            | StmtKind::EnumDecl { .. } => continue,
+            StmtKind::Let { name, .. } => format!(
+                "top-level `let {name}` is not allowed in {what}: {no_let}. Use `const` for a constant"
+            ),
+            _ => format!("{what} holds functions, constants and types only: {no_code}"),
+        };
+        problems.push((statement.line, message));
+    }
+    problems
 }
 
 /// Why `path` cannot be imported.
@@ -858,6 +887,91 @@ struct Host<'a> {
     /// answerer of each ask being answered inside it.
     running: Vec<&'a str>,
     reports: Vec<Report>,
+    /// The caller is an eval snippet or a game test, not a handler. Nothing
+    /// else runs between its request and the request being carried out, so
+    /// a request naming an entity that is not there is a mistake, not a
+    /// race, and fails at its line.
+    outside: bool,
+}
+
+/// What a script call made from outside a handler asked for.
+pub(crate) struct Requests {
+    /// Requests, each with the line that made it.
+    pub effects: Vec<(Effect, u32)>,
+    pub rng: u64,
+    pub next_id: u64,
+    pub prints: Vec<String>,
+    pub reports: Vec<Report>,
+}
+
+/// Evaluate a snippet against the world as it is. Returns the value of its
+/// last expression, and what it asked for.
+pub(crate) fn evaluate(
+    defs: &Definitions,
+    state: &State,
+    scripts: &Scripts,
+    source: &str,
+) -> (Result<Json, Failure>, Requests) {
+    let mut host = Host::outside(defs, state, scripts);
+    let result = ReplSession::new()
+        .eval(source, &mut host, &limits(&defs.settings))
+        .map(|value| value.as_ref().map_or(Json::Null, to_json))
+        .map_err(|error| Failure::from_nybl(&error));
+    (result, host.into_requests())
+}
+
+/// Serve one host function called from outside a handler. `None` when the
+/// host API has no such function.
+pub(crate) fn call_outside(
+    defs: &Definitions,
+    state: &State,
+    scripts: &Scripts,
+    name: &str,
+    args: &[Nv],
+    line: u32,
+) -> (Option<Result<Nv, NyblError>>, Requests) {
+    let mut host = Host::outside(defs, state, scripts);
+    let result = host.call(name, args, line);
+    (result, host.into_requests())
+}
+
+/// Load a file of functions that are called from outside a world: a test
+/// file. Its top level runs nothing, so it needs no world.
+pub(crate) fn load_functions(defs: &Definitions, source: &str) -> Result<NyblInstance, Failure> {
+    let mut host = Host::new(defs, None, None);
+    NyblInstance::load(source, &mut host, &limits(&defs.settings))
+        .map_err(|error| Failure::from_nybl(&error))
+}
+
+/// The source of a module a script imports.
+pub(crate) fn module_source(defs: &Definitions, name: &str) -> Option<String> {
+    nybl::stdlib::resolve(name)
+        .or_else(|| defs.modules.get(name).map(|module| module.source.as_str()))
+        .map(str::to_string)
+}
+
+/// A script value as plain JSON. A struct or dict is an object, so a
+/// component reads as `{"field": value}` and a Vec2 as `{"x", "y"}`. A
+/// value JSON has no form for (a function, an enum variant, a float that is
+/// not finite) is the text Nybl shows for it.
+pub(crate) fn to_json(value: &Nv) -> Json {
+    match value {
+        Nv::None => Json::Null,
+        Nv::Bool(value) => Json::Bool(*value),
+        Nv::Int(value) => Json::from(*value),
+        Nv::Number(number) => serde_json::Number::from_f64(*number)
+            .map_or_else(|| Json::String(value.inspect()), Json::Number),
+        Nv::Str(text) => Json::String(text.to_string()),
+        Nv::Array(items) => Json::Array(items.iter().map(to_json).collect()),
+        Nv::Struct(_) | Nv::Dict(_) => Json::Object(
+            members(value)
+                .unwrap_or_default()
+                .iter()
+                .map(|(name, value)| (name.clone(), to_json(value)))
+                .collect(),
+        ),
+        other => Json::String(other.inspect()),
+    }
 }
 
 impl<'a> Host<'a> {
@@ -876,6 +990,24 @@ impl<'a> Host<'a> {
             prints: Vec::new(),
             running: behaviour.into_iter().collect(),
             reports: Vec::new(),
+            outside: false,
+        }
+    }
+
+    /// A host for a caller that is not a handler.
+    fn outside(defs: &'a Definitions, state: &'a State, scripts: &'a Scripts) -> Self {
+        let mut host = Self::new(defs, Some((state, scripts)), Some(OUTSIDE));
+        host.outside = true;
+        host
+    }
+
+    fn into_requests(self) -> Requests {
+        Requests {
+            effects: self.effects,
+            rng: self.rng,
+            next_id: self.next_id,
+            prints: self.prints,
+            reports: self.reports,
         }
     }
 
@@ -997,6 +1129,7 @@ impl<'a> Host<'a> {
                 Err(usage())
             }
         };
+        let outside = self.outside;
 
         let Some((state, _)) = self.world else {
             if !HOST_API.iter().any(|function| function.name == name) {
@@ -1058,6 +1191,15 @@ impl<'a> Host<'a> {
                 }
             }
             Ok((name.to_string(), payload))
+        };
+        // The entity a request is about. A handler may name one that is
+        // gone: that is the ordinary race, and the request does nothing.
+        let present = |index: usize| {
+            let id = entity(index)?;
+            match outside && state.alive(id).is_none() {
+                true => Err(format!("{name}: no entity {id}")),
+                false => Ok(id),
+            }
         };
         let dt = 1.0 / f64::from(defs.settings.tick_rate);
         let id = |id: EntityId| Nv::Int(id.0 as i64);
@@ -1172,7 +1314,7 @@ impl<'a> Host<'a> {
             }
             "remove" => {
                 count(1, 1)?;
-                let target = entity(0)?;
+                let target = present(0)?;
                 if target == state.root {
                     return Err("the root entity cannot be removed".to_string());
                 }
@@ -1183,7 +1325,7 @@ impl<'a> Host<'a> {
                 let first = usize::from(name == "send_to");
                 count(first + 1, first + 2)?;
                 let target = match first {
-                    1 => Target::Entity(entity(0)?),
+                    1 => Target::Entity(present(0)?),
                     _ => Target::Broadcast,
                 };
                 let (event, payload) = event(first)?;
@@ -1208,8 +1350,14 @@ impl<'a> Host<'a> {
                 })?;
                 let value = from_script(&args[3], &def.fields[index].ty)
                     .map_err(|problem| format!("{}.{field}: {problem}", def.name))?;
+                let target = present(0)?;
+                let lacks =
+                    |entity: &crate::world::Entity| !entity.components.contains_key(&def.name);
+                if outside && state.alive(target).is_some_and(lacks) {
+                    return Err(format!("set: entity {target} has no `{}`", def.name));
+                }
                 let effect = Effect::Set {
-                    entity: entity(0)?,
+                    entity: target,
                     component: def.name.clone(),
                     field: index,
                     value,
@@ -1294,13 +1442,6 @@ impl NyblHost for Host<'_> {
     }
 
     fn resolve_module(&mut self, name: &str) -> Option<Result<String, NyblError>> {
-        nybl::stdlib::resolve(name)
-            .or_else(|| {
-                self.defs
-                    .modules
-                    .get(name)
-                    .map(|module| module.source.as_str())
-            })
-            .map(|source| Ok(source.to_string()))
+        module_source(self.defs, name).map(Ok)
     }
 }

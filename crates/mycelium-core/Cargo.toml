@@ -11,3 +11,5 @@ unsafe_code = "forbid"
 nybl-lang.workspace = true
 sgl-core.workspace = true
 serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: a snapshot must give back every float exactly.
+serde_json = { version = "1", features = ["float_roundtrip"] }

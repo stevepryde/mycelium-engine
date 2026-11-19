@@ -20,8 +20,9 @@
 use serde::Serialize;
 
 use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, REMOVED, TICK};
-use crate::diagnostics::DiagnosticKind;
-use crate::script::Effect;
+use crate::diagnostics::{Diagnostic, DiagnosticKind};
+use crate::script::{Effect, Requests};
+use crate::trace::TraceCause;
 use crate::value::{EntityId, Value};
 use crate::world::{Cause, World};
 
@@ -55,6 +56,10 @@ pub(crate) struct Link {
     pub parent: Option<usize>,
     /// Its place in its chain: 1 for an event nothing in the step caused.
     pub depth: u32,
+    /// The entity whose handler caused it, and the line that asked.
+    pub by: Option<(EntityId, u32)>,
+    /// Its id in the trace, once it has been delivered with tracing on.
+    pub traced: Option<u64>,
 }
 
 impl World {
@@ -195,6 +200,8 @@ impl World {
                 sender: Some(cause.behaviour.to_string()),
                 parent: Some(cause.link),
                 depth,
+                by: Some((cause.entity, cause.line)),
+                traced: None,
             });
         }
         self.state.queue.push_back(Queued {
@@ -258,6 +265,8 @@ impl World {
                     sender: None,
                     parent: None,
                     depth: 1,
+                    by: None,
+                    traced: None,
                 });
                 self.chain.len() - 1
             });
@@ -267,6 +276,9 @@ impl World {
 
     /// Run every handler one event reaches.
     fn deliver(&mut self, event: &Queued, link: usize) {
+        if self.trace.is_some() {
+            self.trace_event(event, link);
+        }
         if !self.defs.handled(&event.name) {
             return;
         }
@@ -319,6 +331,9 @@ impl World {
             script
                 .borrow_mut()
                 .call(&self.defs, &self.state, &self.scripts, def, id, event);
+        if let Some(trace) = &mut self.trace {
+            trace.begin_handler(id, behaviour);
+        }
         for message in outcome.prints {
             self.diagnostics
                 .push(DiagnosticKind::Log, &def.file, None, message);
@@ -337,15 +352,38 @@ impl World {
                 self.state.rng = returned.rng;
                 self.state.next_id = returned.next_id;
                 if let Some(entity) = self.state.entities.get_mut(&id) {
+                    if let Some(trace) = &mut self.trace {
+                        for (name, values) in &returned.components {
+                            let Some(def) = self.defs.components.get(name) else {
+                                continue;
+                            };
+                            // A component the entity lacked was shown to
+                            // the handler with its default values.
+                            let defaults;
+                            let old = match entity.components.get(name) {
+                                Some(old) => old,
+                                None => {
+                                    defaults = def.defaults();
+                                    &defaults
+                                }
+                            };
+                            for ((field, old), new) in def.fields.iter().zip(old).zip(values) {
+                                trace.changed(id, name, &field.name, old, new);
+                            }
+                        }
+                    }
                     entity.components.extend(returned.components);
                 }
                 for (effect, line) in returned.effects {
                     let cause = Cause {
                         link,
+                        entity: id,
                         behaviour,
                         line,
                     };
-                    self.apply(effect, cause);
+                    if let Some(skipped) = self.apply(effect, Some(cause)) {
+                        self.report(behaviour, "", Some(line), DiagnosticKind::Script, skipped);
+                    }
                 }
             }
             Err(failure) => self.report(
@@ -356,37 +394,75 @@ impl World {
                 failure.message,
             ),
         }
+        if let Some(trace) = &mut self.trace {
+            trace.end_handler();
+        }
     }
 
-    /// Carry out one request a handler made.
-    fn apply(&mut self, effect: Effect, cause: Cause<'_>) {
-        let skipped = match effect {
+    /// Carry out, at once, what a script call from outside a handler asked
+    /// for: an eval snippet or a game test. A request that cannot be
+    /// carried out is reported against `file`. Returns what the call
+    /// printed.
+    pub(crate) fn carry_out(&mut self, requests: Requests, file: &str) -> Vec<String> {
+        self.state.rng = requests.rng;
+        self.state.next_id = requests.next_id;
+        for report in requests.reports {
+            self.report(
+                &report.behaviour,
+                &report.module,
+                report.line,
+                DiagnosticKind::Script,
+                report.message,
+            );
+        }
+        for (effect, line) in requests.effects {
+            if let Some(skipped) = self.apply(effect, None) {
+                self.diagnostics
+                    .push(DiagnosticKind::Script, file, Some(line), skipped);
+            }
+        }
+        requests.prints
+    }
+
+    /// Carry out one request. `cause` is the handler call that made it;
+    /// `None` for a request from outside a handler. Returns why, if it
+    /// could not be carried out.
+    fn apply(&mut self, effect: Effect, cause: Option<Cause<'_>>) -> Option<String> {
+        match effect {
             Effect::Spawn {
                 id,
                 parent,
                 prefab,
                 overrides,
             } => {
-                if self.contains(parent) {
-                    self.build(id, Some(parent), &prefab, &overrides, Some(cause));
-                    return;
+                if let Some(trace) = &mut self.trace {
+                    trace.spawned(id, &prefab, parent);
                 }
-                format!("spawn of `{prefab}` skipped: its parent, entity {parent}, is gone")
+                if !self.contains(parent) {
+                    return Some(format!(
+                        "spawn of `{prefab}` skipped: its parent, entity {parent}, is gone"
+                    ));
+                }
+                self.build(id, Some(parent), &prefab, &overrides, cause);
             }
             Effect::Remove(id) => {
+                if let Some(trace) = &mut self.trace {
+                    trace.removed(id);
+                }
                 // Removing what is already gone is the ordinary race.
                 if self.contains(id) {
-                    self.remove_tree(id, Some(cause));
+                    self.remove_tree(id, cause);
                 }
-                return;
             }
             Effect::Send {
                 event,
                 target,
                 payload,
             } => {
-                self.enqueue(&event, target, payload, Some(cause));
-                return;
+                if let Some(trace) = &mut self.trace {
+                    trace.sent(self.defs.events.get(&event), &event, target, &payload);
+                }
+                self.enqueue(&event, target, payload, cause);
             }
             Effect::Set {
                 entity,
@@ -394,38 +470,61 @@ impl World {
                 field,
                 value,
             } => {
-                let Some(target) = self
+                let target = self
                     .state
                     .entities
                     .get_mut(&entity)
-                    .filter(|entity| !entity.removing)
-                else {
-                    return;
-                };
-                match target
+                    .filter(|entity| !entity.removing)?;
+                let Some(slot) = target
                     .components
                     .get_mut(&component)
                     .and_then(|values| values.get_mut(field))
+                else {
+                    return Some(format!("set skipped: entity {entity} has no `{component}`"));
+                };
+                if let Some(trace) = &mut self.trace
+                    && let Some(def) = self.defs.components.get(&component)
                 {
-                    Some(slot) => {
-                        *slot = value;
-                        return;
-                    }
-                    None => format!("set skipped: entity {entity} has no `{component}`"),
+                    trace.changed(entity, &component, &def.fields[field].name, slot, &value);
                 }
+                *slot = value;
             }
-            Effect::LoadScene(prefab) => {
-                self.state.pending_scene = Some(prefab);
-                return;
+            // A handler's scene change waits for the step to end. Between
+            // steps there is nothing to wait for.
+            Effect::LoadScene(prefab) => match cause {
+                Some(_) => {
+                    if let Some(trace) = &mut self.trace {
+                        trace.scene(&prefab);
+                    }
+                    self.state.pending_scene = Some(prefab);
+                }
+                None => return self.load_scene(&prefab).err(),
+            },
+        }
+        None
+    }
+
+    /// Start the trace's record of an event that is about to be delivered.
+    fn trace_event(&mut self, event: &Queued, link: usize) {
+        let cause = self.chain.get(link).and_then(|caused| {
+            let parent = self.chain.get(caused.parent?)?;
+            let (entity, line) = caused.by?;
+            Some(TraceCause {
+                id: parent.traced?,
+                event: parent.event.clone(),
+                entity,
+                behaviour: caused.sender.clone()?,
+                line,
+            })
+        });
+        let def = self.defs.events.get(&event.name);
+        let tick = self.state.tick;
+        if let Some(trace) = &mut self.trace {
+            let id = trace.begin_event(tick, def, event, cause);
+            if let Some(link) = self.chain.get_mut(link) {
+                link.traced = Some(id);
             }
-        };
-        self.report(
-            cause.behaviour,
-            "",
-            Some(cause.line),
-            DiagnosticKind::Script,
-            skipped,
-        );
+        }
     }
 
     /// Report something a behaviour did, once per source location for as
@@ -443,7 +542,9 @@ impl World {
             .scripts
             .get(behaviour)
             .is_none_or(|script| script.borrow_mut().first_report(module, line.unwrap_or(0)));
-        if !first {
+        // The trace keeps every failure of the handler it is recording,
+        // however often the same line has failed before.
+        if !first && self.trace.is_none() {
             return;
         }
         let file = match module {
@@ -460,7 +561,18 @@ impl World {
                 .get(module)
                 .map_or(module, |def| def.file.as_str()),
         };
-        self.diagnostics.push(kind, file, line, message);
+        let diagnostic = Diagnostic {
+            kind,
+            file: file.to_string(),
+            line: line.filter(|line| *line > 0),
+            message,
+        };
+        if let Some(trace) = &mut self.trace {
+            trace.failed(&diagnostic);
+        }
+        if first {
+            self.diagnostics.report(diagnostic);
+        }
     }
 }
 
