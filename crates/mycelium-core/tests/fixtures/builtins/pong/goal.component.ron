@@ -1,0 +1,6 @@
+(
+    description: "A goal zone. `points` counts the balls that entered it.",
+    fields: (
+        points: (type: Int),
+    ),
+)

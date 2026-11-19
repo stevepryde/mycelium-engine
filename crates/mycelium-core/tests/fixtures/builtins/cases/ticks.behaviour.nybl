@@ -1,0 +1,8 @@
+components("fired")
+
+pub fn on_timer(me, event) {
+    let steps = me.fired.steps
+    steps.push(tick())
+    me.fired.steps = steps
+    return me
+}

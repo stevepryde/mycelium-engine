@@ -1,0 +1,6 @@
+(
+    description: "Start or stop moving a paddle. `direction` is -1.0 (up the screen), 1.0 (down) or 0.0 (stop).",
+    payload: (
+        direction: (type: Float),
+    ),
+)

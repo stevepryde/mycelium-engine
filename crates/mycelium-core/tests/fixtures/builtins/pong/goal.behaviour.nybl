@@ -1,0 +1,8 @@
+components("goal")
+
+pub fn on_collision(me, event) {
+    if get(event.other, "ball") != none {
+        me.goal.points += 1
+    }
+    return me
+}
