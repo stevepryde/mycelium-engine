@@ -59,7 +59,7 @@ Every field is optional. Unknown fields are an error.
     background: "#000000",       // canvas background, #rrggbb
     actions: (                   // input actions: name to what is bound to it
         move_up: ["KeyW", "ArrowUp"],
-        fire: ["Space", "GamepadSouth"],
+        fire: ["Space", "PadSouth"],
     ),
 )
 ```
@@ -67,7 +67,8 @@ Every field is optional. Unknown fields are an error.
 The values shown are the defaults; `title`, `start_scene`, `root` and
 `actions` default to empty. `canvas` and `background` are for the client:
 core only stores them. An action name is lower snake case. Binding names are
-kept exactly as written; the client decides what each means.
+kept exactly as written; the client decides what each means, and lists the
+names it knows in `mycelium-engine`'s README.
 
 ## Field types
 
@@ -86,8 +87,8 @@ Components and event payloads are records of typed fields.
 Every value is checked against its declaration wherever it enters the world:
 in a prefab, returned from a handler, passed to a host function, or set from
 Rust. A `Float` accepts an integer and stores a float. Nothing else
-converts. `NaN` and infinities are rejected. An `Entity` may name an entity
-that has since been removed.
+converts. `NaN` and infinities are rejected. An `Entity` is none or an id of
+1 or more, and may name an entity that has since been removed.
 
 ## Components
 
@@ -134,9 +135,16 @@ Engine events:
 | `action_pressed` | `action: Str` | to every entity, when an input action becomes held |
 | `action_released` | `action: Str` | to every entity, when an input action stops being held |
 
-Scripts cannot send engine events. While an entity handles `removed` it
-still has its components and may make requests; it hears no other event,
-other scripts no longer see it, and it is deleted when the step ends.
+Scripts cannot send an event the engine declares: `send` and `send_to` fail
+at their line. That is every event above, the events of the built-in systems
+(`collision` and `timer`; see `src/builtins/README.md`) and any event the
+app declares from Rust with `World::declare_event`. Only a `.event.ron` file
+declares an event a script may send.
+
+While an entity handles `removed` it still has its components and may make
+requests; it hears no other event, other scripts no longer see it (its
+parent no longer lists it among its children), and it is deleted when the
+step ends.
 
 ## Prefabs
 
@@ -168,7 +176,9 @@ and `children`, with the same meaning. One entity is built in this order:
    declared default.
 3. `behaviours` are attached after those from step 1. Attaching a behaviour
    gives the entity, with default values, any component the behaviour
-   declares and the entity lacks.
+   declares and the entity lacks. A behaviour whose script has not loaded
+   is not attached: the entities built from the prefab gain it, and those
+   components, by the reload that loads it.
 4. `children` are added after those from step 1.
 
 A node overrides the component values of the prefab it names, on that
@@ -216,15 +226,66 @@ pub fn on_move(me, event) {
   for constants.
 - `use std.math`, `std.iter`, `std.collections`, `std.string` and `std.json`
   are available, and `use <name>` imports the game module `<name>`; see
-  Modules. `use` belongs at the top level of the file. Nybl's own `rand` is
-  disabled; use the functions below.
+  Modules. What `use` imports is then written by its own name, with no
+  prefix: `clamp(..)`, not `math.clamp(..)`. `use` belongs at the top level
+  of the file. Nybl's own `rand` is disabled; use the functions below.
 - Event and ask names are string literals: `send("hit")`, never
   `send(name)`. A computed name in `send`, `send_to` or `ask` fails to load,
   with its line. See Wiring.
-- Limits per call: `max_script_steps` interpreter steps, 16 MiB of memory,
-  and Nybl's nesting budget of 64, which stops deep recursion. A call that
-  exceeds one fails like any other failing handler. An answer is a call of
-  its own, with its own limits.
+- Every call has limits; see Limits. A call that exceeds one fails like any
+  other failing handler.
+
+### Limits
+
+One call is one handler, eval snippet or test function, together with the
+answers to the asks it puts and the answers nested in those.
+
+| Limit | Is |
+| --- | --- |
+| Steps | `max_script_steps` (100,000) interpreter steps for the whole call, answers included. |
+| Memory | 16 MiB of values for each script that is running. |
+| Queued | 16 MiB of printed text and requests for the whole call. |
+| Nesting | 96 for each script that is running, which lets a simple function recurse about 15 deep. |
+
+- **Steps.** A statement or a turn of a loop is one step. A handler that
+  loops on `ask` spends the same steps as the answers do, so one call is
+  bounded however it is split between scripts. The script that takes the
+  step too many fails at its loop, or where that is not known at the last
+  host function it called. An answer that is running when the steps run out
+  is not stopped at once: it runs on until it ends or has taken
+  `max_script_steps` itself, which reports a loop in it at the loop's line;
+  it gets nothing more from the host, and the handler that asked fails at
+  its `ask` either way. A call therefore takes at most twice
+  `max_script_steps`.
+- **Memory** is counted by Nybl for each script separately and cannot be
+  shared, so a handler and three nested answers may hold 64 MiB between
+  them. An answer's values are freed when it returns.
+- **Queued** is what the engine holds for the call outside that memory:
+  what it prints, its requests with their values, and its reports.
+- **Nesting** bounds how deep calls go, recursive or not. Each function
+  that is running counts the nesting depth of its body: how many
+  statements and expressions sit one inside another at its deepest point,
+  the body included. The functions running in one script may count 96
+  together.
+
+  ```nybl
+  fn count(n) {
+      if n == 0 {
+          return 0
+      }
+      // Depth 6: the body, `return`, `+`, the call, `-`, `n`.
+      return 1 + count(n - 1)
+  }
+  ```
+
+  Called from a handler as `me.tally.n = count(14)` it works, and
+  `count(15)` fails: the handler's body counts too. A call past the budget
+  fails with `Too much nested code across active function calls`, an
+  ordinary error at the line of the call. A body that nests more goes less
+  deep: a function whose recursive call sits in a list, in an `if`, in a
+  `for` reaches 8. Walk long lists, grids and paths with loops.
+- An answer has a nesting budget and memory of its own, and shares the
+  steps and the queue of the call that asked.
 
 ### Host API
 
@@ -245,11 +306,11 @@ line.
 | `root() -> Int` | Id of the root entity. |
 | `scene() -> Int or none` | Id of the current scene entity. |
 | `parent(id) -> Int or none` | An entity's parent. |
-| `children(id) -> [Int]` | An entity's children, in the order they were added. |
+| `children(id) -> [Int]` | An entity's children, in the order they were added, without any that have been removed. |
 | `get(id, component) -> component or none` | Another entity's component as it is now; `none` if the entity is gone or lacks it. A copy. |
 | `find(component, ...) -> [Int]` | Ids of entities that have all the named components, ascending. |
 | `spawn(prefab, overrides?) -> Int` | Requests a new entity as a child of the scene. Returns its id at once. |
-| `spawn_child(parent_id, prefab, overrides?) -> Int` | As `spawn`, under the given entity. |
+| `spawn_child(parent_id, prefab, overrides?) -> Int` | As `spawn`, under the given entity, which may be one this call has just spawned. |
 | `remove(id)` | Requests removal of an entity and its children. |
 | `send(event, payload?)` | Queues an event for every entity. |
 | `send_to(id, event, payload?)` | Queues an event for one entity. |
@@ -266,8 +327,10 @@ declared defaults. `overrides` is `{"component": {"field": value}}`.
 `spawn`, `remove`, `send`, `send_to`, `set` and `load_scene` are requests.
 Inside the handler the world is still as it was when the handler started:
 `get` shows old values, and a spawned entity does not exist yet although its
-id is known. When the handler returns normally, its returned components are
-written first and then its requests are applied in the order it made them.
+id is known and may be given to `set`, `send_to`, `remove` and
+`spawn_child`. When the handler returns normally, its returned components
+are written first and then its requests are applied in the order it made
+them.
 `set` on an entity that is gone, and `remove` of one that is gone, do
 nothing.
 
@@ -324,7 +387,8 @@ pub fn on_swing(me, event) {
   back. To change something, answer, and let the asker send an event.
 - An answer that fails, or returns a value that is not the answer's type,
   is reported against the answering script, once per line, and the asker
-  receives the default.
+  receives the default. The exception is the steps of the call running out
+  while a script answers: then the asker fails at its `ask`. See Limits.
 - An answer may put asks of its own to other scripts. An ask that would
   re-enter a script that is already running is refused: it is reported at
   the `ask` and returns the default. One script serves every entity its
@@ -488,7 +552,7 @@ What is loaded again is what derives from the change, and nothing else:
 | A component | The component and the prefabs that give it values. Behaviours are not. |
 | An event or ask | The declaration. Behaviours are not. |
 | A prefab | The prefab. |
-| `game.ron` | The settings, and every behaviour if `max_script_steps` changed. |
+| `game.ron` | The settings but `tick_rate`, and every behaviour if `max_script_steps` changed. |
 
 Entities keep their state. A behaviour that is loaded again starts with no
 memory of what it has reported.
@@ -500,12 +564,23 @@ of the same reload are not held back by it.
 
 - A failed file is tried again on every later reload, so it loads as soon
   as what it was waiting for arrives, without being saved again.
-- A deleted file takes its definition with it only once nothing loaded
-  uses it. Until then the definition stays, and each use is reported: a
-  behaviour that declares, handles, answers or imports it, a prefab that
-  uses, attaches or starts from it. Deleting `game.ron` keeps the settings.
-- `start_scene` and `root` in a reloaded `game.ron` take effect at the next
-  start. A reload does not change scene.
+- A deleted file takes its definition with it only once nothing uses it.
+  Until then the definition stays, is listed in `failed` and goes on
+  working, and each use is reported: a behaviour that declares, handles,
+  answers or imports it, a prefab that uses, attaches or starts from it,
+  and for a prefab the entities spawned or loaded from it that are still in
+  the world and a scene change that is waiting for it. So deleting a prefab
+  and its behaviour under a live entity changes nothing until the entity is
+  gone; the reload after that takes both. Deleting `game.ron` keeps the
+  settings.
+- A behaviour goes only once no prefab attaches it. An entity that still
+  has it then, which a restored snapshot can leave, loses it.
+- `tick_rate`, `start_scene` and `root` in a reloaded `game.ron` wait for
+  the world to be built again, and the report's `restart` names them. The
+  app steps a world at the rate it started with, so the world keeps that
+  rate: `dt()`, `time()` and `definitions().settings.tick_rate` do not
+  change. The new `start_scene` and `root` are stored, and a reload does
+  not change scene.
 
 `reload` returns a `ReloadReport`:
 
@@ -516,6 +591,9 @@ of the same reload are not held back by it.
   what this reload added. A failure is also queued for
   `drain_diagnostics` when it is news: its file was just changed, or it
   differs from that file's failure before.
+- `restart`: the settings this reload read from `game.ron` that wait for a
+  restart: `tick_rate` whenever the file's is not the rate the world runs
+  at, `start_scene` and `root` when this reload changed them.
 
 ### Live state under a changed definition
 
@@ -547,7 +625,8 @@ of another prefab or the loaded scene, is brought to the edit:
 - The entity's behaviours become the prefab's.
 - Children are matched by position in `children`. A child the prefab
   gained is built and receives `spawned`. A child the prefab lost is
-  removed and receives `removed`. A child the game removed is not built
+  removed and receives `removed`; if a later edit gives the prefab that
+  child again, a new one is built. A child the game removed is not built
   again. Add new children at the end to leave the others matched.
 - Values given to `spawn` as overrides count as changes by the game.
 
@@ -576,7 +655,7 @@ A snapshot holds everything that persists from one step to the next:
 | `pending_scene` | A scene change a handler asked for, due when the next step starts. |
 | `actions` | Each input action that has been set: `held` and `value`. |
 | `queue` | The events waiting for the next step, in order: `name`, `target` (an entity id, or `null` for a broadcast) and `payload`. |
-| `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. |
+| `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. A removed entity keeps its `parent`, which no longer lists it. |
 
 Component and payload values are written by field name, as
 `{"component": {"field": value}}`: a `Vec2` as `{"x", "y"}`, an `Entity` as
@@ -588,6 +667,9 @@ a snapshot is restored into a world that has the same content loaded,
 whatever seed it was created with and whatever it has done since. The
 trace and undrained diagnostics are not world state and are left alone.
 
+**A world's own snapshot always restores into that world**, whatever has
+been reloaded, deleted or failed to load since the world began.
+
 **A snapshot that no longer fits what is loaded is refused.** `restore`
 returns the reason and the world is exactly as it was. It does not fit
 when:
@@ -598,7 +680,11 @@ when:
 - a queued event is not declared, or its payload does not fit likewise;
 - an entity has a behaviour that is not loaded;
 - an input action is not declared in `game.ron`;
-- the pending scene is not a loaded prefab.
+- the pending scene is not a loaded prefab;
+- its entities do not hold together: the root, the scene, a parent or a
+  child is not in the snapshot, an entity is not among its parent's
+  children (unless it is `removing`) or a listed child has another parent,
+  the root has a parent or is `removing`, or following parents never ends.
 
 A prefab that has been edited or deleted since does not stop a restore:
 the entities come back as they were, and are not brought to the edit.
@@ -641,11 +727,15 @@ pub fn test_holding_up_climbs() {
 - Every test world starts from seed 1, so a test gives the same result
   every run. `seed(n)` sets another.
 - A test fails at the first assertion that does not hold, or the first
-  error. It cannot catch either with `try_call`. One failing test, or one
-  test file that does not load, never stops the others.
+  error it does not catch. A failed assertion cannot be caught. An error
+  can, so that a test can check that a call is refused:
+  `assert(try_call(fn() { return remove(999) }).is_err())`. One failing
+  test, or one test file that does not load, never stops the others.
 - The limits per call apply to a test as to a handler: `max_script_steps`
-  interpreter steps for the test function itself, not counting the
-  handlers that run inside `step`.
+  interpreter steps for the test function and the answers to the asks it
+  puts, not counting the handlers that run inside `step`, each of which is
+  a call of its own. What a test prints counts towards its 16 MiB queued;
+  its requests are carried out at once and do not.
 
 ### Test host API
 
@@ -680,8 +770,9 @@ let report = mycelium_core::run_tests(&DiskSource::new("game"), None);
 
 `run_tests(source, filter)` runs every test, or with `Some(text)` those
 whose name contains `text`: `"paddle::"` for one file,
-`"paddle::test_holding_up_climbs"` for one test. It returns a `TestReport`,
-which serialises to plain JSON:
+`"paddle::test_holding_up_climbs"` for one test. Call it on a thread with
+the stack Embedding asks for. It returns a `TestReport`, which serialises
+to plain JSON:
 
 - `tests`: one `TestResult` per test that ran, by file path and then in the
   order the file declares them: `name`, `file`, `line`, `passed`, `failure`
@@ -808,6 +899,14 @@ for report in world.drain_diagnostics() { /* show it */ }
 - Content is read through `ContentSource`: `DiskSource` for a directory,
   `MemorySource` for files held in memory.
 - A `World` is not `Send`: Nybl values are reference counted.
+- Scripts run on the native stack of the thread that calls `step`, `eval`
+  or `run_tests`. The most that can be running is a handler and three
+  nested answers, under a test function in `run_tests`, each as deep as
+  its nesting budget allows. Measured so, with code that nests deeply: in
+  an unoptimised build 4.7 MiB for `step` and 5.8 MiB for `run_tests`; in
+  an optimised build 0.5 and 0.6 MiB. Call them on a thread with 8 MiB of
+  stack, which a main thread has on Linux and macOS; other threads, and
+  the main thread on Windows, are given less unless asked.
 
 ## RON
 

@@ -424,3 +424,34 @@ fn mistakes_in_a_test_file_are_reported() {
         ]
     );
 }
+
+/// A test may catch an error, to check that a call is refused. A failed
+/// assertion is what it cannot catch.
+#[test]
+fn a_test_can_check_that_a_call_is_refused() {
+    let report = run(
+        &[(
+            "refusals.test.nybl",
+            r#"pub fn test_removing_what_is_not_there_is_refused() {
+    let refused = try_call(fn() { return remove(999) })
+    assert(refused.is_err(), "remove(999) went through")
+    let allowed = try_call(fn() { return remove(spawn("paddle")) })
+    assert(allowed.is_ok(), "removing a paddle was refused")
+}
+
+pub fn test_a_caught_assertion_still_fails() {
+    let caught = try_call(fn() { assert(false, "it does not hold") })
+}
+"#,
+        )],
+        None,
+    );
+    assert_eq!(report.problems, []);
+    let refused = named(
+        &report,
+        "refusals::test_removing_what_is_not_there_is_refused",
+    );
+    assert_eq!(refused.failure, None);
+    let caught = named(&report, "refusals::test_a_caught_assertion_still_fails");
+    assert_eq!(caught.failure.as_ref().unwrap().line, Some(9));
+}

@@ -345,3 +345,179 @@ fn text_that_is_not_a_snapshot_is_refused() {
     assert_eq!(describe(&world), before);
     assert_eq!(only(&world, "tally"), world.root());
 }
+
+const COUNTER: (&str, &str) = ("counter.component.ron", "(fields: (n: (type: Int)))");
+const POKE: (&str, &str) = ("poke.event.ron", "()");
+const ADDER: (&str, &str) = (
+    "adder.behaviour.nybl",
+    "components(\"counter\")\n\npub fn on_poke(me, event) {\n    me.counter.n += 1\n    return me\n}\n",
+);
+const ADDER_PREFAB: (&str, &str) = ("adder.prefab.ron", "(behaviours: [\"adder\"])");
+
+fn poke(world: &mut World) {
+    world.send("poke", Target::Broadcast, &[]).unwrap();
+    world.step();
+}
+
+/// WORLD-14: a world's own snapshot restores into that world, whatever
+/// state its content is in. Here a prefab attaches a behaviour whose script
+/// has never loaded. The entity does not carry it until it loads.
+#[test]
+fn a_world_restores_its_own_snapshot_while_a_behaviour_has_not_loaded() {
+    let broken = (
+        "adder.behaviour.nybl",
+        "components(\"counter\")\n\npub fn on_poke(me, event) {\n    me.counter.n +=\n",
+    );
+    let mut world = World::new(1);
+    assert!(!world.load_project(&source(&[COUNTER, POKE, broken, ADDER_PREFAB])));
+    let adder = world.spawn("adder", None).unwrap();
+    world.step();
+    world.drain_diagnostics();
+
+    world.restore(&world.snapshot()).unwrap();
+    assert_eq!(world.behaviours(adder), [] as [String; 0]);
+
+    // The script is mended: the entity built from the prefab runs it.
+    let mended = source(&[COUNTER, POKE, ADDER, ADDER_PREFAB]);
+    let report = world.reload(&mended, &["adder.behaviour.nybl".to_string()]);
+    assert_eq!(report.failed, []);
+    assert_eq!(world.behaviours(adder), ["adder"]);
+    poke(&mut world);
+    assert_eq!(int(&world, adder, "counter", "n"), 1);
+    world.restore(&world.snapshot()).unwrap();
+    assert_eq!(world.drain_diagnostics(), []);
+}
+
+/// WORLD-14: deleting content never leaves a world that cannot restore its
+/// own snapshot. A prefab and its behaviour deleted under a live entity
+/// stay loaded; a behaviour that goes is taken off the entities that still
+/// had it; a scene change that is waiting keeps its prefab.
+#[test]
+fn a_world_restores_its_own_snapshot_after_content_is_deleted() {
+    let menu = ("menu.prefab.ron", "(components: (counter: (n: 9)))");
+    let asker = (
+        "usher.behaviour.nybl",
+        "pub fn on_poke(me, event) {\n    load_scene(\"menu\")\n    return me\n}\n",
+    );
+    let usher = ("usher.prefab.ron", "(behaviours: [\"usher\"])");
+    let all = [COUNTER, POKE, ADDER, ADDER_PREFAB, menu, asker, usher];
+    let mut world = World::new(1);
+    assert!(world.load_project(&source(&all)));
+    let adder = world.spawn("adder", None).unwrap();
+    world.spawn("usher", None).unwrap();
+    let with_adder = world.snapshot();
+
+    // The prefab and its behaviour go while the entity lives.
+    let files = source(&[COUNTER, POKE, menu, asker, usher]);
+    let gone = ["adder.prefab.ron", "adder.behaviour.nybl"].map(str::to_string);
+    world.reload(&files, &gone);
+    world.restore(&world.snapshot()).unwrap();
+
+    // The prefab stops attaching the behaviour and the entity loses it. An
+    // older snapshot brings the entity back as it was, carrying it; then
+    // the behaviour's file goes, with no prefab left to keep it.
+    let bare = files
+        .clone()
+        .with("adder.prefab.ron", "()")
+        .with(ADDER.0, ADDER.1);
+    world.reload(&bare, &gone);
+    assert_eq!(world.behaviours(adder), [] as [String; 0]);
+    world.restore(&with_adder).unwrap();
+    assert_eq!(world.behaviours(adder), ["adder"]);
+    let bare = files.clone().with("adder.prefab.ron", "()");
+    let report = world.reload(&bare, &["adder.behaviour.nybl".to_string()]);
+    assert_eq!(report.failed, []);
+    assert!(!world.definitions().behaviours.contains_key("adder"));
+    world.restore(&world.snapshot()).unwrap();
+
+    // A handler asks for a scene whose prefab file then goes, before the
+    // step that loads it.
+    poke(&mut world);
+    let without_menu = source(&[COUNTER, POKE, asker, usher]).with("adder.prefab.ron", "()");
+    world.reload(&without_menu, &["menu.prefab.ron".to_string()]);
+    world.restore(&world.snapshot()).unwrap();
+    world.drain_diagnostics();
+    world.step();
+    assert_eq!(world.scene_name(), Some("menu"));
+    assert_eq!(world.drain_diagnostics(), []);
+}
+
+/// A snapshot whose entities do not hold together is refused, and the
+/// world carries on as it was: a scene, parent or child that is not in the
+/// snapshot, a parent and child that disagree, parents that form a cycle,
+/// a root with a parent.
+#[test]
+fn a_snapshot_that_does_not_hold_together_is_refused() {
+    let mut world = game(7, &source(GAME));
+    world.step();
+    let [first, second, _] = drifters(&world)[..] else {
+        panic!("the pond holds three drifters");
+    };
+    let scene = world.scene().unwrap();
+    let root = world.root();
+    let before = world.snapshot();
+    let json = |id: EntityId| serde_json::json!(id.0);
+    type Edit<'a> = Box<dyn Fn(&mut serde_json::Value) + 'a>;
+    // An entity of the snapshot, by id.
+    fn entity(snapshot: &mut serde_json::Value, id: EntityId) -> &mut serde_json::Value {
+        snapshot["entities"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entity| entity["id"] == id.0)
+            .unwrap()
+    }
+    let cases: [(&str, Edit); 7] = [
+        ("scene", Box::new(|s| s["scene"] = serde_json::json!(4000))),
+        (
+            "parent",
+            Box::new(|s| entity(s, first)["parent"] = serde_json::json!(4000)),
+        ),
+        (
+            "child",
+            Box::new(|s| entity(s, first)["children"] = serde_json::json!([4000])),
+        ),
+        // The second drifter claims the first, whose parent is the scene.
+        (
+            "child",
+            Box::new(|s| entity(s, second)["children"] = serde_json::json!([first.0])),
+        ),
+        // The scene no longer lists the first drifter.
+        (
+            "child",
+            Box::new(|s| {
+                let children = entity(s, scene)["children"].as_array_mut().unwrap();
+                children.retain(|child| *child != first.0);
+            }),
+        ),
+        // The first two drifters are each other's parent, and say so.
+        (
+            "cycle",
+            Box::new(|s| {
+                let children = entity(s, scene)["children"].as_array_mut().unwrap();
+                children.retain(|child| *child != first.0 && *child != second.0);
+                entity(s, first)["parent"] = json(second);
+                entity(s, first)["children"] = serde_json::json!([second.0]);
+                entity(s, second)["parent"] = json(first);
+                entity(s, second)["children"] = serde_json::json!([first.0]);
+            }),
+        ),
+        (
+            "root",
+            Box::new(|s| {
+                entity(s, root)["parent"] = json(first);
+                entity(s, first)["children"] = serde_json::json!([root.0]);
+            }),
+        ),
+    ];
+    for (index, (reason, edit)) in cases.iter().enumerate() {
+        let mut snapshot: serde_json::Value = serde_json::from_str(&before).unwrap();
+        edit(&mut snapshot);
+        let refusal = world.restore(&snapshot.to_string()).unwrap_err();
+        assert!(
+            refusal.contains(reason),
+            "case {index}: `{refusal}` should mention `{reason}`"
+        );
+        assert_eq!(world.snapshot(), before, "case {index}");
+    }
+}

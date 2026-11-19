@@ -662,8 +662,15 @@ impl State {
     }
 
     /// Mark `id` and its descendants, listing each newly marked entity after
-    /// its children.
+    /// its children. A removed entity is hidden at once, so its parent stops
+    /// listing it now; it keeps its own parent, for its place in the world
+    /// while it handles `removed`.
     fn mark_removing(&mut self, id: EntityId, order: &mut Vec<EntityId>) {
+        if let Some(parent) = self.alive(id).and_then(|entity| entity.parent)
+            && let Some(parent) = self.entities.get_mut(&parent)
+        {
+            parent.children.retain(|child| *child != id);
+        }
         let mut stack = vec![(id, false)];
         while let Some((id, children_done)) = stack.pop() {
             let Some(entity) = self.entities.get_mut(&id).filter(|entity| !entity.removing) else {
@@ -797,15 +804,17 @@ impl<'a> Expander<'a> {
     }
 
     /// Attach a behaviour, giving the entity any component the behaviour
-    /// needs and the entity lacks.
+    /// needs and the entity lacks. A behaviour that is not loaded is not
+    /// attached: an entity never names one. When it loads, a reload finds
+    /// the prefab describing more than its entities have, and attaches it.
     fn attach(&mut self, out: &mut Authored, behaviour: &str) {
         if out.behaviours.iter().any(|name| name == behaviour) {
             return;
         }
-        out.behaviours.push(behaviour.to_string());
         let Some(def) = self.defs.behaviours.get(behaviour) else {
             return;
         };
+        out.behaviours.push(behaviour.to_string());
         for component in &def.components {
             if let Some(component_def) = self.defs.components.get(component) {
                 out.components

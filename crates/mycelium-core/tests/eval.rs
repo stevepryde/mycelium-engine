@@ -170,3 +170,20 @@ fn a_snippet_error_has_its_line() {
     // The engine's random stream is the only one.
     assert!(world.eval("rand(6)").is_err());
 }
+
+/// A snippet's requests are carried out in order when it ends, so it may
+/// name an entity it asked for a line before.
+#[test]
+fn a_snippet_may_use_an_entity_it_just_spawned() {
+    let mut world = game();
+    let read = world
+        .eval("let ball = spawn(\"ball\")\nset(ball, \"transform\", \"rotation\", 2.5)\nspawn_child(ball, \"ball\")")
+        .unwrap();
+    let child = EntityId(read.value.as_u64().unwrap());
+    let ball = world.parent(child).unwrap();
+    assert_eq!(
+        world.field(ball, "transform", "rotation"),
+        Some(&Value::Float(2.5))
+    );
+    assert_eq!(world.drain_diagnostics(), []);
+}

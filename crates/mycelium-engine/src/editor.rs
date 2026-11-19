@@ -172,7 +172,7 @@ impl Game {
         self.drawing.forget_textures(&changed);
         let before = self.world.definitions().settings.clone();
         let report = self.world.reload(self.source.as_ref(), &changed);
-        let (applied, restart) = self.settings_changed(&before, ctx);
+        let (applied, restart) = self.settings_changed(&before, &report.restart, ctx);
 
         let reloaded: Vec<String> = report
             .reloaded
@@ -207,12 +207,14 @@ impl Game {
     }
 
     /// Apply what changed in `game.ron` that the client can take live, and
-    /// name what takes a restart.
+    /// name what takes a restart: the canvas, and what the world held back
+    /// (`held_back`, from its reload report).
     fn settings_changed(
         &mut self,
         before: &Settings,
+        held_back: &[String],
         ctx: &mut Ctx<'_>,
-    ) -> (Vec<&'static str>, Vec<&'static str>) {
+    ) -> (Vec<&'static str>, Vec<String>) {
         let after = self.world.definitions().settings.clone();
         let mut applied = Vec::new();
         let mut restart = Vec::new();
@@ -245,18 +247,10 @@ impl Game {
                 .filter(|(_, changed)| *changed)
                 .map(|(name, _)| *name),
         );
-        let later = [
-            ("canvas", before.canvas != after.canvas),
-            ("tick_rate", before.tick_rate != after.tick_rate),
-            ("start_scene", before.start_scene != after.start_scene),
-            ("root", before.root != after.root),
-        ];
-        restart.extend(
-            later
-                .iter()
-                .filter(|(_, changed)| *changed)
-                .map(|(name, _)| *name),
-        );
+        if before.canvas != after.canvas {
+            restart.push("canvas".to_string());
+        }
+        restart.extend(held_back.iter().cloned());
         (applied, restart)
     }
 

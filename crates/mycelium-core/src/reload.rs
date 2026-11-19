@@ -18,9 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::defs::{Definitions, FileKind, PrefabNode, RecordDef, SPAWNED, check_prefab_references};
+use crate::defs::{
+    Definitions, FileKind, PrefabNode, RecordDef, SPAWNED, Settings, check_prefab_references,
+};
 use crate::diagnostics::Diagnostic;
-use crate::project::{Files, LOAD_ORDER, Problems, no_settings, read};
+use crate::project::{Files, LOAD_ORDER, Loaded, Problems, no_settings, read};
 use crate::script::Script;
 use crate::source::ContentSource;
 use crate::step::Target;
@@ -49,6 +51,11 @@ pub struct ReloadReport {
     /// The last version of it that loaded is still in use. This is the
     /// whole list after the reload, not only what this reload added.
     pub failed: Vec<Diagnostic>,
+    /// The settings this reload read from `game.ron` that wait for the
+    /// world to be built again: `tick_rate` when it is not the rate the
+    /// world runs at, `start_scene` and `root` when this reload changed
+    /// them.
+    pub restart: Vec<String>,
 }
 
 impl World {
@@ -68,8 +75,8 @@ impl World {
                 let problem = Diagnostic::content("", None, problem);
                 self.diagnostics.report(problem.clone());
                 return ReloadReport {
-                    reloaded: Vec::new(),
                     failed: vec![problem],
+                    ..ReloadReport::default()
                 };
             }
         };
@@ -78,9 +85,11 @@ impl World {
             source,
             files: &files,
             old: &self.defs,
+            state: &self.state,
             defs: self.defs.clone(),
             scripts: BTreeMap::new(),
             reloaded: Vec::new(),
+            restart: Vec::new(),
             failed: BTreeMap::new(),
             dirty: BTreeSet::new(),
             prefabs_read: BTreeSet::new(),
@@ -102,6 +111,7 @@ impl World {
             defs,
             scripts,
             reloaded,
+            restart,
             failed,
             ..
         } = round;
@@ -129,6 +139,7 @@ impl World {
         let mut report = ReloadReport {
             reloaded,
             failed: Vec::new(),
+            restart,
         };
         for problem in failed.values().flatten() {
             if !report.failed.contains(problem) {
@@ -168,11 +179,12 @@ impl World {
             .collect();
 
         // Each entity a prefab was built at, with what that prefab came to
-        // before and comes to now.
+        // before and comes to now. An entity on its way out holds no place:
+        // a child the prefab lost and has again is built anew.
         let mut roots = Vec::new();
         let mut placed = BTreeMap::new();
         for (id, entity) in &self.state.entities {
-            let Some(origin) = &entity.origin else {
+            let (false, Some(origin)) = (entity.removing, &entity.origin) else {
                 continue;
             };
             placed.insert(origin.clone(), *id);
@@ -214,6 +226,21 @@ impl World {
             lost,
             ..
         } = patch;
+
+        // A behaviour goes only once no prefab attaches it. An entity that
+        // still has it then is one no prefab accounts for, and loses it, so
+        // that an entity never names a behaviour that is not loaded.
+        if old
+            .behaviours
+            .keys()
+            .any(|name| !self.defs.behaviours.contains_key(name))
+        {
+            for entity in self.state.entities.values_mut() {
+                entity
+                    .behaviours
+                    .retain(|name| self.defs.behaviours.contains_key(name));
+            }
+        }
 
         // Entities no prefab accounts for keep what they hold, as far as
         // the changed declarations allow.
@@ -371,11 +398,15 @@ struct Round<'a> {
     files: &'a Files,
     /// What is running.
     old: &'a Definitions,
+    /// The live world, which uses definitions too.
+    state: &'a State,
     /// What will be running.
     defs: Definitions,
     /// The scripts loaded this round, by behaviour.
     scripts: BTreeMap<String, Script>,
     reloaded: Vec<Reloaded>,
+    /// The settings read this round that wait for a restart.
+    restart: Vec<String>,
     /// The files that did not load, each with why.
     failed: BTreeMap<String, Problems>,
     /// The definitions to read again.
@@ -422,7 +453,10 @@ impl Round<'_> {
             return false;
         };
         match read(self.source, self.files, &self.defs, kind, name, path) {
-            Ok((loaded, doubts)) if doubts.is_empty() => {
+            Ok((mut loaded, doubts)) if doubts.is_empty() => {
+                if let Loaded::Settings(settings) = &mut loaded {
+                    self.hold_back(settings);
+                }
                 if loaded.is_held(&self.defs, name) {
                     return false;
                 }
@@ -442,6 +476,25 @@ impl Round<'_> {
                 false
             }
         }
+    }
+
+    /// Keep what a running world cannot take from settings just read, and
+    /// note it. The app steps the world at the rate it started with, so the
+    /// world goes on counting time at that rate. The root and the first
+    /// scene are built once, when the world is.
+    fn hold_back(&mut self, settings: &mut Settings) {
+        let running = &self.old.settings;
+        let waits = [
+            ("tick_rate", settings.tick_rate != running.tick_rate),
+            ("start_scene", settings.start_scene != running.start_scene),
+            ("root", settings.root != running.root),
+        ];
+        settings.tick_rate = running.tick_rate;
+        self.restart = waits
+            .iter()
+            .filter(|(_, waits)| *waits)
+            .map(|(name, _)| name.to_string())
+            .collect();
     }
 
     /// Mark what derives from a definition that was replaced, so that it
@@ -515,7 +568,8 @@ impl Round<'_> {
         }
     }
 
-    /// A report for each use of a definition by something loaded.
+    /// A report for each use of a definition by something loaded, and one
+    /// for its use by the live world.
     fn uses(&self, kind: FileKind, name: &str) -> Problems {
         let what = match kind {
             FileKind::Settings => "settings",
@@ -565,6 +619,45 @@ impl Round<'_> {
                 };
                 report(&prefab.file, Some(node.line), how);
             });
+        }
+
+        // The live world uses a prefab too: the entity each build of it
+        // began at is brought to its edits by its name, and what attaches
+        // that entity's behaviours is the prefab. A scene change that is
+        // waiting needs its prefab.
+        if kind != FileKind::Prefab {
+            return uses;
+        }
+        let file = declared(&self.defs, kind, name).unwrap_or_default();
+        let mut built = self.state.entities.iter().filter(|(_, entity)| {
+            let begins_a_build = entity
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.path.is_empty());
+            begins_a_build && !entity.removing && entity.prefab.as_deref() == Some(name)
+        });
+        if let Some((first, _)) = built.next() {
+            let others = match built.count() {
+                0 => String::new(),
+                1 => " and 1 other".to_string(),
+                more => format!(" and {more} others"),
+            };
+            uses.push(Diagnostic::content(
+                &file,
+                None,
+                format!(
+                    "entity {first}{others} is still built from prefab `{name}`, whose file is gone. `{name}` stays loaded until nothing uses it"
+                ),
+            ));
+        }
+        if self.state.pending_scene.as_deref() == Some(name) {
+            uses.push(Diagnostic::content(
+                &file,
+                None,
+                format!(
+                    "the scene change a script asked for still needs prefab `{name}`, whose file is gone. `{name}` stays loaded until nothing uses it"
+                ),
+            ));
         }
         uses
     }

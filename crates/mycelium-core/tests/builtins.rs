@@ -3,6 +3,8 @@
 //! `src/builtins/README.md`, and `cases/` holds one scene per behaviour.
 //! Every scene runs at the default 60 steps per second.
 
+mod common;
+
 use mycelium_core::{DiskSource, EntityId, EntityInfo, Target, Value, World};
 
 const DT: f64 = 1.0 / 60.0;
@@ -359,4 +361,43 @@ fn the_same_seed_gives_the_same_world() {
         snapshot(&world)
     };
     assert_eq!(run(), run());
+}
+
+/// A collider with no size touches nothing, whatever moves at it or it
+/// moves at, and nothing in a step fails on it. Each mover travels its
+/// whole step of 120 units a second, straight through the target in its
+/// way. In the first case two circles scaled to nothing meet centre to
+/// centre, where a contact would have no direction.
+#[test]
+fn a_collider_with_no_size_touches_nothing() {
+    let cases = [
+        ("radius: 4.0", 0, "radius: 4.0", 0, 1.0),
+        ("radius: 4.0", 0, "size: (16.0, 16.0)", 1, 9.5),
+        ("radius: 4.0", 1, "size: (16.0, 16.0)", 0, 5.0),
+        ("size: (16.0, 16.0)", 0, "radius: 4.0", 1, 5.0),
+    ];
+    for (mover_shape, mover_scale, target_shape, target_scale, target_x) in cases {
+        let body = |x: f64, scale: i32, shape: &str, speed: f64| {
+            format!(
+                "(components: (transform: (position: ({x:?}, 0.0), scale: ({scale}, {scale})), collider: ({shape}), motion: (velocity: ({speed:?}, 0.0))))"
+            )
+        };
+        let mover = body(0.0, mover_scale, mover_shape, 120.0);
+        let target = body(target_x, target_scale, target_shape, 0.0);
+        let mut world = common::load_clean(&[
+            ("mover.prefab.ron", mover.as_str()),
+            ("target.prefab.ron", target.as_str()),
+        ]);
+        let mover = world.spawn("mover", None).unwrap();
+        let target = world.spawn("target", None).unwrap();
+        step(&mut world);
+
+        let case = format!("{mover_shape} x{mover_scale} at {target_shape} x{target_scale}");
+        let (x, y) = position(&world, mover);
+        assert!((x - 2.0).abs() < CLOSE && y == 0.0, "{case}: at ({x}, {y})");
+        for id in [mover, target] {
+            let touching = world.field(id, "collider", "touching");
+            assert_eq!(touching, Some(&Value::List(Vec::new())), "{case}");
+        }
+    }
 }

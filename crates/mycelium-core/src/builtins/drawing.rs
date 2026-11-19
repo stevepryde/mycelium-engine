@@ -50,7 +50,7 @@ pub(crate) fn declare(world: &mut World) {
         ),
         RecordDef::builtin(
             "camera",
-            "The view is centred on this entity. With several cameras, the lowest entity id is used; with none, the view is centred on the canvas.",
+            "The view is centred on this entity. With several cameras, the lowest entity id is used. With none, world (0, 0) is the canvas's top-left corner and one world unit is one canvas pixel, so the canvas shows the world from (0, 0) to its (width, height).",
             vec![("zoom", FieldType::Float, Value::Float(1.0))],
         ),
     ];

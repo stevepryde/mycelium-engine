@@ -31,6 +31,13 @@ impl V {
         self.x.is_finite() && self.y.is_finite()
     }
 
+    /// The unit vector along this one. `None` when it is too short to have
+    /// a direction.
+    fn unit(self) -> Option<V> {
+        let unit = self * (1.0 / self.length());
+        unit.is_finite().then_some(unit)
+    }
+
     /// Rotated anticlockwise by `angle` radians.
     pub fn rotated(self, angle: f64) -> V {
         if angle == 0.0 {
@@ -120,29 +127,20 @@ pub(super) fn normal(a: &Body, b: &Body) -> V {
         (Shape::Box { half: ha }, Shape::Box { half: hb }) => {
             least_penetration(d, V::new(ha.x + hb.x, ha.y + hb.y))
         }
-        (Shape::Circle { .. }, Shape::Box { half }) => {
-            let outside = d - clamp(d, half);
-            if outside == V::ZERO {
-                least_penetration(d, half)
-            } else {
-                outside * (1.0 / outside.length())
-            }
-        }
+        // With its centre inside the box, the circle leaves by the nearest
+        // side.
+        (Shape::Circle { .. }, Shape::Box { half }) => (d - clamp(d, half))
+            .unit()
+            .unwrap_or_else(|| least_penetration(d, half)),
         (Shape::Box { .. }, Shape::Circle { .. }) => -normal(b, a),
-        (Shape::Circle { .. }, Shape::Circle { .. }) => {
-            let length = d.length();
-            if length > 0.0 {
-                d * (1.0 / length)
-            } else {
-                V::new(0.0, 1.0)
-            }
-        }
+        (Shape::Circle { .. }, Shape::Circle { .. }) => d.unit().unwrap_or(V::new(0.0, 1.0)),
     }
 }
 
 /// The first contact as `a` moves by `delta` past a still `b`: the fraction
 /// of `delta` travelled before contact, in `[0, 1]`, and the normal. `None`
-/// when `a` never reaches `b`, moves away from it, or starts inside it.
+/// when `a` never reaches `b`, moves away from it, or starts inside it, and
+/// when they meet at a point that gives the contact no direction.
 pub(super) fn sweep(a: &Body, delta: V, b: &Body) -> Option<(f64, V)> {
     if delta == V::ZERO || !delta.is_finite() {
         return None;
@@ -165,8 +163,7 @@ pub(super) fn sweep(a: &Body, delta: V, b: &Body) -> Option<(f64, V)> {
         }
         (Shape::Circle { radius: ra }, Shape::Circle { radius: rb }) => {
             let t = ray_circle(p, delta, ra + rb)?;
-            let at = p + delta * t;
-            Some((t, at * (1.0 / at.length())))
+            Some((t, (p + delta * t).unit()?))
         }
     }
 }
@@ -206,9 +203,10 @@ fn sweep_circle_box(p: V, delta: V, radius: f64, half: V) -> Option<(f64, V)> {
         V::new(-half.x, -half.y),
     ] {
         let from = p - corner;
-        if let Some(t) = ray_circle(from, delta, radius) {
-            let at = from + delta * t;
-            consider(t, at * (1.0 / at.length()));
+        if let Some(t) = ray_circle(from, delta, radius)
+            && let Some(normal) = (from + delta * t).unit()
+        {
+            consider(t, normal);
         }
     }
     best

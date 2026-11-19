@@ -279,10 +279,11 @@ mod editor {
         call(&mut app, &mut client, "pause", json!({}));
 
         // Rebound to F with no script change, and a binding name that does
-        // not exist; a new background; a canvas the window cannot take live.
+        // not exist; a new background; a canvas the window cannot take live
+        // and a tick rate the running world does not take.
         write(
             "game.ron",
-            r##"(start_scene: "room", tick_rate: 10, background: "#203040", canvas: (320, 200),
+            r##"(start_scene: "room", tick_rate: 20, background: "#203040", canvas: (320, 200),
                 actions: (flip: ["KeyF", "KeyNope"]))"##,
         );
         // A script that does not parse: the lamp keeps the version that did.
@@ -312,7 +313,12 @@ mod editor {
             json!(["actions", "background"]),
             "{status}"
         );
-        assert_eq!(last["settings_need_restart"], json!(["canvas"]), "{status}");
+        assert_eq!(
+            last["settings_need_restart"],
+            json!(["canvas", "tick_rate"]),
+            "{status}"
+        );
+        assert_eq!(app.game.world.dt(), 0.1, "the world keeps its rate");
         let failing = status["failing"].as_array().unwrap();
         assert!(
             failing.len() == 1

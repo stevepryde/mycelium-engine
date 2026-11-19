@@ -10,7 +10,7 @@ const GAME: (&str, &str) = (
     "game.ron",
     r##"(
     actions: (
-        jump: ["Space", "GamepadSouth"],
+        jump: ["Space", "PadSouth"],
         steer: ["GamepadLeftStickX"],
     ),
     canvas: (320, 180),
@@ -52,7 +52,7 @@ const PILOT_PREFAB: (&str, &str) = ("pilot.prefab.ron", "(behaviours: [\"pilot\"
 fn game_ron_declares_actions_and_window_settings() {
     let world = load_clean(&[GAME]);
     let settings = &world.definitions().settings;
-    assert_eq!(settings.actions["jump"], ["Space", "GamepadSouth"]);
+    assert_eq!(settings.actions["jump"], ["Space", "PadSouth"]);
     assert_eq!(settings.actions["steer"], ["GamepadLeftStickX"]);
     assert_eq!(settings.actions.len(), 2);
     assert_eq!(settings.canvas, (320, 180));

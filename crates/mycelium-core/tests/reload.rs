@@ -573,7 +573,8 @@ fn a_failed_file_is_tried_again_on_later_reloads() {
 }
 
 /// WORLD-13: `game.ron` reloads the settings, and a bad one keeps the last
-/// good settings.
+/// good settings. The tick rate is the one setting a running world holds
+/// back.
 #[test]
 fn game_ron_reloads_the_settings() {
     let mut game = Game::new(&[("game.ron", "(tick_rate: 50, actions: (jump: [\"Space\"]))")]);
@@ -586,7 +587,8 @@ fn game_ron_reloads_the_settings() {
     );
     assert_eq!(reloaded(&report), [(FileKind::Settings, "game")]);
     assert_eq!(report.failed, []);
-    assert_eq!(game.world.dt(), 0.04);
+    assert_eq!(report.restart, ["tick_rate"]);
+    assert_eq!(game.world.dt(), 0.02);
     let settings = &game.world.definitions().settings;
     assert_eq!(settings.canvas, (100, 50));
     assert_eq!(settings.background, "#00ff00");
@@ -604,11 +606,139 @@ fn game_ron_reloads_the_settings() {
         let report = game.save("game.ron", text);
         assert_eq!(report.reloaded, [], "{text}");
         assert_eq!(failed(&report), [("game.ron", Some(line))], "{text}");
-        assert_eq!(game.world.dt(), 0.04, "{text}");
+        assert_eq!(game.world.dt(), 0.02, "{text}");
     }
     let report = game.change(&[("game.ron", None)]);
     assert_eq!(failed(&report), [("game.ron", None)]);
-    assert_eq!(game.world.dt(), 0.04);
+    assert_eq!(game.world.dt(), 0.02);
+}
+
+/// The app steps a world at the rate it started with and cannot change
+/// that while it runs. So a reloaded `tick_rate` must not change the length
+/// of a step: the game would run at the wrong speed. The world keeps its
+/// rate and the reload says the new one waits for a restart, each time
+/// `game.ron` is read with a rate that is not the one running.
+#[test]
+fn a_reloaded_tick_rate_waits_for_a_restart() {
+    let mut game = Game::new(&[("game.ron", "(tick_rate: 50)"), ("menu.prefab.ron", "()")]);
+    game.world.step();
+
+    let report = game.save("game.ron", "(tick_rate: 25)");
+    assert_eq!(report.restart, ["tick_rate"]);
+    assert_eq!(report.reloaded, [], "nothing that is running changed");
+    assert_eq!(report.failed, []);
+    assert_eq!(game.world.dt(), 0.02);
+    assert_eq!(game.world.definitions().settings.tick_rate, 50);
+    let read = game.world.eval("[dt(), time()]").unwrap();
+    assert_eq!(read.value, serde_json::json!([0.02, 0.02]));
+
+    // Another setting changes with the rate still waiting.
+    let report = game.save("game.ron", "(tick_rate: 25, title: \"Pond\")");
+    assert_eq!(reloaded(&report), [(FileKind::Settings, "game")]);
+    assert_eq!(report.restart, ["tick_rate"]);
+    assert_eq!(game.world.dt(), 0.02);
+
+    // Back at the rate that is running, nothing waits. A new start scene
+    // does, and the scene does not change.
+    let report = game.save(
+        "game.ron",
+        "(tick_rate: 50, title: \"Pond\", start_scene: \"menu\")",
+    );
+    assert_eq!(report.restart, ["start_scene"]);
+    assert_eq!(game.world.scene(), None);
+    assert_eq!(game.world.drain_diagnostics(), []);
+}
+
+/// A prefab whose file is deleted stays loaded while an entity built from
+/// it lives, as any definition does while something uses it: the entity
+/// goes on running the behaviours the prefab attaches, and an edit that
+/// brings the file back reaches it. The prefab goes once the entity has.
+#[test]
+fn a_deleted_prefab_stays_loaded_while_an_entity_is_built_from_it() {
+    let mut game = Game::new(&[COUNTER, POKE, ("adder.behaviour.nybl", ADDER), ADDER_PREFAB]);
+    let adder = game.world.spawn("adder", None).unwrap();
+
+    let report = game.change(&[("adder.prefab.ron", None), ("adder.behaviour.nybl", None)]);
+    assert_eq!(report.reloaded, [], "nothing was removed");
+    // The prefab still attaches the behaviour, and the entity still uses
+    // the prefab.
+    assert_eq!(
+        failed(&report),
+        [("adder.prefab.ron", Some(1)), ("adder.prefab.ron", None)]
+    );
+    assert!(
+        report.failed[1]
+            .message
+            .contains(&format!("entity {adder}"))
+    );
+    let defs = game.world.definitions();
+    assert!(defs.prefabs.contains_key("adder") && defs.behaviours.contains_key("adder"));
+    game.world.drain_diagnostics();
+    assert_eq!(game.poke(), []);
+    assert_eq!(int(&game.world, adder, "counter", "n"), 6);
+
+    // The files come back, edited: the entity is brought to the edit.
+    let report = game.change(&[
+        ("adder.behaviour.nybl", Some(ADDER_BY_TEN)),
+        (
+            "adder.prefab.ron",
+            Some("(components: (counter: (n: 40)), behaviours: [\"adder\"])"),
+        ),
+    ]);
+    assert_eq!(
+        reloaded(&report),
+        [(FileKind::Behaviour, "adder"), (FileKind::Prefab, "adder")]
+    );
+    assert_eq!(report.failed, []);
+    assert_eq!(game.poke(), []);
+    assert_eq!(int(&game.world, adder, "counter", "n"), 16);
+
+    // Deleted again and the entity removed: the next reload takes both.
+    game.change(&[("adder.prefab.ron", None), ("adder.behaviour.nybl", None)]);
+    assert!(game.world.remove(adder));
+    game.world.step();
+    let report = game.change(&[]);
+    assert_eq!(
+        reloaded(&report),
+        [(FileKind::Prefab, "adder"), (FileKind::Behaviour, "adder")]
+    );
+    assert!(report.reloaded.iter().all(|entry| entry.removed));
+    assert_eq!(report.failed, []);
+    let defs = game.world.definitions();
+    assert!(defs.prefabs.is_empty() && defs.behaviours.is_empty());
+}
+
+/// A prefab edit that drops a child and an edit that brings it back, with
+/// no step between them (a paused game): the child is built again. The one
+/// the first edit removed is on its way out and holds no place.
+#[test]
+fn a_child_a_prefab_lost_and_has_again_before_a_step_is_built_again() {
+    const WITH_LEAF: &str = "(children: [(components: (counter: (n: 3)))])";
+    let mut game = Game::new(&[COUNTER, ("tree.prefab.ron", WITH_LEAF)]);
+    let tree = game.world.spawn("tree", None).unwrap();
+    game.world.step();
+    let [first] = game.world.children(tree)[..] else {
+        panic!("the tree has one leaf");
+    };
+
+    game.save("tree.prefab.ron", "()");
+    assert_eq!(game.world.children(tree), [] as [EntityId; 0]);
+    game.save("tree.prefab.ron", WITH_LEAF);
+    game.world.step();
+
+    let [leaf] = game.world.children(tree)[..] else {
+        panic!("the leaf is back: {:?}", game.world.children(tree));
+    };
+    assert_ne!(leaf, first);
+    assert!(!game.world.contains(first));
+    assert_eq!(int(&game.world, leaf, "counter", "n"), 3);
+    // And a later edit still finds it.
+    game.save(
+        "tree.prefab.ron",
+        "(children: [(components: (counter: (n: 4)))])",
+    );
+    assert_eq!(int(&game.world, leaf, "counter", "n"), 4);
+    assert_eq!(game.world.drain_diagnostics(), []);
 }
 
 /// AUTH-7, never half a change: a definition whose file is deleted stays

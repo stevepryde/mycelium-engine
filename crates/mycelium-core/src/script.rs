@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use nybl::error_messages::STEP_LIMIT_MESSAGE;
 use nybl::parser::StmtKind;
 use nybl::{
     NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt, Value as Nv,
@@ -20,8 +21,7 @@ use serde_json::Value as Json;
 use sgl_core::SplitMix64;
 
 use crate::defs::{
-    AskDef, BehaviourDef, Definitions, ENGINE_EVENTS, FileKind, ModuleDef, Overrides, RecordDef,
-    Settings,
+    AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, Overrides, RecordDef, Settings,
 };
 use crate::diagnostics::Diagnostic;
 use crate::project::Files;
@@ -34,25 +34,37 @@ use crate::world::State;
 /// that a running script can put an ask that another script answers.
 pub(crate) type Scripts = BTreeMap<String, RefCell<Script>>;
 
-/// Tracked memory one script instance may hold.
+/// Tracked memory one script instance may hold. Nybl keeps this account per
+/// instance and a host cannot share one between instances, so a call and
+/// the answers nested in it may hold `MAX_ASK_DEPTH` times this at once.
 const MAX_MEMORY: usize = 16 * 1024 * 1024;
 
-/// Nybl's budget for nested code across active calls. It bounds the native
-/// stack a script can use: at 64 the walker stays within 1 MiB even in an
-/// unoptimised build, so a runaway recursion ends in a report and not a
-/// stack overflow on a default thread or in a browser.
-const MAX_NESTING: u32 = 64;
+/// Bytes of printed text, requests and reports one top-level call may
+/// queue. The host holds these as copies, outside Nybl's memory account.
+const MAX_QUEUED: usize = MAX_MEMORY;
+
+/// Nybl's budget for nested code in one script. Each active function call
+/// charges the nesting depth of its body, so this is what bounds how deep
+/// calls may go, and with it the native stack a script can use. Nybl also
+/// stops at 64 active calls, whatever the budget.
+///
+/// The walker used up to 13.6 KiB of stack per unit in an unoptimised build
+/// and 1.2 KiB in an optimised one, over eight shapes of recursion. At 96,
+/// `MAX_ASK_DEPTH` scripts each at their deepest when they ask took 4.7 MiB
+/// of a stepping world's stack unoptimised and 0.5 MiB optimised, which
+/// leaves a main thread's 8 MiB room for the app below them and for shapes
+/// that were not measured. A larger budget does not: it is the four
+/// scripts together that set it, and Nybl gives a host no way to share one
+/// budget between instances.
+const MAX_NESTING: u32 = 96;
 
 /// The module path Nybl records for structs the engine makes.
 const ENGINE_MODULE: &str = "mycelium";
 
 /// Most scripts that may be running at once: a handler and the answerers
-/// of the asks nested inside it. Nybl counts nesting per instance, and a
-/// host cannot share one budget between instances, so each running script
-/// may use the native stack `MAX_NESTING` allows on top of the scripts
-/// that are waiting for it. Four keeps the worst case, every one of them at
-/// its deepest when it asks, within a main thread's stack in an unoptimised
-/// build.
+/// of the asks nested inside it. Each running script may use the native
+/// stack `MAX_NESTING` allows on top of the scripts that are waiting for
+/// it.
 const MAX_ASK_DEPTH: usize = 4;
 
 /// Stands in `Host::running` for a caller that is not a behaviour: an eval
@@ -144,7 +156,7 @@ pub const HOST_API: &[HostFunction] = &[
     HostFunction {
         name: "children",
         signature: "children(id) -> [Int]",
-        description: "The ids of an entity's children, in the order they were added.",
+        description: "The ids of an entity's children, in the order they were added, without any that have been removed.",
     },
     HostFunction {
         name: "get",
@@ -164,7 +176,7 @@ pub const HOST_API: &[HostFunction] = &[
     HostFunction {
         name: "spawn_child",
         signature: "spawn_child(parent_id, prefab, overrides?) -> Int",
-        description: "As `spawn`, as a child of the given entity.",
+        description: "As `spawn`, as a child of the given entity, which may be one this call has just spawned.",
     },
     HostFunction {
         name: "remove",
@@ -174,7 +186,7 @@ pub const HOST_API: &[HostFunction] = &[
     HostFunction {
         name: "send",
         signature: "send(event, payload?)",
-        description: "Queue an event for every entity. `payload` is `{field: value}`; fields left out take their declared defaults.",
+        description: "Queue an event for every entity. `payload` is `{field: value}`; fields left out take their declared defaults. Only an event the game declares can be sent, not one the engine declares.",
     },
     HostFunction {
         name: "send_to",
@@ -208,9 +220,85 @@ pub const HOST_API: &[HostFunction] = &[
     },
 ];
 
-/// The limits every script call runs under.
+/// What one top-level script call may use, with everything it runs: a
+/// handler, an eval snippet or a test function, and the answers to the asks
+/// it puts. Nybl counts steps per instance, so the host counts them again
+/// here, across instances.
+///
+/// The top-level script is stopped at the step that goes over. An answer
+/// that is running then is not: it is left to end, or to reach Nybl's own
+/// limit for one instance, which is the same number and says where the
+/// script loops. It gets nothing more from the host, and the call fails
+/// when it returns. So a call takes at most twice its steps.
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    /// Interpreter steps taken so far by every script the call has run.
+    steps: u64,
+    max_steps: u64,
+    /// Bytes queued so far.
+    queued: usize,
+}
+
+impl Budget {
+    /// The budget of a call that has already taken `steps`.
+    pub(crate) fn new(settings: &Settings, steps: u64) -> Self {
+        Self {
+            steps,
+            max_steps: settings.max_script_steps,
+            queued: 0,
+        }
+    }
+
+    pub(crate) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    pub(crate) fn set_steps(&mut self, steps: u64) {
+        self.steps = steps;
+    }
+
+    /// Count one interpreter step.
+    pub(crate) fn tick(&mut self) {
+        self.steps = self.steps.saturating_add(1);
+    }
+
+    /// Count `bytes` queued on the host's side.
+    pub(crate) fn queue(&mut self, bytes: usize) {
+        self.queued = self.queued.saturating_add(bytes);
+    }
+
+    fn spent(&self) -> bool {
+        self.steps > self.max_steps
+    }
+
+    /// Mark every step as taken.
+    fn spend(&mut self) {
+        self.steps = self.steps.max(self.max_steps.saturating_add(1));
+    }
+
+    /// Why the call must end now, if it has used more than it may.
+    pub(crate) fn exceeded(&self) -> Option<String> {
+        if self.spent() {
+            Some(format!(
+                "this call took more than max_script_steps ({}) interpreter steps, counting the answers to its asks (possible infinite loop)",
+                self.max_steps
+            ))
+        } else if self.queued > MAX_QUEUED {
+            Some(format!(
+                "this call queued more than {} MiB of printed text and requests",
+                MAX_QUEUED / (1024 * 1024)
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// The limits every script instance runs under.
 fn limits(settings: &Settings) -> NyblLimits {
     NyblLimits {
+        // One instance may take the whole call's steps. `Budget` holds the
+        // call to them across instances.
         max_steps: settings.max_script_steps,
         max_memory: MAX_MEMORY,
         // Randomness comes from the world's seeded stream, not from the
@@ -254,6 +342,30 @@ pub(crate) enum Effect {
         value: Value,
     },
     LoadScene(String),
+}
+
+impl Effect {
+    /// Roughly the bytes this request holds while it waits.
+    fn bytes(&self) -> usize {
+        let values = |values: &[Value]| values.iter().map(Value::bytes).sum::<usize>();
+        size_of::<(Effect, u32)>()
+            + match self {
+                Effect::Spawn {
+                    prefab, overrides, ..
+                } => {
+                    let fields = |(name, fields): &(String, Vec<(usize, Value)>)| {
+                        name.len() + fields.iter().map(|(_, value)| value.bytes()).sum::<usize>()
+                    };
+                    prefab.len() + overrides.iter().map(fields).sum::<usize>()
+                }
+                Effect::Remove(_) => 0,
+                Effect::Send { event, payload, .. } => event.len() + values(payload),
+                Effect::Set {
+                    component, value, ..
+                } => component.len() + value.bytes(),
+                Effect::LoadScene(prefab) => prefab.len(),
+            }
+    }
 }
 
 /// A script failure: where, and what.
@@ -559,7 +671,14 @@ impl Script {
         let returned = me_value(host.defs, state, behaviour, entity)
             .and_then(|me| Ok([me, record_to_script(&ask.params, params)?]))
             .and_then(|arguments| self.instance.call_prepared(entry, &arguments, host))
-            .map_err(|error| Failure::from_nybl(&error))?;
+            .map_err(|error| {
+                // Nybl stopped this script at its own count of steps, which
+                // is the whole call's allowance.
+                if error.is_fatal && error.message == STEP_LIMIT_MESSAGE {
+                    host.budget.spend();
+                }
+                Failure::from_nybl(&error)
+            })?;
         from_script(&returned, &ask.answer).map_err(|problem| Failure {
             module: String::new(),
             line: Some(*line),
@@ -887,6 +1006,10 @@ struct Host<'a> {
     /// answerer of each ask being answered inside it.
     running: Vec<&'a str>,
     reports: Vec<Report>,
+    /// What the top-level call has used, with the answers inside it.
+    budget: Budget,
+    /// The line of the last host function the top-level script called.
+    line: u32,
     /// The caller is an eval snippet or a game test, not a handler. Nothing
     /// else runs between its request and the request being carried out, so
     /// a request naming an entity that is not there is a mistake, not a
@@ -902,6 +1025,8 @@ pub(crate) struct Requests {
     pub next_id: u64,
     pub prints: Vec<String>,
     pub reports: Vec<Report>,
+    /// Interpreter steps the call has taken so far.
+    pub steps: u64,
 }
 
 /// Evaluate a snippet against the world as it is. Returns the value of its
@@ -912,7 +1037,7 @@ pub(crate) fn evaluate(
     scripts: &Scripts,
     source: &str,
 ) -> (Result<Json, Failure>, Requests) {
-    let mut host = Host::outside(defs, state, scripts);
+    let mut host = Host::outside(defs, state, scripts, 0);
     let result = ReplSession::new()
         .eval(source, &mut host, &limits(&defs.settings))
         .map(|value| value.as_ref().map_or(Json::Null, to_json))
@@ -920,8 +1045,9 @@ pub(crate) fn evaluate(
     (result, host.into_requests())
 }
 
-/// Serve one host function called from outside a handler. `None` when the
-/// host API has no such function.
+/// Serve one host function called from outside a handler, by a caller
+/// that has taken `steps` so far. `None` when the host API has no such
+/// function.
 pub(crate) fn call_outside(
     defs: &Definitions,
     state: &State,
@@ -929,8 +1055,9 @@ pub(crate) fn call_outside(
     name: &str,
     args: &[Nv],
     line: u32,
+    steps: u64,
 ) -> (Option<Result<Nv, NyblError>>, Requests) {
-    let mut host = Host::outside(defs, state, scripts);
+    let mut host = Host::outside(defs, state, scripts, steps);
     let result = host.call(name, args, line);
     (result, host.into_requests())
 }
@@ -990,14 +1117,18 @@ impl<'a> Host<'a> {
             prints: Vec::new(),
             running: behaviour.into_iter().collect(),
             reports: Vec::new(),
+            budget: Budget::new(&defs.settings, 0),
+            line: 0,
             outside: false,
         }
     }
 
-    /// A host for a caller that is not a handler.
-    fn outside(defs: &'a Definitions, state: &'a State, scripts: &'a Scripts) -> Self {
+    /// A host for a caller that is not a handler and has taken `steps` so
+    /// far.
+    fn outside(defs: &'a Definitions, state: &'a State, scripts: &'a Scripts, steps: u64) -> Self {
         let mut host = Self::new(defs, Some((state, scripts)), Some(OUTSIDE));
         host.outside = true;
+        host.budget.set_steps(steps);
         host
     }
 
@@ -1008,7 +1139,20 @@ impl<'a> Host<'a> {
             next_id: self.next_id,
             prints: self.prints,
             reports: self.reports,
+            steps: self.budget.steps(),
         }
+    }
+
+    /// Record a request, to be applied when the call returns.
+    fn request(&mut self, effect: Effect, line: u32) {
+        self.budget.queue(effect.bytes());
+        self.effects.push((effect, line));
+    }
+
+    fn report(&mut self, report: Report) {
+        self.budget
+            .queue(size_of::<Report>() + report.message.len());
+        self.reports.push(report);
     }
 
     /// Put `ask` to `target` and return the answer as a script value. An
@@ -1059,10 +1203,29 @@ impl<'a> Host<'a> {
         self.running.push(&answerer.name);
         let result = script.answer(self, state, answerer, target, ask, params);
         self.running.pop();
+        // The call's steps ran out while this script answered, so the
+        // asker ends here whatever came back. The answerer is reported
+        // where Nybl found it looping.
+        if self.budget.spent() {
+            if let Err(failure) = result
+                && failure.message.starts_with(STEP_LIMIT_MESSAGE)
+            {
+                self.report(Report {
+                    behaviour: answerer.name.clone(),
+                    module: failure.module,
+                    line: failure.line,
+                    message: format!("{} (while answering `{name}`)", failure.message),
+                });
+            }
+            return Err(format!(
+                "this call ran out of steps while `{}` answered `{name}`: a call and the answers to its asks share max_script_steps ({}) interpreter steps",
+                answerer.name, self.budget.max_steps
+            ));
+        }
         match result {
             Ok(value) => answer(&value),
             Err(failure) => {
-                self.reports.push(Report {
+                self.report(Report {
                     behaviour: answerer.name.clone(),
                     module: failure.module,
                     line: failure.line,
@@ -1084,7 +1247,7 @@ impl<'a> Host<'a> {
         line: u32,
         why: String,
     ) -> Result<Nv, String> {
-        self.reports.push(Report {
+        self.report(Report {
             behaviour: self.running.last().copied().unwrap_or_default().to_string(),
             module: String::new(),
             line: Some(line),
@@ -1141,7 +1304,9 @@ impl<'a> Host<'a> {
                 ));
             }
             for index in 0..args.len() {
-                self.declared.push((text(index)?.to_string(), line));
+                let component = text(index)?;
+                self.budget.queue(component.len());
+                self.declared.push((component.to_string(), line));
             }
             return Ok(Some(Nv::None));
         };
@@ -1181,7 +1346,8 @@ impl<'a> Host<'a> {
                 .events
                 .get(name)
                 .ok_or_else(|| format!("unknown event `{name}`"))?;
-            if ENGINE_EVENTS.contains(&name) {
+            // What the engine declares, the engine sends.
+            if def.file.is_none() {
                 return Err(format!("`{name}` is sent by the engine only"));
             }
             let mut payload = def.defaults();
@@ -1192,11 +1358,15 @@ impl<'a> Host<'a> {
             }
             Ok((name.to_string(), payload))
         };
+        // An entity this call has asked for exists by the time a later
+        // request of the call is applied.
+        let spawned = state.next_id..self.next_id;
+        let exists = |id: EntityId| state.alive(id).is_some() || spawned.contains(&id.0);
         // The entity a request is about. A handler may name one that is
         // gone: that is the ordinary race, and the request does nothing.
         let present = |index: usize| {
             let id = entity(index)?;
-            match outside && state.alive(id).is_none() {
+            match outside && !exists(id) {
                 true => Err(format!("{name}: no entity {id}")),
                 false => Ok(id),
             }
@@ -1292,7 +1462,7 @@ impl<'a> Host<'a> {
                 count(first + 1, first + 2)?;
                 let parent = if first == 1 {
                     let parent = entity(0)?;
-                    if state.alive(parent).is_none() {
+                    if !exists(parent) {
                         return Err(format!("spawn_child: no entity {parent}"));
                     }
                     parent
@@ -1309,7 +1479,7 @@ impl<'a> Host<'a> {
                     overrides: overrides(first + 1)?,
                 };
                 self.next_id += 1;
-                self.effects.push((effect, line));
+                self.request(effect, line);
                 Nv::Int(self.next_id as i64 - 1)
             }
             "remove" => {
@@ -1318,7 +1488,7 @@ impl<'a> Host<'a> {
                 if target == state.root {
                     return Err("the root entity cannot be removed".to_string());
                 }
-                self.effects.push((Effect::Remove(target), line));
+                self.request(Effect::Remove(target), line);
                 Nv::None
             }
             "send" | "send_to" => {
@@ -1334,7 +1504,7 @@ impl<'a> Host<'a> {
                     target,
                     payload,
                 };
-                self.effects.push((effect, line));
+                self.request(effect, line);
                 Nv::None
             }
             "set" => {
@@ -1362,12 +1532,12 @@ impl<'a> Host<'a> {
                     field: index,
                     value,
                 };
-                self.effects.push((effect, line));
+                self.request(effect, line);
                 Nv::None
             }
             "load_scene" => {
                 count(1, 1)?;
-                self.effects.push((Effect::LoadScene(prefab(0)?), line));
+                self.request(Effect::LoadScene(prefab(0)?), line);
                 Nv::None
             }
             "ask" => {
@@ -1424,13 +1594,49 @@ impl NyblHost for Host<'_> {
                 line,
             )));
         }
-        self.dispatch(name, args, line)
+        // A call that has used what it may gets nothing more. Fatal: the
+        // whole call ends, and no script on the way out can catch it.
+        if let Some(why) = self.budget.exceeded() {
+            return Some(Err(NyblError::fatal(why, line)));
+        }
+        if self.running.len() <= 1 {
+            self.line = line;
+        }
+        let result = self.dispatch(name, args, line);
+        if let Some(why) = self.budget.exceeded() {
+            return Some(Err(NyblError::fatal(result.err().unwrap_or(why), line)));
+        }
+        result
             .map_err(|message| NyblError::runtime(message, line))
             .transpose()
     }
 
     fn on_print(&mut self, message: &str) {
-        self.prints.push(message.to_string());
+        self.budget.queue(message.len());
+        // The print that goes over is not kept: `print_error` ends the call.
+        if self.budget.exceeded().is_none() {
+            self.prints.push(message.to_string());
+        }
+    }
+
+    fn print_error(&self, line: u32) -> Option<NyblError> {
+        self.budget
+            .exceeded()
+            .map(|why| NyblError::fatal(why, line))
+    }
+
+    fn on_tick(&mut self) -> Result<(), NyblError> {
+        self.budget.tick();
+        // An answer is left to run: see `Budget`.
+        if self.running.len() > 1 {
+            return Ok(());
+        }
+        // Nybl gives no line here. The last host function the top-level
+        // script called is the nearest known place.
+        match self.budget.exceeded() {
+            Some(why) => Err(NyblError::fatal(why, self.line)),
+            None => Ok(()),
+        }
     }
 
     fn function_hint(&self) -> &str {

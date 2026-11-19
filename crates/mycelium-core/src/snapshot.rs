@@ -11,7 +11,7 @@
 //! declarations, which is also how a snapshot that no longer fits them is
 //! found out.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
@@ -136,6 +136,7 @@ impl World {
     /// reason, and the world is left exactly as it was: a component, event,
     /// behaviour, input action or pending scene that is not declared, or a
     /// value that is missing, unknown or of the wrong type for its field.
+    /// So is one whose entities do not hold together as a hierarchy.
     pub fn restore(&mut self, snapshot: &str) -> Result<(), String> {
         let snapshot: Snapshot = serde_json::from_str(snapshot)
             .map_err(|error| format!("the snapshot cannot be read: {error}"))?;
@@ -186,12 +187,7 @@ impl World {
                 return Err(format!("entity {id} is in the snapshot twice"));
             }
         }
-        if !entities.contains_key(&snapshot.root) {
-            return Err(format!(
-                "the root entity, {}, is not in the snapshot",
-                snapshot.root
-            ));
-        }
+        check_hierarchy(&entities, snapshot.root, snapshot.scene)?;
 
         let mut queue = VecDeque::new();
         for saved in snapshot.queue {
@@ -241,6 +237,74 @@ impl World {
         self.delivered = 0;
         Ok(())
     }
+}
+
+/// Check that the entities hold together: the root and the scene are there,
+/// every parent and child named is there and the two agree, and following
+/// parents from any entity ends.
+fn check_hierarchy(
+    entities: &BTreeMap<EntityId, Entity>,
+    root: EntityId,
+    scene: Option<EntityId>,
+) -> Result<(), String> {
+    match entities.get(&root) {
+        None => return Err(format!("the root entity, {root}, is not in the snapshot")),
+        Some(entity) if entity.parent.is_some() => {
+            return Err(format!("the root entity, {root}, has a parent"));
+        }
+        Some(entity) if entity.removing => {
+            return Err(format!("the root entity, {root}, is being removed"));
+        }
+        Some(_) => {}
+    }
+    if let Some(scene) = scene.filter(|scene| !entities.contains_key(scene)) {
+        return Err(format!("the scene entity, {scene}, is not in the snapshot"));
+    }
+    for (id, entity) in entities {
+        if let Some(parent) = entity.parent {
+            let Some(above) = entities.get(&parent) else {
+                return Err(format!(
+                    "entity {id}: its parent, {parent}, is not in the snapshot"
+                ));
+            };
+            // An entity being removed is no longer listed by its parent.
+            if !entity.removing && !above.children.contains(id) {
+                return Err(format!(
+                    "entity {id}: its parent, {parent}, does not list it as a child"
+                ));
+            }
+        }
+        for child in &entity.children {
+            match entities.get(child) {
+                None => {
+                    return Err(format!(
+                        "entity {id}: its child, {child}, is not in the snapshot"
+                    ));
+                }
+                Some(below) if below.parent != Some(*id) => {
+                    return Err(format!(
+                        "entity {id}: its child, {child}, does not have it as its parent"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    // Every parent is there, so a walk up that does not end is a cycle.
+    let mut ends = BTreeSet::new();
+    for start in entities.keys() {
+        let mut path = Vec::new();
+        let mut next = Some(*start);
+        while let Some(id) = next.filter(|id| !ends.contains(id)) {
+            if path.len() == entities.len() {
+                return Err(format!("the parents above entity {start} form a cycle"));
+            }
+            path.push(id);
+            next = entities[&id].parent;
+        }
+        ends.extend(path);
+    }
+    Ok(())
 }
 
 /// A record's values by field name.

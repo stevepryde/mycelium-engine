@@ -85,6 +85,17 @@ impl Value {
             _ => None,
         }
     }
+
+    /// Roughly the bytes this value holds, with what its text and lists
+    /// own.
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Value>()
+            + match self {
+                Value::Str(text) => text.len(),
+                Value::List(items) => items.iter().map(Value::bytes).sum(),
+                _ => 0,
+            }
+    }
 }
 
 impl Serialize for Value {
@@ -152,6 +163,10 @@ impl FieldType {
     /// survive JSON and poison every sum they touch.
     pub fn check(&self, value: Value) -> Result<Value, String> {
         match (self, value) {
+            // Ids start at 1, and a snapshot reads an entity back as one.
+            (FieldType::Entity, Value::Entity(Some(EntityId(0)))) => {
+                Err("expected an entity id, which is 1 or more, or none".to_string())
+            }
             (FieldType::Bool, value @ Value::Bool(_))
             | (FieldType::Int, value @ Value::Int(_))
             | (FieldType::Str, value @ Value::Str(_))

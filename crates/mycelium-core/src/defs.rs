@@ -29,16 +29,6 @@ pub const ACTION_PRESSED: &str = "action_pressed";
 /// `action`.
 pub const ACTION_RELEASED: &str = "action_released";
 
-/// The events only the engine sends.
-pub(crate) const ENGINE_EVENTS: [&str; 6] = [
-    TICK,
-    SPAWNED,
-    REMOVED,
-    SCENE_LOADED,
-    ACTION_PRESSED,
-    ACTION_RELEASED,
-];
-
 /// What a content file is, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum FileKind {

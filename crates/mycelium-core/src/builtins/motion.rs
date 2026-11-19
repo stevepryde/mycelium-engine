@@ -29,7 +29,7 @@ pub(crate) fn install(world: &mut World) {
         ),
         RecordDef::builtin(
             COLLIDER,
-            "A shape that touches other colliders, centred on the entity and scaled by its world scale. Rotation is ignored. A circle when `radius` is above 0, otherwise a box of `size`. A collider that is not a `trigger` is solid: an entity with `motion` cannot move into it. A `trigger` blocks nothing and is never blocked. `bounce`: when this entity's motion hits a solid, its velocity is reflected off the surface; otherwise it stops at the surface and slides along it, keeping its velocity. `touching` is kept by the engine: the colliders touching this one, by ascending id.",
+            "A shape that touches other colliders, centred on the entity and scaled by its world scale. Rotation is ignored. A circle when `radius` is above 0, otherwise a box of `size`. A shape with no size, such as one scaled to 0, touches nothing. A collider that is not a `trigger` is solid: an entity with `motion` cannot move into it. A `trigger` blocks nothing and is never blocked. `bounce`: when this entity's motion hits a solid, its velocity is reflected off the surface; otherwise it stops at the surface and slides along it, keeping its velocity. `touching` is kept by the engine: the colliders touching this one, by ascending id.",
             vec![
                 ("size", FieldType::Vec2, Value::Vec2(16.0, 16.0)),
                 ("radius", FieldType::Float, Value::Float(0.0)),
@@ -225,7 +225,8 @@ fn update_touching(world: &mut World, contacts: &Contacts) {
     }
 }
 
-/// An entity's collider in world space, if it has one and a transform.
+/// An entity's collider in world space, if it has one with a size, and a
+/// transform.
 fn collider(world: &World, id: EntityId) -> Option<Collider> {
     world.component(id, COLLIDER)?;
     world.component(id, "transform")?;
@@ -242,6 +243,14 @@ fn collider(world: &World, id: EntityId) -> Option<Collider> {
             half: V::new(size.x.abs() * scale.x, size.y.abs() * scale.y) * 0.5,
         }
     };
+    // A point has no surface to touch, and a contact with it no direction.
+    let sized = match shape {
+        Shape::Circle { radius } => radius > 0.0,
+        Shape::Box { half } => half != V::ZERO,
+    };
+    if !sized {
+        return None;
+    }
     Some(Collider {
         body: Body {
             center: place.position,

@@ -331,3 +331,63 @@ fn an_empty_world_has_a_root_and_steps() {
     assert!(world.contains(root));
     assert_eq!(world.drain_diagnostics(), []);
 }
+
+/// A removed entity is hidden at once: its parent no longer lists it, for
+/// the rest of the step it was removed in and before the next one.
+#[test]
+fn a_removed_child_is_not_among_its_parents_children() {
+    let mut world = load_clean(&[
+        (
+            "brood.component.ron",
+            "(fields: (seen: (type: Int, default: -1)))",
+        ),
+        ("prune.event.ron", "()"),
+        ("count.event.ron", "()"),
+        (
+            "nest.behaviour.nybl",
+            "components(\"brood\")\n\npub fn on_prune(me, event) {\n    remove(children(me.id)[0])\n    send_to(me.id, \"count\")\n    return me\n}\n\npub fn on_count(me, event) {\n    me.brood.seen = children(me.id).len()\n    return me\n}\n",
+        ),
+        ("egg.prefab.ron", "()"),
+        (
+            "nest.prefab.ron",
+            "(behaviours: [\"nest\"], children: [(prefab: \"egg\"), (prefab: \"egg\"), (prefab: \"egg\")])",
+        ),
+    ]);
+    let nest = world.spawn("nest", None).unwrap();
+    let [first, second, third] = world.children(nest)[..] else {
+        panic!("the nest holds three eggs");
+    };
+
+    // Removed by a handler, and counted by a later handler of that step.
+    world
+        .send("prune", mycelium_core::Target::Entity(nest), &[])
+        .unwrap();
+    world.step();
+    assert_eq!(world.drain_diagnostics(), []);
+    assert_eq!(world.field(nest, "brood", "seen"), Some(&Value::Int(2)));
+    assert!(!world.contains(first));
+
+    // Removed between steps.
+    assert!(world.remove(second));
+    assert_eq!(world.children(nest), [third]);
+    assert_eq!(world.entity_info(nest).unwrap().children, [third]);
+    assert_eq!(
+        world.eval(&format!("children({nest})")).unwrap().value,
+        serde_json::json!([third.0])
+    );
+}
+
+/// Entity ids start at 1. A field takes no entity, or the id of one that
+/// may be gone, but not 0, which a snapshot could not give back.
+#[test]
+fn an_entity_field_does_not_take_id_zero() {
+    let mut world = load_clean(&[("pal.component.ron", "(fields: (friend: (type: Entity)))")]);
+    let id = world.create_entity(None).unwrap();
+    world.insert_component(id, "pal").unwrap();
+    let friend = |id| Value::Entity(Some(EntityId(id)));
+
+    assert!(world.set_field(id, "pal", "friend", friend(0)).is_err());
+    world.set_field(id, "pal", "friend", friend(900)).unwrap();
+    world.restore(&world.snapshot()).unwrap();
+    assert_eq!(world.field(id, "pal", "friend"), Some(&friend(900)));
+}

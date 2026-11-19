@@ -8,8 +8,8 @@
 //!
 //! A test that calls `step` is one more script on the native stack than a
 //! game ever has: the test, a handler and the answers nested inside it. All
-//! five at their deepest measured under 4 MiB in an unoptimised build, so
-//! run tests on a thread with a main thread's stack, as the game runs.
+//! five at their deepest measured 5.8 MiB in an unoptimised build, so run
+//! tests on a thread with at least a main thread's 8 MiB of stack.
 
 use std::collections::BTreeMap;
 
@@ -20,7 +20,7 @@ use serde_json::Value as Json;
 
 use crate::defs::check_name;
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
-use crate::script::{self, Failure, HOST_API, HostFunction};
+use crate::script::{self, Budget, Failure, HOST_API, HostFunction};
 use crate::source::ContentSource;
 use crate::wiring;
 use crate::world::World;
@@ -234,10 +234,13 @@ impl TestFile<'_> {
             // not each test's.
             let mut instance = script::load_functions(&world.defs, &text)
                 .map_err(|failure| vec![self.located(&world, &failure)])?;
+            let budget = Budget::new(&world.defs.settings, 0);
             let mut host = TestHost {
                 world: &mut world,
                 file: self.path,
                 compared: None,
+                budget,
+                line: 0,
             };
             let result = instance.call(&function, &[], &mut host);
             let compared = host.compared.take();
@@ -283,6 +286,11 @@ struct TestHost<'a> {
     file: &'a str,
     /// What the assertion that failed compared: expected, then actual.
     compared: Option<(Json, Json)>,
+    /// What the test function has used, with the answers to its asks. The
+    /// handlers that run inside `step` are calls of their own.
+    budget: Budget,
+    /// The line of the last host function the test called.
+    line: u32,
 }
 
 impl TestHost<'_> {
@@ -391,26 +399,58 @@ impl TestHost<'_> {
 
 impl NyblHost for TestHost<'_> {
     fn call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
+        self.line = line;
         if let Some(result) = self.test_call(name, args, line) {
             return Some(result);
         }
         // The host API a handler has, each request carried out at once.
         let world = &mut *self.world;
-        let (result, requests) =
-            script::call_outside(&world.defs, &world.state, &world.scripts, name, args, line);
+        let (result, requests) = script::call_outside(
+            &world.defs,
+            &world.state,
+            &world.scripts,
+            name,
+            args,
+            line,
+            self.budget.steps(),
+        );
         let result = result?;
+        self.budget.set_steps(requests.steps);
         if result.is_ok() {
             for message in world.carry_out(requests, self.file) {
                 self.on_print(&message);
+            }
+            if let Some(error) = self.print_error(line) {
+                return Some(Err(error));
             }
         }
         Some(result)
     }
 
     fn on_print(&mut self, message: &str) {
-        self.world
-            .diagnostics
-            .push(DiagnosticKind::Log, self.file, None, message);
+        self.budget.queue(message.len());
+        // The print that goes over is not kept: `print_error` ends the test.
+        if self.budget.exceeded().is_none() {
+            self.world
+                .diagnostics
+                .push(DiagnosticKind::Log, self.file, None, message);
+        }
+    }
+
+    fn print_error(&self, line: u32) -> Option<NyblError> {
+        self.budget
+            .exceeded()
+            .map(|why| NyblError::fatal(why, line))
+    }
+
+    fn on_tick(&mut self) -> Result<(), NyblError> {
+        self.budget.tick();
+        // Nybl gives no line here. The last host function the test called
+        // is the nearest known place.
+        match self.budget.exceeded() {
+            Some(why) => Err(NyblError::fatal(why, self.line)),
+            None => Ok(()),
+        }
     }
 
     fn function_hint(&self) -> &str {

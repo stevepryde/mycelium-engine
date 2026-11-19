@@ -551,3 +551,96 @@ pub fn on_poke(me, event) {
     let fraction = field("fraction").as_f64().unwrap();
     assert!((10.0..20.0).contains(&fraction), "{fraction}");
 }
+
+/// An entity a handler has asked for can be the parent of another it asks
+/// for, as it can be the target of `set` and `send_to`: every request is
+/// applied in order once the handler returns.
+#[test]
+fn a_handler_may_spawn_a_child_under_an_entity_it_just_spawned() {
+    let mut world = load_clean(&[
+        COUNTER,
+        THING,
+        POKE,
+        (
+            "maker.behaviour.nybl",
+            "components(\"counter\")\n\npub fn on_poke(me, event) {\n    let outer = spawn(\"thing\")\n    let inner = spawn_child(outer, \"thing\")\n    me.counter.n = outer\n    me.counter.seen = spawn_child(inner, \"thing\")\n    return me\n}\n",
+        ),
+        ("maker.prefab.ron", "(behaviours: [\"maker\"])"),
+    ]);
+    let maker = world.spawn("maker", None).unwrap();
+    poke(&mut world, 0);
+
+    assert_eq!(world.drain_diagnostics(), []);
+    let id = |field| mycelium_core::EntityId(int(&world, maker, "counter", field) as u64);
+    let (outer, innermost) = (id("n"), id("seen"));
+    let [inner] = world.children(outer)[..] else {
+        panic!("the outer entity has one child");
+    };
+    assert_eq!(world.children(inner), [innermost]);
+    assert_eq!(world.parent(innermost), Some(inner));
+}
+
+/// Scripts cannot send what the engine declares: not the events of its
+/// built-in systems, and not an event the embedding app declared from Rust.
+/// The handler that tries fails at that line, and no such event arrives.
+#[test]
+fn a_script_cannot_send_an_event_the_engine_declares() {
+    let script = r#"components("counter")
+
+pub fn on_poke(me, event) {
+    if event.which == 1 {
+        send_to(me.id, "timer")
+    }
+    if event.which == 2 {
+        send_to(me.id, "collision", {"other": me.id})
+    }
+    if event.which == 3 {
+        send("quake")
+    }
+    return me
+}
+
+pub fn on_timer(me, event) {
+    me.counter.seen += 1
+    return me
+}
+
+pub fn on_collision(me, event) {
+    me.counter.seen += 1
+    return me
+}
+
+pub fn on_quake(me, event) {
+    me.counter.seen += 1
+    return me
+}
+"#;
+    let mut world = World::new(1);
+    world
+        .declare_event(mycelium_core::RecordDef::builtin(
+            "quake",
+            "The ground shook.",
+            Vec::new(),
+        ))
+        .unwrap();
+    assert!(world.load_project(&common::source(&[
+        COUNTER,
+        POKE,
+        ("forger.behaviour.nybl", script),
+        ("forger.prefab.ron", "(behaviours: [\"forger\"])"),
+    ])));
+    let forger = world.spawn("forger", None).unwrap();
+
+    for (which, line) in [(1, 5), (2, 8), (3, 11)] {
+        poke(&mut world, which);
+        let diagnostics = world.drain_diagnostics();
+        let [report] = diagnostics.as_slice() else {
+            panic!("expected one report, got {diagnostics:?}");
+        };
+        assert_eq!(report.kind, DiagnosticKind::Script);
+        assert_eq!(report.line, Some(line));
+        assert!(report.message.contains("engine"), "{}", report.message);
+    }
+    world.step();
+    assert_eq!(int(&world, forger, "counter", "seen"), 0);
+}
