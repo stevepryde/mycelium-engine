@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 mycelium-core = { path = "crates/mycelium-core" }
 mycelium-client = { path = "crates/mycelium-client" }
+mycelium-server = { path = "crates/mycelium-server" }
 mycelium-protocol = { path = "crates/mycelium-protocol" }
 mycelium-editor = { path = "crates/mycelium-editor" }
 mycelium-dev = { path = "crates/mycelium-dev" }

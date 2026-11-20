@@ -1,0 +1,11 @@
+[package]
+name = "demo-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+editor = ["mycelium-engine/editor"]
+
+[dependencies]
+mycelium-engine = { path = "../../../..", features = ["server"] }

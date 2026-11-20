@@ -8,4 +8,4 @@ publish = false
 editor = ["mycelium-engine/editor"]
 
 [dependencies]
-mycelium-engine.workspace = true
+mycelium-engine = { workspace = true, features = ["client"] }

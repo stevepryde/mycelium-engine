@@ -996,8 +996,8 @@ client.step();
 - **After a refusal the client waits for a snapshot.** No later delta
   applies. `awaiting_snapshot()` says why it waits, and is `None` while it
   holds state deltas apply to. It also waits before its first snapshot and
-  after a reload that no longer fits. A client cannot ask for a snapshot:
-  the session reconnects, or the server sends one.
+  after a reload that no longer fits. The session then asks the server for
+  a snapshot (`ClientMessage::RequestSnapshot`).
 - `begin_session(player)` starts over: the client's player takes the
   number given, the entities held from a session before are removed, and
   the client waits for a snapshot.
@@ -1012,6 +1012,7 @@ client.step();
 | --- | --- | --- |
 | `ClientMessage::Hello` | client | `protocol`: its `PROTOCOL_VERSION`. `content`: its `content_hash`. |
 | `ClientMessage::Input` | client | The input actions that changed, in order: `action`, `held`, `value`. |
+| `ClientMessage::RequestSnapshot` | client | Nothing: the client could not apply what it was sent and asks for a snapshot. |
 | `ServerMessage::Welcome` | server | `player`: the client's player number. |
 | `ServerMessage::Refused` | server | `reason`: why the hello was refused. |
 | `ServerMessage::Snapshot` | server | The bytes of `replication_snapshot()` or `Update::Snapshot`. |

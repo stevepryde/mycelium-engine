@@ -1,6 +1,8 @@
-//! Transports for both ends of a game session, on `sgl-net`: [`listen`] for
-//! UDP and WebSocket on one port number as one [`sgl_net::ServerIo`], and
-//! [`connect`] by address as a [`Connection`]. Payloads are opaque bytes.
+//! Both ends of a game session, on `sgl-net`: [`listen`] for UDP and
+//! WebSocket on one port number as one [`sgl_net::ServerIo`], [`connect`] by
+//! address as a [`Connection`], and the sessions over them that carry a
+//! world: [`ServerSession`] beside an authoritative world, [`ClientSession`]
+//! beside a client world.
 
 use std::net::Ipv6Addr;
 
@@ -18,6 +20,11 @@ mod browser;
 #[cfg(target_arch = "wasm32")]
 pub use browser::connect;
 
+mod client;
+mod server;
+pub use client::{ClientSession, ClientStatus};
+pub use server::{ServerSession, SessionEvent};
+
 /// Port number a server listens on, and a client connects to when its
 /// address names none.
 pub const DEFAULT_PORT: u16 = 7777;
@@ -31,6 +38,10 @@ pub const RELIABLE: ReliableConfig = ReliableConfig {
     max_message_bytes: MAX_MESSAGE_BYTES,
     ..ReliableConfig::DEFAULT
 };
+
+/// A client asks for a snapshot, and a server grants one, at most this
+/// often.
+const SNAPSHOT_REQUEST_INTERVAL_MS: u64 = 1_000;
 
 /// UDP datagram and WebSocket envelope magic. It stays the same across
 /// engine versions: the engine checks its version in the session's hello.

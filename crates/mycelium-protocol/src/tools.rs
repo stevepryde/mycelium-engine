@@ -36,7 +36,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         // Observe
         tool(
             "screenshot",
-            "Capture the game's canvas as a PNG image, drawn after every edit and call made before this one.",
+            "Capture the game's canvas as a PNG image, drawn after every edit and call made before this one. A server has no window: call it on a client.",
             json!({}),
             &[],
         ),
@@ -58,13 +58,13 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "scene_info",
-            "Read the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
+            "Read the process's role (standalone, server or client), the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
             json!({}),
             &[],
         ),
         tool(
             "performance",
-            "Read recent performance figures: tick, fps, frame and step times, entity count.",
+            "Read recent performance figures: tick, step times, entity count and, unless the process is a server, fps and frame times.",
             json!({}),
             &[],
         ),
@@ -96,7 +96,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "inject_input",
-            "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused.",
+            "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused. A server has no input devices: call it on a client.",
             json!({
                 "action": { "type": "string", "description": "Input action name from game.ron." },
                 "state": { "type": "string", "enum": ["press", "release", "tap"], "description": "Default tap." }
@@ -153,7 +153,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         // Reference
         tool(
             "describe_game",
-            "Read what the running game declares: settings, input actions, components and events (fields, types, defaults), asks, prefabs, behaviours with their wiring (handled events, what each handler sends, asks answered and put), modules, event cycles, and the script host API and test API.",
+            "Read what the running game declares: settings, input actions, components (fields, types, defaults, and `replicated` on one a server sends to its clients), events, asks, prefabs, behaviours with their side (authority, presentation or any) and wiring (handled events, what each handler sends, asks answered and put), modules, event cycles, and the script host API and test API.",
             json!({}),
             &[],
         ),

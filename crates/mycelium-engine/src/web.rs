@@ -8,7 +8,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::console;
 
-use crate::{Error, Game};
+use crate::Error;
+use crate::client::Game;
 
 /// Start the game on the page and return at once: fetch [`BUNDLE_FILE`]
 /// from beside the page, load it into the world and run until the page

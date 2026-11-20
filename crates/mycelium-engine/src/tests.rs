@@ -6,7 +6,9 @@ use std::time::Duration;
 use mycelium_client::{Capture, Headless};
 use mycelium_core::MemorySource;
 
-use crate::Game;
+use crate::client::Game;
+
+mod server;
 
 /// A game built from in-memory content, collecting its reports.
 fn game(files: &[(&str, &str)]) -> Game {
@@ -16,7 +18,7 @@ fn game(files: &[(&str, &str)]) -> Game {
             source.with(path, *text)
         });
     let mut game = Game::new(Arc::new(source), "game/".to_string(), 7);
-    game.collected = Some(Vec::new());
+    game.process.collected = Some(Vec::new());
     game
 }
 
@@ -75,7 +77,7 @@ fn drawing_components_are_drawn_where_the_world_places_them() {
     // One step, and half of the next: the circle is drawn halfway between
     // where it was before the step and after it.
     client.advance(&mut game, Duration::from_millis(150));
-    assert_eq!(game.world.tick(), 1);
+    assert_eq!(game.process.world.tick(), 1);
     let c = client.capture().unwrap();
 
     // The camera centres world (0, 0) on the 960×540 canvas at zoom 2, so
@@ -98,7 +100,7 @@ fn drawing_components_are_drawn_where_the_world_places_them() {
     assert_near(&c, (420, 170), BACKGROUND, "not where the circle is");
 
     client.advance(&mut game, Duration::from_millis(100));
-    let reports = game.collected.as_ref().unwrap();
+    let reports = game.process.collected.as_ref().unwrap();
     let bad: Vec<_> = reports
         .iter()
         .filter(|r| r.message.contains("nope"))
@@ -158,7 +160,9 @@ fn a_game_read_from_its_bundle_draws_as_it_does_from_disk() {
 
     // Nothing left on disk but the bundle.
     std::fs::remove_dir_all(&content).unwrap();
-    let source = crate::bundle_in(&release).unwrap().expect("a bundle");
+    let source = crate::process::bundle_in(&release)
+        .unwrap()
+        .expect("a bundle");
     let from_bundle = render(Game::new(Arc::new(source), "game/".into(), 7)).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 
@@ -204,11 +208,19 @@ mod editor {
         }
         fn frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
             for paths in std::mem::take(&mut self.changes) {
-                self.game.editor.inbox.push_back(Event::FilesChanged(paths));
+                self.game
+                    .process
+                    .tools
+                    .inbox
+                    .push_back(Event::FilesChanged(paths));
             }
             for (tool, args) in std::mem::take(&mut self.calls) {
                 let (request, answer) = Request::local(tool, args);
-                self.game.editor.inbox.push_back(Event::Request(request));
+                self.game
+                    .process
+                    .tools
+                    .inbox
+                    .push_back(Event::Request(request));
                 self.waiting.push(answer);
             }
             let stepping = self.game.frame(ctx);
@@ -283,7 +295,7 @@ mod editor {
     }
 
     fn lamp_on(app: &Driven) -> bool {
-        let world = &app.game.world;
+        let world = &app.game.process.world;
         let lamp = world.entities_with(&["lamp"]).next().unwrap();
         world.field(lamp, "lamp", "on") == Some(&Value::Bool(true))
     }
@@ -307,22 +319,25 @@ mod editor {
         let (mut app, mut client) = lamp_game();
         client.advance(&mut app, Duration::from_secs(1));
         call(&mut app, &mut client, "pause", json!({}));
-        let paused_at = app.game.world.tick();
+        let paused_at = app.game.process.world.tick();
         for _ in 0..3 {
             client.advance(&mut app, Duration::from_secs(1));
         }
-        assert_eq!(app.game.world.tick(), paused_at, "paused");
+        assert_eq!(app.game.process.world.tick(), paused_at, "paused");
 
         call(&mut app, &mut client, "step", json!({ "ticks": 7 }));
-        assert_eq!(app.game.world.tick(), paused_at + 7);
+        assert_eq!(app.game.process.world.tick(), paused_at + 7);
         for _ in 0..3 {
             client.advance(&mut app, Duration::from_secs(1));
         }
-        assert_eq!(app.game.world.tick(), paused_at + 7, "still paused");
+        assert_eq!(app.game.process.world.tick(), paused_at + 7, "still paused");
 
         call(&mut app, &mut client, "resume", json!({}));
         client.advance(&mut app, client.tick());
-        assert!(app.game.world.tick() > paused_at + 7, "running again");
+        assert!(
+            app.game.process.world.tick() > paused_at + 7,
+            "running again"
+        );
     }
 
     /// Steps slow enough that a frame's budget cannot hold thousands.
@@ -338,7 +353,7 @@ mod editor {
         );
         let (mut app, mut client) = driven(game(&files));
         call(&mut app, &mut client, "pause", json!({}));
-        let from = app.game.world.tick();
+        let from = app.game.process.world.tick();
         let answered = app.answers.len();
         app.calls.push(("step", json!({ "ticks": 3000 })));
         app.calls.push(("scene_info", json!({})));
@@ -348,10 +363,14 @@ mod editor {
             frames += 1;
             assert!(frames < 100_000, "never answered");
         }
-        let reports = app.game.collected.as_ref().unwrap();
+        let reports = app.game.process.collected.as_ref().unwrap();
         assert!(reports.is_empty(), "{reports:?}");
         assert!(frames > 2, "drawn {frames} times while stepping");
-        assert_eq!(app.game.world.tick(), from + 3000, "answered when done");
+        assert_eq!(
+            app.game.process.world.tick(),
+            from + 3000,
+            "answered when done"
+        );
         let ToolOutcome::Ok { content } = &app.answers[answered] else {
             panic!("{:?}", app.answers[answered]);
         };
@@ -365,7 +384,7 @@ mod editor {
         for _ in 0..3 {
             client.advance(&mut app, Duration::from_secs(1));
         }
-        assert_eq!(app.game.world.tick(), from + 3000, "left paused");
+        assert_eq!(app.game.process.world.tick(), from + 3000, "left paused");
     }
 
     #[test]
@@ -440,7 +459,7 @@ mod editor {
         call(&mut app, &mut client, "pause", json!({}));
         let flip = json!({ "action": "flip", "state": "tap" });
         call(&mut app, &mut client, "inject_input", flip);
-        let pressed_at = app.game.world.tick() + 1;
+        let pressed_at = app.game.process.world.tick() + 1;
         call(&mut app, &mut client, "step", json!({ "ticks": 50 }));
 
         let exclude = json!({ "exclude": ["tick"] });
@@ -498,6 +517,14 @@ mod editor {
             json!(["lamp"]),
             "{found}"
         );
+    }
+
+    #[test]
+    fn scene_info_names_the_role_of_the_process() {
+        let (mut app, mut client) = lamp_game();
+        call(&mut app, &mut client, "scene_info", json!({}));
+        let info = answer_json(&app);
+        assert_eq!(info["role"], json!("standalone"), "{info}");
     }
 
     #[test]
@@ -574,7 +601,7 @@ mod editor {
             write(path, text);
         }
         let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7);
-        game.collected = Some(Vec::new());
+        game.process.collected = Some(Vec::new());
         let (mut app, mut client) = driven(game);
         call(&mut app, &mut client, "pause", json!({}));
 
@@ -600,7 +627,7 @@ mod editor {
 
         let flip = &client.input().bindings().actions["flip"];
         assert_eq!(flip, &[Binding::Key(KeyCode::KeyF)], "rebound live");
-        let reports = app.game.collected.as_ref().unwrap();
+        let reports = app.game.process.collected.as_ref().unwrap();
         assert!(
             reports
                 .iter()
@@ -618,7 +645,7 @@ mod editor {
             json!(["canvas", "tick_rate"]),
             "{status}"
         );
-        assert_eq!(app.game.world.dt(), 0.1, "the world keeps its rate");
+        assert_eq!(app.game.process.world.dt(), 0.1, "the world keeps its rate");
         let failing = status["failing"].as_array().unwrap();
         assert!(
             failing.len() == 1
@@ -660,9 +687,6 @@ mod editor {
     }
 }
 
-/// A release with neither a bundle nor a content directory says the game
-/// could not be loaded, not that the platform failed.
-#[cfg(not(feature = "editor"))]
 #[test]
 fn a_key_tapped_between_two_steps_is_pressed_then_released_in_the_world() {
     let mut game = game(&[
@@ -704,23 +728,25 @@ pub fn on_action_released(me, event) {
     client.advance(&mut game, tick);
     client.advance(&mut game, tick);
 
-    let counter = game.world.entities_with(&["counter"]).next().unwrap();
-    let count = |field| game.world.field(counter, "counter", field).cloned();
+    let world = &game.process.world;
+    let counter = world.entities_with(&["counter"]).next().unwrap();
+    let count = |field| world.field(counter, "counter", field).cloned();
     assert_eq!(count("presses"), Some(mycelium_core::Value::Int(1)));
     assert_eq!(count("releases"), Some(mycelium_core::Value::Int(1)));
-    assert_eq!(game.collected.as_deref(), Some(&[][..]), "no reports");
+    assert_eq!(
+        game.process.collected.as_deref(),
+        Some(&[][..]),
+        "no reports"
+    );
 }
 
-// An editor build always reads the content directory, so only a build
-// without `editor` looks for the bundle.
-#[cfg(not(feature = "editor"))]
+/// A release with neither a bundle nor a content directory says which of
+/// the two it looked for, and where.
 #[test]
-fn a_release_without_its_game_reports_a_content_error() {
-    match crate::run("no/such/content") {
-        Err(error @ crate::Error::Content(_)) => {
-            let message = error.to_string();
-            assert!(message.contains(mycelium_core::BUNDLE_FILE), "{message}");
-        }
-        other => panic!("expected a content error, got {other:?}"),
-    }
+fn a_release_without_its_game_names_the_bundle_and_the_directory() {
+    let Err(problem) = crate::process::release_content("no/such/content") else {
+        panic!("expected a content error");
+    };
+    assert!(problem.contains(mycelium_core::BUNDLE_FILE), "{problem}");
+    assert!(problem.contains("no/such/content"), "{problem}");
 }

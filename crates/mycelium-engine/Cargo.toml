@@ -7,13 +7,21 @@ publish.workspace = true
 [lints.rust]
 unsafe_code = "forbid"
 
+# No default: a shell names its role's feature, so that a server build
+# compiles neither wgpu nor winit.
 [features]
-# The control channel to the dev host and the tool handlers. Dev builds only.
+# The window or canvas, rendering and input: `run`.
+client = ["dep:mycelium-client"]
+# The headless fixed-step loop: `serve`.
+server = ["dep:mycelium-server"]
+# The control channel to the dev host and the tool handlers, for either
+# role. Dev builds only.
 editor = ["dep:mycelium-editor", "dep:serde_json", "dep:base64"]
 
 [dependencies]
 mycelium-core.workspace = true
-mycelium-client.workspace = true
+mycelium-client = { workspace = true, optional = true }
+mycelium-server = { workspace = true, optional = true }
 mycelium-editor = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
@@ -26,4 +34,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["console", "Response", "Window"] }
 
 [dev-dependencies]
+# The crate's own tests build with every feature, so that a plain
+# `cargo test` runs them all.
+mycelium-engine = { path = ".", features = ["client", "server", "editor"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

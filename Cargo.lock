@@ -1712,6 +1712,8 @@ dependencies = [
  "mycelium-client",
  "mycelium-core",
  "mycelium-editor",
+ "mycelium-engine",
+ "mycelium-server",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -1722,6 +1724,7 @@ dependencies = [
 name = "mycelium-net"
 version = "0.1.0"
 dependencies = [
+ "mycelium-core",
  "sgl-net",
  "web-sys",
 ]
@@ -1732,6 +1735,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mycelium-server"
+version = "0.1.0"
+dependencies = [
+ "sgl-core",
 ]
 
 [[package]]

@@ -2,5 +2,6 @@
     mcp_port: 7811,
     roles: {
         "standalone": (package: "demo-game"),
+        "server": (package: "demo-server"),
     },
 )

@@ -1,30 +1,32 @@
 //! Editor builds only: the control channel to the dev host, hot reload,
-//! and the game-side tools it forwards (`mycelium_protocol::game_tools`).
+//! and the tools the world answers in every role
+//! (`mycelium_protocol::game_tools`). The tools that need a window or input
+//! devices are the client's, in `client_tools.rs`.
+//!
+//! A role drives it once per frame or wake, between steps:
+//! [`Process::begin_tools`], then [`Process::next_event`] until there is
+//! none, answering each itself or with [`Process::answer`] and
+//! [`Process::reload`], then [`Process::pace`].
 
 use std::collections::VecDeque;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
-use mycelium_client::{Color, Ctx, Drawable, Frame, Stepping, Vec2};
 use mycelium_core::{
     ContentSource, Diagnostic, DiagnosticKind, EntityId, FieldDef, HOST_API, HostFunction,
-    RecordDef, Settings, TEST_API, TestReport, Value, World,
+    RecordDef, ReloadReport, Role, Settings, TEST_API, TestReport, Value, World,
 };
 use mycelium_editor::{
     Content, EditorLink, Event, LogLevel, RELOAD_LOG, Request, Severity, ToolOutcome,
 };
 use serde_json::{Value as Json, json};
 
-use crate::{Game, title};
+use crate::process::Process;
 
 /// Frames and steps the performance figures cover.
 const SAMPLES: usize = 120;
 /// Most ticks one `step` call may ask for.
 const MAX_STEP_TICKS: u64 = 10_000;
-/// How long the steps of a `step` call may run in one frame, so that the
-/// window keeps drawing (fast-forwarded) while they run.
-const STEP_BUDGET: Duration = Duration::from_millis(12);
 /// Input action changes remembered for `read_trace` to say whether they
 /// were injected.
 const ACTION_EDGES: usize = 1024;
@@ -39,15 +41,13 @@ const TRACE_LIMIT: usize = 20;
 const TEST_STACK: usize = 64 << 20;
 
 #[derive(Default)]
-pub(crate) struct Editor {
+pub(crate) struct Tools {
     pub(crate) link: Option<EditorLink>,
-    paused: bool,
-    /// Real input is ignored (`block_real_input`).
-    real_blocked: bool,
+    pub(crate) paused: bool,
     /// What the dev host sent, waiting while a `step` call runs.
     pub(crate) inbox: VecDeque<Event>,
-    /// The `step` call running, over as many frames as it takes.
-    stepping: Option<StepRun>,
+    /// The `step` call running, over as many frames or wakes as it takes.
+    pub(crate) stepping: Option<StepRun>,
     /// Recent input action changes: the tick whose step saw them, the
     /// action, whether it was held then, and whether injected input alone
     /// made the change.
@@ -55,9 +55,6 @@ pub(crate) struct Editor {
     last_frame: Option<Instant>,
     frame_times: VecDeque<Duration>,
     step_times: VecDeque<Duration>,
-    /// Screenshots asked for, answered once the frame drawn after the
-    /// request (and after any reload that came before it) exists.
-    screenshots: Vec<Request>,
     /// Game test runs in progress, each on its own thread.
     tests: Vec<(Request, JoinHandle<TestReport>)>,
     /// Named snapshots, oldest first.
@@ -67,7 +64,7 @@ pub(crate) struct Editor {
     /// What the latest reload changed and did.
     last_reload: Option<Json>,
     /// Every content file whose present content is not what is running.
-    failing: Vec<Diagnostic>,
+    pub(crate) failing: Vec<Diagnostic>,
     /// The latest reports other than prints, each with its tick and the
     /// number of reloads before it, less those about a file that has
     /// loaded since.
@@ -75,12 +72,30 @@ pub(crate) struct Editor {
 }
 
 /// A `step` call in progress.
-struct StepRun {
+pub(crate) struct StepRun {
     request: Request,
-    from: u64,
-    ticks: u64,
-    left: u64,
+    /// The tick it started at.
+    pub(crate) from: u64,
+    /// Steps still to run.
+    pub(crate) left: u64,
     started: Instant,
+}
+
+/// Whether the simulation runs, as [`Process::pace`] decides it.
+pub(crate) enum Pace {
+    Run,
+    Pause,
+    /// A `step` call still owes this many steps.
+    Steps(u64),
+}
+
+/// A reload between [`Process::reload`] and [`Process::reloaded`].
+pub(crate) struct Reload {
+    /// The content paths that changed.
+    pub(crate) changed: Vec<String>,
+    /// `game.ron` as it was before.
+    pub(crate) before: Settings,
+    report: ReloadReport,
 }
 
 struct Recent {
@@ -89,7 +104,7 @@ struct Recent {
     report: Diagnostic,
 }
 
-impl Editor {
+impl Tools {
     /// Learn which content files failed to load at start.
     pub(crate) fn started(&mut self, world: &mut World, source: &dyn ContentSource) {
         // A reload of nothing tries only the files that failed, reports
@@ -105,6 +120,8 @@ impl Editor {
     }
 
     /// Remember that `action` changed to `held` for the step at `tick`.
+    /// Only a client has input devices to tell of.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
     pub(crate) fn action_changed(&mut self, tick: u64, action: &str, held: bool, injected: bool) {
         if self.action_edges.len() == ACTION_EDGES {
             self.action_edges.pop_front();
@@ -113,60 +130,13 @@ impl Editor {
             .push_back((tick, action.to_string(), held, injected));
     }
 
-    /// The status line over the game: what the agent is doing that a
-    /// person watching would otherwise not see. Empty in a normal running
-    /// state.
-    fn status(&self) -> Vec<String> {
-        let mut status = Vec::new();
-        if let Some(run) = &self.stepping {
-            let done = run.ticks - run.left;
-            status.push(format!(
-                "Agent fast-forwarding: step {done} of {}",
-                run.ticks
-            ));
-        } else if self.paused {
-            status.push("Paused by the agent".to_string());
+    /// Count a rendered frame, for the frame figures of `performance`.
+    #[cfg_attr(not(feature = "client"), allow(dead_code))]
+    pub(crate) fn frame_started(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_frame.replace(now) {
+            push_sample(&mut self.frame_times, now - last);
         }
-        if self.real_blocked {
-            status.push("Agent has the controls: your input is ignored".to_string());
-        }
-        match self.failing.len() {
-            0 => {}
-            1 => status.push("1 game file fails to load".to_string()),
-            n => status.push(format!("{n} game files fail to load")),
-        }
-        status
-    }
-
-    /// Draw the status line, unless a screenshot is waiting for this frame:
-    /// screenshots show the game's own picture only.
-    pub(crate) fn draw_status(&self, frame: &mut Frame) {
-        let status = self.status();
-        if status.is_empty() || !self.screenshots.is_empty() {
-            return;
-        }
-        const SIZE: f32 = 14.0;
-        const PAD: f32 = 6.0;
-        const BACK: Color = [0.0, 0.0, 0.0, 0.6];
-        const INK: Color = [1.0, 0.85, 0.4, 1.0];
-        let line = status.join("  ·  ");
-        let canvas = frame.canvas_size();
-        // Wide enough for the bundled font's average glyph.
-        let width = line.chars().count() as f32 * SIZE * 0.48 + 2.0 * PAD;
-        let height = SIZE * 1.4 + PAD;
-        let top = canvas.y - height;
-        frame.push_screen(
-            1.0e6,
-            Drawable::rect(
-                Vec2::new(width * 0.5, top + height * 0.5),
-                Vec2::new(width, height),
-                BACK,
-            ),
-        );
-        frame.push_screen(
-            1.0e6 + 1.0,
-            Drawable::text(line, Vec2::new(PAD, top + PAD * 0.5), SIZE, INK),
-        );
     }
 
     /// Keep a report other than a print for `reload_status`.
@@ -212,32 +182,25 @@ fn push_sample(samples: &mut VecDeque<Duration>, sample: Duration) {
     samples.push_back(sample);
 }
 
-impl Game {
-    /// Per frame, stepping or not: answer the dev host, apply file changes
-    /// and decide whether the simulation runs.
-    ///
-    /// The dev host sends a change notice before any tool call made after
-    /// the change, on the same channel, so a reload is applied here before
-    /// the tools that follow it are answered.
-    pub(crate) fn editor_frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
-        let now = Instant::now();
-        if let Some(last) = self.editor.last_frame.replace(now) {
-            push_sample(&mut self.editor.frame_times, now - last);
-        }
-        // Called from here, capture reads the previous frame: the one drawn
-        // after these requests arrived.
-        for request in std::mem::take(&mut self.editor.screenshots) {
-            request.respond(outcome(screenshot(ctx)));
-        }
+impl Process {
+    /// Connect to the dev host, if one started this process.
+    pub(crate) fn connect(&mut self) {
+        self.tools.link = EditorLink::connect(role_name(self.world.role()), self.title());
+    }
+
+    /// Start a round of tool handling, between two steps: answer the game
+    /// tests that have finished and a `step` call whose last step has run,
+    /// and take what the dev host sent.
+    pub(crate) fn begin_tools(&mut self) {
         self.finish_tests();
         // A `step` call is answered in the frame after its last step, which
         // drew the world as the steps left it.
         if self
-            .editor
+            .tools
             .stepping
             .as_ref()
             .is_some_and(|run| run.left == 0)
-            && let Some(run) = self.editor.stepping.take()
+            && let Some(run) = self.tools.stepping.take()
         {
             let seconds = run.started.elapsed().as_secs_f64();
             run.request.respond(ToolOutcome::Ok {
@@ -248,120 +211,64 @@ impl Game {
                 )),
             });
         }
-
-        if let Some(link) = &self.editor.link {
-            self.editor.inbox.extend(link.poll());
+        if let Some(link) = &self.tools.link {
+            self.tools.inbox.extend(link.poll());
         }
-        // Everything that arrives while a `step` call runs waits behind
-        // it, in order.
-        while self.editor.stepping.is_none()
-            && let Some(event) = self.editor.inbox.pop_front()
-        {
-            match event {
-                Event::FilesChanged(paths) => self.files_changed(&paths, ctx),
-                Event::Request(request) => match request.tool.as_str() {
-                    "screenshot" => self.editor.screenshots.push(request),
-                    "run_tests" => self.start_tests(request),
-                    "step" => self.start_steps(request),
-                    _ => {
-                        if let Some(outcome) = self.handle(&request.tool, &request.args, ctx) {
-                            request.respond(outcome);
-                        }
-                        // Dropped unanswered: "not implemented".
-                    }
-                },
-            }
-        }
+    }
 
-        match &self.editor.stepping {
-            Some(run) => Stepping::StepsWithin {
-                steps: u32::try_from(run.left).unwrap_or(u32::MAX),
-                budget: STEP_BUDGET,
-            },
-            None if self.editor.paused => Stepping::Pause,
-            None => Stepping::Run,
+    /// The next thing the dev host sent, in order. Everything that arrives
+    /// while a `step` call runs waits behind it.
+    ///
+    /// The dev host sends a change notice before any tool call made after
+    /// the change, on the same channel, so a reload is applied before the
+    /// tools that follow it are answered.
+    pub(crate) fn next_event(&mut self) -> Option<Event> {
+        if self.tools.stepping.is_some() {
+            return None;
+        }
+        self.tools.inbox.pop_front()
+    }
+
+    /// Whether the simulation runs until the next round.
+    pub(crate) fn pace(&self) -> Pace {
+        match &self.tools.stepping {
+            Some(run) => Pace::Steps(run.left),
+            None if self.tools.paused => Pace::Pause,
+            None => Pace::Run,
         }
     }
 
     /// Reload what changed under the content directory. `paths` are
-    /// project paths (`game/...`); others are ignored.
-    pub(crate) fn files_changed(&mut self, paths: &[String], ctx: &mut Ctx<'_>) {
+    /// project paths (`game/...`); others are ignored, and `None` means
+    /// none of them was content. The role applies what it takes from the
+    /// new `game.ron`, then calls [`Process::reloaded`].
+    pub(crate) fn reload(&mut self, paths: &[String]) -> Option<Reload> {
         let changed: Vec<String> = paths
             .iter()
             .filter_map(|path| path.strip_prefix(&self.label))
             .map(str::to_string)
             .collect();
         if changed.is_empty() {
-            return;
+            return None;
         }
-        self.drawing.forget_textures(&changed);
         let before = self.world.definitions().settings.clone();
         let report = self.world.reload(self.source.as_ref(), &changed);
-        let (applied, restart) = self.settings_changed(&before, &report.restart, ctx);
-
-        let reloaded: Vec<String> = report
-            .reloaded
-            .iter()
-            .map(|r| {
-                let removed = if r.removed { " (removed)" } else { "" };
-                format!("{:?} `{}`{removed}", r.kind, r.name).to_lowercase()
-            })
-            .collect();
-        let failing: Vec<String> = report.failed.iter().map(|d| self.located(d)).collect();
-        self.editor.reloads += 1;
-        let number = self.editor.reloads;
-        // Reports about a file that has now loaded describe a version that
-        // no longer runs.
-        self.editor.recent.retain(|recent| {
-            let file = &recent.report.file;
-            !changed.contains(file) || report.failed.iter().any(|failed| failed.file == *file)
-        });
-        let mut summary = format!(
-            "{RELOAD_LOG}{number} at tick {}: {}",
-            self.world.tick(),
-            or_none(&reloaded)
-        );
-        if !failing.is_empty() {
-            summary += &format!("; failing, last good version kept: {}", failing.join("; "));
-        }
-        if !restart.is_empty() {
-            summary += &format!("; needs a restart: {}", restart.join(", "));
-        }
-        if let Some(link) = &self.editor.link {
-            link.log(LogLevel::Info, summary);
-        }
-        self.editor.last_reload = Some(json!({
-            "reload": number,
-            "tick": self.world.tick(),
-            "changed": changed.iter().map(|path| format!("{}{path}", self.label)).collect::<Vec<_>>(),
-            "reloaded": reloaded,
-            "settings_applied": applied,
-            "settings_need_restart": restart,
-        }));
-        self.editor.failing = report.failed;
-        // Reports from the reload, so tools answered next see them.
-        self.flush();
+        Some(Reload {
+            changed,
+            before,
+            report,
+        })
     }
 
-    /// Apply what changed in `game.ron` that the client can take live, and
-    /// name what takes a restart: the canvas, and what the world held back
-    /// (`held_back`, from its reload report).
-    fn settings_changed(
-        &mut self,
-        before: &Settings,
-        held_back: &[String],
-        ctx: &mut Ctx<'_>,
-    ) -> (Vec<&'static str>, Vec<String>) {
-        let after = self.world.definitions().settings.clone();
-        let mut applied = Vec::new();
-        let mut restart = Vec::new();
-        if before.actions != after.actions || before.background != after.background {
-            self.present(&after);
-            ctx.input().set_bindings(self.bindings.clone());
-        }
-        if before.title != after.title {
-            ctx.set_title(title(&after));
-        }
+    /// Record and report a reload. `restart` names the settings this role
+    /// cannot take live; those the world held back are added to it.
+    pub(crate) fn reloaded(&mut self, reload: Reload, mut restart: Vec<String>) {
+        let Reload {
+            changed,
+            before,
+            report,
+        } = reload;
+        let after = &self.world.definitions().settings;
         let live = [
             ("title", before.title != after.title),
             ("actions", before.actions != after.actions),
@@ -379,16 +286,55 @@ impl Game {
                 before.max_script_steps != after.max_script_steps,
             ),
         ];
-        applied.extend(
-            live.iter()
-                .filter(|(_, changed)| *changed)
-                .map(|(name, _)| *name),
+        let applied: Vec<&str> = live
+            .iter()
+            .filter(|(_, changed)| *changed)
+            .map(|(name, _)| *name)
+            .collect();
+        restart.extend(report.restart.iter().cloned());
+
+        let reloaded: Vec<String> = report
+            .reloaded
+            .iter()
+            .map(|r| {
+                let removed = if r.removed { " (removed)" } else { "" };
+                format!("{:?} `{}`{removed}", r.kind, r.name).to_lowercase()
+            })
+            .collect();
+        let failing: Vec<String> = report.failed.iter().map(|d| self.located(d)).collect();
+        self.tools.reloads += 1;
+        let number = self.tools.reloads;
+        // Reports about a file that has now loaded describe a version that
+        // no longer runs.
+        self.tools.recent.retain(|recent| {
+            let file = &recent.report.file;
+            !changed.contains(file) || report.failed.iter().any(|failed| failed.file == *file)
+        });
+        let mut summary = format!(
+            "{RELOAD_LOG}{number} at tick {}: {}",
+            self.world.tick(),
+            or_none(&reloaded)
         );
-        if before.canvas != after.canvas {
-            restart.push("canvas".to_string());
+        if !failing.is_empty() {
+            summary += &format!("; failing, last good version kept: {}", failing.join("; "));
         }
-        restart.extend(held_back.iter().cloned());
-        (applied, restart)
+        if !restart.is_empty() {
+            summary += &format!("; needs a restart: {}", restart.join(", "));
+        }
+        if let Some(link) = &self.tools.link {
+            link.log(LogLevel::Info, summary);
+        }
+        self.tools.last_reload = Some(json!({
+            "reload": number,
+            "tick": self.world.tick(),
+            "changed": changed.iter().map(|path| format!("{}{path}", self.label)).collect::<Vec<_>>(),
+            "reloaded": reloaded,
+            "settings_applied": applied,
+            "settings_need_restart": restart,
+        }));
+        self.tools.failing = report.failed;
+        // Reports from the reload, so tools answered next see them.
+        self.flush();
     }
 
     /// A report as `game/file:line: message`.
@@ -396,44 +342,45 @@ impl Game {
         located(&self.label, report)
     }
 
-    /// Answer one game-side tool, or `None` for a tool this build does not
-    /// implement.
-    pub(crate) fn handle(
-        &mut self,
-        tool: &str,
-        args: &Json,
-        ctx: &mut Ctx<'_>,
-    ) -> Option<ToolOutcome> {
+    /// Answer a tool call on the world, at once or, for `step` and
+    /// `run_tests`, when it is done. A tool this process does not implement
+    /// is dropped unanswered: "not implemented".
+    pub(crate) fn answer(&mut self, request: Request) {
+        self.answer_noting(request, "");
+    }
+
+    /// [`Process::answer`], with `note` added to the text of a tool that
+    /// succeeds at once: what the role did besides.
+    pub(crate) fn answer_noting(&mut self, request: Request, note: &str) {
+        let result = match request.tool.as_str() {
+            "run_tests" => return self.start_tests(request),
+            "step" => return self.start_steps(request),
+            tool => self.handle(tool, &request.args),
+        };
+        match result {
+            Some(Ok(mut content)) => {
+                if let Some(Content::Text { text }) = content.first_mut() {
+                    text.push_str(note);
+                }
+                request.respond(ToolOutcome::Ok { content });
+            }
+            Some(Err(message)) => request.respond(ToolOutcome::Error { message }),
+            None => {}
+        }
+    }
+
+    /// Run one tool that answers at once, or `None` for a tool the world
+    /// does not answer.
+    fn handle(&mut self, tool: &str, args: &Json) -> Option<Result<Vec<Content>, String>> {
         let result = match tool {
-            "screenshot" => screenshot(ctx),
             "pause" => {
-                self.editor.paused = true;
+                self.tools.paused = true;
                 Ok(text(format!("paused at tick {}", self.world.tick())))
             }
             "resume" => {
-                self.editor.paused = false;
-                let mut note = String::new();
-                if self.editor.real_blocked {
-                    self.editor.real_blocked = false;
-                    ctx.input().block_real(false);
-                    note = "; real input works again".to_string();
-                }
-                Ok(text(format!(
-                    "running from tick {}{note}",
-                    self.world.tick()
-                )))
+                self.tools.paused = false;
+                Ok(text(format!("running from tick {}", self.world.tick())))
             }
-            "block_real_input" => {
-                let blocked = args.get("blocked").and_then(Json::as_bool).unwrap_or(true);
-                self.editor.real_blocked = blocked;
-                ctx.input().block_real(blocked);
-                Ok(text(if blocked {
-                    "real keyboard, mouse and controller input is ignored until `block_real_input` with `blocked: false` or `resume`".to_string()
-                } else {
-                    "real input works again".to_string()
-                }))
-            }
-            "inject_input" => self.inject_input(args, ctx),
             "performance" => Ok(self.performance()),
             "query_entities" => query_entities(&self.world, args),
             "inspect_entity" => inspect_entity(&self.world, args),
@@ -456,11 +403,12 @@ impl Game {
         };
         // A tool may have made reports (a scene that failed to build).
         self.flush();
-        Some(outcome(result))
+        Some(result)
     }
 
-    /// Pause, and start running the steps a `step` call asks for: within
-    /// a time budget per frame, answering once all have run.
+    /// Pause, and start running the steps a `step` call asks for: as many
+    /// per frame or wake as the role's loop fits, answering once all have
+    /// run.
     fn start_steps(&mut self, request: Request) {
         let ticks = match request.args.get("ticks") {
             None | Some(Json::Null) => Some(1),
@@ -471,44 +419,13 @@ impl Game {
                 message: format!("`ticks` must be an integer from 1 to {MAX_STEP_TICKS}"),
             });
         };
-        self.editor.paused = true;
-        self.editor.stepping = Some(StepRun {
+        self.tools.paused = true;
+        self.tools.stepping = Some(StepRun {
             request,
             from: self.world.tick(),
-            ticks,
             left: ticks,
             started: Instant::now(),
         });
-    }
-
-    fn inject_input(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
-        let action = string_arg(args, "action")?;
-        let declared = &self.world.definitions().settings.actions;
-        if !declared.contains_key(action) {
-            let known: Vec<&str> = declared.keys().map(String::as_str).collect();
-            return Err(format!(
-                "unknown action `{action}`; the game declares: {}",
-                known.join(", ")
-            ));
-        }
-        let input = ctx.input();
-        let state = args.get("state").and_then(Json::as_str).unwrap_or("tap");
-        match state {
-            "press" => input.inject_press(action),
-            "release" => input.inject_release(action),
-            "tap" => input.inject_tap(action),
-            other => {
-                return Err(format!(
-                    "`state` must be press, release or tap, not `{other}`"
-                ));
-            }
-        }
-        let note = if self.editor.paused {
-            "; the simulation is paused, so it takes effect at the next step"
-        } else {
-            ""
-        };
-        Ok(text(format!("{state} `{action}`{note}")))
     }
 
     fn performance(&self) -> Vec<Content> {
@@ -518,19 +435,24 @@ impl Game {
             let max = ms.iter().copied().fold(0.0, f64::max);
             json!({ "samples": ms.len(), "mean_ms": round(mean), "max_ms": round(max) })
         };
-        let frame = figures(&self.editor.frame_times);
-        let fps = frame["mean_ms"]
-            .as_f64()
-            .filter(|ms| *ms > 0.0)
-            .map(|ms| round(1000.0 / ms));
-        json_text(&json!({
+        let mut out = json!({
             "tick": self.world.tick(),
-            "paused": self.editor.paused,
+            "paused": self.tools.paused,
             "entities": self.world.entities().count(),
-            "fps": fps,
-            "frame": frame,
-            "step": figures(&self.editor.step_times),
-        }))
+            "step": figures(&self.tools.step_times),
+        });
+        // A server draws no frames.
+        if self.world.role() != Role::Server {
+            let frame = figures(&self.tools.frame_times);
+            out["fps"] = json!(
+                frame["mean_ms"]
+                    .as_f64()
+                    .filter(|ms| *ms > 0.0)
+                    .map(|ms| round(1000.0 / ms))
+            );
+            out["frame"] = frame;
+        }
+        json_text(&out)
     }
 
     fn scene_info(&self) -> Vec<Content> {
@@ -541,12 +463,13 @@ impl Game {
             .map(|p| json!({ "name": p.name, "description": p.description, "file": format!("{}{}", self.label, p.file) }))
             .collect();
         json_text(&json!({
+            "role": role_name(self.world.role()),
             "scene": self.world.scene_name(),
             "scene_entity": self.world.scene(),
             "root_entity": self.world.root(),
             "start_scene": defs.settings.start_scene,
             "tick": self.world.tick(),
-            "paused": self.editor.paused,
+            "paused": self.tools.paused,
             "prefabs": prefabs,
         }))
     }
@@ -640,7 +563,7 @@ impl Game {
             let tick = traced["tick"].as_u64();
             let action = traced["payload"]["action"].as_str();
             let edge =
-                self.editor.action_edges.iter().rev().find(|(t, a, h, _)| {
+                self.tools.action_edges.iter().rev().find(|(t, a, h, _)| {
                     Some(*t) == tick && Some(a.as_str()) == action && *h == held
                 });
             if let Some((.., injected)) = edge {
@@ -652,13 +575,13 @@ impl Game {
     }
 
     fn snapshot_world(&mut self, args: &Json) -> Result<Vec<Content>, String> {
-        self.editor.snapshots_taken += 1;
+        self.tools.snapshots_taken += 1;
         let name = match args.get("name").and_then(Json::as_str) {
             Some(name) => name.to_string(),
-            None => format!("s{}", self.editor.snapshots_taken),
+            None => format!("s{}", self.tools.snapshots_taken),
         };
         let snapshot = self.world.snapshot();
-        let snapshots = &mut self.editor.snapshots;
+        let snapshots = &mut self.tools.snapshots;
         snapshots.retain(|(held, _)| *held != name);
         snapshots.push_back((name.clone(), snapshot));
         if snapshots.len() > MAX_SNAPSHOTS {
@@ -674,7 +597,7 @@ impl Game {
     }
 
     fn restore_world(&mut self, args: &Json) -> Result<Vec<Content>, String> {
-        let snapshots = &self.editor.snapshots;
+        let snapshots = &self.tools.snapshots;
         let held = || {
             let names: Vec<&str> = snapshots.iter().map(|(name, _)| name.as_str()).collect();
             or_none(&names)
@@ -694,7 +617,6 @@ impl Game {
             )
         })?;
         let name = name.clone();
-        self.drawing.remember(&self.world);
         Ok(text(format!(
             "restored snapshot `{name}`: tick {}, {} entities",
             self.world.tick(),
@@ -720,7 +642,13 @@ impl Game {
         let components: serde_json::Map<String, Json> = defs
             .components
             .iter()
-            .map(|(name, def)| (name.clone(), record(def)))
+            .map(|(name, def)| {
+                let mut out = record(def);
+                if def.replicated {
+                    out["replicated"] = json!(true);
+                }
+                (name.clone(), out)
+            })
             .collect();
         let events: serde_json::Map<String, Json> = defs
             .events
@@ -765,6 +693,7 @@ impl Game {
                     .collect();
                 let out = json!({
                     "file": format!("{label}{}", def.file),
+                    "side": def.side,
                     "components": def.components,
                     "handles": handles,
                     "answers": def.answers,
@@ -835,14 +764,9 @@ impl Game {
     }
 
     fn reload_status(&self) -> Vec<Content> {
-        let failing: Vec<String> = self
-            .editor
-            .failing
-            .iter()
-            .map(|d| self.located(d))
-            .collect();
+        let failing: Vec<String> = self.tools.failing.iter().map(|d| self.located(d)).collect();
         let recent: Vec<String> = self
-            .editor
+            .tools
             .recent
             .iter()
             .map(|recent| {
@@ -856,8 +780,8 @@ impl Game {
             })
             .collect();
         json_text(&json!({
-            "reloads": self.editor.reloads,
-            "last_reload": self.editor.last_reload,
+            "reloads": self.tools.reloads,
+            "last_reload": self.tools.last_reload,
             "failing": failing,
             "recent_reports": recent,
         }))
@@ -877,7 +801,7 @@ impl Game {
             .stack_size(TEST_STACK)
             .spawn(move || mycelium_core::run_tests(source.as_ref(), filter.as_deref()));
         match spawned {
-            Ok(running) => self.editor.tests.push((request, running)),
+            Ok(running) => self.tools.tests.push((request, running)),
             Err(e) => request.respond(ToolOutcome::Error {
                 message: format!("cannot start the test thread: {e}"),
             }),
@@ -885,10 +809,10 @@ impl Game {
     }
 
     fn finish_tests(&mut self) {
-        let (done, running) = std::mem::take(&mut self.editor.tests)
+        let (done, running) = std::mem::take(&mut self.tools.tests)
             .into_iter()
             .partition(|(_, run)| run.is_finished());
-        self.editor.tests = running;
+        self.tools.tests = running;
         for (request, run) in done {
             let outcome = match run.join() {
                 Ok(report) => ToolOutcome::Ok {
@@ -901,17 +825,6 @@ impl Game {
             request.respond(outcome);
         }
     }
-}
-
-fn screenshot(ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
-    let png = ctx
-        .capture()
-        .and_then(|capture| capture.to_png())
-        .map_err(|e| e.to_string())?;
-    Ok(vec![Content::Image {
-        data: base64::engine::general_purpose::STANDARD.encode(png),
-        mime_type: "image/png".to_string(),
-    }])
 }
 
 fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
@@ -955,13 +868,13 @@ fn inspect_entity(world: &World, args: &Json) -> Result<Vec<Content>, String> {
     Ok(json_text(&entity))
 }
 
-fn string_arg<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
+pub(crate) fn string_arg<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
     args.get(name)
         .and_then(Json::as_str)
         .ok_or_else(|| format!("`{name}` is required and must be a string"))
 }
 
-fn text(text: String) -> Vec<Content> {
+pub(crate) fn text(text: String) -> Vec<Content> {
     vec![Content::Text { text }]
 }
 
@@ -980,10 +893,12 @@ fn entity_arg(args: &Json) -> Result<EntityId, String> {
         .ok_or_else(|| "`entity` must be an entity id".to_string())
 }
 
-fn outcome(result: Result<Vec<Content>, String>) -> ToolOutcome {
-    match result {
-        Ok(content) => ToolOutcome::Ok { content },
-        Err(message) => ToolOutcome::Error { message },
+/// The role as the control channel and the tools name it.
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Standalone => "standalone",
+        Role::Server => "server",
+        Role::Client => "client",
     }
 }
 

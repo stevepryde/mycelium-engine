@@ -1,7 +1,8 @@
 # mycelium-net
 
-The transports for both ends of a game session, on `sgl-net`. It carries
-opaque bytes: no game world, message schema or handshake.
+Both ends of a game session, on `sgl-net`: the transports, which carry
+opaque bytes, and the sessions over them, which carry a world
+(`mycelium_core::wire` messages, `World` replication).
 
 ## Server
 
@@ -48,3 +49,82 @@ Both ends use `RELIABLE`: `sgl-net`'s lane defaults with a 4 MiB
 message. A lane holding anything unacknowledged admits a message only within
 its 256 KiB outbound bound, so a large message waits (`WouldBlock`) until the
 lane drains. The server takes at most 24 UDP and 32 WebSocket connections.
+
+## Session
+
+Every message goes reliably, in order, on lane 0.
+
+### Server
+
+```rust
+let mut session = ServerSession::new(Box::new(listen(port)?), content_hash(&content)?);
+loop {
+    for event in session.receive(&mut world, now_ms) { /* log it */ }
+    world.step();
+    for event in session.send(&mut world, now_ms) { /* log it */ }
+}
+// After a hot reload: session.set_content(content_hash(&content)?);
+```
+
+- `receive` polls: a new connection has 5 s to say hello. An accepted hello
+  joins a player (`join_player`) and queues `Welcome`; input is given to
+  `set_player_action`; a closed connection's player leaves.
+- `send` calls `replicate()` once. Each joined connection gets, in order,
+  its welcome, a snapshot, then every delta. A snapshot goes when its lane
+  has room, made then from `replication_snapshot()` (once per call), so it
+  is current and no delta waits behind an unsent one. `Update::Snapshot`
+  means every connection needs one.
+- What the lane will not take waits in the connection's outbox. Past 240
+  deltas (4 s at 60 steps a second), or 4 MiB of them, the outbox is dropped
+  and the connection gets a snapshot instead. While a snapshot is still in
+  flight only the byte bound counts, so a slow snapshot does not start
+  another.
+- Both return `SessionEvent`s: `Joined`, `Left`, `Refused`, `Violation` and
+  `InputSkipped`, each with a reason; `Display` gives a log line. `players()`
+  counts joined connections.
+
+What a client may send (NET-4): a hello, then only `Input` and
+`RequestSnapshot`. A request is granted at most once a second per
+connection; one that comes sooner waits. An input action the world refuses
+is skipped, with the connection kept, and reported once per connection and
+action. Anything else (bytes that are not a client message, a second hello,
+anything before the hello, no hello in 5 s) disconnects the connection and
+its player leaves; nothing else in the world changes.
+
+A hello is refused, with `Refused { reason }` and a graceful close, when:
+
+| Differs | Reason says |
+| --- | --- |
+| `protocol` | the game, or the server, runs an older engine, which to update |
+| `content` | the game's files differ from the server's |
+
+or with `join_player`'s reason when no player can join.
+
+### Client
+
+```rust
+let mut session = ClientSession::new(address, content_hash(&content)?);
+// Each frame:
+session.receive(&mut world, now_ms);       // before the world steps
+session.input(actions, now_ms);            // (name, held, value) of every declared action
+world.step();
+// Draw session.status(). After a hot reload: session.set_content(hash).
+```
+
+- `receive` connects when due, says hello on `Connected`, calls
+  `begin_session` on `Welcome` and applies `Snapshot` and `Delta`. While
+  joined and `awaiting_snapshot()`, it sends `RequestSnapshot`: at once
+  after `set_content`, and otherwise at most once a second while what
+  arrives cannot be applied. It flushes.
+- `input` sends what changed since the last call, in order, as one `Input`;
+  after a welcome it sends everything held again. Nothing goes before the
+  welcome. Changes the lane will not take go with the next call.
+- `status()` is `Connecting`, `Joined { player }` or
+  `NotConnected { reason }`. On `Denied`, `Disconnected`, `Reconnecting`,
+  `Refused`, a server message it cannot read or a `connect` error, the
+  session closes the connection, keeps the reason in its status and tries
+  again 2 s later, for as long as it lives (D-40). An address that cannot be
+  parsed is reported and never tried.
+- `ClientSession::with_connector(connect, content)` takes any
+  `FnMut(now_ms) -> Result<Connection, String>`: memory or simulated
+  transports in tests.

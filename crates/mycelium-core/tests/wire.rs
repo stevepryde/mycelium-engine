@@ -30,6 +30,7 @@ fn client_messages() -> Vec<ClientMessage> {
             input("", false, 0.0),
             input("läuft", true, f64::MAX),
         ]),
+        ClientMessage::RequestSnapshot,
     ]
 }
 

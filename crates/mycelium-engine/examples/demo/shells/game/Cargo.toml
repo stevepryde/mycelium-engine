@@ -8,4 +8,4 @@ publish = false
 editor = ["mycelium-engine/editor"]
 
 [dependencies]
-mycelium-engine = { path = "../../../.." }
+mycelium-engine = { path = "../../../..", features = ["client"] }

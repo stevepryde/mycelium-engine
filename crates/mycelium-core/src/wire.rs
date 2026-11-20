@@ -2,7 +2,8 @@
 //!
 //! A client says hello with the wire protocol's version and the hash of
 //! its content ([`crate::content_hash`]), and after that sends only the
-//! changes of its player's input actions. A server answers the hello with
+//! changes of its player's input actions and requests for a fresh
+//! snapshot. A server answers the hello with
 //! the client's player number or the reason it is refused, and then sends
 //! replicated state: a snapshot, and a delta for each step after it
 //! ([`crate::World::replicate`]).
@@ -35,6 +36,9 @@ pub enum ClientMessage {
     /// The input actions that changed, in the order they did. Give each to
     /// [`crate::World::set_player_action`].
     Input(Vec<ActionInput>),
+    /// The client could not apply the replicated state it was sent, and
+    /// asks for a snapshot ([`crate::World::awaiting_snapshot`]).
+    RequestSnapshot,
 }
 
 /// What a server sends.
@@ -53,6 +57,7 @@ pub enum ServerMessage {
 
 const HELLO: u8 = 1;
 const INPUT: u8 = 2;
+const REQUEST_SNAPSHOT: u8 = 3;
 
 const WELCOME: u8 = 1;
 const REFUSED: u8 = 2;
@@ -77,6 +82,7 @@ impl ClientMessage {
                     out.f64(input.value);
                 }
             }
+            ClientMessage::RequestSnapshot => out.u8(REQUEST_SNAPSHOT),
         }
         out.0
     }
@@ -104,6 +110,7 @@ impl ClientMessage {
                 }
                 ClientMessage::Input(actions)
             }
+            REQUEST_SNAPSHOT => ClientMessage::RequestSnapshot,
             other => return Err(format!("{other} is not a kind of client message")),
         };
         reader.end()?;

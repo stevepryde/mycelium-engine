@@ -1,0 +1,11 @@
+[package]
+name = "mycelium-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+sgl-core.workspace = true
