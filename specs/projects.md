@@ -42,7 +42,9 @@ provisional.
   and restart, which the dev host performs. The template has none
   ([D-7](decisions.md)).
 - **PROJ-6** Shells forward an `editor` feature to the engine. The dev host
-  builds with it; export builds without it ([ARCH-8](architecture.md)).
+  builds with it; export builds without it ([ARCH-8](architecture.md)). Each
+  shell names its role's engine feature, `client` or `server`
+  ([D-42](decisions.md)).
 - **PROJ-7** An editor build reads `game/` from disk. A release build reads a
   packed bundle and must run with no project directory, Rust toolchain or dev
   host present. A build without `editor` reads `game.bundle` beside its
@@ -74,5 +76,4 @@ provisional.
 
 ## Open questions
 
-- The template has no server shell yet; it arrives with multiplayer.
 - Cross-compiling native targets from one machine.

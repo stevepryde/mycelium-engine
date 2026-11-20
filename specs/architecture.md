@@ -61,13 +61,14 @@ issues, not in these files.
 
 | Crate | Owns |
 | --- | --- |
-| `mycelium-core` | World, definitions, project and bundle loading, Nybl hosting, fixed-step simulation, replication. No wgpu or winit. |
-| `mycelium-client` | Window or canvas, rendering, input, client connection. |
-| `mycelium-server` | Headless host and transport listeners. No wgpu or winit. |
+| `mycelium-core` | World, definitions, project and bundle loading, Nybl hosting, fixed-step simulation, replication and its wire messages. No wgpu, winit or socket. |
+| `mycelium-client` | Window or canvas, rendering, input. |
+| `mycelium-net` | Networking on `sgl-net` for both ends: transport identity and limits, listening and connecting, and the server's and client's halves of a session. No wgpu or winit. |
+| `mycelium-server` | Headless host: the server's fixed-step loop. No wgpu or winit. |
 | `mycelium-protocol` | Control channel messages and MCP tool definitions, shared by the dev host and game processes. |
 | `mycelium-editor` | In-process half of the control channel: reload, introspection, capture, input injection. |
 | `mycelium-dev` | Dev host: MCP endpoint, process supervision, build and export. Never linked by a game process. |
-| `mycelium-engine` | Facade that games depend on. Features select the role and `editor`. |
+| `mycelium-engine` | Facade that games depend on. Features select the role (`client`, `server`) and `editor`; there is no default ([D-42](decisions.md)). |
 | `myce` (binary) | The command: creates a game repository, and inside one runs that game's pinned dev host ([PROJ-10](projects.md)). |
 
 ## Open questions

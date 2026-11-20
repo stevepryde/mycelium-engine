@@ -139,3 +139,48 @@ a new one instead of rewriting it.
   one step.
   *Why:* the world only sees held state at each step, so a quick tap was
   lost.
+- **D-36** A behaviour states its side at the top of its script with
+  `side("authority")`, `side("presentation")` or `side("any")`. One that
+  states nothing needs authority.
+  *Why:* the side is read from the script like the rest of its wiring
+  (D-26), and unmarked game logic then runs only where the world is
+  authoritative, so a forgotten mark cannot make a client fight the server.
+- **D-37** A component is replicated when its declaration says
+  `replicated: true`. The engine's `transform` and drawing components are
+  replicated; its movement, collision and timer components are not. Every
+  entity's existence, parent and behaviours replicate.
+  *Why:* a client then draws an unmarked game correctly, and a game marks
+  only what its own presentation reads.
+- **D-38** Input belongs to a player: the local one in standalone (player 1)
+  and one per connection on a server, numbered from 1 with the lowest free
+  number. `action_pressed` and `action_released` carry the player,
+  `action_held` and `action_value` take an optional player and mean any
+  player without one, and `player_joined` and `player_left` are engine
+  events. Input actions are the only thing a client sends after its hello.
+  *Why:* the same script serves one keyboard and several connections, and a
+  client has no message that could carry state.
+- **D-39** The server sends a joining client a full snapshot of replicated
+  state and then one delta per step, reliably and in order. A snapshot
+  describes its own layout, a client applies only what fits the definitions
+  it has loaded, and the server sends a new snapshot when its layout changes
+  or a client falls behind. A client draws the server's state as it arrives,
+  without prediction.
+  *Why:* ordered deltas need no acknowledgement bookkeeping, and a
+  self-describing snapshot keeps a server and client that hot reload at
+  different moments from misreading each other.
+- **D-40** A client's hello carries the engine's wire protocol version and a
+  hash of the content a bundle ships. The server answers a mismatch with the
+  reason and closes. A client that is not connected shows why and tries
+  again.
+  *Why:* the reason reaches the player, and under the dev host a client that
+  reloaded a moment before the server joins on the next attempt.
+- **D-41** The client shell runs as a client when given `--connect
+  <host[:port]>` (in a browser, `?connect=` in the page address) and
+  standalone otherwise. The server shell listens for UDP and WebSocket on
+  one port number, `--port <n>`, 7777 by default. Addresses are not content.
+  *Why:* one client build plays alone or joins a server, and `game/` stays
+  free of deployment facts.
+- **D-42** `mycelium-engine` has no default features. A shell names its
+  role's feature, `client` or `server`, and forwards `editor`.
+  *Why:* the server build must not compile wgpu or winit, and Cargo ignores
+  `default-features = false` on a member unless the workspace also sets it.

@@ -19,20 +19,37 @@ that process performs ([D-6](decisions.md)).
 - **NET-3** The server is a separate headless process and executable. The
   server role must run with no GPU and no window.
 - **NET-4** The server is authoritative. Clients send input and intent, never
-  state.
+  state: after its hello a client sends only its input actions
+  ([D-38](decisions.md)), and a client that sends anything else is
+  disconnected with the world unchanged.
 - **NET-5** The engine replicates the state that definitions mark as
-  replicated. Which `sgl-net` delivery class carries what is the engine's
-  choice.
+  replicated: a component declared `replicated: true`, the engine's
+  `transform` and drawing components, and every entity's existence, parent
+  and behaviours ([D-37](decisions.md)). Which `sgl-net` delivery class
+  carries what is the engine's choice ([D-39](decisions.md)).
 - **NET-6** Each behaviour declares whether it needs authority, presentation
-  or neither. Standalone runs them all.
+  or neither, with `side(..)` in its script; one that declares nothing needs
+  authority ([D-36](decisions.md)). Standalone runs them all, a server runs
+  all but presentation, and a client runs presentation and those that need
+  neither.
 - **NET-7** Transports are `sgl-net`'s. A server must accept UDP and WebSocket
   connections in the same session, so native and browser clients play
   together. Tests use the in-memory and simulated transports.
 - **NET-8** A client whose game content or engine protocol differs from the
-  server's must be refused at connect, with a reason it can show.
+  server's must be refused at connect, with a reason it can show
+  ([D-40](decisions.md)).
 - **NET-9** Under the dev host, a server and several clients of one project
   run on one machine, and hot reload reaches all of them
   ([AUTH-6](authoring.md)).
+- **NET-10** Input belongs to a player: the local one in standalone and one
+  per connection on a server. Scripts read a player's actions and hear
+  players join and leave ([D-38](decisions.md)).
+- **NET-11** On a client the world is a copy of the server's replicated
+  state. A client's behaviours may change only components that are not
+  replicated; a change to replicated state, a spawn, a removal or a scene
+  change asked for on a client is refused and reported.
+- **NET-12** How a process is told its role, address and port is outside
+  `game/` ([D-41](decisions.md)).
 
 ## Acceptance
 
@@ -50,7 +67,11 @@ that process performs ([D-6](decisions.md)).
 
 ## Open questions
 
-- How definitions mark replicated state and behaviour sides.
+- Intent beyond input actions: events a client may send to the server.
+- Events the server replicates to clients, and entities that exist only on
+  a client.
+- A view of the world that differs per client, such as a camera that follows
+  the local player.
 - Client prediction, interpolation and lag compensation.
 - Interest management and player limits.
 - TLS. `sgl-net` native WebSocket is plaintext and expects TLS to end at the
