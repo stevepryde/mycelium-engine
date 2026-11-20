@@ -23,7 +23,7 @@
 
 use serde::Serialize;
 
-use crate::defs::{REMOVED, Role, TICK};
+use crate::defs::{REMOVED, Side, TICK};
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
 use crate::script::{Effect, Failure, Requests};
 use crate::trace::TraceCause;
@@ -316,10 +316,12 @@ impl World {
             id,
             event,
         );
-        // A client holds the server's replicated state and changes none of
-        // it. The handler was shown a component its entity lacks with its
-        // default values, so that is what an unchanged one comes back as.
-        if self.role == Role::Client
+        // Only a behaviour that needs authority changes replicated
+        // components: any other runs on a client, where they are the
+        // server's, and is refused the same in every role. The handler was
+        // shown a component its entity lacks with its default values, so
+        // that is what an unchanged one comes back as.
+        if def.side != Side::Authority
             && let Ok(returned) = &mut outcome.result
         {
             let held = self
@@ -342,7 +344,7 @@ impl World {
                         module: String::new(),
                         line: script.borrow().handler_line(&event.name),
                         message: format!(
-                            "`on_{}` changed `{name}`, which is replicated: on a client only the server changes it. Change a component that is not replicated",
+                            "`on_{}` changed `{name}`, which is replicated: only a behaviour that needs authority changes it, and `{behaviour}` states another side. Change a component that is not replicated",
                             event.name
                         ),
                     });

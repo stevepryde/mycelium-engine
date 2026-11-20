@@ -337,7 +337,8 @@ fn show(me) {
 - `side("authority")`, `side("presentation")` or `side("any")`, once at the
   top, says which roles run the behaviour. Without it the behaviour is
   `authority`: it runs standalone and on a server, never on a client. Leave
-  game logic unmarked (topic `multiplayer`).
+  game logic unmarked (topic `multiplayer`). Only an `authority` behaviour
+  may change replicated components, spawn, remove or change scene.
 - A handler is `pub fn on_<event>(me, event)`, for a declared event. An
   answer is `pub fn answer_<ask>(me, params)` (see Asks). Any other `pub fn`
   is an error; helpers are plain `fn`.
@@ -488,7 +489,7 @@ wrong name, field or value type fails the handler at that line.
 | `load_scene(prefab)` | Requests a scene change at the start of the next step. |
 | `ask(id, ask, params?) -> answer` | Puts an ask to one entity and returns its answer now. |
 | `action_held(action, player?) -> Bool` | Whether a player holds an input action. Without `player`, or with `0`: whether any player does. |
-| `action_value(action, player?) -> Float` | A player's value of an input action, 0 to 1 (topic `builtins`). Without `player`, or with `0`: the value furthest from 0 that any player gives it. |
+| `action_value(action, player?) -> Float` | A player's value of an input action, 0 to 1 (topic `builtins`). Without `player`, or with `0`: the largest value any player gives it. |
 | `players() -> [Int]` | The players' numbers, ascending. Standalone has one, player 1. |
 | `print(value)` | Logs the value; it shows in `read_logs`. |
 
@@ -503,9 +504,12 @@ components are written first, then its requests are applied in the order it
 made them. `set` or `remove` on an entity that is gone does nothing. Reads
 of other entities see the world as of the last handler that returned.
 
-On a client, `spawn`, `spawn_child`, `remove`, `load_scene` and a `set` of
-a replicated component fail at their line, and so does a handler returning
-`me` with a replicated component changed (topic `multiplayer`).
+In a `presentation` or `any` behaviour, `spawn`, `spawn_child`, `remove`,
+`load_scene` and a `set` of a replicated component fail at their line, and
+so does a handler returning `me` with a replicated component changed: such
+a behaviour runs on a client, where all of that is the server's, and it is
+refused the same in every role, a game test included (topic
+`multiplayer`).
 
 The paddle game's ball. The engine moves and bounces it; the script serves
 it, aims it off the paddle and handles a miss:

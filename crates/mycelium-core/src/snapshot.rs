@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::defs::{RecordDef, Role};
+use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, RecordDef, Role};
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, FieldType, PlayerId, Value};
 use crate::world::{Action, Entity, Origin, Player, State, World};
@@ -158,6 +158,13 @@ impl World {
     ///
     /// A client refuses every snapshot: its state is the server's. A world
     /// that replicates sends a full snapshot next, not a delta.
+    ///
+    /// On a server the players are its connections, which a snapshot can
+    /// neither bring back nor send away. A snapshot taken with other
+    /// players than are joined now is refused. One that is accepted leaves
+    /// each player's input actions as they are now, and where the snapshot
+    /// had an action held that is not, or the other way round, the world
+    /// restored hears `action_released` or `action_pressed`.
     pub fn restore(&mut self, snapshot: &str) -> Result<(), String> {
         if self.role == Role::Client {
             return Err(
@@ -257,6 +264,50 @@ impl World {
                 "the pending scene, `{prefab}`, is not a loaded prefab"
             ));
         }
+        let server = self.role == Role::Server;
+        if server && !players.keys().eq(self.state.players.keys()) {
+            let named = |players: &BTreeMap<PlayerId, Player>| {
+                let numbers: Vec<String> = players.keys().map(PlayerId::to_string).collect();
+                match numbers.len() {
+                    0 => "no player".to_string(),
+                    1 => format!("player {}", numbers[0]),
+                    _ => format!("players {}", numbers.join(", ")),
+                }
+            };
+            return Err(format!(
+                "the snapshot was taken with {} joined, and {} joined now: on a server the players are its connections, which a snapshot cannot change",
+                named(&players),
+                match self.state.players.len() {
+                    0 | 1 => format!("{} is", named(&self.state.players)),
+                    _ => format!("{} are", named(&self.state.players)),
+                },
+            ));
+        }
+        // What the clients hold now is what they hold: they send changes
+        // only. Where that is not what the snapshot's world last heard, it
+        // hears of it.
+        let mut changed = Vec::new();
+        if server {
+            let joined = std::mem::take(&mut self.state.players);
+            for (id, now) in &joined {
+                let was = |action: &String| {
+                    let saved = players.get(id).and_then(|saved| saved.actions.get(action));
+                    saved.is_some_and(|saved| saved.held)
+                };
+                let actions: BTreeSet<&String> = now
+                    .actions
+                    .keys()
+                    .chain(players[id].actions.keys())
+                    .collect();
+                for action in actions {
+                    let held = now.actions.get(action).is_some_and(|now| now.held);
+                    if held != was(action) {
+                        changed.push((*id, action.clone(), held));
+                    }
+                }
+            }
+            players = joined;
+        }
 
         // Everything fits. From here on nothing can fail.
         self.state = State {
@@ -273,9 +324,16 @@ impl World {
         };
         self.chain.clear();
         self.delivered = 0;
-        // The next delta would not say in what order a parent lists its
-        // children, which a restored world may have changed.
-        self.baseline = None;
+        for (player, action, held) in changed {
+            let event = match held {
+                true => ACTION_PRESSED,
+                false => ACTION_RELEASED,
+            };
+            self.action_event(event, &action, player);
+        }
+        // No delta leads from what was sent to this: it would not say in
+        // what order a parent lists its children.
+        self.resync = true;
         Ok(())
     }
 }

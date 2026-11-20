@@ -62,8 +62,15 @@ impl Game {
             | "restore_world")
                 if self.remote.is_some() =>
             {
+                // On a client only `block_real_input` gives real input back.
+                let blocked = match tool == "resume" && self.tools.real_blocked {
+                    true => {
+                        ". Real input stays ignored here until `block_real_input` with `blocked: false`"
+                    }
+                    false => "",
+                };
                 let message = format!(
-                    "`{tool}` changes the server's world, and this process is a client: call it on the server process"
+                    "`{tool}` changes the server's world, and this process is a client: call it on the server process{blocked}"
                 );
                 request.respond(ToolOutcome::Error { message });
             }
@@ -77,8 +84,15 @@ impl Game {
                 let blocked = blocked.unwrap_or(true);
                 self.tools.real_blocked = blocked;
                 ctx.input().block_real(blocked);
+                // A client refuses `resume`, which is the server's.
+                let lifted_by = match self.remote {
+                    Some(_) => "`block_real_input` with `blocked: false`",
+                    None => "`block_real_input` with `blocked: false` or `resume`",
+                };
                 request.respond(outcome(Ok(text(if blocked {
-                    "real keyboard, mouse and controller input is ignored until `block_real_input` with `blocked: false` or `resume`".to_string()
+                    format!(
+                        "real keyboard, mouse and controller input is ignored until {lifted_by}"
+                    )
                 } else {
                     "real input works again".to_string()
                 }))));

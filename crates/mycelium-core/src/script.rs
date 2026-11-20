@@ -222,7 +222,7 @@ pub const HOST_API: &[HostFunction] = &[
     HostFunction {
         name: "action_value",
         signature: "action_value(action, player?) -> Float",
-        description: "The analog value of a player's input action: 1 or 0 for a key or button, the deflection for an axis. Without `player`, or with 0: the value furthest from 0 that any player gives it.",
+        description: "The analog value of a player's input action, from 0 to 1: 1 or 0 for a key or button, the deflection for half a stick axis. Without `player`, or with 0: the largest value any player gives it.",
     },
     HostFunction {
         name: "players",
@@ -1028,6 +1028,9 @@ struct Host<'a> {
     world: Option<(&'a State, &'a Scripts)>,
     /// The role of the world the script runs in.
     role: Role,
+    /// Where the call is made, if that is somewhere replicated state may
+    /// not be changed from: see [`limited`].
+    limited: Option<&'static str>,
     /// Components named by `components(..)` while loading, with the line.
     declared: Vec<(String, u32)>,
     /// Sides named by `side(..)` while loading, with the line.
@@ -1049,6 +1052,23 @@ struct Host<'a> {
     /// a request naming an entity that is not there is a mistake, not a
     /// race, and fails at its line.
     outside: bool,
+}
+
+/// Where a call is made, if replicated components, what exists and the
+/// scene are not its to change. A behaviour that does not need authority
+/// runs on a client, where all of that is the server's, so it is refused
+/// the same in every role: a game then behaves standalone as it will on a
+/// client. So is any script on a client, a snippet or a test included.
+fn limited(defs: &Definitions, behaviour: Option<&str>, role: Role) -> Option<&'static str> {
+    let side = behaviour
+        .and_then(|name| defs.behaviours.get(name))
+        .map(|behaviour| behaviour.side);
+    match side {
+        Some(Side::Presentation) => Some("in a behaviour with side(\"presentation\")"),
+        Some(Side::Any) => Some("in a behaviour with side(\"any\")"),
+        _ if role == Role::Client => Some("on a client"),
+        _ => None,
+    }
 }
 
 /// What a script call made from outside a handler asked for.
@@ -1149,6 +1169,7 @@ impl<'a> Host<'a> {
             defs,
             world,
             role,
+            limited: limited(defs, behaviour, role),
             declared: Vec::new(),
             sides: Vec::new(),
             rng: world.map_or(0, |(state, _)| state.rng),
@@ -1428,14 +1449,12 @@ impl<'a> Host<'a> {
                 false => Ok(id),
             }
         };
-        // A client holds the server's entities and replicated values, and
-        // changes none of them.
-        let client = self.role == Role::Client;
-        let server_only = |what: &str| match client {
-            true => Err(format!(
-                "`{name}` is refused on a client: {what} is the server's to decide"
+        let limited = self.limited;
+        let authority_only = |what: &str| match limited {
+            Some(place) => Err(format!(
+                "`{name}` is refused {place}: {what} is for a behaviour that needs authority to decide"
             )),
-            false => Ok(()),
+            None => Ok(()),
         };
         let dt = 1.0 / f64::from(defs.settings.tick_rate);
         let id = |id: EntityId| Nv::Int(id.0 as i64);
@@ -1526,7 +1545,7 @@ impl<'a> Host<'a> {
                     .collect())?
             }
             "spawn" | "spawn_child" => {
-                server_only("what exists")?;
+                authority_only("what exists")?;
                 let first = usize::from(name == "spawn_child");
                 count(first + 1, first + 2)?;
                 let parent = if first == 1 {
@@ -1552,7 +1571,7 @@ impl<'a> Host<'a> {
                 Nv::Int(self.next_id as i64 - 1)
             }
             "remove" => {
-                server_only("what exists")?;
+                authority_only("what exists")?;
                 count(1, 1)?;
                 let target = present(0)?;
                 if target == state.root {
@@ -1590,9 +1609,9 @@ impl<'a> Host<'a> {
                 })?;
                 let value = from_script(&args[3], &def.fields[index].ty)
                     .map_err(|problem| format!("{}.{field}: {problem}", def.name))?;
-                if client && def.replicated {
+                if let Some(place) = limited.filter(|_| def.replicated) {
                     return Err(format!(
-                        "`set` is refused on a client: `{}` is replicated, and only the server changes it. Change a component that is not replicated",
+                        "`set` is refused {place}: `{}` is replicated, and only a behaviour that needs authority changes it. Change a component that is not replicated",
                         def.name
                     ));
                 }
@@ -1612,7 +1631,7 @@ impl<'a> Host<'a> {
                 Nv::None
             }
             "load_scene" => {
-                server_only("the scene")?;
+                authority_only("the scene")?;
                 count(1, 1)?;
                 self.request(Effect::LoadScene(prefab(0)?), line);
                 Nv::None
@@ -1662,8 +1681,8 @@ impl<'a> Host<'a> {
                         }
                     ));
                 }
-                // Of one player, or of them all: held by any, and the value
-                // furthest from 0, the lowest-numbered player's on a tie.
+                // Of one player, or of them all: held by any, and the
+                // largest value.
                 let states = state
                     .players
                     .iter()
@@ -1671,15 +1690,9 @@ impl<'a> Host<'a> {
                     .filter_map(|(_, player)| player.actions.get(action));
                 match name {
                     "action_held" => Nv::Bool(states.into_iter().any(|action| action.held)),
-                    _ => {
-                        Nv::Number(states.fold(
-                            0.0,
-                            |furthest: f64, action| match action.value.abs() > furthest.abs() {
-                                true => action.value,
-                                false => furthest,
-                            },
-                        ))
-                    }
+                    _ => Nv::Number(
+                        states.fold(0.0, |largest: f64, action| largest.max(action.value)),
+                    ),
                 }
             }
             _ => return Ok(None),

@@ -71,7 +71,7 @@ Control:
 | `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. `resume` also gives real input back. |
 | `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps, and stay paused. It answers once every step has run. |
 | `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play, as the process's player: `press` holds an action until `release`; `tap` holds it for exactly one step, the next one, even if that step comes later from `step`. On a client it is that client's player's input on the server. An undeclared action is an error result. |
-| `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back. |
+| `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back; on a client, which refuses `resume`, only `blocked: false`. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
 | `load_scene` | `scene` | Replace the scene with a prefab now. Returns the new scene entity's id. |
 | `spawn_prefab` | `prefab`, `x`, `y` | Spawn one prefab under the scene, at `x`, `y` relative to it if given (else where the prefab puts it). Returns its id. |
@@ -473,8 +473,12 @@ loaded; an input action no longer declared; a pending scene that is not a
 loaded prefab. The error result names what does not fit:
 
 ```text
-snapshot `before` no longer fits what is loaded; the world is unchanged: entity 12: score.hits: expected Str, found 3
+snapshot `before` was not restored, and the world is unchanged: entity 12: score.hits: expected Str, found 3
 ```
+
+On a server the players are its connections: a restore keeps them joined
+and holding what they hold now, and a snapshot taken with other players
+than are joined now is refused (topic `multiplayer`).
 
 A prefab edited since does not stop a restore; its entities come back as
 they were.

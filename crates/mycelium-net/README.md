@@ -85,9 +85,10 @@ loop {
   means every connection needs one.
 - What the lane will not take waits in the connection's outbox. Past 240
   deltas (4 s at 60 steps a second), or 4 MiB of them, the outbox is dropped
-  and the connection gets a snapshot instead. While a snapshot is still in
-  flight only the byte bound counts, so a slow snapshot does not start
-  another.
+  and the connection gets a snapshot instead. From a snapshot until the
+  outbox has next emptied only the byte bound counts: the deltas that built
+  up behind a slow snapshot are sent once it has landed, not counted as
+  falling behind and replaced by another snapshot as slow as the first.
 - Both return `SessionEvent`s: `Joined`, `Left`, `Refused`, `Violation` and
   `InputSkipped`, each with a reason; `Display` gives a log line. `players()`
   counts joined connections.
@@ -95,10 +96,14 @@ loop {
 What a client may send (NET-4): a hello, then only `Input` and
 `RequestSnapshot`. A request is granted at most once a second per
 connection; one that comes sooner waits. An input action the world refuses
-is skipped, with the connection kept, and reported once per connection and
-action. Anything else (bytes that are not a client message, a second hello,
-anything before the hello, no hello in 5 s) disconnects the connection and
-its player leaves; nothing else in the world changes.
+(one `game.ron` does not declare, or a value outside 0 to 1) is skipped,
+with the connection kept, and reported once per connection and action
+name, for the first 16 names of a connection. Bytes that could not be an
+action's name, longer than 64 bytes or not lower snake case, are not looked
+up or kept: all of them are reported once, by their length. Anything else
+(bytes that are not a client message, a second hello, anything before the
+hello, no hello in 5 s) disconnects the connection and its player leaves;
+nothing else in the world changes.
 
 A hello is refused, with `Refused { reason }` and a graceful close, when:
 
@@ -129,7 +134,8 @@ world.step();
   after a welcome it sends everything held again. Nothing goes before the
   welcome. Changes the lane will not take go with the next call.
 - `status()` is `Connecting`, `Joined { player }` or
-  `NotConnected { reason }`. On `Denied`, `Disconnected`, `Reconnecting`,
+  `NotConnected { reason }`. A reason is cut to 300 characters: a server
+  words its own refusal. On `Denied`, `Disconnected`, `Reconnecting`,
   `Refused`, a server message it cannot read or a `connect` error, the
   session closes the connection, keeps the reason in its status and tries
   again 2 s later, for as long as it lives (D-40). An address that cannot be

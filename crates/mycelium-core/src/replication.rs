@@ -182,14 +182,15 @@ impl Layout {
                 return Err("the layout does not list its components in order".to_string());
             }
             let mut fields: Vec<(String, FieldType)> = Vec::new();
+            let mut named = BTreeSet::new();
             for _ in 0..reader.count()? {
-                let field = reader.str()?.to_string();
-                if fields.iter().any(|(earlier, _)| *earlier == field) {
+                let field = reader.str()?;
+                if !named.insert(field) {
                     return Err(format!(
                         "the layout gives `{name}` its field `{field}` twice"
                     ));
                 }
-                fields.push((field, decode_type(reader, 0)?));
+                fields.push((field.to_string(), decode_type(reader, 0)?));
             }
             components.push((name, fields));
         }
@@ -261,6 +262,22 @@ fn replicated<'a>(
 ) -> impl Iterator<Item = (&'a String, &'a Vec<Value>)> {
     let is = |name: &String| defs.components.get(name).is_some_and(|def| def.replicated);
     entity.components.iter().filter(move |(name, _)| is(name))
+}
+
+/// Whether two values are the same to the bit. `==` would call 0.0 and
+/// -0.0 the same, and a client must hold exactly what the server does.
+fn same_value(a: &Value, b: &Value) -> bool {
+    let same = |a: &f64, b: &f64| a.to_bits() == b.to_bits();
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => same(a, b),
+        (Value::Vec2(ax, ay), Value::Vec2(bx, by)) => same(ax, bx) && same(ay, by),
+        (Value::List(a), Value::List(b)) => same_values(a, b),
+        (a, b) => a == b,
+    }
+}
+
+fn same_values(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_value(a, b))
 }
 
 fn encode_type(ty: &FieldType, out: &mut Writer) {
@@ -347,8 +364,14 @@ fn decode_entity(reader: &mut Reader<'_>) -> Result<EntityId, String> {
 
 fn decode_behaviours(reader: &mut Reader<'_>) -> Result<Vec<String>, String> {
     let mut behaviours = Vec::new();
+    let mut named = BTreeSet::new();
     for _ in 0..reader.count()? {
-        behaviours.push(reader.str()?.to_string());
+        let behaviour = reader.str()?;
+        // Each would run its handlers once more.
+        if !named.insert(behaviour) {
+            return Err(format!("an entity has behaviour `{behaviour}` twice"));
+        }
+        behaviours.push(behaviour.to_string());
     }
     Ok(behaviours)
 }
@@ -484,7 +507,8 @@ impl Baseline {
                 .cloned()
                 .collect();
             let differs = |(name, values): &(&String, &Vec<Value>)| {
-                sent.components.get(*name) != Some(*values)
+                let sent = sent.components.get(*name);
+                !sent.is_some_and(|sent| same_values(sent, values))
             };
             let fresh: Vec<(&String, &Vec<Value>)> =
                 replicated(defs, entity).filter(differs).collect();
@@ -514,7 +538,8 @@ impl Baseline {
                 // entity did not have.
                 let before = sent.components.get(name);
                 let differ = |(field, value): &(usize, &Value)| {
-                    before.and_then(|before| before.get(*field)) != Some(*value)
+                    let before = before.and_then(|before| before.get(*field));
+                    !before.is_some_and(|before| same_value(before, value))
                 };
                 let fields: Vec<(usize, &Value)> =
                     values.iter().enumerate().filter(differ).collect();
@@ -603,8 +628,11 @@ fn decode_snapshot(
         let mut components: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
         for _ in 0..reader.count()? {
             let (index, place, fields) = decode_component(&mut reader, &layout, &places)?;
-            if components.iter().any(|(held, _)| *held == index) {
-                return Err(format!("entity {id} has `{}` twice", place.name));
+            if components.last().is_some_and(|(last, _)| *last >= index) {
+                return Err(format!(
+                    "entity {id} has `{}` twice or out of order",
+                    place.name
+                ));
             }
             let mut values = Vec::new();
             for ((field, ty), local) in fields.iter().zip(&place.fields) {
@@ -666,7 +694,7 @@ impl Replica {
             );
         }
         let sequence = reader.varint()?;
-        if sequence != self.sequence + 1 {
+        if Some(sequence) != self.sequence.checked_add(1) {
             return Err(format!(
                 "the delta is out of sequence: it leads to state {sequence}, and state {} is held",
                 self.sequence
@@ -704,19 +732,28 @@ impl Replica {
                 true => Some(decode_behaviours(&mut reader)?),
                 false => None,
             };
-            let mut dropped = Vec::new();
+            // Components and fields come in the layout's order, so each
+            // is known to come once without a search.
+            let out_of_order = |what: &str| format!("entity {id} has {what} twice or out of order");
+            let mut dropped: Vec<usize> = Vec::new();
             for _ in 0..reader.count()? {
-                let (index, ..) = decode_component(&mut reader, &self.layout, &self.places)?;
+                let (index, place, _) = decode_component(&mut reader, &self.layout, &self.places)?;
+                if dropped.last().is_some_and(|last| *last >= index) {
+                    return Err(out_of_order(&format!("`{}`", place.name)));
+                }
                 dropped.push(index);
             }
             let mut components: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
             for _ in 0..reader.count()? {
                 let (index, place, fields) =
                     decode_component(&mut reader, &self.layout, &self.places)?;
-                if components.iter().any(|(held, _)| *held == index) || dropped.contains(&index) {
-                    return Err(format!("entity {id} has `{}` twice", place.name));
+                if components.last().is_some_and(|(last, _)| *last >= index)
+                    || dropped.binary_search(&index).is_ok()
+                {
+                    return Err(out_of_order(&format!("`{}`", place.name)));
                 }
                 let mut values: Vec<(usize, Value)> = Vec::new();
+                let mut last = None;
                 for _ in 0..reader.count()? {
                     let field = usize::try_from(reader.varint()?).unwrap_or(usize::MAX);
                     let (Some((name, ty)), Some(local)) =
@@ -724,8 +761,8 @@ impl Replica {
                     else {
                         return Err(format!("entity {id}: `{}` has no such field", place.name));
                     };
-                    if values.iter().any(|(held, _)| held == local) {
-                        return Err(format!("entity {id}: {}.{name} is given twice", place.name));
+                    if last.replace(field).is_some_and(|last| last >= field) {
+                        return Err(out_of_order(&format!("{}.{name}", place.name)));
                     }
                     let value = decode_value(&mut reader, ty)
                         .map_err(|why| format!("entity {id}: {}.{name}: {why}", place.name))?;
@@ -766,10 +803,11 @@ impl World {
     pub fn replicate(&mut self) -> Update {
         self.sequence += 1;
         match &mut self.baseline {
-            Some(baseline) if baseline.layout.is_of(&self.defs) => {
+            Some(baseline) if !self.resync && baseline.layout.is_of(&self.defs) => {
                 Update::Delta(baseline.advance(&self.defs, &self.state, self.sequence))
             }
             _ => {
+                self.resync = false;
                 let baseline = Baseline::capture(&self.defs, &self.state);
                 let bytes = baseline.snapshot(self.sequence);
                 self.baseline = Some(baseline);
@@ -779,8 +817,10 @@ impl World {
     }
 
     /// Replicated state in full, as of the last [`World::replicate`]: what
-    /// a client that joins, or has fallen behind, needs before the deltas
+    /// a client that joins, or has fallen behind, needs before the updates
     /// that follow. Before the first `replicate`, the state as it is now.
+    /// It is the state last sent even after [`World::restore`] or a reload
+    /// has changed the world: the update that follows is then a snapshot.
     pub fn replication_snapshot(&mut self) -> Vec<u8> {
         if self.baseline.is_none() {
             self.sequence += 1;
@@ -968,7 +1008,7 @@ impl World {
             if !listed.insert(id) {
                 return Err(format!("entity {id} is listed twice"));
             }
-            let entity = held(id).filter(|_| !change.removed.contains(&id));
+            let entity = held(id).filter(|_| change.removed.binary_search(&id).is_err());
             match (change.whole, incoming.new, entity) {
                 (false, true, Some(_)) => {
                     return Err(format!("it adds entity {id}, which is held already"));

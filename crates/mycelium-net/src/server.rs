@@ -15,14 +15,18 @@ use crate::{MAX_MESSAGE_BYTES, SNAPSHOT_REQUEST_INTERVAL_MS};
 /// How long a new connection has to say hello before it is disconnected.
 const HELLO_TIMEOUT_MS: u64 = 5_000;
 /// Deltas a connection may have waiting for its lane, about four seconds
-/// at 60 steps a second, before a snapshot replaces them. Not counted while
-/// the lane is still taking a snapshot.
+/// at 60 steps a second, before a snapshot replaces them. Not counted from
+/// a snapshot until the outbox has next emptied: what built up behind a
+/// slow snapshot is sent, not replaced by another.
 const OUTBOX_DELTAS: usize = 240;
 /// Bytes of deltas a connection may have waiting for its lane before a
 /// snapshot replaces them.
 const OUTBOX_DELTA_BYTES: usize = MAX_MESSAGE_BYTES;
 /// Input actions the server refuses that are reported for one connection.
 const REPORTED_ACTIONS: usize = 16;
+/// The longest an input action's name is taken to be. A declared name is
+/// far shorter; a longer one is not looked up, kept or logged.
+const ACTION_NAME_BYTES: usize = 64;
 
 /// What a [`ServerSession`] did with its connections, for the host to log.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +54,8 @@ pub enum SessionEvent {
     },
     /// An input action the world refused was skipped, with the world
     /// unchanged and the connection kept. Reported once per connection and
-    /// action.
+    /// action name, for the first 16 names of a connection; every name that
+    /// could not be an action's is reported as one.
     InputSkipped {
         conn: ConnectionId,
         player: PlayerId,
@@ -126,14 +131,15 @@ struct Peer {
     /// The next state it is sent must be a snapshot. It is taken when the
     /// lane can take it, so it is current; no delta waits for it.
     needs_snapshot: bool,
-    /// The last message the transport took was a snapshot: what waits in
-    /// the outbox waits for it.
-    snapshot_in_flight: bool,
+    /// A snapshot was sent and the outbox has not emptied since: what
+    /// waits in it built up behind the snapshot.
+    catching_up: bool,
     /// It asked for a snapshot that has not been granted yet.
     requested: bool,
     /// When it was last granted a snapshot it asked for.
     granted_ms: Option<u64>,
-    /// Actions skipped and reported.
+    /// Actions skipped and reported, by name; the empty name stands for
+    /// every name that could not be an action's.
     skipped: BTreeSet<String>,
 }
 
@@ -144,7 +150,7 @@ impl Peer {
             connected_ms: now_ms,
             outbox: VecDeque::new(),
             needs_snapshot: false,
-            snapshot_in_flight: false,
+            catching_up: false,
             requested: false,
             granted_ms: None,
             skipped: BTreeSet::new(),
@@ -160,7 +166,7 @@ impl Peer {
         let (count, bytes) = deltas.fold((0, 0), |(count, bytes), queued| {
             (count + 1, bytes + queued.bytes.len())
         });
-        bytes > OUTBOX_DELTA_BYTES || (count > OUTBOX_DELTAS && !self.snapshot_in_flight)
+        bytes > OUTBOX_DELTA_BYTES || (count > OUTBOX_DELTAS && !self.catching_up)
     }
 
     /// Hand the outbox to the transport in order until it takes no more.
@@ -168,16 +174,14 @@ impl Peer {
     fn drain(&mut self, io: &mut dyn ServerIo, conn: ConnectionId) -> Result<(), usize> {
         while let Some(next) = self.outbox.front() {
             match io.send(conn, Delivery::RELIABLE_ORDERED, &next.bytes) {
-                Ok(()) => {
-                    self.snapshot_in_flight = false;
-                    self.outbox.pop_front();
-                }
+                Ok(()) => drop(self.outbox.pop_front()),
                 Err(SendError::PayloadTooLarge) => return Err(next.bytes.len()),
                 // A full lane takes it later; an ended connection is
                 // reported by the next poll.
-                Err(_) => break,
+                Err(_) => return Ok(()),
             }
         }
+        self.catching_up = false;
         Ok(())
     }
 }
@@ -325,7 +329,7 @@ impl ServerSession {
             match io.send(conn, Delivery::RELIABLE_ORDERED, snapshot) {
                 Ok(()) => {
                     peer.needs_snapshot = false;
-                    peer.snapshot_in_flight = true;
+                    peer.catching_up = true;
                 }
                 Err(SendError::PayloadTooLarge) => too_large.push((conn, snapshot.len())),
                 Err(_) => {}
@@ -392,10 +396,27 @@ impl ServerSession {
             (Some(player), ClientMessage::Input(actions)) => (player, actions),
         };
         for input in actions {
-            let set = world.set_player_action(player, &input.action, input.held, input.value);
+            let name = input.action;
+            let could_be_a_name = name.len() <= ACTION_NAME_BYTES
+                && name
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+            let (set, name) = match could_be_a_name {
+                true => (
+                    world.set_player_action(player, &name, input.held, input.value),
+                    name,
+                ),
+                false => (
+                    Err(format!(
+                        "{} bytes that are not an input action's name were sent as one",
+                        name.len()
+                    )),
+                    String::new(),
+                ),
+            };
             if let Err(reason) = set
                 && peer.skipped.len() < REPORTED_ACTIONS
-                && peer.skipped.insert(input.action)
+                && peer.skipped.insert(name)
             {
                 events.push(SessionEvent::InputSkipped {
                     conn,

@@ -190,6 +190,9 @@ pub struct World {
     pub(crate) baseline: Option<Baseline>,
     /// The number of the last replicated state sent.
     pub(crate) sequence: u64,
+    /// The world is no longer what a delta from `baseline` could describe:
+    /// the next update is a snapshot.
+    pub(crate) resync: bool,
     /// On a client: the server state it holds, once it holds one.
     pub(crate) replica: Option<Replica>,
     /// On a client: why it cannot take a delta and waits for a snapshot.
@@ -245,6 +248,7 @@ impl World {
             trace: None,
             baseline: None,
             sequence: 0,
+            resync: false,
             replica: None,
             awaiting: (role == Role::Client).then(|| crate::replication::NO_SNAPSHOT.to_string()),
         };

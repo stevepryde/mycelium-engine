@@ -12,7 +12,8 @@ use crate::process::{Process, Source};
 use crate::remote::{Arrived, Remote};
 
 /// Run the game until its window closes: as a client of the server that
-/// `--connect <host[:port]>` names, and standalone without it.
+/// `--connect <host[:port]>` names, and standalone without it. Any other
+/// argument is ignored: a launcher may add its own.
 ///
 /// A build without the `editor` feature reads `game.bundle` (the packed
 /// content that export writes) when it is beside the executable. Otherwise,
@@ -35,14 +36,13 @@ pub fn run(content_dir: &str) -> Result<(), crate::Error> {
 }
 
 /// The server the arguments name: `--connect <host[:port]>`, or none.
+/// Arguments that are not this one are not the game's to refuse.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn server(mut args: impl Iterator<Item = String>) -> Result<Option<String>, String> {
     let mut server = None;
     while let Some(arg) = args.next() {
         if arg != "--connect" {
-            return Err(format!(
-                "unknown argument `{arg}`: a game takes `--connect <host[:port]>`"
-            ));
+            continue;
         }
         let address = args
             .next()
@@ -196,9 +196,12 @@ impl App for Game {
             };
             #[cfg(feature = "editor")]
             if action.pressed || (action.released && !held) {
-                self.process
-                    .tools
-                    .action_changed(world.tick() + 1, &name, held, action.injected);
+                self.process.tools.action_changed(
+                    world.tick().saturating_add(1),
+                    &name,
+                    held,
+                    action.injected,
+                );
             }
             world.set_action(&name, held, value);
             given.push((name, held, value));

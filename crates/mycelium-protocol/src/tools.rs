@@ -110,7 +110,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "block_real_input",
-            "Ignore the real keyboard, mouse and controllers, so only `inject_input` drives the game, until called with `blocked: false` or `resume`.",
+            "Ignore the real keyboard, mouse and controllers, so only `inject_input` drives the game, until called with `blocked: false` or `resume`. A client refuses `resume`: there only `blocked: false` gives them back.",
             json!({ "blocked": { "type": "boolean", "description": "Default true; false gives real input back." } }),
             &[],
         ),
@@ -145,7 +145,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "restore_world",
-            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions. A client refuses it: call it on the server.",
+            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions. A server keeps its players and what they hold through a restore, and refuses a snapshot taken with other players than are joined now. A client refuses it: call it on the server.",
             json!({ "snapshot": { "type": "string", "description": "Snapshot name; default the latest." } }),
             &[],
         ),

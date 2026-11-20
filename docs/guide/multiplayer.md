@@ -44,11 +44,14 @@ beside `components(..)`:
   run in this role returns the ask's default.
 - `describe_game` lists each behaviour's `side`. Saving the script reloads
   its side with it.
-- **A client-side behaviour cannot change what a client draws.** On a
-  client a behaviour may change only components that are not replicated
-  (below), and every component the engine draws (`transform`, `rect`,
-  `circle`, `sprite`, `text`, `camera`) is replicated. This behaviour works
-  standalone, does not run on a server, and fails on a client:
+- **Only an unmarked behaviour changes what is replicated.** A
+  `presentation` or `any` behaviour may change only components that are not
+  replicated (below); it cannot `spawn`, `spawn_child`, `remove` or
+  `load_scene` either. It is refused in every role, standalone included, so
+  what a client would refuse fails wherever the behaviour runs, a game test
+  among them. Every component the engine draws (`transform`, `rect`,
+  `circle`, `sprite`, `text`, `camera`) is replicated, so this behaviour
+  fails standalone and on a client alike (it does not run on a server):
 
   ```nybl
   // game/fx/blink.behaviour.nybl (not part of Pong)
@@ -62,12 +65,13 @@ beside `components(..)`:
   ```
 
   ```text
-  error game/fx/blink.behaviour.nybl:4: `on_tick` changed `rect`, which is replicated: on a client only the server changes it. Change a component that is not replicated
+  error game/fx/blink.behaviour.nybl:4: `on_tick` changed `rect`, which is replicated: only a behaviour that needs authority changes it, and `blink` states another side. Change a component that is not replicated
   ```
 
-  Everything visible is decided on the server. On a client, `presentation`
-  and `any` behaviours can keep state of their own in components that are
-  not replicated, read replicated state, answer asks and `print`.
+  Everything visible is decided by unmarked behaviours, which run where the
+  world has authority. `presentation` and `any` behaviours can keep state
+  of their own in components that are not replicated, read replicated
+  state, send game events, answer asks and `print`.
 
 ## Replicated state
 
@@ -136,9 +140,13 @@ fields of a replicated one, sends every client a fresh snapshot.
   `event.player` beside `event.action`.
 - `action_held(action, player?)` and `action_value(action, player?)` read
   one player's state; a player that is not there holds nothing. Without a
-  player, or with `0`, they read every player: held by any, and the value
-  furthest from 0. Code written for one keyboard therefore keeps working
-  for any player's input.
+  player, or with `0`, they read every player: held by any, and the
+  largest value. Code written for one keyboard therefore keeps working for
+  any player's input.
+- An input value is 0 to 1: a key is 1, a stick direction its deflection.
+  A server skips, and logs once, a client's input for an action `game.ron`
+  does not declare or with a value outside 0 to 1; the client stays
+  joined.
 - **A tap is held for one step**: an action pressed and released between
   two steps counts as held in the next step. This holds for a client's
   input too: `inject_input` with `tap` on a client reaches the server.
@@ -239,12 +247,14 @@ handles `action_pressed` for `new_match` from any player.
   scene changes, the local player's `action_pressed` and
   `action_released`, `tick` once per client step, and game events sent on
   that client, which stay there. Engine systems do not run.
-- **What it may change:** only components that are not replicated. A
-  handler that returns `me` with a replicated component changed fails, and
-  so do `spawn`, `spawn_child`, `remove`, `load_scene` and `set` of a
-  replicated component, at their line. `eval` on a client is refused the
-  same: ``eval failed at line 1, nothing changed: `spawn` is refused on a
-  client: what exists is the server's to decide``.
+- **What it may change:** only components that are not replicated, which
+  is all a `presentation` or `any` behaviour may change anywhere (Sides,
+  above): a handler that returns `me` with a replicated component changed
+  fails, and so do `spawn`, `spawn_child`, `remove`, `load_scene` and `set`
+  of a replicated component, at their line. `eval` on a client is refused
+  the same: ``eval failed at line 1, nothing changed: `spawn` is refused on
+  a client: what exists is for a behaviour that needs authority to
+  decide``.
 - **Input:** the client's keys, and `inject_input` on it, are its player's
   input on the server.
 - **Time:** `tick()` and `time()` are those of the server state it holds.
@@ -308,7 +318,8 @@ machine with no GPU. `myce.ron` names a role for each:
   `--port 0`. `serve` takes no other argument.
 - `--connect <host[:port]>` (port 7777 when none is given) connects a
   native client over UDP; `--connect ws://host:port` over WebSocket. `run`
-  takes no other argument.
+  ignores any other argument, since launchers add their own; `--connect`
+  with no address after it is an error.
 - In a browser, `?connect=<host[:port]>` in the page address makes the page
   a client over WebSocket (`wss://` on an `https:` page); the value may
   also be a percent-encoded `ws://` or `wss://` URL. Without it the page
@@ -355,14 +366,17 @@ Checking a networked rule, as for Pong:
    entity itself; the server's reload changes them and the client draws the
    result.
 6. `stop_process` a client: it is killed, so its player leaves when the
-   server notices it stopped answering, 10 s later. The server's
+   server notices it stopped answering, 10 s later over UDP. The server's
    `read_logs` shows `player 2 left (connection 2): the client stopped
    answering`. A client whose window closes, or that quits, leaves at once:
    `the client closed the connection`.
 
 `pause` and `step` on the server stop and advance the match for every
 client; a paused server still sends, so clients show each step and what a
-tool changed. `run_tests` works on any process. The server's `read_logs`
+tool changed. `restore_world` on the server puts the world back and keeps
+its players: each stays joined, holding what it holds now, and the clients
+are sent the restored state. A snapshot taken with other players than are
+joined now is refused, with both named. `run_tests` works on any process. The server's `read_logs`
 has one line per join, leave and refusal.
 
 Tools a role refuses, with an error saying which process to call instead:
@@ -466,9 +480,10 @@ pub fn test_the_ball_waits_for_a_player_before_serving() {
 }
 ```
 
-A test world runs `presentation` behaviours with authority, so it cannot
-show one failing on a client. Check those on a client process:
-`reload_status` lists the failure under `recent_reports`.
+A `presentation` or `any` behaviour is refused in a test world what it is
+refused on a client, so a game test catches one that changes replicated
+state: the handler fails, the test's assertion on what it should have done
+does not hold, and the report is in the test's `diagnostics`.
 
 ## Exporting a server
 
@@ -499,4 +514,9 @@ Server and clients must ship the same `game/`, or the server refuses them.
   drawn components: there are no client-side visual effects.
 - **No per-client view.** Every client draws the same world with the same
   camera (the lowest-id `camera`); a camera cannot follow the local player.
+- **Replicated state must fit one 4 MiB message.** A server whose snapshot
+  is larger disconnects the client it was for.
+- **A browser tab left in the background long enough rejoins as a new
+  player.** It runs about once a second there; sent more than it can hold
+  meanwhile, it is disconnected, and joins again with another number.
 - No rooms, matchmaking, accounts or saved state on the server.

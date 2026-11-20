@@ -12,6 +12,9 @@ use crate::{Connection, SNAPSHOT_REQUEST_INTERVAL_MS, parse_address};
 
 /// How long a client that is not connected waits before it tries again.
 const RETRY_MS: u64 = 2_000;
+/// The most of a reason for not being connected that is kept, in
+/// characters: a server words its own, and it is shown to the player.
+const REASON_CHARS: usize = 300;
 
 /// Where a [`ClientSession`] stands, for the engine to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub enum ClientStatus {
     /// The server welcomed this client as `player`.
     Joined { player: PlayerId },
     /// Not joined, and why: the last failure, kept while it tries again.
+    /// At most 300 characters of it, which is all of any reason this crate
+    /// or a server's session words.
     NotConnected { reason: String },
 }
 
@@ -279,9 +284,13 @@ impl ClientSession {
     }
 
     /// End the connection, say why, and try again later.
-    fn fail(&mut self, reason: String, now_ms: u64) {
+    fn fail(&mut self, mut reason: String, now_ms: u64) {
         if let Some(mut link) = self.link.take() {
             link.io.disconnect(now_ms);
+        }
+        if let Some((cut, _)) = reason.char_indices().nth(REASON_CHARS) {
+            reason.truncate(cut);
+            reason.push('…');
         }
         self.status = ClientStatus::NotConnected { reason };
         self.retry_ms = Some(now_ms + RETRY_MS);

@@ -21,7 +21,7 @@ pub enum DiagnosticKind {
     /// A change made a cycle in the event wiring possible.
     Wiring,
     /// The app set an input action that `game.ron` does not declare, or
-    /// gave it a value that is not finite.
+    /// gave it a value that is not from 0 to 1.
     Input,
 }
 

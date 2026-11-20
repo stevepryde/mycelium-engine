@@ -44,7 +44,7 @@ pub const TEST_API: &[HostFunction] = &[
     HostFunction {
         name: "set_action",
         signature: "set_action(action, held, value?, player?)",
-        description: "Set an input action declared in game.ron, as the client does before a step. `value` is its analog value: 1 when held and 0 when not, if left out. `player` is whose action it is: the local player, 1, if left out.",
+        description: "Set an input action declared in game.ron, as the client does before a step. `value` is its analog value, from 0 to 1: 1 when held and 0 when not, if left out. `player` is whose action it is: the local player, 1, if left out.",
     },
     HostFunction {
         name: "join_player",

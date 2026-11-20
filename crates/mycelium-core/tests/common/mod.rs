@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 
 use mycelium_core::{
-    ContentSource, Diagnostic, DiagnosticKind, DiskSource, EntityId, EntityInfo, MemorySource,
-    Role, Value, World,
+    ContentSource, Diagnostic, DiagnosticKind, DiskSource, EntityId, MemorySource, Role, Value,
+    World,
 };
 
 /// In-memory content. A `game.ron` of all defaults is added unless one is
@@ -84,14 +84,10 @@ pub fn world_in(role: Role, source: &MemorySource) -> World {
 
 /// What a world holds of replicated state: the tick, root and scene, and
 /// every entity with its parent, children, behaviours and the values of
-/// its replicated components.
-pub type Replicated = (
-    u64,
-    EntityId,
-    Option<EntityId>,
-    Option<String>,
-    Vec<EntityInfo>,
-);
+/// its replicated components. Each entity is written out, so that two are
+/// equal only when every float is the same to the bit: `==` would take
+/// -0.0 for 0.0.
+pub type Replicated = (u64, EntityId, Option<EntityId>, Option<String>, Vec<String>);
 
 pub fn replicated(world: &World) -> Replicated {
     let defs = world.definitions();
@@ -101,7 +97,7 @@ pub fn replicated(world: &World) -> Replicated {
         info.prefab = None;
         info.components
             .retain(|name, _| defs.components[name].replicated);
-        info
+        format!("{info:?}")
     });
     (
         world.tick(),

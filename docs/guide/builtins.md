@@ -234,7 +234,7 @@ actions: (
   happened. Check `event.action` in the handler, or recompute
   from `action_value` as the paddle does.
 - `action_held(name)` and `action_value(name)` read the state from any
-  handler or answer: held by any player, and the value furthest from 0.
+  handler or answer: held by any player, and the largest value.
   `action_held(name, player)` and `action_value(name, player)` read one
   player's.
 - A tap, pressed and released between two steps, counts as held for one
@@ -245,6 +245,8 @@ actions: (
   `game.ron` is saved; that binding is ignored and the rest work.
 - `inject_input` drives an action from MCP as the process's player would
   (topic `workflow`); `set_action` does it in a game test, for any player.
+  A value outside 0 to 1 is refused wherever it is set: in a test at its
+  line, and from a client by the server, which skips it.
 
 Binding names:
 

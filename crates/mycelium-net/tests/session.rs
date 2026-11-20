@@ -8,8 +8,7 @@ use std::rc::Rc;
 
 use mycelium_core::wire::{ActionInput, ClientMessage, PROTOCOL_VERSION, ServerMessage};
 use mycelium_core::{
-    ContentSource, DiskSource, EntityId, EntityInfo, MemorySource, PlayerId, Role, Value, World,
-    content_hash,
+    ContentSource, DiskSource, EntityId, MemorySource, PlayerId, Role, Value, World, content_hash,
 };
 use mycelium_net::{
     ClientSession, ClientStatus, Connection, RELIABLE, ServerSession, SessionEvent,
@@ -60,14 +59,8 @@ fn hash(content: &MemorySource) -> [u8; 32] {
 
 /// What a world holds of replicated state: the tick, root and scene, and
 /// every entity with its parent, children, behaviours and replicated
-/// component values.
-type Replicated = (
-    u64,
-    EntityId,
-    Option<EntityId>,
-    Option<String>,
-    Vec<EntityInfo>,
-);
+/// component values, written out so that floats are compared to the bit.
+type Replicated = (u64, EntityId, Option<EntityId>, Option<String>, Vec<String>);
 
 fn replicated(world: &World) -> Replicated {
     let defs = world.definitions();
@@ -76,7 +69,7 @@ fn replicated(world: &World) -> Replicated {
         info.prefab = None;
         info.components
             .retain(|name, _| defs.components[name].replicated);
-        info
+        format!("{info:?}")
     });
     (
         world.tick(),
@@ -469,7 +462,9 @@ fn a_hostile_client_is_disconnected_with_the_world_unchanged() {
     let before = game.server.snapshot();
     let (_, ended) = raw_turn(&mut game, &mut io, Some(hello.encode()));
     assert!(ended);
+    // A server's players are its connections: the twin has the one too.
     let mut twin = world(Role::Server, &game.content);
+    assert_eq!(twin.join_player(), Ok(player));
     twin.restore(&before).unwrap();
     assert!(twin.leave_player(player));
     twin.step();
@@ -623,4 +618,158 @@ fn a_client_rejoins_a_new_server() {
         game.clients[client].player().is_some() && game.converged(client)
     });
     assert_eq!(game.session.players(), 1);
+}
+
+/// A raw client that has said hello and been welcomed.
+fn joined(game: &mut Game) -> (MemoryClientIo, PlayerId) {
+    let mut io = game.net.open().unwrap();
+    let hello = ClientMessage::Hello {
+        protocol: PROTOCOL_VERSION,
+        content: hash(&game.content),
+    };
+    let (messages, _) = raw_turn(game, &mut io, Some(hello.encode()));
+    let Some(ServerMessage::Welcome { player }) = messages.first().cloned() else {
+        panic!("{messages:?}");
+    };
+    (io, player)
+}
+
+/// NET-4: input the server cannot use is skipped: an action it does not
+/// declare, a value no input device gives, and bytes that are no action's
+/// name at all. The world is unchanged and the connection kept. What is
+/// reported of it is short, however much was sent, and is not repeated.
+#[test]
+fn input_the_server_cannot_use_is_skipped_and_reported_briefly() {
+    let mut game = Game::new(RELIABLE);
+    let (mut io, player) = joined(&mut game);
+    let input = |action: &str, value: f64| ActionInput {
+        action: action.to_string(),
+        held: true,
+        value,
+    };
+    let long = "a".repeat(100_000);
+    let longer = "b".repeat(200_000);
+    let skipped = |game: &Game| -> Vec<String> {
+        let events = game.events.iter().filter_map(|event| match event {
+            SessionEvent::InputSkipped { reason, .. } => Some(reason.clone()),
+            _ => None,
+        });
+        events.collect()
+    };
+    let batches = [
+        vec![input("fly", 1.0), input("right", 50.0), input(&long, 1.0)],
+        vec![input(&longer, 1.0), input("Fire\n", 1.0), input("fly", 1.0)],
+        vec![input("right", 1e300), input(&long, 1.0)],
+    ];
+    for batch in batches {
+        let before = game.server.snapshot();
+        let (_, ended) = raw_turn(
+            &mut game,
+            &mut io,
+            Some(ClientMessage::Input(batch).encode()),
+        );
+        assert!(!ended, "the connection is kept");
+        let mut twin = world(Role::Server, &game.content);
+        assert_eq!(twin.join_player(), Ok(player));
+        twin.restore(&before).unwrap();
+        twin.step();
+        assert_eq!(game.server.snapshot(), twin.snapshot(), "nothing was set");
+    }
+    // One report each for `fly`, for `right` and for what is not a name.
+    let reasons = skipped(&game);
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    assert!(reasons[0].contains("fly"), "{reasons:?}");
+    assert!(
+        reasons[1].contains("right") && reasons[1].contains("0 to 1"),
+        "{reasons:?}"
+    );
+    for reason in &reasons {
+        assert!(reason.len() < 500, "{} bytes of reason", reason.len());
+    }
+    // Input it can use still moves the player's avatar.
+    let start = avatar_x(&game.server, player);
+    let right = ClientMessage::Input(vec![input("right", 1.0)]).encode();
+    raw_turn(&mut game, &mut io, Some(right));
+    game.turns(5);
+    assert!(avatar_x(&game.server, player) > start);
+}
+
+/// D-40: a client shows the server's reason for refusing it. A server may
+/// send any length of one; the client keeps the start of it, which is all
+/// a person reads, and tries again as ever.
+#[test]
+fn a_refusal_of_any_length_is_kept_short() {
+    let (client_io, mut server_io) = memory_duplex_with(&RELIABLE).unwrap();
+    let mut client_io = Some(client_io);
+    let content = arena();
+    let mut session = ClientSession::with_connector(
+        move |_| {
+            let io = client_io.take().ok_or("no server is up")?;
+            Ok(Box::new(io) as Connection)
+        },
+        hash(&content),
+    );
+    let mut world = world(Role::Client, &content);
+    let reason = "Go away. ".repeat(100_000);
+    let refused = ServerMessage::Refused {
+        reason: reason.clone(),
+    };
+    for turn in 1..=10 {
+        let now_ms = turn * TURN_MS;
+        session.receive(&mut world, now_ms);
+        for event in server_io.poll(now_ms) {
+            if let ServerEvent::Message { conn, .. } = event {
+                server_io
+                    .send(conn, Delivery::RELIABLE_ORDERED, &refused.encode())
+                    .unwrap();
+            }
+        }
+        server_io.flush(now_ms);
+    }
+    let ClientStatus::NotConnected { reason: kept } = session.status() else {
+        panic!("{:?}", session.status());
+    };
+    assert!(kept.starts_with("Go away. Go away. "), "{kept}");
+    assert!(
+        kept.chars().count() < 1000,
+        "{} characters",
+        kept.chars().count()
+    );
+}
+
+/// D-39: deltas that build up behind a snapshot the client is slow to take
+/// are sent once it has taken it. They are not counted as falling behind
+/// and replaced by another snapshot, which would be as slow, and so on
+/// without end.
+#[test]
+fn what_builds_up_behind_a_slow_snapshot_is_sent_not_replaced() {
+    let mut game = Game::new(narrow());
+    let (mut io, _) = joined(&mut game);
+    for _ in 0..5 {
+        raw_turn(&mut game, &mut io, None);
+    }
+    // It asks for a snapshot, and then reads nothing for six seconds: the
+    // snapshot sits in the lane and every delta since waits behind it.
+    let request = ClientMessage::RequestSnapshot.encode();
+    io.send(Delivery::RELIABLE_ORDERED, &request).unwrap();
+    io.flush(game.now_ms);
+    let waited = 360;
+    game.turns(waited);
+
+    let (mut snapshots, mut deltas) = (0, 0);
+    for _ in 0..200 {
+        let (messages, ended) = raw_turn(&mut game, &mut io, None);
+        assert!(!ended);
+        for message in messages {
+            match message {
+                ServerMessage::Snapshot(_) => snapshots += 1,
+                ServerMessage::Delta(_) => deltas += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    assert_eq!(snapshots, 1, "the one it asked for");
+    // Every step since that snapshot, and each of the 200 since it read on.
+    assert_eq!(deltas, waited - 1 + 200);
+    assert_eq!(game.joins(), 1, "{:?}", game.events);
 }

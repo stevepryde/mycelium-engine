@@ -676,6 +676,151 @@ fn a_restored_server_sends_a_snapshot() {
     assert_eq!(game.clients[me].1.snapshot(), held);
 }
 
+/// D-39: `replication_snapshot` is the state last sent, and the update
+/// that follows it leads on from it, also when the world was restored in
+/// between: a client that joins then, and one that was there before, both
+/// hold the restored state after the next update.
+#[test]
+fn a_snapshot_taken_after_a_restore_is_followed_by_the_next_update() {
+    let content = fixture("arena");
+    let mut game = Game::new(&content);
+    let me = game.join(&content);
+    game.step();
+    let saved = game.server.snapshot();
+    game.input(me, "next", true);
+    for _ in 0..5 {
+        game.step();
+    }
+    assert_eq!(game.server.scene_name(), Some("yard"));
+
+    game.server.restore(&saved).unwrap();
+    let late = game.join(&content);
+    game.step();
+    for client in [me, late] {
+        assert_eq!(game.clients[client].1.scene_name(), Some("arena"));
+        assert_eq!(game.clients[client].1.awaiting_snapshot(), None);
+    }
+    for _ in 0..5 {
+        game.step();
+    }
+}
+
+/// D-39: a client holds exactly the server's replicated state, to the
+/// bit. A float that becomes -0.0 on the server does not stay 0.0 on the
+/// client because the two compare equal.
+#[test]
+fn a_negative_zero_reaches_the_client() {
+    let content = fixture("arena");
+    let mut game = Game::new(&content);
+    let me = game.join(&content);
+    game.step();
+    let avatar = only(&game.server, "avatar");
+    let place = |game: &mut Game, zero: f64| {
+        let server = &mut game.server;
+        let (rotation, scale) = (Value::Float(zero), Value::Vec2(zero, 1.0));
+        server
+            .set_field(avatar, "transform", "rotation", rotation)
+            .unwrap();
+        server
+            .set_field(avatar, "transform", "scale", scale)
+            .unwrap();
+        game.step();
+        let client = &game.clients[me].1;
+        (
+            client.field(avatar, "transform", "rotation").cloned(),
+            client.field(avatar, "transform", "scale").cloned(),
+        )
+    };
+    let (Some(Value::Float(rotation)), Some(Value::Vec2(x, _))) = place(&mut game, 0.0) else {
+        panic!("a transform");
+    };
+    assert!(rotation.is_sign_positive() && x.is_sign_positive());
+    let (Some(Value::Float(rotation)), Some(Value::Vec2(x, _))) = place(&mut game, -0.0) else {
+        panic!("a transform");
+    };
+    assert!(rotation.is_sign_negative(), "rotation is {rotation:?}");
+    assert!(x.is_sign_negative(), "scale.x is {x:?}");
+}
+
+/// NET-11: what a server sends is not trusted. A snapshot that gives a
+/// component a field twice, or an entity a behaviour twice, which would
+/// run its handlers twice, is refused and changes nothing.
+#[test]
+fn a_snapshot_that_repeats_a_field_or_a_behaviour_is_refused() {
+    let quiet = "side(\"any\")\n\npub fn on_tick(me, event) {\n    return me\n}\n";
+    let content = source(&[
+        ("game.ron", r#"(start_scene: "room")"#),
+        (
+            "pair.component.ron",
+            "(replicated: true, fields: (qa: (type: Int), qb: (type: Int)))",
+        ),
+        ("xa.behaviour.nybl", quiet),
+        ("xb.behaviour.nybl", quiet),
+        (
+            "room.prefab.ron",
+            r#"(components: (pair: ()), behaviours: ["xa", "xb"])"#,
+        ),
+    ]);
+    let mut server = world_in(Role::Server, &content);
+    let snapshot = server.replication_snapshot();
+    let mut client = world_in(Role::Client, &content);
+    client.apply_snapshot(&snapshot).unwrap();
+    client.step();
+    let held = client.snapshot();
+    for (name, twin) in [(b"qb", b"qa"), (b"xb", b"xa")] {
+        let found: Vec<usize> = (0..snapshot.len() - 1)
+            .filter(|at| snapshot[*at..*at + 2] == name[..])
+            .collect();
+        let [at] = found[..] else {
+            panic!("{name:?} is at {found:?}");
+        };
+        let mut repeated = snapshot.clone();
+        repeated[at..at + 2].copy_from_slice(twin);
+        let why = client.apply_snapshot(&repeated).unwrap_err();
+        let twin = std::str::from_utf8(twin).unwrap();
+        assert!(why.contains("twice") && why.contains(twin), "{why}");
+        assert_eq!(client.snapshot(), held, "{why}");
+        client.apply_snapshot(&snapshot).unwrap();
+    }
+}
+
+/// NET-11: a server may number a state as it likes. After the last number
+/// there is, no delta leads on: one is refused like any other that does
+/// not, and changes nothing.
+#[test]
+fn no_delta_follows_the_last_state_number() {
+    let content = fixture("arena");
+    let mut server = world_in(Role::Server, &content);
+    let mut client = world_in(Role::Client, &content);
+    // Two snapshots of one state, which differ in their number alone.
+    let first = server.replication_snapshot();
+    assert!(matches!(server.replicate(), Update::Delta(_)));
+    let second = server.replication_snapshot();
+    assert_eq!(first.len(), second.len());
+    let differ: Vec<usize> = (0..first.len())
+        .filter(|at| first[*at] != second[*at])
+        .collect();
+    let [at] = differ[..] else {
+        panic!("the snapshots differ at {differ:?}");
+    };
+    // The same snapshot numbered 2^64 - 1, as a varint.
+    let mut last = first[..at].to_vec();
+    last.extend([0xff; 9]);
+    last.push(0x01);
+    last.extend(&first[at + 1..]);
+    client.apply_snapshot(&last).unwrap();
+    client.step();
+
+    server.step();
+    let Update::Delta(delta) = server.replicate() else {
+        panic!("a delta");
+    };
+    let held = client.snapshot();
+    let why = client.apply_delta(&delta).unwrap_err();
+    assert!(why.contains("sequence"), "{why}");
+    assert_eq!(client.snapshot(), held);
+}
+
 /// A game in which one entity carries a replicated `mark` the server
 /// counts up, a `secret` only the server's logic uses, and a presentation
 /// behaviour that does whatever it is told, allowed on a client or not.

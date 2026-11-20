@@ -121,8 +121,9 @@ when missed.
   `restart_process` after changing them.
 - **Game logic runs where the world has authority.** A behaviour without
   `side(..)` runs standalone and on a server, never on a client; a client
-  draws what the server sends and may change only components that are not
-  replicated (topic `multiplayer`).
+  draws what the server sends. A behaviour with another side may change
+  only components that are not replicated, in every role (topic
+  `multiplayer`).
 - **Prefer engine systems to `tick` handlers.** Movement, collision, timers
   and drawing run in Rust. Set a velocity once rather than moving an entity
   every tick.

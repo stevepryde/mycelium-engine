@@ -89,8 +89,8 @@ impl World {
     }
 
     /// Set an input action of the local player, before a step: see
-    /// [`World::set_player_action`]. What cannot be set is reported as an
-    /// `Input` diagnostic and ignored.
+    /// [`World::set_player_action`], whose rules these are. What cannot be
+    /// set is reported as an `Input` diagnostic and ignored.
     pub fn set_action(&mut self, action: &str, held: bool, value: f64) {
         let set = match self.local {
             Some(player) => self.set_player_action(player, action, held, value),
@@ -105,8 +105,9 @@ impl World {
     }
 
     /// Set an input action of one player, before a step. `held` is whether
-    /// it counts as pressed and `value` its analog value. The state stays
-    /// as set until it is set again. When `held` changes, `action_pressed`
+    /// it counts as pressed and `value` its analog value, from 0 to 1: 1 or
+    /// 0 for a key or button, the deflection for half a stick axis. The
+    /// state stays as set until it is set again. When `held` changes, `action_pressed`
     /// or `action_released` is queued for every entity, to be delivered in
     /// the next step.
     ///
@@ -116,7 +117,8 @@ impl World {
     /// `action_released` is delivered in the step after.
     ///
     /// Refused, with nothing changed, for a player that is not there, an
-    /// action `game.ron` does not declare and a value that is not finite.
+    /// action `game.ron` does not declare and a value that is not from 0 to
+    /// 1, which no input device gives.
     pub fn set_player_action(
         &mut self,
         player: PlayerId,
@@ -129,9 +131,10 @@ impl World {
                 "input action `{action}` is not declared: add it to `actions` in game.ron"
             ));
         }
-        if !value.is_finite() {
+        // Written so that a NaN is refused too.
+        if !(0.0..=1.0).contains(&value) {
             return Err(format!(
-                "input action `{action}` was given a value that is not a finite number"
+                "input action `{action}` was given the value {value}, and an input value is from 0 to 1"
             ));
         }
         let Some(state) = self.state.players.get_mut(&player) else {
@@ -177,7 +180,7 @@ impl World {
         }
     }
 
-    fn action_event(&mut self, event: &str, action: &str, player: PlayerId) {
+    pub(crate) fn action_event(&mut self, event: &str, action: &str, player: PlayerId) {
         if self.defs.handled(event, self.role) {
             let payload = vec![
                 Value::Str(action.to_string()),

@@ -119,19 +119,19 @@ fn a_server_has_the_players_that_join_it() {
     let two = world.join_player().unwrap();
     assert_eq!((one, two), (PlayerId(1), PlayerId(2)));
     world.set_player_action(two, "jump", true, 1.0).unwrap();
-    world.set_player_action(one, "steer", false, -0.25).unwrap();
+    world.set_player_action(one, "steer", false, 0.25).unwrap();
     world.set_player_action(two, "steer", false, 0.75).unwrap();
     world.step();
     assert_eq!(heard(&world), ["joined 1", "joined 2", "pressed jump 2"]);
     assert_eq!(read(&world, "any_jump"), Value::Bool(true));
     assert_eq!(read(&world, "one_jumps"), Value::Bool(false));
     assert_eq!(read(&world, "two_jumps"), Value::Bool(true));
-    // With no player named, the value furthest from 0.
+    // With no player named, the largest value any player gives it.
     assert_eq!(read(&world, "any_steer"), Value::Float(0.75));
     assert_eq!(read(&world, "two_steers"), Value::Float(0.75));
     world.set_player_action(two, "steer", false, 0.125).unwrap();
     world.step();
-    assert_eq!(read(&world, "any_steer"), Value::Float(-0.25));
+    assert_eq!(read(&world, "any_steer"), Value::Float(0.25));
     assert_eq!(read(&world, "two_steers"), Value::Float(0.125));
 
     // A player that leaves lets go of what it held, and is then gone.
@@ -158,8 +158,8 @@ fn a_server_has_the_players_that_join_it() {
 }
 
 /// NET-4: input a server cannot use is refused and changes nothing: a
-/// player that is not there, an action that is not declared, a value that
-/// is not a number.
+/// player that is not there, an action that is not declared, and a value
+/// outside 0 to 1, which is all an input device gives.
 #[test]
 fn input_that_cannot_be_used_is_refused() {
     let mut world = world_in(Role::Server, &source(GAME));
@@ -172,11 +172,12 @@ fn input_that_cannot_be_used_is_refused() {
             .is_err()
     );
     assert!(world.set_player_action(one, "fly", true, 1.0).is_err());
-    assert!(
-        world
-            .set_player_action(one, "steer", false, f64::NAN)
-            .is_err()
-    );
+    for value in [50.0, 1.000_001, -0.5, 1e300, f64::INFINITY, f64::NAN] {
+        for held in [false, true] {
+            let refused = world.set_player_action(one, "steer", held, value);
+            assert!(refused.is_err(), "{value}");
+        }
+    }
     assert_eq!(world.snapshot(), before);
     assert_eq!(world.drain_diagnostics(), []);
 
@@ -210,14 +211,14 @@ fn a_tap_that_arrives_between_two_steps_is_held_for_one() {
     let _ = one;
 }
 
-/// WORLD-14 with players: a snapshot carries the players and the state of
-/// their actions, a tap that is waiting for its step included, so a
-/// restored world steps exactly as the original does.
+/// WORLD-14 with players: a standalone world's snapshot carries the
+/// players and the state of their actions, a tap that is waiting for its
+/// step included, so a restored world steps exactly as the original does.
 #[test]
 fn a_restored_world_has_the_players_and_their_input() {
     let content = source(GAME);
-    let mut original = world_in(Role::Server, &content);
-    let one = original.join_player().unwrap();
+    let mut original = world_in(Role::Standalone, &content);
+    let one = original.local_player().unwrap();
     let two = original.join_player().unwrap();
     let three = original.join_player().unwrap();
     original.step();
@@ -237,7 +238,7 @@ fn a_restored_world_has_the_players_and_their_input() {
         .unwrap();
     let saved = original.snapshot();
 
-    let mut restored = world_in(Role::Server, &content);
+    let mut restored = world_in(Role::Standalone, &content);
     restored.restore(&saved).unwrap();
     for step in 0..6 {
         for world in [&mut original, &mut restored] {
@@ -245,7 +246,7 @@ fn a_restored_world_has_the_players_and_their_input() {
                 1 => world.set_player_action(one, "jump", false, 0.0).unwrap(),
                 // The number the player that left had is free in both.
                 2 => assert_eq!(world.join_player().unwrap(), two),
-                3 => world.set_player_action(two, "steer", false, -1.0).unwrap(),
+                3 => world.set_player_action(two, "steer", false, 1.0).unwrap(),
                 _ => {}
             }
             world.step();
@@ -267,6 +268,80 @@ fn a_restored_world_has_the_players_and_their_input() {
         ]
         .map(str::to_string)
     );
+}
+
+/// D-38: on a server the players are its connections. A snapshot taken
+/// with other players than are joined now is refused, with both named and
+/// the world as it was. One that is restored leaves every player joined
+/// and holding what it holds now, and the restored world hears of what
+/// that changes: a client sends its input only when it changes.
+#[test]
+fn a_server_keeps_its_players_and_their_input_through_a_restore() {
+    let mut world = world_in(Role::Server, &source(GAME));
+    world.step();
+    let empty = world.snapshot();
+    let one = world.join_player().unwrap();
+    let two = world.join_player().unwrap();
+    world.set_player_action(one, "jump", true, 1.0).unwrap();
+    world.step();
+    let saved = world.snapshot();
+    assert_eq!(heard(&world), ["joined 1", "joined 2", "pressed jump 1"]);
+
+    // Since then the first player let go and the second steers.
+    world.set_player_action(one, "jump", false, 0.0).unwrap();
+    world.set_player_action(two, "steer", true, 0.5).unwrap();
+    world.step();
+
+    let refuse = |world: &mut World, snapshot: &str, taken_with: &str, now: &str| {
+        let before = world.snapshot();
+        let why = world.restore(snapshot).unwrap_err();
+        assert!(why.contains(taken_with) && why.contains(now), "{why}");
+        assert_eq!(world.snapshot(), before, "{why}");
+    };
+    refuse(
+        &mut world,
+        &empty,
+        "with no player joined",
+        "players 1, 2 are",
+    );
+    let three = world.join_player().unwrap();
+    refuse(
+        &mut world,
+        &saved,
+        "with players 1, 2 joined",
+        "players 1, 2, 3 are",
+    );
+    assert!(world.leave_player(three));
+    assert!(world.leave_player(two));
+    refuse(
+        &mut world,
+        &saved,
+        "with players 1, 2 joined",
+        "player 1 is",
+    );
+    assert_eq!(world.join_player().unwrap(), two);
+    world.set_player_action(two, "steer", true, 0.5).unwrap();
+    world.step();
+
+    world.restore(&saved).unwrap();
+    assert_eq!(world.players().collect::<Vec<_>>(), [one, two]);
+    world.step();
+    // The world is the one saved, and has heard what its players do now.
+    assert_eq!(
+        heard(&world),
+        [
+            "joined 1",
+            "joined 2",
+            "pressed jump 1",
+            "released jump 1",
+            "pressed steer 2"
+        ]
+    );
+    assert_eq!(read(&world, "one_jumps"), Value::Bool(false));
+    assert_eq!(read(&world, "two_steers"), Value::Float(0.5));
+    // A number a connected player holds is not given out again.
+    assert_eq!(world.join_player().unwrap(), three);
+    assert_eq!(world.drain_diagnostics(), []);
 }
 
 /// WORLD-15: a game test plays several players headless. Its world starts
@@ -302,6 +377,7 @@ pub fn test_two_players() {
     ])
     assert(try_call(fn() { return leave_player(second) }).is_err())
     assert(try_call(fn() { return set_action("jump", true, 1, second) }).is_err())
+    assert(try_call(fn() { return set_action("jump", true, 50) }).is_err())
 }
 "#;
     let files: Vec<(&str, &str)> = GAME

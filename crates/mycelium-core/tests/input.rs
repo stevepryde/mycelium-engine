@@ -99,9 +99,9 @@ fn pressing_and_releasing_an_action_sends_one_event_each() {
     assert_eq!(counts(&world), (1, 1, Some(Value::Bool(false))));
 
     // An axis moves without being pressed: the value is read, no event.
-    world.set_action("steer", false, -0.25);
+    world.set_action("steer", false, 0.25);
     world.step();
-    assert_eq!(float(&world, pilot, "pilot", "steer"), -0.25);
+    assert_eq!(float(&world, pilot, "pilot", "steer"), 0.25);
     assert_eq!(counts(&world), (1, 1, Some(Value::Bool(false))));
 
     assert_eq!(world.drain_diagnostics(), []);
@@ -180,6 +180,34 @@ fn an_undeclared_action_is_reported() {
     assert_eq!(diagnostics[0].file, "typo.behaviour.nybl");
     assert_eq!(diagnostics[0].line, Some(4));
     assert!(diagnostics[0].message.contains("jmup"));
+}
+
+/// NET-4: an input value is from 0 to 1, which is all a key, a button or
+/// half a stick axis can give. Any other is reported and changes nothing,
+/// for the local player as for any.
+#[test]
+fn a_value_no_device_gives_is_reported_and_ignored() {
+    let mut world = load_clean(&[GAME, PILOT, PILOT_SCRIPT, PILOT_PREFAB]);
+    let pilot = world.spawn("pilot", None).unwrap();
+    world.set_action("steer", true, 0.5);
+    world.step();
+    let before = world.snapshot();
+    for value in [50.0, 1.000_001, -0.5, 1e300, f64::INFINITY, f64::NAN] {
+        world.set_action("steer", true, value);
+        world.set_action("jump", true, value);
+        assert_eq!(world.snapshot(), before, "{value}");
+        let reports = world.drain_diagnostics();
+        assert_eq!(reports.len(), 2, "{value}: {reports:?}");
+        assert_eq!(reports[0].kind, DiagnosticKind::Input, "{value}");
+    }
+    // The ends of the range are values.
+    world.set_action("steer", true, 1.0);
+    world.step();
+    assert_eq!(float(&world, pilot, "pilot", "steer"), 1.0);
+    world.set_action("steer", false, 0.0);
+    world.step();
+    assert_eq!(float(&world, pilot, "pilot", "steer"), 0.0);
+    assert_eq!(world.drain_diagnostics(), []);
 }
 
 /// Scripts cannot fake input: the action events are the engine's to send.

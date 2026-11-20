@@ -620,9 +620,7 @@ impl Process {
                 .ok_or("no snapshot taken yet; call snapshot_world first")?,
         };
         self.world.restore(snapshot).map_err(|why| {
-            format!(
-                "snapshot `{name}` no longer fits what is loaded; the world is unchanged: {why}"
-            )
+            format!("snapshot `{name}` was not restored, and the world is unchanged: {why}")
         })?;
         let name = name.clone();
         Ok(text(format!(

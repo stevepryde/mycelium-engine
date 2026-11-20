@@ -529,8 +529,118 @@ fn the_servers_address_comes_from_the_arguments() {
         server(&["--connect", "play.example.com:9001"]),
         Ok(Some("play.example.com:9001".to_string()))
     );
-    for bad in [&["--connect"][..], &["play.example.com"]] {
-        let refused = server(bad).expect_err("refused");
-        assert!(refused.contains("--connect"), "{bad:?}: {refused}");
+    // A launcher's own arguments are not the game's to refuse: macOS adds
+    // a process serial number, a debugger its flags.
+    assert_eq!(server(&["-psn_0_12345", "--verbose"]), Ok(None));
+    assert_eq!(
+        server(&["-psn_0_12345", "--connect", "10.0.0.2", "play.example.com"]),
+        Ok(Some("10.0.0.2".to_string()))
+    );
+    let refused = server(&["--verbose", "--connect"]).expect_err("refused");
+    assert!(refused.contains("--connect"), "{refused}");
+}
+
+/// D-38: a server's players are its connections. `restore_world` there
+/// refuses a snapshot taken with other players, saying who, and through
+/// one it restores the client stays joined and its input still arrives.
+#[test]
+fn a_server_keeps_its_clients_through_restore_world() {
+    let server = Running::start();
+    text(server.call("snapshot_world", json!({ "name": "empty" })));
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut players = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut players, "the client to see its paddle", |all| {
+        paddles(all[0].world()).len() == 1
+    });
+    let number = players[0].number();
+    let tap = |players: &mut [Player], taps: i64| {
+        players[0].client.input().inject_tap("up");
+        until(players, "the tap to come back from the server", |all| {
+            paddles(all[0].world()) == [(number, taps, -10.0 * taps as f64)]
+        });
+        // The release has its own step.
+        run_for(players, Duration::from_millis(60));
+    };
+
+    match server.call("restore_world", json!({ "snapshot": "empty" })) {
+        ToolOutcome::Error { message } => {
+            assert!(message.contains("no player joined"), "{message}");
+            assert!(
+                message.contains(&format!("player {number} is")),
+                "{message}"
+            );
+            assert!(message.contains("unchanged"), "{message}");
+        }
+        other => panic!("{other:?}"),
     }
+    tap(&mut players, 1);
+
+    text(server.call("snapshot_world", json!({ "name": "one tap" })));
+    tap(&mut players, 2);
+    text(server.call("restore_world", json!({ "snapshot": "one tap" })));
+    until(
+        &mut players,
+        "the restored paddle to reach the client",
+        |all| paddles(all[0].world()) == [(number, 1, -10.0)],
+    );
+    assert_eq!(players[0].message(), None, "still joined");
+    tap(&mut players, 2);
+    let info: Json = serde_json::from_str(&text(server.call("scene_info", json!({})))).unwrap();
+    assert_eq!(info["players"], json!([number]), "{info}");
+    assert_eq!(server.finish(), [(number, 2, -20.0)]);
+}
+
+/// On a client `resume` is the server's and is refused, so the answer of
+/// `block_real_input` there names the one way the block is lifted, and
+/// that way lifts it.
+#[test]
+fn a_client_is_told_how_its_blocked_input_is_given_back() {
+    let server = Running::start();
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut players = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut players, "the client to join", |all| {
+        all[0].message().is_none()
+    });
+    let player = &mut players[0];
+    let told = text(player.call("block_real_input", json!({})));
+    assert!(player.client.input().real_blocked());
+    assert!(told.contains("`blocked: false`"), "{told}");
+    assert!(!told.contains("resume"), "{told}");
+
+    match player.call("resume", json!({})) {
+        ToolOutcome::Error { message } => {
+            assert!(message.contains("on the server process"), "{message}");
+            assert!(message.contains("`blocked: false`"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(player.client.input().real_blocked(), "still blocked");
+    text(player.call("block_real_input", json!({ "blocked": false })));
+    assert!(!player.client.input().real_blocked());
+}
+
+/// NET-11: what a server sends is not trusted, and it may say any tick. A
+/// client holding the last tick there is still takes its player's input.
+#[test]
+fn a_client_at_the_last_tick_takes_input() {
+    // No server lives to count that far: one is restored there.
+    let mut server = World::with_role(7, mycelium_core::Role::Server);
+    server.load_project(memory(COURT).as_ref());
+    let player = server.join_player().unwrap();
+    server.step();
+    let mut saved: Json = serde_json::from_str(&server.snapshot()).unwrap();
+    saved["tick"] = json!(u64::MAX);
+    server.restore(&saved.to_string()).unwrap();
+    let state = server.replication_snapshot();
+
+    // A client of no server at all, given that state.
+    let mut me = Player::connect(COURT, "127.0.0.1:1", without_gpu);
+    let world = &mut me.game.process.world;
+    world.begin_session(player).unwrap();
+    world.apply_snapshot(&state).unwrap();
+    assert_eq!(world.tick(), u64::MAX);
+    me.client.input().inject_tap("up");
+    me.client.advance(&mut me.game, Duration::from_millis(100));
+    assert_eq!(me.world().tick(), u64::MAX);
+    assert_eq!(paddles(me.world()).len(), 1);
 }

@@ -331,7 +331,7 @@ line.
 | `load_scene(prefab)` | Requests a scene change at the start of the next step. |
 | `ask(id, ask, params?) -> answer` | Puts an ask to one entity and returns its answer at once. See Asks. |
 | `action_held(action, player?) -> Bool` | Whether a player holds an input action. Without `player`, or with `0`: whether any player does. |
-| `action_value(action, player?) -> Float` | A player's analog value of an input action. Without `player`, or with `0`: the value furthest from 0 that any player gives it, the lowest-numbered player's on a tie. |
+| `action_value(action, player?) -> Float` | A player's analog value of an input action, from 0 to 1. Without `player`, or with `0`: the largest value any player gives it. |
 | `players() -> [Int]` | The players' numbers, ascending. |
 | `print(value)` | Reported as a `Log` diagnostic. |
 
@@ -348,8 +348,9 @@ them.
 `set` on an entity that is gone, and `remove` of one that is gone, do
 nothing.
 
-On a client `spawn`, `spawn_child`, `remove`, `load_scene` and a `set` of a
-replicated component fail at their line. See Multiplayer.
+In a behaviour whose side is not `authority`, `spawn`, `spawn_child`,
+`remove`, `load_scene` and a `set` of a replicated component fail at their
+line, in every role. See Multiplayer.
 
 ## Asks
 
@@ -498,8 +499,8 @@ declares the actions and what is bound to each. Input belongs to a player.
   is delivered: `players()` already lists it. A handler that gives each
   player something should check that the player has none yet.
 - **Each player has its own state for every action**: whether it is held,
-  and its analog value (1 or 0 for a key or button, the deflection for an
-  axis). It stays as set until it is set again.
+  and its analog value, from 0 to 1 (1 or 0 for a key or button, the
+  deflection for half a stick axis). It stays as set until it is set again.
   `World::set_player_action(player, action, held, value)` sets it, before a
   step; `World::set_action(action, held, value)` sets the local player's,
   which is what a client's own keys and buttons drive.
@@ -515,11 +516,12 @@ declares the actions and what is bound to each. Input belongs to a player.
 - `action_held(name, player)` and `action_value(name, player)` read one
   player's state from any handler or answer; a player that is not there
   holds nothing. Without a player, or with `0`, they read all the players:
-  held by any, and the value furthest from 0.
+  held by any, and the largest value.
 - An action that `game.ron` does not declare is an error in a script, at
   the line that names it. `set_player_action` refuses it, a value that is
-  not finite and a player that is not there, and returns why;
-  `set_action` reports the same as an `Input` diagnostic. Either way
+  not from 0 to 1, which no input device gives, and a player that is not
+  there, and returns why; `set_action` reports the same as an `Input`
+  diagnostic, and a test's `set_action` fails at its line. Either way
   nothing changes.
 
 ## Events and delivery
@@ -579,7 +581,7 @@ Each has a `kind`, `file` (path in the content directory), `line` and
 | `EventDropped` | An event was dropped at a loop bound. |
 | `Log` | A script called `print`. |
 | `Wiring` | A load or reload made a cycle in the event wiring possible. |
-| `Input` | The app set an input action that `game.ron` does not declare, gave it a value that is not finite, or set one on a server, which has no local player. |
+| `Input` | The app set an input action that `game.ron` does not declare, gave it a value that is not from 0 to 1, or set one on a server, which has no local player. |
 
 ## Hot reload
 
@@ -737,6 +739,21 @@ the entities come back as they were, and are not brought to the edit.
 A client refuses every restore: its state is the server's. A world that
 replicates sends its clients a snapshot after a restore, not a delta.
 
+**On a server the players are its connections**, which a snapshot can
+neither bring back nor send away.
+
+- A snapshot taken with other players than are joined now is refused, with
+  both named, and the world is as it was.
+- One that is restored leaves every player joined, with its input actions
+  as they are now and not as the snapshot had them: a client sends its
+  input only when it changes, so nothing would correct an old state.
+- Where the snapshot had an action held that is not held now, or the other
+  way round, `action_released` or `action_pressed` is queued behind the
+  snapshot's events, so the world restored hears what its players do now.
+
+So on a server, unlike standalone, a restored world does not step as the
+original did: its players are today's.
+
 ## Game tests
 
 A test file is `<name>.test.nybl`, anywhere in the content directory. Each
@@ -766,10 +783,11 @@ pub fn test_holding_up_climbs() {
   prefab is not built and `start_scene` is not loaded. The test puts in
   what it needs with `spawn` or `load_scene`. Nothing carries over from one
   test to the next.
-- The world is standalone: every behaviour runs, whatever its side. It has
-  the local player, player 1, whose `player_joined` the first `step`
-  delivers, ahead of everything the test has queued. `join_player` adds
-  more.
+- The world is standalone: every behaviour runs, whatever its side. One
+  whose side is not `authority` is refused there what it is refused on a
+  client (see Multiplayer), so a test catches it. The world has the local
+  player, player 1, whose `player_joined` the first `step` delivers, ahead
+  of everything the test has queued. `join_player` adds more.
 - A test takes no parameters. A helper is a plain `fn`; any other `pub fn`
   is an error. The top level holds `fn`, `const`, `struct`, `enum`,
   methods and `use`: a top-level `let`, or any other statement, is an
@@ -808,7 +826,7 @@ On top of that (`TEST_API`):
 | Function | Does |
 | --- | --- |
 | `step(n?)` | Advances the world by `n` fixed steps, from 1 to 100,000; one if left out. |
-| `set_action(action, held, value?, player?)` | Sets an input action declared in `game.ron`, as the client does. `value` defaults to 1 when held and 0 when not; `player` to the local player, 1. |
+| `set_action(action, held, value?, player?)` | Sets an input action declared in `game.ron`, as the client does. `value`, from 0 to 1, defaults to 1 when held and 0 when not; `player` to the local player, 1. |
 | `join_player() -> Int` | Adds a player, as a connection to a server does, and returns its number. |
 | `leave_player(player)` | Removes a player, as a closed connection does. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
@@ -893,6 +911,14 @@ A behaviour says what it needs with `side(..)` at the top of its script:
 - An entity has the same behaviours in every role. The role decides which
   of them run: their handlers, and their answers. An ask whose answerer
   does not run in this role returns its default.
+- **Only a behaviour that needs authority changes replicated state.** A
+  `presentation` or `any` behaviour may change only components that are
+  not replicated. A handler of one that returns `me` with a replicated
+  component changed fails, like any failing handler, and so do `spawn`,
+  `spawn_child`, `remove`, `load_scene` and a `set` of a replicated
+  component, at their line. That is what a client must refuse, and it is
+  refused in every role, standalone and a game test included, so a
+  behaviour does on a client what it was seen to do alone.
 - `definitions().behaviours[name].side` holds each behaviour's side.
 - Attaching a behaviour gives the entity the components it declares, on
   the server too. A client holds less; see below.
@@ -931,11 +957,9 @@ the server's, with the server's ids.
 - **Behaviours** are the server's list, by name. One the client has not
   loaded, because the two reloaded at different moments, is kept and runs
   from the reload that loads it.
-- **What it may change.** Only components that are not replicated. A
-  handler that returns `me` with a replicated component changed fails,
-  like any failing handler; so do `spawn`, `spawn_child`, `remove`,
-  `load_scene` and a `set` of a replicated component, at their line. Eval
-  and the Rust write API refuse the same.
+- **What it may change.** Only components that are not replicated. Its
+  behaviours are refused the rest in every role (see Sides); on a client
+  eval and the Rust write API are refused the same.
 - **Time.** `tick()` and `time()` are those of the server state held. A
   client's own step advances neither.
 - **Input.** `set_action` sets the local player's actions, which is what
@@ -971,7 +995,9 @@ client.step();
   state since the last call. The world keeps a copy of what it last sent
   and compares against it, so one delta serves every client.
 - `replication_snapshot()` is the state as of the last `replicate()`,
-  whenever it is called: a client given it can apply the next delta. Before
+  whenever it is called: a client given it can apply the next update. That
+  holds after a reload or a `World::restore` too: it is still the state
+  last sent, and the next update is the snapshot that replaces it. Before
   the first `replicate()` it is the state as it is.
 - **`Update::Snapshot` means every client needs it.** No delta leads from
   what the clients hold to the state now. That is the first update, the
@@ -984,11 +1010,13 @@ client.step();
   names the layout it was taken under.
 - Each state sent has a number, one more than the last. A client that
   applies a snapshot and then every delta after it, in order, holds exactly
-  the server's replicated state after each.
+  the server's replicated state after each, every float to the bit: a
+  value that becomes `-0.0` is sent though it equals `0.0`.
 - **What does not fit is refused**, with the reason, and the client's world
   is exactly as it was. A snapshot: a component in its layout is not
   declared here, is not replicated here, or has other fields or types; a
-  value is not of its field's type; its entities do not hold together. A
+  value is not of its field's type; an entity has a behaviour twice; its
+  entities do not hold together. A
   delta: it is not the next in sequence, was taken under another layout
   than the snapshot held, or changes what is not there. Bytes that are cut
   short or spoiled are refused the same way and never panic, and no count
