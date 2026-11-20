@@ -329,6 +329,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
         }
     }
 
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.app.exit();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.timer_paced() {
             self.frame(event_loop);

@@ -354,9 +354,11 @@ Checking a networked rule, as for Pong:
    lists the save in `last_reload`. On a client an edited prefab changes no
    entity itself; the server's reload changes them and the client draws the
    result.
-6. `stop_process` a client: its player leaves when the server notices,
-   within a few seconds of a killed process. The server's `read_logs` shows
-   `player 2 left (connection 2): the client stopped answering`.
+6. `stop_process` a client: it is killed, so its player leaves when the
+   server notices it stopped answering, 10 s later. The server's
+   `read_logs` shows `player 2 left (connection 2): the client stopped
+   answering`. A client whose window closes, or that quits, leaves at once:
+   `the client closed the connection`.
 
 `pause` and `step` on the server stop and advance the match for every
 client; a paused server still sends, so clients show each step and what a

@@ -21,7 +21,9 @@ that process performs ([D-6](decisions.md)).
 - **NET-4** The server is authoritative. Clients send input and intent, never
   state: after its hello a client sends only its input actions and a
   request for a fresh snapshot ([D-38](decisions.md)), and a client that
-  sends anything else is disconnected with the world unchanged.
+  sends anything else is disconnected with the world unchanged. An input
+  action the server does not declare, or a value outside what an input
+  device can give, is skipped.
 - **NET-5** The engine replicates the state that definitions mark as
   replicated: a component declared `replicated: true`, the engine's
   `transform` and drawing components, and every entity's existence, parent
@@ -45,9 +47,10 @@ that process performs ([D-6](decisions.md)).
   per connection on a server. Scripts read a player's actions and hear
   players join and leave ([D-38](decisions.md)).
 - **NET-11** On a client the world is a copy of the server's replicated
-  state. A client's behaviours may change only components that are not
-  replicated; a change to replicated state, a spawn, a removal or a scene
-  change asked for on a client is refused and reported.
+  state. Only a behaviour that needs authority may change replicated
+  components, spawn, remove or change scene. One that does not is refused
+  and reported in every role, standalone included, so a game test catches
+  what a client would refuse.
 - **NET-12** How a process is told its role, address and port is outside
   `game/` ([D-41](decisions.md)).
 
@@ -71,11 +74,14 @@ that process performs ([D-6](decisions.md)).
 - Events the server replicates to clients, and entities that exist only on
   a client. Until then a behaviour on a client can change nothing that is
   drawn: every drawing component is replicated ([NET-11](#requirements)).
-- Game tests run standalone, so they do not catch what a behaviour is
-  refused on a client.
 - A view of the world that differs per client, such as a camera that follows
   the local player.
-- Client prediction, interpolation and lag compensation.
+- Client prediction and lag compensation. A client draws the server's state
+  as it arrives, blended over one step.
+- Limits to lift before a public server: replicated state must fit one
+  4 MiB message, a few hostile UDP peers can exhaust the shared inbound
+  budget, and a native client looks up its server's name on the frame
+  thread.
 - Interest management and player limits.
 - TLS. `sgl-net` native WebSocket is plaintext and expects TLS to end at the
   deployment edge.

@@ -33,6 +33,11 @@ Per frame the client calls, in order:
 | `step(&mut self, actions, dt)` | Zero or more fixed steps, each with its own `ActionState`. |
 | `draw(&mut self, frame, alpha)` | Once, if there is a renderer. Draw `lerp(previous, latest, alpha)`. |
 
+`exit(&mut self)` is called once when a native run ends: the window closed,
+the app quit, or the system is ending the process. macOS's Quit (Cmd+Q)
+ends the process without returning from `run`, so the app is never dropped;
+close a network connection there.
+
 `Stepping::Run` runs the steps elapsed time calls for (at most 5 per frame;
 time owed beyond that is dropped). `Stepping::Pause` runs none and banks no
 time. `Stepping::Steps(n)` runs exactly `n`. `Stepping::StepsWithin { steps,

@@ -492,6 +492,35 @@ fn a_client_joins_a_restarted_server_and_draws_its_state_where_it_is() {
     assert_eq!(drawn_from.position.x, near, "not drawn from {far}");
 }
 
+/// A native client whose run ends leaves the server at once, over UDP
+/// too, rather than after the server's 10 s timeout: macOS's Quit (Cmd+Q)
+/// ends the process from inside the event loop, without dropping the game,
+/// so the end of the run closes the connection.
+#[test]
+fn a_client_whose_run_ends_leaves_the_server_at_once() {
+    let server = Running::start();
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut players = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut players, "the client to join", |all| {
+        all[0].message().is_none()
+    });
+    let joined = |server: &Running| {
+        let info: Json = serde_json::from_str(&text(server.call("scene_info", json!({})))).unwrap();
+        info["players"].as_array().unwrap().len()
+    };
+    assert_eq!(joined(&server), 1);
+
+    mycelium_client::App::exit(&mut players[0].game);
+    let ended = Instant::now();
+    while joined(&server) == 1 {
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "the server still has the player"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn the_servers_address_comes_from_the_arguments() {
     let server = |args: &[&str]| crate::client::server(args.iter().map(|arg| arg.to_string()));

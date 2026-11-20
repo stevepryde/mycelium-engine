@@ -1,6 +1,6 @@
-// Shared by the browser tests: export a game for the web, serve the export
-// with a plain static file server, open it in a WebGPU-capable Chromium and
-// read pixels from a screenshot of the page.
+// Shared by the browser tests: export a game, serve a web export with a
+// plain static file server, open it in a WebGPU-capable Chromium and read
+// pixels from a screenshot of the page.
 import { mkdirSync } from "node:fs";
 import { join, normalize, resolve } from "node:path";
 import { chromium, type Browser, type Page } from "playwright";
@@ -9,10 +9,11 @@ import { PNG } from "pngjs";
 export const REPO = resolve(import.meta.dir, "..");
 /// Every build here shares one cargo target directory, so the engine is
 /// built for the browser once.
-const TARGET_DIR = join(REPO, "target", "browser");
+export const TARGET_DIR = join(REPO, "target", "browser");
 const SHOTS = join(import.meta.dir, "shots");
 
-function run(command: string[], cwd: string): string {
+/// Run `command` in `cwd` with the shared target directory; its stdout.
+export function run(command: string[], cwd: string): string {
   const result = Bun.spawnSync(command, {
     cwd,
     env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
@@ -25,10 +26,8 @@ function run(command: string[], cwd: string): string {
 
 let myce: string | undefined;
 
-/// Export the game repository at `project` (relative to this repository)
-/// for the web as a person would, with `myce export web` there, and return
-/// its `export/web/`.
-export function exportWeb(project: string): string {
+/// The `myce` executable, built on first use.
+export function myceExecutable(): string {
   if (!myce) {
     const messages = run(["cargo", "build", "-p", "myce", "--message-format=json"], REPO);
     myce = messages
@@ -38,9 +37,21 @@ export function exportWeb(project: string): string {
       .find((message) => message.reason === "compiler-artifact" && message.target.name === "myce")?.executable;
     if (!myce) throw new Error("cargo did not report the myce executable");
   }
+  return myce;
+}
+
+/// Export the game repository at `project` (relative to this repository)
+/// for `target` as a person would, with `myce export <target>` there, and
+/// return its `export/<target>/`.
+export function exportGame(project: string, target: "web" | "server" | "native"): string {
   const cwd = join(REPO, project);
-  run([myce, "export", "web"], cwd);
-  return join(cwd, "export", "web");
+  run([myceExecutable(), "export", target], cwd);
+  return join(cwd, "export", target);
+}
+
+/// `myce export web`: see [`exportGame`].
+export function exportWeb(project: string): string {
+  return exportGame(project, "web");
 }
 
 const TYPES: Record<string, string> = {
@@ -124,25 +135,29 @@ function mismatches(image: Image, expected: Expectation[]): string[] {
   });
 }
 
-/// Wait until a screenshot of the page shows every expected pixel, and save
-/// that screenshot as `shots/<name>.png`. Polling lets a moving object (the
+/// What screenshots are taken of: a page, or anything else that gives a PNG
+/// (a native game's `screenshot` tool).
+export type Shooter = Page | (() => Promise<Uint8Array>);
+
+/// Wait until a screenshot shows every expected pixel, and save that
+/// screenshot as `shots/<name>.png`. Polling lets a moving object (the
 /// ball) cross a sampled pixel without failing the test.
-export function expectPixels(page: Page, name: string, expected: Expectation[], errors: string[] = []) {
-  return expectScreenshot(page, name, (image) => mismatches(image, expected), errors);
+export function expectPixels(source: Shooter, name: string, expected: Expectation[], errors: string[] = []) {
+  return expectScreenshot(source, name, (image) => mismatches(image, expected), errors);
 }
 
-/// Wait until `check` finds nothing wrong with a screenshot of the page, and
-/// save that screenshot as `shots/<name>.png`; fail with what it found
-/// wrong in the last one after 20 seconds.
+/// Wait until `check` finds nothing wrong with a screenshot, and save that
+/// screenshot as `shots/<name>.png`; fail with what it found wrong in the
+/// last one after 20 seconds.
 export async function expectScreenshot(
-  page: Page,
+  source: Shooter,
   name: string,
   check: (image: Image) => string[],
   errors: string[] = [],
 ) {
   const deadline = Date.now() + 20_000;
   for (;;) {
-    const shot = await page.screenshot();
+    const shot = typeof source === "function" ? await source() : await source.screenshot();
     const wrong = check(decode(shot));
     if (wrong.length === 0 || Date.now() > deadline) {
       mkdirSync(SHOTS, { recursive: true });

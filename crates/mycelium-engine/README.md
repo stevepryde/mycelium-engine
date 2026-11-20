@@ -138,6 +138,10 @@ and keeps a `ClientSession` with that server: UDP for `host[:port]` (port
   restored a snapshot) is drawn where it is at once.
 - A hot reload gives the session the hash of what is now loaded, for its
   next hello, and asks for a snapshot if the world waits for one.
+- When the window closes or the game quits (macOS's Quit included), the
+  client closes its connection and the server lets its player go at once.
+  The server notices a client that is killed when it stops answering, after
+  10 s.
 
 ## Running in a browser
 

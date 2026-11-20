@@ -85,6 +85,12 @@ pub trait App {
     /// `lerp(previous, latest, alpha)`. Paused and manually stepped frames
     /// draw with alpha 1. Not called when the client has no renderer.
     fn draw(&mut self, frame: &mut Frame, alpha: f32);
+
+    /// Called once when a native run ends: the window closed, the app quit,
+    /// or the system is ending the process. macOS's Quit (Cmd+Q) ends the
+    /// process without returning from `run`, so the app is never dropped:
+    /// close here what a peer waits on, such as a network connection.
+    fn exit(&mut self) {}
 }
 
 /// What an app can do from [`App::init`] and [`App::frame`].

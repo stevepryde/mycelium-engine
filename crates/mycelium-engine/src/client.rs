@@ -231,4 +231,11 @@ impl App for Game {
         #[cfg(feature = "editor")]
         self.draw_status(frame);
     }
+
+    /// Ending the session tells the server this player has gone, at once
+    /// rather than after its timeout, even when the process then ends
+    /// without dropping the game.
+    fn exit(&mut self) {
+        self.remote = None;
+    }
 }

@@ -158,6 +158,9 @@ a new one instead of rewriting it.
   player without one, and `player_joined` and `player_left` are engine
   events. After its hello a client sends only its input actions and a
   request for a fresh snapshot.
+  On a server the players are the session's: restoring a snapshot keeps who
+  is connected and what they hold, and refuses a snapshot taken with other
+  players.
   *Why:* the same script serves one keyboard and several connections, and a
   client has no message that could carry state.
 - **D-39** The server sends a joining client a full snapshot of replicated
