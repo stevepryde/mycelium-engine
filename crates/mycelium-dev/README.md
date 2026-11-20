@@ -25,14 +25,17 @@ dev host alone.
     // Processes the dev host can start, by role name.
     roles: {
         "standalone": (package: "client"),
+        // The server and its clients agree on the game port.
+        "server": (package: "server", args: ["--port", "8801"]),
+        "client": (package: "client", args: ["--connect", "127.0.0.1:8801"]),
     },
 )
 ```
 
 Each role is built with `cargo build -p <package> --features editor` in the project root
-and its executable is run from the project root. A role may also give `args: [..]`, passed to
-the executable (the template's client takes none), and `bin: Some("name")`, which picks the
-binary when a package has several.
+and its executable is run from the project root with the role's `args`. A role may also give
+`bin: Some("name")`, which picks the binary when a package has several. `myce new` writes the
+three roles above, with the game port 1000 above the MCP port.
 
 ## Connecting an agent
 
@@ -55,26 +58,30 @@ Lifecycle, run by the dev host:
 
 | Tool | Does |
 | --- | --- |
-| `list_processes` | Roles from `myce.ron`, and every process: id, role, running or exited, pid, connected |
-| `start_process` | Build a role and start a new process (`role`); returns once it has connected, or after 10 s |
+| `list_processes` | Roles from `myce.ron`, and every process: id (`<role>-<n>`), role, running or exited, pid, connected |
+| `start_process` | Build a role and start a new process (`role`), beside any already running; returns once it has connected, or after 10 s |
 | `stop_process` | Kill a process; its logs stay readable |
 | `restart_process` | Stop, rebuild and start again under the same id |
 | `rebuild` | Build one role or all, returning compiler errors |
 | `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
-| `export` | Export for one `target`, `native` or `web` (see below); returns the output directory and every file with its size, or the compiler's errors |
+| `export` | Export for one `target`, `native`, `web` or `server` (see below); returns the output directory and every file with its size, or the compiler's errors |
 | `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, `multiplayer`, embedded at build time from `docs/guide/` |
 
 The server's MCP instructions tell an agent to read the `overview` guide first.
 
 Game-side tools, forwarded to a process (declared in `mycelium-protocol`, listed even with no
 game running): `screenshot`, `query_entities`, `inspect_entity`, `scene_info`, `performance`,
-`read_trace`, `pause`, `resume`, `step`, `inject_input`, `eval`, `load_scene`, `spawn_prefab`,
-`snapshot_world`, `restore_world`, `run_tests`, `describe_game`, `reload_status`. Their
+`read_trace`, `pause`, `resume`, `step`, `inject_input`, `block_real_input`, `eval`,
+`load_scene`, `spawn_prefab`, `snapshot_world`, `restore_world`, `run_tests`, `describe_game`,
+`reload_status`. Their
 arguments are in `mycelium-protocol`'s catalogue and the `workflow` guide.
 
 Every tool that targets a process takes an optional `process` id; it defaults to the only
-process, or the only running one. A process that has exited, has not connected, or does not
-implement the tool gives an error result saying so.
+process, or the only running one, and with several running the error names them. A process
+that has exited, has not connected, or does not implement the tool gives an error result
+saying so. A server refuses the tools that need a window or input, a client those that change
+the server's world; the engine's message comes back as the error (`mycelium-engine`'s README
+lists them).
 
 ## Export
 
@@ -95,6 +102,11 @@ leaves the previous one as it was. `export/` belongs in the game's `.gitignore`.
   the version of the `wasm-bindgen` the game links, so no `wasm-bindgen` command is needed.
   The first web export builds the engine for the browser, about half a minute on a
   10-core machine; later ones take seconds.
+- `server`: the `server` role's package, built as `native` is (release, without `editor`,
+  symbols stripped). `export/server/` holds the executable, `<project>-server`, and
+  `game.bundle`. The server shell's engine feature is `server`, so the build has neither wgpu
+  nor winit and runs with no GPU or window. A project with no `server` role gets an error
+  saying so.
 
 Each target's release settings come from export (cargo `--config`), not from the game's
 `Cargo.toml`: cargo profiles are not per target, and stripping symbols breaks the web build.

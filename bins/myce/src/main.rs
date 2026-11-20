@@ -5,9 +5,10 @@ use std::process::{Command, ExitCode};
 
 const USAGE: &str = "\
 usage:
-  myce new <dir> [--engine <path>] [--port <n>]   create a game repository
+  myce new <dir> [--engine <path>] [--port <n>]   create a game repository; its MCP endpoint
+                                                  uses port n (default 7801), its game server n+1000
   myce [dev]                                      run this game repository's dev host
-  myce export <native|web>                        export this game repository to export/<target>/";
+  myce export <native|web|server>                 export this game repository to export/<target>/";
 
 /// The engine's Git repository, the default engine dependency of a new game.
 const ENGINE_GIT: &str = "https://github.com/stevepryde/mycelium-engine";
@@ -17,8 +18,13 @@ const PROJECT_FILE: &str = "myce.ron";
 
 const DEFAULT_PORT: u16 = 7801;
 
+/// How far above its MCP port a new game's server listens. Far enough that games given
+/// neighbouring MCP ports do not take each other's.
+const GAME_PORT_OFFSET: u16 = 1000;
+
 /// The game template: each file's path in a new repository and its text, with
-/// `{{title}}`, `{{port}}` and `{{engine}}` still to fill in.
+/// `{{title}}`, `{{port}}` (the MCP port), `{{game_port}}` (the game server's, 1000
+/// above it) and `{{engine}}` still to fill in.
 const TEMPLATE: &[(&str, &str)] = &[
     ("Cargo.toml", include_str!("../template/Cargo.toml.in")),
     ("myce.ron", include_str!("../template/myce.ron")),
@@ -38,6 +44,14 @@ const TEMPLATE: &[(&str, &str)] = &[
     (
         "shells/client/src/main.rs",
         include_str!("../template/shells/client/src/main.rs"),
+    ),
+    (
+        "shells/server/Cargo.toml",
+        include_str!("../template/shells/server/Cargo.toml.in"),
+    ),
+    (
+        "shells/server/src/main.rs",
+        include_str!("../template/shells/server/src/main.rs"),
     ),
     (
         "shells/dev/Cargo.toml",
@@ -93,8 +107,13 @@ fn parse_new(args: &[String]) -> Result<NewOptions, String> {
                 port = value
                     .parse()
                     .ok()
-                    .filter(|&port| port != 0)
-                    .ok_or_else(|| format!("--port {value}: not a port number"))?;
+                    .filter(|&port| port != 0 && port <= u16::MAX - GAME_PORT_OFFSET)
+                    .ok_or_else(|| {
+                        format!(
+                            "--port {value}: not a port number from 1 to 64535 \
+                             (the game server takes the port 1000 above it)"
+                        )
+                    })?;
             }
             _ if arg.starts_with('-') || dir.is_some() => {
                 return Err(format!("unexpected `{arg}`\n{USAGE}"));
@@ -141,10 +160,12 @@ fn new(options: &NewOptions) -> Result<(), String> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let port = options.port.to_string();
+    let game_port = (options.port + GAME_PORT_OFFSET).to_string();
     for (path, text) in TEMPLATE {
         let text = text
             .replace("{{title}}", &escape(&title))
             .replace("{{port}}", &port)
+            .replace("{{game_port}}", &game_port)
             .replace("{{engine}}", &engine);
         let path = dir.join(path);
         if let Some(parent) = path.parent() {

@@ -7,8 +7,13 @@ const MAX_ANGLE = 0.9
 const SPEEDUP = 1.08
 const MAX_SPEED = 1100.0
 
-// Serve after the pause, unless the match is over.
+// Serve after the pause, unless the match is over. With no one playing,
+// pause again.
 pub fn on_timer(me, event) {
+    if players().len() == 0 {
+        me.timer.running = true
+        return me
+    }
     for id in find("scoreboard") {
         if get(id, "scoreboard").over {
             return me

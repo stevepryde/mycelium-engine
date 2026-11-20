@@ -2,5 +2,8 @@
     mcp_port: {{port}},
     roles: {
         "standalone": (package: "client"),
+        // The server and its clients agree on the game port.
+        "server": (package: "server", args: ["--port", "{{game_port}}"]),
+        "client": (package: "client", args: ["--connect", "127.0.0.1:{{game_port}}"]),
     },
 )

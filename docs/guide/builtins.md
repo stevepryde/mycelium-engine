@@ -4,6 +4,12 @@ The engine declares these in every game. Use them in prefabs and in a
 behaviour's `components(..)` like your own; a game cannot redeclare them.
 Every field is optional in a prefab and takes the default shown.
 
+`transform` and the drawing components (`rect`, `circle`, `sprite`, `text`)
+and `camera` are replicated: a server sends them to its clients, so a
+client draws a game correctly without any mark. `motion`, `collider` and
+`timer` are not replicated, and movement, collision and timers run only
+standalone and on a server (topic `multiplayer`).
+
 Units: positions and sizes are canvas units (one unit is one canvas pixel
 at camera zoom 1), +x right and **+y down**. Rotations are radians,
 clockwise on screen. Velocities are units per second, times seconds. A
@@ -12,9 +18,9 @@ is not drawn.
 
 ## Drawing
 
-Data only: the game window draws them; a headless world (tests) ignores
-them. Each is placed by its entity's world transform, smoothed between the
-previous and current step.
+Data only: the game window draws them; a headless world (tests, a
+server) ignores them. Each is placed by its entity's world transform,
+smoothed between the previous and current step.
 
 | Component | Field | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
@@ -215,23 +221,30 @@ actions: (
 ),
 ```
 
-- An action name is lower snake case. Its state is world state: whether it
-  is held, and its value, the largest of its bindings' values. A key or
-  button reads 1 or 0. A stick direction reads its deflection, 0 below 0.2
-  and up to 1, and holds the action from 0.5.
-- When an action becomes held, `action_pressed` is sent to every entity
-  with the name in `event.action`; when it stops, `action_released`. They
-  are delivered at the start of the next step, before `tick`, in the order
-  the changes happened. Check `event.action` in the handler, or recompute
+- An action name is lower snake case. Its state is world state, kept for
+  each player: whether it is held, and its value, the largest of its
+  bindings' values. A key or button reads 1 or 0. A stick direction reads
+  its deflection, 0 below 0.2 and up to 1, and holds the action from 0.5.
+  A process's own keys, mouse and controllers are its player's:
+  standalone's player 1, or on a client the player the server gave it.
+- When a player's action becomes held, `action_pressed` is sent to every
+  entity with the name in `event.action` and the player's number in
+  `event.player`; when it stops, `action_released`. They are delivered at
+  the start of the next step, before `tick`, in the order the changes
+  happened. Check `event.action` in the handler, or recompute
   from `action_value` as the paddle does.
 - `action_held(name)` and `action_value(name)` read the state from any
-  handler or answer.
+  handler or answer: held by any player, and the value furthest from 0.
+  `action_held(name, player)` and `action_value(name, player)` read one
+  player's.
+- A tap, pressed and released between two steps, counts as held for one
+  step.
 - Naming an action that `game.ron` does not declare is an error at that
   script line. An unknown binding name (`GamepadSouth` instead of
   `PadSouth`) is reported against `game.ron` when the game starts or
   `game.ron` is saved; that binding is ignored and the rest work.
-- `inject_input` drives an action from MCP as a player would (topic
-  `workflow`); `set_action` does it in a game test.
+- `inject_input` drives an action from MCP as the process's player would
+  (topic `workflow`); `set_action` does it in a game test, for any player.
 
 Binding names:
 

@@ -129,3 +129,33 @@ pub fn test_space_does_nothing_mid_match() {
     step(2)
     assert_eq(get(board(), "scoreboard").left, 3)
 }
+
+pub fn test_the_ball_waits_for_a_player_before_serving() {
+    load_scene("main")
+    let ball = find("ball")[0]
+    leave_player(1)
+    // No serve after the pause, nor after many more, and so no points.
+    step(65)
+    assert_eq(get(ball, "motion").velocity, vec2(0.0, 0.0))
+    step(600)
+    assert_eq(get(ball, "motion").velocity, vec2(0.0, 0.0))
+    assert_eq(get(board(), "scoreboard").left + get(board(), "scoreboard").right, 0)
+    // Served within a pause of someone joining.
+    join_player()
+    step(65)
+    assert(get(ball, "motion").velocity.x != 0.0, "served")
+}
+
+pub fn test_either_player_starts_a_new_match() {
+    load_scene("main")
+    let second = join_player()
+    set(board(), "scoreboard", "left", 4)
+    set(paddle_on(1), "transform", "position", vec2(440.0, 200.0))
+    place_ball(380.0, -100.0, 600.0, 0.0)
+    step(20)
+    assert(get(board(), "scoreboard").over, "match over")
+    set_action("new_match", true, 1.0, second)
+    step(2)
+    assert(!get(board(), "scoreboard").over, "new match running")
+    assert_eq(get(board(), "scoreboard").left, 0)
+}

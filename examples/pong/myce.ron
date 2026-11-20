@@ -2,5 +2,8 @@
     mcp_port: 7811,
     roles: {
         "standalone": (package: "client"),
+        // The server and its clients agree on a port in their arguments.
+        "server": (package: "server", args: ["--port", "7813"]),
+        "client": (package: "client", args: ["--connect", "127.0.0.1:7813"]),
     },
 )

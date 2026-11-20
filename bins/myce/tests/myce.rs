@@ -1,8 +1,10 @@
 //! `myce` driven as a user would, through its executable.
 
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader};
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const MYCE: &str = env!("CARGO_BIN_EXE_myce");
@@ -236,6 +238,240 @@ fn exported_build_runs_alone_and_opens_no_control_channel() {
         !connected,
         "the exported game connected to the control channel"
     );
+}
+
+/// Issue #30: a server and two clients of a new repository under its dev host. Both clients
+/// join, each gives its own screenshot, a call that names no process is refused naming them
+/// all, a tool the server refuses reaches the agent in the engine's words, and one edit under
+/// `game/` reloads all three.
+///
+/// Ignored by default, as `new_repository_runs_under_its_dev_host` (two game windows open).
+#[test]
+#[ignore]
+fn server_and_two_clients_run_under_the_dev_host() {
+    let engine = engine_root();
+    let scratch = Scratch::new("multiplayer");
+    let repo = scratch.0.join("paddle_game");
+    // The template's game server listens on the port after the MCP port.
+    let port = free_port_pair();
+
+    let output = myce(
+        &[
+            "new",
+            repo.to_str().unwrap(),
+            "--engine",
+            engine.to_str().unwrap(),
+            "--port",
+            &port.to_string(),
+        ],
+        &scratch.0,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let host = Command::new(MYCE)
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", e2e_target(&engine))
+        .spawn()
+        .unwrap();
+    let mut host = KillOnDrop(host);
+    let mut mcp = Mcp::connect(port, &mut host.0);
+
+    for role in ["server", "client", "client"] {
+        let started = mcp.tool("start_process", &format!(r#"{{"role":"{role}"}}"#));
+        assert!(!started.contains("\"isError\":true"), "{started}");
+    }
+    let processes = ["client-1", "client-2", "server-1"];
+
+    let unaddressed = mcp.tool("scene_info", "{}");
+    assert!(unaddressed.contains("\"isError\":true"), "{unaddressed}");
+    for id in processes {
+        assert!(unaddressed.contains(id), "{unaddressed}");
+    }
+
+    let refused = mcp.tool("screenshot", r#"{"process":"server-1"}"#);
+    assert!(
+        refused.contains("\"isError\":true")
+            && refused.contains("a server has none: call it on a client"),
+        "{refused}"
+    );
+
+    for client in ["client-1", "client-2"] {
+        let args = format!(r#"{{"process":"{client}"}}"#);
+        let info = poll(&mut mcp, "scene_info", &args, |info| {
+            info.contains("Joined")
+        });
+        assert!(info.contains("Joined"), "{client} did not join: {info}");
+        let shot = poll(&mut mcp, "screenshot", &args, |shot| {
+            shot.contains("\"type\":\"image\"")
+        });
+        assert!(
+            shot.contains("\"data\":\"iVBORw0KGgo"),
+            "{client}: {}",
+            &shot[..shot.len().min(500)]
+        );
+    }
+
+    let edited = "main.prefab.ron";
+    for id in processes {
+        let status = mcp.tool("reload_status", &format!(r#"{{"process":"{id}"}}"#));
+        assert!(!status.contains(edited), "{id} before the edit: {status}");
+    }
+    let prefab = repo.join("game").join(edited);
+    let text = std::fs::read_to_string(&prefab).unwrap();
+    std::fs::write(
+        &prefab,
+        text.replace("The first scene.", "The first scene, edited."),
+    )
+    .unwrap();
+    for id in processes {
+        let args = format!(r#"{{"process":"{id}"}}"#);
+        let status = poll(&mut mcp, "reload_status", &args, |status| {
+            status.contains(edited)
+        });
+        assert!(status.contains(edited), "{id} did not reload: {status}");
+    }
+}
+
+/// Issue #31: `myce export server` writes the server executable and the bundle, and the
+/// executable, moved away from the deleted project and run with a bare environment, listens
+/// and stays up. Its package's dependency tree holds neither wgpu nor winit, so it cannot
+/// need a GPU or a window.
+///
+/// Ignored by default, as `exported_build_runs_alone_and_opens_no_control_channel`.
+#[test]
+#[ignore]
+fn exported_server_runs_alone_and_needs_no_gpu() {
+    let engine = engine_root();
+    let scratch = Scratch::new("export-server");
+    let repo = scratch.0.join("paddle_game");
+    let target = e2e_target(&engine);
+    let output = myce(
+        &[
+            "new",
+            repo.to_str().unwrap(),
+            "--engine",
+            engine.to_str().unwrap(),
+        ],
+        &scratch.0,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(MYCE)
+        .args(["export", "server"])
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported = repo.join("export/server");
+    let mut files: Vec<_> = std::fs::read_dir(&exported)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    let exe_name = format!("paddle_game-server{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(files, ["game.bundle", exe_name.as_str()]);
+
+    let tree = Command::new("cargo")
+        .args([
+            "tree", "-p", "server", "--edges", "normal", "--prefix", "none",
+        ])
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    assert!(
+        tree.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let gpu: Vec<_> = tree
+        .lines()
+        .filter(|line| line.starts_with("wgpu ") || line.starts_with("winit "))
+        .collect();
+    assert!(gpu.is_empty(), "the server depends on {gpu:?}");
+
+    let shipped = scratch.0.join("elsewhere");
+    std::fs::create_dir(&shipped).unwrap();
+    for file in &files {
+        std::fs::copy(exported.join(file), shipped.join(file)).unwrap();
+    }
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    let server = Command::new(shipped.join(&exe_name))
+        .args(["--port", "0"])
+        .current_dir(&shipped)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut server = KillOnDrop(server);
+    let stdout = server.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let ready = rx.recv_timeout(Duration::from_secs(30)).unwrap_or_default();
+    assert!(ready.contains("server listening on port"), "{ready:?}");
+    std::thread::sleep(Duration::from_secs(1));
+    let running = server.0.try_wait().unwrap();
+    assert!(running.is_none(), "the exported server exited: {running:?}");
+}
+
+/// Call `tool` until `done` holds of its answer, for up to 30 seconds; the last answer.
+fn poll(mcp: &mut Mcp, tool: &str, args: &str, done: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = mcp.tool(tool, args);
+        if done(&answer) || Instant::now() > deadline {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn engine_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// The build directory the whole-loop tests share.
+fn e2e_target(engine: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| engine.join("target"))
+        .join("myce-e2e")
+}
+
+/// A free port whose game port, 1000 above it, is free too, for TCP and UDP.
+fn free_port_pair() -> u16 {
+    loop {
+        let port = free_port();
+        if port <= u16::MAX - 1000
+            && TcpListener::bind(("127.0.0.1", port + 1000)).is_ok()
+            && UdpSocket::bind(("127.0.0.1", port + 1000)).is_ok()
+        {
+            return port;
+        }
+    }
 }
 
 /// Whether anything connects to `listener` within `limit`.

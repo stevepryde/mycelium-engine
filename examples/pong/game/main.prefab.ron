@@ -12,7 +12,7 @@
         )),
         (prefab: "paddle", components: (
             transform: (position: (440.0, 0.0)),
-            paddle: (side: 1),
+            paddle: (side: 1, player: 2),
             rect: (color: "#ff8a65"),
         )),
         (prefab: "dash", components: (transform: (position: (0.0, -240.0)))),

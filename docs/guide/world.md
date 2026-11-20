@@ -125,8 +125,10 @@ A component is a named record of fields. Declare one per file:
 
 A field is `(type: T)` or `(type: T, default: value)`; without `default` it
 takes the type's default. `description` is optional and shows in
-`describe_game`. `fields` may be left out for a marker component that only
-tags entities:
+`describe_game`. `replicated: true` (default `false`) makes a server send
+the component's values to its clients; mark it only when a behaviour
+running on a client reads it (topic `multiplayer`). `fields` may be left
+out for a marker component that only tags entities:
 
 ```ron
 // game/court/pit.component.ron
@@ -161,7 +163,7 @@ The rest of the paddle game's components:
 `transform` is declared by the engine: `position: Vec2` (default `(0, 0)`),
 `rotation: Float` in radians (default `0`) and `scale: Vec2` (default
 `(1, 1)`). It is relative to the parent entity. An entity without a
-`transform` adds nothing to its children's placement.
+`transform` adds nothing to its children's placement. It is replicated.
 
 ## Events
 
@@ -200,8 +202,10 @@ Engine events (`builtins` adds `collision` and `timer`):
 | `spawned` | none | to each entity built from a prefab, parent before child |
 | `removed` | none | to an entity being removed and each descendant, children first |
 | `scene_loaded` | `scene: Str` | to every entity, after a scene's entities exist |
-| `action_pressed` | `action: Str` | to every entity, when an input action becomes held |
-| `action_released` | `action: Str` | to every entity, when an input action stops being held |
+| `action_pressed` | `action: Str`, `player: Int` | to every entity, when a player's input action becomes held |
+| `action_released` | `action: Str`, `player: Int` | to every entity, when a player's input action stops being held |
+| `player_joined` | `player: Int` | to every entity, when a player joins; standalone's player 1 in the first step |
+| `player_left` | `player: Int` | to every entity, when a player leaves, after its held actions are released |
 
 Scripts cannot send these, nor the built-in `collision` and `timer`.
 While an entity handles `removed` it still has its components and may
@@ -330,6 +334,10 @@ fn show(me) {
 - `components(..)`, once at the top (after any `use`), names the components
   the handlers receive. Each must be declared. Attaching the behaviour
   gives an entity any of them it lacks.
+- `side("authority")`, `side("presentation")` or `side("any")`, once at the
+  top, says which roles run the behaviour. Without it the behaviour is
+  `authority`: it runs standalone and on a server, never on a client. Leave
+  game logic unmarked (topic `multiplayer`).
 - A handler is `pub fn on_<event>(me, event)`, for a declared event. An
   answer is `pub fn answer_<ask>(me, params)` (see Asks). Any other `pub fn`
   is an error; helpers are plain `fn`.
@@ -457,6 +465,7 @@ wrong name, field or value type fails the handler at that line.
 | Function | Does |
 | --- | --- |
 | `components(name, ...)` | Declares the handlers' components. Top of the script only. |
+| `side(name)` | Declares where the behaviour runs: `"authority"`, `"presentation"` or `"any"`. Top of the script only. |
 | `time() -> Float` | Simulated seconds since the world began: `tick() / tick_rate`. |
 | `dt() -> Float` | Length of one step in seconds. |
 | `tick() -> Int` | Number of the current step: 1 in the first step. |
@@ -478,8 +487,9 @@ wrong name, field or value type fails the handler at that line.
 | `set(id, component, field, value)` | Requests a change to one field of another entity. |
 | `load_scene(prefab)` | Requests a scene change at the start of the next step. |
 | `ask(id, ask, params?) -> answer` | Puts an ask to one entity and returns its answer now. |
-| `action_held(action) -> Bool` | Whether an input action is held. |
-| `action_value(action) -> Float` | An input action's value, 0 to 1 (topic `builtins`). |
+| `action_held(action, player?) -> Bool` | Whether a player holds an input action. Without `player`, or with `0`: whether any player does. |
+| `action_value(action, player?) -> Float` | A player's value of an input action, 0 to 1 (topic `builtins`). Without `player`, or with `0`: the value furthest from 0 that any player gives it. |
+| `players() -> [Int]` | The players' numbers, ascending. Standalone has one, player 1. |
 | `print(value)` | Logs the value; it shows in `read_logs`. |
 
 `payload` and `params` are maps, `{"field": value}`; fields left out take
@@ -492,6 +502,10 @@ though its id is known. When the handler returns normally its returned
 components are written first, then its requests are applied in the order it
 made them. `set` or `remove` on an entity that is gone does nothing. Reads
 of other entities see the world as of the last handler that returned.
+
+On a client, `spawn`, `spawn_child`, `remove`, `load_scene` and a `set` of
+a replicated component fail at their line, and so does a handler returning
+`me` with a replicated component changed (topic `multiplayer`).
 
 The paddle game's ball. The engine moves and bounces it; the script serves
 it, aims it off the paddle and handles a miss:
@@ -654,8 +668,13 @@ The world advances in fixed steps of `1 / tick_rate` seconds. One step:
 6. The queue is delivered until it is empty again (`collision`, then
    `timer`, and whatever their handlers send).
 7. Entities removed during the step are deleted.
+8. Input actions tapped since the last step (pressed and released before a
+   step saw them) are released: a tap is held for exactly one step.
 
 Time comes only from the tick counter and randomness from one seeded
-stream, so the same seed and the same input give the same world. A
-velocity or position a handler sets in step 6 is used from the next step's
-movement.
+stream, so the same seed and the same input give the same world,
+standalone and on a server. A velocity or position a handler sets in step
+6 is used from the next step's movement.
+
+A client's step is 3, 4, 7 and 8: its tick, scene and entities are the
+server's, and engine systems do not run there.

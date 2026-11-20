@@ -6,17 +6,20 @@ An AI-first game engine. An AI agent builds a game while it runs, almost entirel
 
 ```sh
 cargo install --path bins/myce     # the `myce` command
-myce new my-game                   # a game repository: shells, an empty game/, AGENTS.md
+myce new my-game                   # a game repository: client, server and dev shells, an empty game/, AGENTS.md
 cd my-game
 myce dev                           # build and run its dev host: MCP at http://127.0.0.1:7801/mcp
 myce export native                 # a standalone release in export/native/
 myce export web                    # a static site in export/web/ (needs the wasm32-unknown-unknown target)
+myce export server                 # the headless server in export/server/
 ```
 
 `myce new` depends on the engine's Git repository by default; `--engine <path>` uses a local
-checkout instead, and `--port <n>` picks the MCP port. Inside a game repository, `myce dev` (or
-plain `myce`) runs that repository's own dev shell, so the dev host matches the engine its
-`Cargo.lock` pins. Point a coding agent at the MCP URL (Claude Code reads the generated
+checkout instead, and `--port <n>` picks the MCP port. Its `myce.ron` has the roles
+`standalone`, `server` and `client`; the game server listens 1000 above the MCP port
+(8801) and the clients connect there. Inside a game repository, `myce dev` (or plain `myce`)
+runs that repository's own dev shell, so the dev host matches the engine its `Cargo.lock`
+pins. Point a coding agent at the MCP URL (Claude Code reads the generated
 `.mcp.json`) and have it call `read_guide` with topic `overview`. The guides are in
 [`docs/guide/`](docs/guide/overview.md).
 

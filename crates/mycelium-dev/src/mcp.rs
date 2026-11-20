@@ -52,12 +52,12 @@ fn host_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "list_processes",
-            "List the roles defined in myce.ron and every game process with its state (running or exited), pid and whether its control channel is connected.",
+            "List the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected.",
             schema(json!({ "type": "object", "properties": {} })),
         ),
         Tool::new(
             "start_process",
-            "Build the role's shell with the editor feature and start a new process in that role. Returns once it has connected (or after 10 s).",
+            "Build the role's shell with the editor feature and start a new process in that role, beside any already running (e.g. a server and two clients). Returns once it has connected (or after 10 s).",
             schema(json!({
                 "type": "object",
                 "properties": { "role": { "type": "string", "description": "Role name from myce.ron." } },
@@ -84,7 +84,7 @@ fn host_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "export",
-            "Build a release of the game for one target, without the editor feature, into export/<target>/ in the project with the game bundle (game/ without tests) beside it. Builds that target only. Returns the directory and every file with its size, or the compiler's errors.",
+            "Build a release of the game for one target (native: the standalone role's executable; web: the same shell for the browser; server: the server role's headless executable), without the editor feature, into export/<target>/ in the project with the game bundle (game/ without tests) beside it. Builds that target only. Returns the directory and every file with its size, or the compiler's errors.",
             schema(json!({
                 "type": "object",
                 "properties": { "target": { "type": "string", "enum": Target::NAMES } },

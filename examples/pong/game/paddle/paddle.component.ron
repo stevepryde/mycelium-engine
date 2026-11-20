@@ -1,7 +1,8 @@
 (
-    description: "A bat steered by one player. side is -1 for the left player, 1 for the right.",
+    description: "A bat. side is -1 for the left bat, 1 for the right; player is the player who steers it when two play.",
     fields: (
         side: (type: Int, default: -1),
+        player: (type: Int, default: 1),
         speed: (type: Float, default: 480.0),
     ),
 )

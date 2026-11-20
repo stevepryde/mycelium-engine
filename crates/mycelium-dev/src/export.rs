@@ -7,15 +7,12 @@ use mycelium_core::{BUNDLE_FILE, ContentSource, DiskSource, pack_bundle};
 use crate::config::ProjectConfig;
 use crate::host::{Build, build};
 
-/// The role whose shell export builds.
-const ROLE: &str = "standalone";
-
 /// Where export writes, under the project root; one directory per target.
 pub const EXPORT_DIR: &str = "export";
 
-/// The native build's release settings, as cargo `--config` values. Each target's settings
-/// come from export, since cargo profiles are not per target and the browser build needs
-/// others (see `web_export`); a game's manifest holds none.
+/// The native builds' release settings (client and server), as cargo `--config` values. Each
+/// target's settings come from export, since cargo profiles are not per target and the browser
+/// build needs others (see `web_export`); a game's manifest holds none.
 const NATIVE_PROFILE: &[&str] = &["profile.release.strip=true"];
 
 /// What export can build.
@@ -25,15 +22,18 @@ pub enum Target {
     Native,
     /// A statically hostable browser build.
     Web,
+    /// The headless server executable for this machine.
+    Server,
 }
 
 impl Target {
-    pub const NAMES: [&str; 2] = ["native", "web"];
+    pub const NAMES: [&str; 3] = ["native", "web", "server"];
 
     pub fn parse(name: &str) -> Result<Target, String> {
         match name {
             "native" => Ok(Target::Native),
             "web" => Ok(Target::Web),
+            "server" => Ok(Target::Server),
             _ => Err(format!(
                 "unknown target `{name}`; targets: {}",
                 Target::NAMES.join(", ")
@@ -45,6 +45,15 @@ impl Target {
         match self {
             Target::Native => "native",
             Target::Web => "web",
+            Target::Server => "server",
+        }
+    }
+
+    /// The role in `myce.ron` whose shell this target builds.
+    fn role(self) -> &'static str {
+        match self {
+            Target::Native | Target::Web => "standalone",
+            Target::Server => "server",
         }
     }
 }
@@ -65,10 +74,13 @@ pub async fn export(
     config: &ProjectConfig,
     target: Target,
 ) -> Result<Exported, String> {
-    let role = config
-        .roles
-        .get(ROLE)
-        .ok_or_else(|| format!("myce.ron has no `{ROLE}` role, whose shell export builds"))?;
+    let role_name = target.role();
+    let role = config.roles.get(role_name).ok_or_else(|| {
+        format!(
+            "myce.ron has no `{role_name}` role, whose shell the {} export builds",
+            target.name()
+        )
+    })?;
     let bundle = pack_bundle(&Shipped(DiskSource::new(root.join("game"))))?;
     let dir = root.join(EXPORT_DIR).join(target.name());
     let staging = root
@@ -77,10 +89,19 @@ pub async fn export(
     let io = |e: std::io::Error| format!("{}: {e}", staging.display());
     let written = async {
         match target {
-            Target::Native => {
+            Target::Native | Target::Server => {
                 let exe = build(root, role, Build::Release(NATIVE_PROFILE)).await?;
                 fresh_dir(&staging).map_err(io)?;
-                let name = format!("{}{}", game_name(root), std::env::consts::EXE_SUFFIX);
+                let suffix = if target == Target::Server {
+                    "-server"
+                } else {
+                    ""
+                };
+                let name = format!(
+                    "{}{suffix}{}",
+                    game_name(root),
+                    std::env::consts::EXE_SUFFIX
+                );
                 std::fs::copy(&exe, staging.join(&name)).map_err(io)?;
                 std::fs::write(staging.join(BUNDLE_FILE), &bundle).map_err(io)?;
             }
@@ -111,7 +132,7 @@ pub async fn export(
     Ok(Exported { dir, files })
 }
 
-/// The executable's name: the project directory's.
+/// The executable's name: the project directory's (with `-server` for the server).
 fn game_name(root: &Path) -> String {
     root.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -195,9 +216,11 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir(root.join("game")).unwrap();
         std::fs::write(root.join("game/game.ron"), "()").unwrap();
-        let config: ProjectConfig =
-            ron::from_str(r#"(mcp_port: 1, roles: {"standalone": (package: "client")})"#).unwrap();
-        for target in [Target::Native, Target::Web] {
+        let config: ProjectConfig = ron::from_str(
+            r#"(mcp_port: 1, roles: {"standalone": (package: "client"), "server": (package: "server")})"#,
+        )
+        .unwrap();
+        for target in [Target::Native, Target::Web, Target::Server] {
             let previous = root.join(EXPORT_DIR).join(target.name());
             std::fs::create_dir_all(&previous).unwrap();
             std::fs::write(previous.join(BUNDLE_FILE), "previous").unwrap();
@@ -209,5 +232,18 @@ mod tests {
                 "{target:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_export_needs_a_server_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("game")).unwrap();
+        std::fs::write(root.join("game/game.ron"), "()").unwrap();
+        let config: ProjectConfig =
+            ron::from_str(r#"(mcp_port: 1, roles: {"standalone": (package: "client")})"#).unwrap();
+
+        let error = export(root, &config, Target::Server).await.unwrap_err();
+        assert!(error.contains("no `server` role"), "{error}");
     }
 }

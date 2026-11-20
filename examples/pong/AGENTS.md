@@ -1,8 +1,8 @@
 # Agent notes
 
 A game made with Mycelium Engine. The game is Nybl scripts and RON data in
-`game/`; `shells/` holds two small Rust binaries that link the engine, whose
-revision `Cargo.lock` pins.
+`game/`; `shells/` holds small Rust binaries (the game client, the headless
+server and the dev host) that link the engine, whose revision `Cargo.lock` pins.
 
 ## Start
 
@@ -12,8 +12,10 @@ revision `Cargo.lock` pins.
    `.mcp.json`; the server is named `game`).
 3. Call the `read_guide` tool with topic `overview` first, then the other
    topics it names, before writing any game content.
-4. Call `start_process` with role `standalone` to run the game. Edit files in
-   `game/`; a running game reloads them without a restart.
+4. Call `start_process` with role `standalone` to run the game, or `server`
+   and then `client` (once per player) for a networked match; pass a tool the
+   `process` id from `list_processes`. Edit files in `game/`; every running
+   process reloads them without a restart.
 
 ## Rules
 

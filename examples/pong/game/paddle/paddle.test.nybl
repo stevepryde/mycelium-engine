@@ -46,3 +46,68 @@ pub fn test_holding_both_directions_stops_the_paddle() {
     step(30)
     assert_eq(get(left, "transform").position.y, 0.0)
 }
+
+// Two players: player 1 has the left bat and player 2 the right, each with
+// either pair of keys. A player's keys never move the other's bat.
+pub fn test_two_players_each_steer_their_own_paddle_with_either_keys() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    let right = paddle_on(1)
+    let second = join_player()
+    assert_eq(second, 2)
+    set_action("right_up", true, 1.0, 1)
+    step(15)
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+    assert_eq(get(right, "transform").position.y, 0.0)
+    set_action("right_up", false, 0.0, 1)
+    set_action("left_down", true, 1.0, 2)
+    step(15)
+    assert_near(get(right, "transform").position.y, 120.0, 0.01)
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+}
+
+pub fn test_a_second_player_takes_the_right_paddle_on_joining() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    let right = paddle_on(1)
+    // Alone, player 1's down arrow moves the right bat.
+    set_action("right_down", true)
+    step(15)
+    assert_near(get(right, "transform").position.y, 120.0, 0.01)
+    // From the step a second player joins, player 1's arrows steer the left bat.
+    join_player()
+    step(15)
+    assert_near(get(right, "transform").position.y, 120.0, 0.01)
+    assert_near(get(left, "transform").position.y, 120.0, 0.01)
+}
+
+pub fn test_when_one_of_two_leaves_the_other_has_the_whole_keyboard() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    let right = paddle_on(1)
+    join_player()
+    set_action("right_down", true, 1.0, 2)
+    set_action("right_up", true, 1.0, 1)
+    step(15)
+    assert_near(get(right, "transform").position.y, 120.0, 0.01)
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+    // Player 2 goes: their bat stops, and player 1's up arrow steers the
+    // right bat again.
+    leave_player(2)
+    step(15)
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+    assert_near(get(right, "transform").position.y, 0.0, 0.01)
+}
+
+pub fn test_player_two_alone_has_the_whole_keyboard() {
+    load_scene("main")
+    let left = paddle_on(-1)
+    let right = paddle_on(1)
+    let second = join_player()
+    leave_player(1)
+    set_action("left_up", true, 1.0, second)
+    set_action("right_down", true, 1.0, second)
+    step(15)
+    assert_near(get(left, "transform").position.y, -120.0, 0.01)
+    assert_near(get(right, "transform").position.y, 120.0, 0.01)
+}

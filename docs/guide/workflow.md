@@ -28,28 +28,30 @@ url = "http://127.0.0.1:7801/mcp"
 ```
 
 The dev host builds each game process with `cargo build -p <package>
---features editor` and runs it from the repository root. `myce.ron` names
-the roles it can start; the template has one, `standalone`. A change to
+--features editor` and runs it from the repository root with the role's
+`args`. `myce.ron` names the roles it can start; `myce new` writes three:
+`standalone`, `server` and `client` (topic `multiplayer`). A change to
 `myce.ron` or to the dev shell needs the dev host restarted.
 
 ## Tools
 
 Every tool that acts on a game takes an optional `process` id (from
 `list_processes`). It defaults to the only process, or the only running
-one. A process that has exited or not connected gives an error result
+one; with several running, a call without it is an error result naming
+them. A process that has exited or not connected gives an error result
 saying so.
 
 Lifecycle, run by the dev host:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `list_processes` | | See the roles and every process: id, role, running or exited, pid, connected. |
-| `start_process` | `role` | Build and start a game under a new id. Returns once it has connected (or after 10 s), or with the compiler errors. |
+| `list_processes` | | See the roles and every process: id (`<role>-<n>`, such as `client-2`), role, running or exited, pid, connected. |
+| `start_process` | `role` | Build and start a game under a new id, beside any already running. Returns once it has connected (or after 10 s), or with the compiler errors. |
 | `stop_process` | `process` | Kill a game. Its logs stay readable. |
 | `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
 | `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic, oldest first. |
-| `export` | `target`: `native` or `web` | Build a release into `export/<target>/`. See [Export](#export). |
+| `export` | `target`: `native`, `web` or `server` | Build a release into `export/<target>/`. See [Export](#export). |
 
 Observe:
 
@@ -58,8 +60,8 @@ Observe:
 | `screenshot` | | See the last rendered frame, as a PNG at canvas size. |
 | `query_entities` | `component`, `prefab` (substring), `limit` (default 100) | Find entities: id, prefab, parent, component names, behaviours. |
 | `inspect_entity` | `entity` | Read one entity: every component and value, parent, children, behaviours, world transform. |
-| `scene_info` | | Current scene and its entity, start scene, root entity, tick, paused, every prefab. |
-| `performance` | | Tick, paused, entity count, fps, mean and max frame and step times. |
+| `scene_info` | | The process's `role` (`standalone`, `server` or `client`) and `players`; on a client its `connection` (connecting, joined as which player, or why not). Current scene and its entity, start scene, root entity, tick, paused, every prefab. |
+| `performance` | | Tick, paused, entity count, mean and max step times; with a window also fps and frame times. |
 | `read_trace` | `entity`, `event`, `exclude`, `changed`, `limit` (default 20) | Read the most recent events, the handlers that ran and what they changed, and whether an input action came from you or the person. |
 
 Control:
@@ -68,7 +70,7 @@ Control:
 | --- | --- | --- |
 | `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. `resume` also gives real input back. |
 | `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps, and stay paused. It answers once every step has run. |
-| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play: `press` holds an action until `release`; `tap` holds it for exactly one step, the next one, even if that step comes later from `step`. An undeclared action is an error result. |
+| `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play, as the process's player: `press` holds an action until `release`; `tap` holds it for exactly one step, the next one, even if that step comes later from `step`. On a client it is that client's player's input on the server. An undeclared action is an error result. |
 | `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
 | `load_scene` | `scene` | Replace the scene with a prefab now. Returns the new scene entity's id. |
@@ -88,7 +90,7 @@ Reference:
 | --- | --- | --- |
 | `reload_status` | | What the last reload loaded, the settings that need a restart, and every file that fails to load now. **Call it after every save.** |
 | `describe_game` | | Read what the loaded content declares, with each behaviour's wiring, and the host and test APIs. |
-| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `workflow`. |
+| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `workflow`, `multiplayer`. |
 
 ### Stepping
 
@@ -125,6 +127,24 @@ The window shows a line at its bottom edge when the game is not simply
 running: paused by you, fast-forwarding (`step 975 of 3000`), real input
 blocked, or how many game files fail to load. It is only for the person
 watching: `screenshot` never contains it.
+
+### Several processes
+
+A networked game runs as a `server` and a `client` per player, all at once
+(topic `multiplayer`). Pass `process` to every game tool. Each role refuses
+the tools it cannot answer, with an error naming the process to call
+instead:
+
+| Role | Refuses |
+| --- | --- |
+| `server` | `screenshot`, `inject_input`, `block_real_input`: it has no window or input. |
+| `client` | `pause`, `resume`, `step`, `load_scene`, `spawn_prefab`, `restore_world`: they change the server's world. |
+
+A client holds only replicated components, so read game state with
+`inspect_entity` and `eval` on the server, and see what a player sees with
+`screenshot` on a client. A client's `eval` may change only what is not
+replicated. On a client, `block_real_input` with `blocked: false` gives the
+controls back.
 
 **Tools change only the running world.** What `eval`, `spawn_prefab`,
 `load_scene`, `inject_input` and `restore_world` do is never saved and is
@@ -234,7 +254,7 @@ Every report has a kind, a file, a line and a message:
 
 | Kind | Means | In `read_logs` |
 | --- | --- | --- |
-| `Content` | A file could not be loaded. | `error` |
+| `Content` | A file could not be loaded; or, on a client, a reload left content the server's state no longer fits (it waits for a fresh snapshot). | `error` |
 | `Script` | A handler or answer failed, or a request could not be carried out. | `error` |
 | `EventDropped` | An event was dropped at a loop bound; the chain of event names is given. | `warning` |
 | `Wiring` | A change made a cycle in the event wiring possible. | `warning` |
@@ -329,7 +349,11 @@ pub fn test_the_paddle_sends_the_ball_up() {
 - A test fails at the first assertion that does not hold or the first
   error, and cannot catch either. One failing test, or one test file that
   does not load, never stops the others.
-- A test has the host API of a behaviour, without `components` and `me`.
+- The world is standalone: every behaviour runs, whatever its side, and
+  player 1 is there, whose `player_joined` the first `step` delivers.
+  `join_player` adds more.
+- A test has the host API of a behaviour, without `components`, `side` and
+  `me`.
   `tick()` is 0 until the first `step`. **Its requests happen at once:**
   `spawn` returns an entity that exists, `set` has changed the field and
   `load_scene` has loaded the scene when the call returns. Events, including `spawned`, are delivered by the next
@@ -343,7 +367,9 @@ Test-only functions:
 | Function | Does |
 | --- | --- |
 | `step(n?)` | Advances the world by `n` steps (1 to 100,000; default 1). |
-| `set_action(action, held, value?)` | Sets a declared input action as a player would. `value` defaults to 1 when held, 0 when not. |
+| `set_action(action, held, value?, player?)` | Sets a declared input action as a player would. `value` defaults to 1 when held, 0 when not; `player` to 1. |
+| `join_player() -> Int` | Adds a player, as a connection to a server does, and returns its number. |
+| `leave_player(player)` | Removes a player, as a closed connection does. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
 | `assert(condition, message?)` | Fails unless `condition` is `true`. |
 | `assert_eq(actual, expected)` | Fails unless equal: `1 == 1.0`, lists item by item, and a component or Vec2 against another or against a map of the same fields. |
@@ -569,10 +595,11 @@ changed two fields:
 
 ## Export
 
-`export` with `target` `native` or `web` (or `myce export native|web` in
-the repository, with no dev host or agent needed) builds the `standalone`
-role's shell in release mode without the `editor` feature and replaces
-`export/<target>/`. Beside the build is `game.bundle`, which is `game/`
+`export` with `target` `native`, `web` or `server` (or
+`myce export native|web|server` in the repository, with no dev host or agent
+needed) builds a role's shell in release mode without the `editor` feature
+and replaces `export/<target>/`: the `standalone` role's for `native` and
+`web`, the `server` role's for `server`. Beside the build is `game.bundle`, which is `game/`
 packed without `*.test.nybl` files and hidden files. Export builds only the
 target asked for and runs no tests: run `run_tests` first. A failed export
 returns the compiler's errors and leaves the last export in place.
@@ -595,6 +622,10 @@ returns the compiler's errors and leaves the last export in place.
   Opening `index.html` as a file does not work: the page fetches the wasm
   and the bundle. Script `print`s and errors go to the browser console. A
   browser without WebGPU, or a missing bundle, gets a message on the page.
+  `?connect=<host:port>` in the page address joins a server.
+- `server`: `export/server/` holds the headless server, `<project>-server`,
+  and `game.bundle`. It needs no GPU or window: `./pong-server --port 7813`.
+  Native clients join with `--connect <host>:7813` (topic `multiplayer`).
 
 ## Building a feature
 

@@ -69,7 +69,10 @@ that process performs ([D-6](decisions.md)).
 
 - Intent beyond input actions: events a client may send to the server.
 - Events the server replicates to clients, and entities that exist only on
-  a client.
+  a client. Until then a behaviour on a client can change nothing that is
+  drawn: every drawing component is replicated ([NET-11](#requirements)).
+- Game tests run standalone, so they do not catch what a behaviour is
+  refused on a client.
 - A view of the world that differs per client, such as a camera that follows
   the local player.
 - Client prediction, interpolation and lag compensation.

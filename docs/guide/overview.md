@@ -13,9 +13,10 @@ need the engine's source. Read them with the `read_guide` tool:
 | `world` | Every file kind and its format, behaviours and the script host API, asks, modules, wiring, the step order. |
 | `builtins` | The components and events the engine provides: drawing, camera, movement, collision, timers, input actions and binding names. |
 | `workflow` | The MCP tools and when to use each, hot reload, game tests, snapshots, eval, the trace, debugging. |
+| `multiplayer` | The standalone, server and client roles, behaviour sides, replicated state, players, running and testing a networked game. |
 
-Read `world` and `builtins` before writing game content, and `workflow`
-before your first check.
+Read `world` and `builtins` before writing game content, `workflow`
+before your first check, and `multiplayer` before making a game networked.
 
 ## The repository
 
@@ -25,12 +26,13 @@ One repository is one game.
 my-game/
   Cargo.toml        Cargo workspace; Cargo.lock pins the engine revision
   Cargo.lock        commit it
-  myce.ron          dev host settings: MCP port, the roles it can start
+  myce.ron          dev host settings: MCP port, the roles it can start and their arguments
   .mcp.json         Claude Code's MCP configuration for this project
   AGENTS.md         short notes for agents
   CLAUDE.md         `@AGENTS.md`, so Claude Code reads the same notes
   shells/
-    client/         the game executable: calls the engine with `game`
+    client/         the game executable: calls the engine with `game`; alone, or a server's client
+    server/         the headless game server for networked play
     dev/            the dev host: this project's MCP server
   game/             the game; everything here hot reloads
     game.ron        settings: title, start scene, tick rate, canvas, input actions
@@ -38,7 +40,7 @@ my-game/
 ```
 
 Everything that makes the game what it is lives in `game/`. `shells/` holds
-two small Rust programs that link the engine; leave them alone. Changing
+small Rust programs that link the engine; leave them alone. Changing
 them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
 
 ## The loop of work
@@ -48,7 +50,9 @@ them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
    (`http://127.0.0.1:<port>/mcp`) and stays up while games start, stop and
    crash.
 2. Call `start_process` with role `standalone`. The dev host builds the game
-   and starts it in a window; the call returns once it is connected.
+   and starts it in a window; the call returns once it is connected. For a
+   networked game, start a `server` and a `client` per player instead
+   (topic `multiplayer`), and pass `process` to every game tool.
 3. Edit files under `game/` with your own file tools. Each saved change is
    applied to the running game between two steps, keeping the world's state.
    There are no file tools in MCP.
@@ -115,6 +119,10 @@ when missed.
 - **Some settings need a restart.** `canvas`, `tick_rate`, `start_scene`
   and `root` in `game.ron` apply only when the game starts: call
   `restart_process` after changing them.
+- **Game logic runs where the world has authority.** A behaviour without
+  `side(..)` runs standalone and on a server, never on a client; a client
+  draws what the server sends and may change only components that are not
+  replicated (topic `multiplayer`).
 - **Prefer engine systems to `tick` handlers.** Movement, collision, timers
   and drawing run in Rust. Set a velocity once rather than moving an entity
   every tick.
