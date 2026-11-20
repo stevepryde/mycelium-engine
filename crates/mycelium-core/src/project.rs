@@ -236,7 +236,9 @@ impl Loaded {
 impl World {
     /// Load a game's content: settings, definitions, behaviours and prefabs,
     /// then build the root entity and load the start scene. Call it once, on
-    /// a new world.
+    /// a new world. A client loads the content and builds nothing: its
+    /// entities are the server's. In a standalone world the local player's
+    /// `player_joined` is queued behind the start scene's events.
     ///
     /// A file that cannot be loaded is reported and left out; everything
     /// else still loads, so one bad file does not take the game down.
@@ -286,6 +288,7 @@ impl World {
             failed.entry(file).or_default().push(problem);
         }
 
+        let start = start && self.role.is_authority();
         let usable = |prefab: &Option<String>| {
             prefab
                 .clone()
@@ -301,6 +304,13 @@ impl World {
         }
         if let Some(prefab) = scene {
             let _ = self.load_scene(&prefab);
+        }
+        // The players a world starts with have joined a game that is there
+        // to hear it. On a client no player joins: its own is the server's.
+        if self.role.is_authority() {
+            for player in self.players().collect::<Vec<_>>() {
+                self.announce(crate::defs::PLAYER_JOINED, player);
+            }
         }
 
         self.report_failures(&failed, |_| true);

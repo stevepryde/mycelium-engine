@@ -1,0 +1,7 @@
+(
+    description: "The first play space.",
+    children: [
+        (components: (transform: (), camera: ())),
+        (components: (transform: (position: (480.0, 530.0)), rect: (size: (960.0, 20.0)))),
+    ],
+)

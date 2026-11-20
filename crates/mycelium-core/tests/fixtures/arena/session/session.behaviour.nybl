@@ -1,0 +1,50 @@
+components("session")
+
+pub fn on_player_joined(me, event) {
+    me.session.players += 1
+    ensure_avatar(event.player)
+    return me
+}
+
+pub fn on_player_left(me, event) {
+    me.session.players -= 1
+    for id in find("avatar") {
+        if get(id, "avatar").player == event.player {
+            remove(id)
+        }
+    }
+    return me
+}
+
+pub fn on_action_pressed(me, event) {
+    if event.action == "next" {
+        me.session.round += 1
+        if me.session.round % 2 == 1 {
+            load_scene("yard")
+        } else {
+            load_scene("arena")
+        }
+    }
+    return me
+}
+
+// Avatars live in the scene and go with it: every player gets a new one.
+pub fn on_scene_loaded(me, event) {
+    for player in players() {
+        ensure_avatar(player)
+    }
+    return me
+}
+
+fn ensure_avatar(player) {
+    for id in find("avatar") {
+        if get(id, "avatar").player == player {
+            return false
+        }
+    }
+    spawn("avatar", {
+        "avatar": {"player": player},
+        "transform": {"position": vec2(100.0 * player, 300.0)},
+    })
+    return true
+}

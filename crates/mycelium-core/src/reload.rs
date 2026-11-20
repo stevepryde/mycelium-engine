@@ -153,9 +153,11 @@ impl World {
     /// Bring live state to the definitions just swapped in, given the ones
     /// that were running.
     fn adopt(&mut self, old: &Definitions) {
-        self.state
-            .actions
-            .retain(|name, _| self.defs.settings.actions.contains_key(name));
+        for player in self.state.players.values_mut() {
+            player
+                .actions
+                .retain(|name, _| self.defs.settings.actions.contains_key(name));
+        }
         self.state.queue.retain_mut(|queued| {
             match (
                 old.events.get(&queued.name),
@@ -232,11 +234,13 @@ impl World {
 
         // A behaviour goes only once no prefab attaches it. An entity that
         // still has it then is one no prefab accounts for, and loses it, so
-        // that an entity never names a behaviour that is not loaded.
-        if old
-            .behaviours
-            .keys()
-            .any(|name| !self.defs.behaviours.contains_key(name))
+        // that an entity never names a behaviour that is not loaded. On a
+        // client an entity's behaviours are the server's to change.
+        if self.role.is_authority()
+            && old
+                .behaviours
+                .keys()
+                .any(|name| !self.defs.behaviours.contains_key(name))
         {
             for entity in self.state.entities.values_mut() {
                 entity
@@ -276,6 +280,7 @@ impl World {
                 self.enqueue(SPAWNED, Target::Entity(id), Vec::new(), None);
             }
         }
+        self.adopt_replica();
     }
 }
 

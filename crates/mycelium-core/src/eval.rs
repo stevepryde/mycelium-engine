@@ -39,7 +39,8 @@ impl World {
     /// in the order it made them; `load_scene` too, since no step is in
     /// progress. A snippet that fails changes nothing.
     pub fn eval(&mut self, source: &str) -> Result<Evaluated, EvalError> {
-        let (result, requests) = script::evaluate(&self.defs, &self.state, &self.scripts, source);
+        let (result, requests) =
+            script::evaluate(&self.defs, &self.state, &self.scripts, self.role, source);
         match result {
             Ok(value) => Ok(Evaluated {
                 value,

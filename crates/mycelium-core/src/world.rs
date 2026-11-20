@@ -5,12 +5,15 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use sgl_core::math::Vec2;
 
-use crate::defs::{Definitions, Overrides, PrefabNode, REMOVED, RecordDef, SPAWNED, TRANSFORM};
+use crate::defs::{
+    Definitions, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM,
+};
 use crate::diagnostics::{Diagnostic, Diagnostics};
+use crate::replication::{Baseline, Replica};
 use crate::script::Scripts;
 use crate::step::{Link, Queued, Target};
 use crate::trace::Trace;
-use crate::value::{EntityId, Value};
+use crate::value::{EntityId, PlayerId, Value};
 
 /// Deepest an entity may sit below the entity a prefab is spawned as.
 const MAX_PREFAB_DEPTH: u32 = 64;
@@ -43,12 +46,26 @@ pub(crate) struct Origin {
     pub path: Vec<u32>,
 }
 
-/// One input action as the app last set it.
+/// One input action of one player, as it was last set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Action {
     pub held: bool,
     pub value: f64,
+    /// It became held since the last step, so no step has seen it held.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
+    /// It was released again before a step saw it held: the value the
+    /// release gave it, which it takes when that step ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<f64>,
+}
+
+/// One player: the input actions that have been set for it, by name.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Player {
+    pub actions: BTreeMap<String, Action>,
 }
 
 /// Everything that persists from one step to the next. Script instances and
@@ -67,8 +84,8 @@ pub(crate) struct State {
     pub rng: u64,
     /// Events waiting for the next delivery.
     pub queue: VecDeque<Queued>,
-    /// Input actions that have been set, by name.
-    pub actions: BTreeMap<String, Action>,
+    /// The players, each with its input actions.
+    pub players: BTreeMap<PlayerId, Player>,
 }
 
 impl State {
@@ -142,7 +159,8 @@ pub struct EntityInfo {
 
 /// Per-step work done in Rust. Systems run in the order they were added,
 /// after the step's first event delivery. A system keeps its state in
-/// components, like everything else.
+/// components, like everything else. Systems are authority: a client world
+/// does not run them.
 pub trait System {
     fn run(&mut self, world: &mut World);
 }
@@ -152,6 +170,10 @@ pub struct World {
     pub(crate) defs: Definitions,
     pub(crate) scripts: Scripts,
     pub(crate) state: State,
+    pub(crate) role: Role,
+    /// The player this process's own input belongs to: player 1 standalone,
+    /// the number a server gave on a client, none on a server.
+    pub(crate) local: Option<PlayerId>,
     pub(crate) systems: Vec<Box<dyn System>>,
     pub(crate) diagnostics: Diagnostics,
     /// The events of the step in progress, for reporting chains.
@@ -163,13 +185,34 @@ pub struct World {
     pub(crate) stale: BTreeMap<String, Vec<Diagnostic>>,
     /// The record of recent activity, while the app has it switched on.
     pub(crate) trace: Option<Trace>,
+    /// The replicated state last sent, which the next delta is taken
+    /// against. `None` until the world first replicates.
+    pub(crate) baseline: Option<Baseline>,
+    /// The number of the last replicated state sent.
+    pub(crate) sequence: u64,
+    /// On a client: the server state it holds, once it holds one.
+    pub(crate) replica: Option<Replica>,
+    /// On a client: why it cannot take a delta and waits for a snapshot.
+    pub(crate) awaiting: Option<String>,
 }
 
 impl World {
-    /// An empty world: the engine's own declarations and a bare root entity.
-    /// `seed` starts the random stream scripts draw from.
+    /// An empty standalone world: the engine's own declarations, a bare
+    /// root entity and the local player. `seed` starts the random stream
+    /// scripts draw from.
     pub fn new(seed: u64) -> Self {
+        Self::with_role(seed, Role::Standalone)
+    }
+
+    /// An empty world for a process in `role`. A standalone world has the
+    /// local player, player 1. A server has no player until one joins. A
+    /// client has its own player, numbered 1 until a server gives it a
+    /// number ([`World::begin_session`]), and no entity at all, not even
+    /// the root: what it loads builds nothing, and its entities arrive
+    /// with the server's state ([`World::apply_snapshot`]).
+    pub fn with_role(seed: u64, role: Role) -> Self {
         let root = EntityId(1);
+        let local = (role != Role::Server).then_some(PlayerId(1));
         let mut state = State {
             entities: BTreeMap::new(),
             next_id: 2,
@@ -180,19 +223,30 @@ impl World {
             tick: 0,
             rng: seed,
             queue: VecDeque::new(),
-            actions: BTreeMap::new(),
+            players: local
+                .into_iter()
+                .map(|player| (player, Player::default()))
+                .collect(),
         };
-        state.entities.insert(root, Entity::new(None));
+        if role.is_authority() {
+            state.entities.insert(root, Entity::new(None));
+        }
         let mut world = Self {
             defs: Definitions::engine(),
             scripts: BTreeMap::new(),
             state,
+            role,
+            local,
             systems: Vec::new(),
             diagnostics: Diagnostics::default(),
             chain: Vec::new(),
             delivered: 0,
             stale: BTreeMap::new(),
             trace: None,
+            baseline: None,
+            sequence: 0,
+            replica: None,
+            awaiting: (role == Role::Client).then(|| crate::replication::NO_SNAPSHOT.to_string()),
         };
         crate::builtins::install(&mut world);
         world
@@ -218,6 +272,11 @@ impl World {
         Ok(())
     }
 
+    /// The role this world was made for.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
     /// Add a system to the end of the step's system slot.
     pub fn add_system(&mut self, system: Box<dyn System>) {
         self.systems.push(system);
@@ -234,7 +293,8 @@ impl World {
         &self.defs
     }
 
-    /// Steps taken so far.
+    /// Steps taken so far. On a client, the steps the server had taken when
+    /// it sent the state the client holds.
     pub fn tick(&self) -> u64 {
         self.state.tick
     }
@@ -327,7 +387,8 @@ impl World {
         self.component(id, component)?.get(field)
     }
 
-    /// Set one field, checked against the component's declaration.
+    /// Set one field, checked against the component's declaration. On a
+    /// client, only of a component that is not replicated.
     pub fn set_field(
         &mut self,
         id: EntityId,
@@ -340,6 +401,7 @@ impl World {
             .components
             .get(component)
             .ok_or_else(|| format!("unknown component `{component}`"))?;
+        self.may_write(def)?;
         let index = def
             .field_index(field)
             .ok_or_else(|| format!("`{component}` has no field `{field}`"))?;
@@ -410,8 +472,9 @@ impl World {
     }
 
     /// Create an entity with no components. With no parent it stands apart
-    /// from the scene and outlives scene changes.
+    /// from the scene and outlives scene changes. Refused on a client.
     pub fn create_entity(&mut self, parent: Option<EntityId>) -> Result<EntityId, String> {
+        self.authority("create an entity")?;
         self.check_parent(parent)?;
         let id = self.state.allocate();
         self.state.insert(id, parent);
@@ -419,13 +482,15 @@ impl World {
     }
 
     /// Give an entity a component with its default values. Does nothing if
-    /// the entity already has it.
+    /// the entity already has it. On a client, only a component that is not
+    /// replicated.
     pub fn insert_component(&mut self, id: EntityId, component: &str) -> Result<(), String> {
         let def = self
             .defs
             .components
             .get(component)
             .ok_or_else(|| format!("unknown component `{component}`"))?;
+        self.may_write(def)?;
         let entity = self
             .state
             .entities
@@ -441,8 +506,9 @@ impl World {
 
     /// Build an entity from a prefab. With no parent it stands apart from
     /// the scene and outlives scene changes. Its `spawned` events are
-    /// delivered in the next step.
+    /// delivered in the next step. Refused on a client.
     pub fn spawn(&mut self, prefab: &str, parent: Option<EntityId>) -> Result<EntityId, String> {
+        self.authority("spawn an entity")?;
         if !self.defs.prefabs.contains_key(prefab) {
             return Err(format!("unknown prefab `{prefab}`"));
         }
@@ -453,9 +519,9 @@ impl World {
     }
 
     /// Remove an entity and its children. Returns whether it existed. The
-    /// root entity cannot be removed.
+    /// root entity cannot be removed, and a client removes nothing.
     pub fn remove(&mut self, id: EntityId) -> bool {
-        if id == self.state.root || !self.contains(id) {
+        if !self.role.is_authority() || id == self.state.root || !self.contains(id) {
             return false;
         }
         self.remove_tree(id, None);
@@ -464,7 +530,9 @@ impl World {
 
     /// Replace the current scene with `prefab`, now. Scripts ask for this
     /// with `load_scene`, which takes effect when the next step starts.
+    /// Refused on a client.
     pub fn load_scene(&mut self, prefab: &str) -> Result<(), String> {
+        self.authority("change scene")?;
         if !self.defs.prefabs.contains_key(prefab) {
             return Err(format!("unknown prefab `{prefab}`"));
         }
@@ -478,6 +546,27 @@ impl World {
         let payload = vec![Value::Str(prefab.to_string())];
         self.enqueue(crate::defs::SCENE_LOADED, Target::Broadcast, payload, None);
         Ok(())
+    }
+
+    /// Refuse to `do_what` on a client, whose entities are the server's.
+    fn authority(&self, do_what: &str) -> Result<(), String> {
+        match self.role.is_authority() {
+            true => Ok(()),
+            false => Err(format!(
+                "a client cannot {do_what}: its entities are the server's"
+            )),
+        }
+    }
+
+    /// Refuse a write to a replicated component on a client.
+    fn may_write(&self, component: &RecordDef) -> Result<(), String> {
+        match self.role.is_authority() || !component.replicated {
+            true => Ok(()),
+            false => Err(format!(
+                "`{}` is replicated: on a client only the server changes it",
+                component.name
+            )),
+        }
     }
 
     fn check_parent(&self, parent: Option<EntityId>) -> Result<(), String> {
@@ -556,14 +645,14 @@ impl World {
         }
     }
 
-    /// Whether a behaviour attached to `id` handles `event`.
+    /// Whether a behaviour attached to `id` handles `event` in this
+    /// world's role.
     pub(crate) fn handles(&self, id: EntityId, event: &str) -> bool {
         self.state.entities.get(&id).is_some_and(|entity| {
             entity.behaviours.iter().any(|name| {
-                self.defs
-                    .behaviours
-                    .get(name)
-                    .is_some_and(|behaviour| behaviour.events.contains(event))
+                self.defs.behaviours.get(name).is_some_and(|behaviour| {
+                    self.role.runs(behaviour.side) && behaviour.events.contains(event)
+                })
             })
         })
     }
@@ -606,7 +695,7 @@ pub(crate) struct Cause<'a> {
 }
 
 impl Entity {
-    fn new(parent: Option<EntityId>) -> Self {
+    pub(crate) fn new(parent: Option<EntityId>) -> Self {
         Self {
             parent,
             children: Vec::new(),
@@ -665,7 +754,7 @@ impl State {
     /// its children. A removed entity is hidden at once, so its parent stops
     /// listing it now; it keeps its own parent, for its place in the world
     /// while it handles `removed`.
-    fn mark_removing(&mut self, id: EntityId, order: &mut Vec<EntityId>) {
+    pub(crate) fn mark_removing(&mut self, id: EntityId, order: &mut Vec<EntityId>) {
         if let Some(parent) = self.alive(id).and_then(|entity| entity.parent)
             && let Some(parent) = self.entities.get_mut(&parent)
         {

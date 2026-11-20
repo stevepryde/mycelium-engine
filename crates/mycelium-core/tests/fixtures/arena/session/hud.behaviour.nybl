@@ -1,0 +1,8 @@
+side("any")
+components("hud")
+
+pub fn on_scene_loaded(me, event) {
+    me.hud.scenes += 1
+    me.hud.last = event.scene
+    return me
+}

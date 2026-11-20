@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use crate::ron::{self, Kind, Node};
 
 /// Deepest `List(List(..))` nesting a declaration may use.
-const MAX_TYPE_DEPTH: u32 = 8;
+pub(crate) const MAX_TYPE_DEPTH: u32 = 8;
 
 /// An entity's identity. Never reused within a world. Scripts see it as an
 /// integer.
@@ -16,6 +16,19 @@ const MAX_TYPE_DEPTH: u32 = 8;
 pub struct EntityId(pub u64);
 
 impl fmt::Display for EntityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A player's number: 1 for the local player of a standalone world, and on
+/// a server the lowest number free when the player joined. Scripts see it
+/// as an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlayerId(pub u32);
+
+impl fmt::Display for PlayerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }

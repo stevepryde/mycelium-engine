@@ -22,6 +22,7 @@ use crate::defs::check_name;
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
 use crate::script::{self, Budget, Failure, HOST_API, HostFunction};
 use crate::source::ContentSource;
+use crate::value::PlayerId;
 use crate::wiring;
 use crate::world::World;
 
@@ -42,8 +43,18 @@ pub const TEST_API: &[HostFunction] = &[
     },
     HostFunction {
         name: "set_action",
-        signature: "set_action(action, held, value?)",
-        description: "Set an input action declared in game.ron, as the client does before a step. `value` is its analog value: 1 when held and 0 when not, if left out.",
+        signature: "set_action(action, held, value?, player?)",
+        description: "Set an input action declared in game.ron, as the client does before a step. `value` is its analog value: 1 when held and 0 when not, if left out. `player` is whose action it is: the local player, 1, if left out.",
+    },
+    HostFunction {
+        name: "join_player",
+        signature: "join_player() -> Int",
+        description: "Add a player, as a connection to a server does. Returns its number: the lowest that is free. The world of a test starts with the local player, 1.",
+    },
+    HostFunction {
+        name: "leave_player",
+        signature: "leave_player(player)",
+        description: "Remove a player, as a closed connection does: the actions it holds are released first.",
     },
     HostFunction {
         name: "seed",
@@ -324,10 +335,15 @@ impl TestHost<'_> {
                 format!("step(n) takes between 1 and {MAX_STEPS} steps"),
                 line,
             )),
-            ("set_action", [Nv::Str(action), Nv::Bool(held), rest @ ..]) if rest.len() <= 1 => {
+            ("set_action", [Nv::Str(action), Nv::Bool(held), rest @ ..]) if rest.len() <= 2 => {
                 let value = match rest.first() {
                     Some(value) => number(value).filter(|value| value.is_finite()),
                     None => Some(f64::from(u8::from(*held))),
+                };
+                let player = match rest.get(1) {
+                    Some(Nv::Int(player)) => u32::try_from(*player).ok().map(PlayerId),
+                    Some(_) => None,
+                    None => Some(PlayerId(1)),
                 };
                 let declared = self
                     .world
@@ -335,16 +351,33 @@ impl TestHost<'_> {
                     .settings
                     .actions
                     .contains_key(action.as_str());
-                match (declared, value) {
-                    (false, _) => Err(NyblError::runtime(
+                match (declared, value, player) {
+                    (false, ..) => Err(NyblError::runtime(
                         format!("unknown action `{action}`: add it to `actions` in game.ron"),
                         line,
                     )),
-                    (true, None) => Err(usage()),
-                    (true, Some(value)) => {
-                        self.world.set_action(action.as_str(), *held, value);
-                        Ok(Nv::None)
-                    }
+                    (true, Some(value), Some(player)) => self
+                        .world
+                        .set_player_action(player, action.as_str(), *held, value)
+                        .map(|()| Nv::None)
+                        .map_err(|problem| NyblError::runtime(problem, line)),
+                    _ => Err(usage()),
+                }
+            }
+            ("join_player", []) => self
+                .world
+                .join_player()
+                .map(|player| Nv::Int(i64::from(player.0)))
+                .map_err(|problem| NyblError::runtime(problem, line)),
+            ("leave_player", [Nv::Int(player)]) => {
+                let left = u32::try_from(*player)
+                    .is_ok_and(|player| self.world.leave_player(PlayerId(player)));
+                match left {
+                    true => Ok(Nv::None),
+                    false => Err(NyblError::runtime(
+                        format!("leave_player: there is no player {player}"),
+                        line,
+                    )),
                 }
             }
             ("seed", [Nv::Int(seed)]) => {
@@ -507,6 +540,7 @@ impl NyblHost for TestHost<'_> {
             &world.defs,
             &world.state,
             &world.scripts,
+            world.role,
             name,
             args,
             line,

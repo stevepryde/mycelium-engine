@@ -1,0 +1,8 @@
+(
+    description: "The game as a whole. Kept on the root entity, so it outlives scenes.",
+    replicated: true,
+    fields: (
+        players: (type: Int),
+        round: (type: Int),
+    ),
+)

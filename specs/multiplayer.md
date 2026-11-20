@@ -19,9 +19,9 @@ that process performs ([D-6](decisions.md)).
 - **NET-3** The server is a separate headless process and executable. The
   server role must run with no GPU and no window.
 - **NET-4** The server is authoritative. Clients send input and intent, never
-  state: after its hello a client sends only its input actions
-  ([D-38](decisions.md)), and a client that sends anything else is
-  disconnected with the world unchanged.
+  state: after its hello a client sends only its input actions and a
+  request for a fresh snapshot ([D-38](decisions.md)), and a client that
+  sends anything else is disconnected with the world unchanged.
 - **NET-5** The engine replicates the state that definitions mark as
   replicated: a component declared `replicated: true`, the engine's
   `transform` and drawing components, and every entity's existence, parent

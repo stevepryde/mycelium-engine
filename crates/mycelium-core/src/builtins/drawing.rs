@@ -56,7 +56,7 @@ pub(crate) fn declare(world: &mut World) {
     ];
     for def in defs {
         world
-            .declare_component(def)
+            .declare_component(def.with_replicated(true))
             .expect("built-in drawing components are valid and declared once");
     }
 }

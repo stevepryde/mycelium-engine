@@ -1,0 +1,11 @@
+(
+    description: "A shot. It flies up and is gone a fifth of a second later.",
+    components: (
+        transform: (),
+        motion: (velocity: (0.0, -300.0)),
+        timer: (interval: 0.2),
+        circle: (radius: 3.0),
+        shot: (),
+    ),
+    behaviours: ["shot"],
+)

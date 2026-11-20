@@ -21,12 +21,13 @@ use serde_json::Value as Json;
 use sgl_core::SplitMix64;
 
 use crate::defs::{
-    AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, Overrides, RecordDef, Settings,
+    AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, Overrides, RecordDef, Role, Settings,
+    Side,
 };
 use crate::diagnostics::Diagnostic;
 use crate::project::Files;
 use crate::step::{Queued, Target};
-use crate::value::{EntityId, FieldType, Value};
+use crate::value::{EntityId, FieldType, PlayerId, Value};
 use crate::wiring::{self, FileWiring, Program};
 use crate::world::State;
 
@@ -102,6 +103,11 @@ pub const HOST_API: &[HostFunction] = &[
         name: "components",
         signature: "components(name, ...)",
         description: "Declare the components this behaviour's handlers receive in `me`. Call once, at the top of the script.",
+    },
+    HostFunction {
+        name: "side",
+        signature: "side(name)",
+        description: "Declare where this behaviour runs: \"authority\" (standalone and server; what a script that says nothing gets), \"presentation\" (standalone and client) or \"any\" (every role). Call once, at the top of the script.",
     },
     HostFunction {
         name: "time",
@@ -210,13 +216,18 @@ pub const HOST_API: &[HostFunction] = &[
     },
     HostFunction {
         name: "action_held",
-        signature: "action_held(action) -> Bool",
-        description: "Whether an input action declared in game.ron is held.",
+        signature: "action_held(action, player?) -> Bool",
+        description: "Whether a player holds an input action declared in game.ron. Without `player`, or with 0: whether any player does.",
     },
     HostFunction {
         name: "action_value",
-        signature: "action_value(action) -> Float",
-        description: "The analog value of an input action: 1 or 0 for a key or button, the deflection for an axis.",
+        signature: "action_value(action, player?) -> Float",
+        description: "The analog value of a player's input action: 1 or 0 for a key or button, the deflection for an axis. Without `player`, or with 0: the value furthest from 0 that any player gives it.",
+    },
+    HostFunction {
+        name: "players",
+        signature: "players() -> [Int]",
+        description: "The numbers of the players, ascending: the local player (1) in a standalone game, every connected player on a server, and on a client only its own.",
     },
 ];
 
@@ -490,10 +501,26 @@ impl Script {
             return Err(problems);
         }
 
-        let mut host = Host::new(defs, None, None);
+        let mut host = Host::new(defs, None, None, Role::Standalone);
         let instance = NyblInstance::load(source, &mut host, &limits(&defs.settings))
             .map_err(|error| problem(&error))?;
 
+        let mut side = Side::default();
+        for (index, (name, line)) in host.sides.iter().enumerate() {
+            match Side::named(name) {
+                _ if index > 0 => problems.push(at(
+                    Some(*line),
+                    "`side` is declared twice: a behaviour has one side".to_string(),
+                )),
+                Some(named) => side = named,
+                None => problems.push(at(
+                    Some(*line),
+                    format!(
+                        "unknown side `{name}`: use \"authority\", \"presentation\" or \"any\""
+                    ),
+                )),
+            }
+        }
         let mut components = Vec::new();
         for (component, line) in host.declared {
             if !defs.components.contains_key(&component) {
@@ -582,6 +609,7 @@ impl Script {
         let def = BehaviourDef {
             name: name.to_string(),
             file: file.to_string(),
+            side,
             components,
             events: handlers.keys().cloned().collect(),
             modules: program.modules,
@@ -609,17 +637,19 @@ impl Script {
         self.reported.insert((module.to_string(), line))
     }
 
-    /// Run the handler for `event` on `entity`.
+    /// Run the handler for `event` on `entity`, in a world of `role`.
+    #[allow(clippy::too_many_arguments)]
     pub fn call<'a>(
         &mut self,
         defs: &'a Definitions,
         state: &'a State,
         scripts: &'a Scripts,
+        role: Role,
         behaviour: &'a BehaviourDef,
         entity: EntityId,
         event: &Queued,
     ) -> Outcome {
-        let mut host = Host::new(defs, Some((state, scripts)), Some(&behaviour.name));
+        let mut host = Host::new(defs, Some((state, scripts)), Some(&behaviour.name), role);
         let result = match self.handlers.get(&event.name) {
             None => Err(Failure {
                 module: String::new(),
@@ -996,8 +1026,12 @@ struct Host<'a> {
     /// The world as it is now and its scripts; `None` while the script is
     /// loading.
     world: Option<(&'a State, &'a Scripts)>,
+    /// The role of the world the script runs in.
+    role: Role,
     /// Components named by `components(..)` while loading, with the line.
     declared: Vec<(String, u32)>,
+    /// Sides named by `side(..)` while loading, with the line.
+    sides: Vec<(String, u32)>,
     rng: u64,
     next_id: u64,
     effects: Vec<(Effect, u32)>,
@@ -1035,9 +1069,10 @@ pub(crate) fn evaluate(
     defs: &Definitions,
     state: &State,
     scripts: &Scripts,
+    role: Role,
     source: &str,
 ) -> (Result<Json, Failure>, Requests) {
-    let mut host = Host::outside(defs, state, scripts, 0);
+    let mut host = Host::outside(defs, state, scripts, role, 0);
     let result = ReplSession::new()
         .eval(source, &mut host, &limits(&defs.settings))
         .map(|value| value.as_ref().map_or(Json::Null, to_json))
@@ -1048,16 +1083,18 @@ pub(crate) fn evaluate(
 /// Serve one host function called from outside a handler, by a caller
 /// that has taken `steps` so far. `None` when the host API has no such
 /// function.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn call_outside(
     defs: &Definitions,
     state: &State,
     scripts: &Scripts,
+    role: Role,
     name: &str,
     args: &[Nv],
     line: u32,
     steps: u64,
 ) -> (Option<Result<Nv, NyblError>>, Requests) {
-    let mut host = Host::outside(defs, state, scripts, steps);
+    let mut host = Host::outside(defs, state, scripts, role, steps);
     let result = host.call(name, args, line);
     (result, host.into_requests())
 }
@@ -1065,7 +1102,7 @@ pub(crate) fn call_outside(
 /// Load a file of functions that are called from outside a world: a test
 /// file. Its top level runs nothing, so it needs no world.
 pub(crate) fn load_functions(defs: &Definitions, source: &str) -> Result<NyblInstance, Failure> {
-    let mut host = Host::new(defs, None, None);
+    let mut host = Host::new(defs, None, None, Role::Standalone);
     NyblInstance::load(source, &mut host, &limits(&defs.settings))
         .map_err(|error| Failure::from_nybl(&error))
 }
@@ -1106,11 +1143,14 @@ impl<'a> Host<'a> {
         defs: &'a Definitions,
         world: Option<(&'a State, &'a Scripts)>,
         behaviour: Option<&'a str>,
+        role: Role,
     ) -> Self {
         Self {
             defs,
             world,
+            role,
             declared: Vec::new(),
+            sides: Vec::new(),
             rng: world.map_or(0, |(state, _)| state.rng),
             next_id: world.map_or(0, |(state, _)| state.next_id),
             effects: Vec::new(),
@@ -1125,8 +1165,14 @@ impl<'a> Host<'a> {
 
     /// A host for a caller that is not a handler and has taken `steps` so
     /// far.
-    fn outside(defs: &'a Definitions, state: &'a State, scripts: &'a Scripts, steps: u64) -> Self {
-        let mut host = Self::new(defs, Some((state, scripts)), Some(OUTSIDE));
+    fn outside(
+        defs: &'a Definitions,
+        state: &'a State,
+        scripts: &'a Scripts,
+        role: Role,
+        steps: u64,
+    ) -> Self {
+        let mut host = Self::new(defs, Some((state, scripts)), Some(OUTSIDE), role);
         host.outside = true;
         host.budget.set_steps(steps);
         host
@@ -1170,12 +1216,13 @@ impl<'a> Host<'a> {
             return answer(&ask.default);
         };
         let defs = self.defs;
+        let role = self.role;
         let mut answerers = state
             .alive(target)
             .into_iter()
             .flat_map(|entity| &entity.behaviours)
             .filter_map(|behaviour| defs.behaviours.get(behaviour))
-            .filter(|behaviour| behaviour.answers.contains(name));
+            .filter(|behaviour| role.runs(behaviour.side) && behaviour.answers.contains(name));
         let Some(answerer) = answerers.next() else {
             return answer(&ask.default);
         };
@@ -1298,15 +1345,25 @@ impl<'a> Host<'a> {
             if !HOST_API.iter().any(|function| function.name == name) {
                 return Ok(None);
             }
-            if name != "components" {
-                return Err(format!(
-                    "`{name}` can only be called from a handler, not while the script loads"
-                ));
-            }
-            for index in 0..args.len() {
-                let component = text(index)?;
-                self.budget.queue(component.len());
-                self.declared.push((component.to_string(), line));
+            match name {
+                "components" => {
+                    for index in 0..args.len() {
+                        let component = text(index)?;
+                        self.budget.queue(component.len());
+                        self.declared.push((component.to_string(), line));
+                    }
+                }
+                "side" => {
+                    count(1, 1)?;
+                    let side = text(0)?;
+                    self.budget.queue(side.len());
+                    self.sides.push((side.to_string(), line));
+                }
+                _ => {
+                    return Err(format!(
+                        "`{name}` can only be called from a handler, not while the script loads"
+                    ));
+                }
             }
             return Ok(Some(Nv::None));
         };
@@ -1371,6 +1428,15 @@ impl<'a> Host<'a> {
                 false => Ok(id),
             }
         };
+        // A client holds the server's entities and replicated values, and
+        // changes none of them.
+        let client = self.role == Role::Client;
+        let server_only = |what: &str| match client {
+            true => Err(format!(
+                "`{name}` is refused on a client: {what} is the server's to decide"
+            )),
+            false => Ok(()),
+        };
         let dt = 1.0 / f64::from(defs.settings.tick_rate);
         let id = |id: EntityId| Nv::Int(id.0 as i64);
         let ids = |ids: Vec<EntityId>| {
@@ -1378,15 +1444,17 @@ impl<'a> Host<'a> {
                 .map_err(|error| error.message)
         };
 
-        if matches!(name, "time" | "dt" | "tick" | "random" | "root" | "scene") {
+        if matches!(
+            name,
+            "time" | "dt" | "tick" | "random" | "root" | "scene" | "players"
+        ) {
             count(0, 0)?;
         }
         let result = match name {
-            "components" => {
-                return Err(
-                    "`components` must be called at the top of the script, not from a handler"
-                        .to_string(),
-                );
+            "components" | "side" => {
+                return Err(format!(
+                    "`{name}` must be called at the top of the script, not from a handler"
+                ));
             }
             "time" => Nv::Number(state.tick as f64 * dt),
             "dt" => Nv::Number(dt),
@@ -1458,6 +1526,7 @@ impl<'a> Host<'a> {
                     .collect())?
             }
             "spawn" | "spawn_child" => {
+                server_only("what exists")?;
                 let first = usize::from(name == "spawn_child");
                 count(first + 1, first + 2)?;
                 let parent = if first == 1 {
@@ -1483,6 +1552,7 @@ impl<'a> Host<'a> {
                 Nv::Int(self.next_id as i64 - 1)
             }
             "remove" => {
+                server_only("what exists")?;
                 count(1, 1)?;
                 let target = present(0)?;
                 if target == state.root {
@@ -1520,6 +1590,12 @@ impl<'a> Host<'a> {
                 })?;
                 let value = from_script(&args[3], &def.fields[index].ty)
                     .map_err(|problem| format!("{}.{field}: {problem}", def.name))?;
+                if client && def.replicated {
+                    return Err(format!(
+                        "`set` is refused on a client: `{}` is replicated, and only the server changes it. Change a component that is not replicated",
+                        def.name
+                    ));
+                }
                 let target = present(0)?;
                 let lacks =
                     |entity: &crate::world::Entity| !entity.components.contains_key(&def.name);
@@ -1536,6 +1612,7 @@ impl<'a> Host<'a> {
                 Nv::None
             }
             "load_scene" => {
+                server_only("the scene")?;
                 count(1, 1)?;
                 self.request(Effect::LoadScene(prefab(0)?), line);
                 Nv::None
@@ -1556,9 +1633,24 @@ impl<'a> Host<'a> {
                 }
                 self.put(target, ask, &params, line)?
             }
+            "players" => Nv::try_new_array(
+                state
+                    .players
+                    .keys()
+                    .map(|player| Nv::Int(i64::from(player.0)))
+                    .collect(),
+                line,
+            )
+            .map_err(|error| error.message)?,
             "action_held" | "action_value" => {
-                count(1, 1)?;
+                count(1, 2)?;
                 let action = text(0)?;
+                let player = match args.get(1) {
+                    None => 0,
+                    Some(Nv::Int(player)) => u32::try_from(*player)
+                        .map_err(|_| format!("{name}: there is no player {player}"))?,
+                    Some(_) => return Err(usage()),
+                };
                 if !defs.settings.actions.contains_key(action) {
                     let declared: Vec<&str> =
                         defs.settings.actions.keys().map(String::as_str).collect();
@@ -1570,10 +1662,24 @@ impl<'a> Host<'a> {
                         }
                     ));
                 }
-                let action = state.actions.get(action).copied().unwrap_or_default();
+                // Of one player, or of them all: held by any, and the value
+                // furthest from 0, the lowest-numbered player's on a tie.
+                let states = state
+                    .players
+                    .iter()
+                    .filter(|(id, _)| player == 0 || **id == PlayerId(player))
+                    .filter_map(|(_, player)| player.actions.get(action));
                 match name {
-                    "action_held" => Nv::Bool(action.held),
-                    _ => Nv::Number(action.value),
+                    "action_held" => Nv::Bool(states.into_iter().any(|action| action.held)),
+                    _ => {
+                        Nv::Number(states.fold(
+                            0.0,
+                            |furthest: f64, action| match action.value.abs() > furthest.abs() {
+                                true => action.value,
+                                false => furthest,
+                            },
+                        ))
+                    }
                 }
             }
             _ => return Ok(None),

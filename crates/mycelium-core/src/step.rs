@@ -9,6 +9,10 @@
 //! 5. Engine systems run, in the order they were added.
 //! 6. The queue is delivered until it is empty again.
 //! 7. Entities removed during the step are deleted.
+//! 8. An input action released before the step saw it held is released.
+//!
+//! A client's step is 3, 4, 7 and 8: its tick, scene and entities are the
+//! server's, and the systems are authority.
 //!
 //! Delivery takes events first in, first out. One event goes to its
 //! recipients in ascending entity id, and on one entity to its behaviours
@@ -19,9 +23,9 @@
 
 use serde::Serialize;
 
-use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, REMOVED, TICK};
+use crate::defs::{REMOVED, Role, TICK};
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
-use crate::script::{Effect, Requests};
+use crate::script::{Effect, Failure, Requests};
 use crate::trace::TraceCause;
 use crate::value::{EntityId, Value};
 use crate::world::{Cause, World};
@@ -91,72 +95,44 @@ impl World {
         Ok(())
     }
 
-    /// Set an input action's state, before a step. `held` is whether it
-    /// counts as pressed and `value` its analog value. The state stays as
-    /// set until it is set again. When `held` changes, `action_pressed` or
-    /// `action_released` is queued for every entity, to be delivered in the
-    /// next step. An action `game.ron` does not declare is reported and
-    /// ignored.
-    pub fn set_action(&mut self, action: &str, held: bool, value: f64) {
-        let problem = if !self.defs.settings.actions.contains_key(action) {
-            Some("is not declared: add it to `actions` in game.ron")
-        } else if !value.is_finite() {
-            Some("was given a value that is not a finite number")
-        } else {
-            None
-        };
-        if let Some(problem) = problem {
-            self.diagnostics.push(
-                DiagnosticKind::Input,
-                "game.ron",
-                None,
-                format!("input action `{action}` {problem}"),
-            );
-            return;
-        }
-        let state = self.state.actions.entry(action.to_string()).or_default();
-        let was_held = std::mem::replace(&mut state.held, held);
-        state.value = value;
-        if was_held != held {
-            let event = if held {
-                ACTION_PRESSED
-            } else {
-                ACTION_RELEASED
-            };
-            if self.defs.handled(event) {
-                let payload = vec![Value::Str(action.to_string())];
-                self.enqueue(event, Target::Broadcast, payload, None);
+    /// Advance the simulation by one fixed step.
+    ///
+    /// On a client this delivers what is waiting to the behaviours that
+    /// run there: the `spawned`, `removed` and `scene_loaded` of the server
+    /// state applied since the last step, the local player's action events
+    /// and `tick`. It advances nothing: the tick is the server's.
+    pub fn step(&mut self) {
+        let authority = self.role.is_authority();
+        if authority {
+            self.state.tick += 1;
+            if let Some(scene) = self.state.pending_scene.take()
+                && let Err(problem) = self.load_scene(&scene)
+            {
+                self.diagnostics
+                    .push(DiagnosticKind::Script, "", None, problem);
             }
         }
-    }
-
-    /// Advance the simulation by one fixed step.
-    pub fn step(&mut self) {
-        self.state.tick += 1;
-        if let Some(scene) = self.state.pending_scene.take()
-            && let Err(problem) = self.load_scene(&scene)
-        {
-            self.diagnostics
-                .push(DiagnosticKind::Script, "", None, problem);
-        }
-        if self.defs.handled(TICK) {
+        if self.defs.handled(TICK, self.role) {
             let dt = Value::Float(self.dt());
             self.enqueue(TICK, Target::Broadcast, vec![dt], None);
         }
         self.deliver_queue();
 
-        // The systems are taken out so each can be handed the world.
-        let mut systems = std::mem::take(&mut self.systems);
-        for system in &mut systems {
-            system.run(self);
+        if authority {
+            // The systems are taken out so each can be handed the world.
+            let mut systems = std::mem::take(&mut self.systems);
+            for system in &mut systems {
+                system.run(self);
+            }
+            systems.append(&mut self.systems);
+            self.systems = systems;
+            self.deliver_queue();
         }
-        systems.append(&mut self.systems);
-        self.systems = systems;
-        self.deliver_queue();
 
         self.finish_removals();
         self.chain.clear();
         self.delivered = 0;
+        self.finish_taps();
     }
 
     /// Queue an event. With a `cause` it joins that event's chain, and is
@@ -282,7 +258,8 @@ impl World {
         if self.trace.is_some() {
             self.trace_event(event, link);
         }
-        if !self.defs.handled(&event.name) {
+        let role = self.role;
+        if !self.defs.handled(&event.name, role) {
             return;
         }
         // An entity being removed hears `removed` and nothing else.
@@ -300,7 +277,7 @@ impl World {
                     .defs
                     .behaviours
                     .get(behaviour)
-                    .is_some_and(|def| def.events.contains(&event.name));
+                    .is_some_and(|def| role.runs(def.side) && def.events.contains(&event.name));
                 if handles {
                     recipients.push((id, behaviour.clone()));
                 }
@@ -330,10 +307,54 @@ impl World {
         ) else {
             return;
         };
-        let outcome =
-            script
-                .borrow_mut()
-                .call(&self.defs, &self.state, &self.scripts, def, id, event);
+        let mut outcome = script.borrow_mut().call(
+            &self.defs,
+            &self.state,
+            &self.scripts,
+            self.role,
+            def,
+            id,
+            event,
+        );
+        // A client holds the server's replicated state and changes none of
+        // it. The handler was shown a component its entity lacks with its
+        // default values, so that is what an unchanged one comes back as.
+        if self.role == Role::Client
+            && let Ok(returned) = &mut outcome.result
+        {
+            let held = self
+                .state
+                .entities
+                .get(&id)
+                .map(|entity| &entity.components);
+            let changed = returned.components.iter().find(|(name, values)| {
+                self.defs.components.get(name).is_some_and(|def| {
+                    def.replicated
+                        && match held.and_then(|components| components.get(name)) {
+                            Some(held) => held != values,
+                            None => def.defaults() != *values,
+                        }
+                })
+            });
+            match changed {
+                Some((name, _)) => {
+                    outcome.result = Err(Failure {
+                        module: String::new(),
+                        line: script.borrow().handler_line(&event.name),
+                        message: format!(
+                            "`on_{}` changed `{name}`, which is replicated: on a client only the server changes it. Change a component that is not replicated",
+                            event.name
+                        ),
+                    });
+                }
+                None => returned.components.retain(|(name, _)| {
+                    self.defs
+                        .components
+                        .get(name)
+                        .is_some_and(|def| !def.replicated)
+                }),
+            }
+        }
         if let Some(trace) = &mut self.trace {
             trace.begin_handler(id, behaviour);
         }

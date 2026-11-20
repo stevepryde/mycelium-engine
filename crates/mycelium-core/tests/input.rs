@@ -104,15 +104,42 @@ fn pressing_and_releasing_an_action_sends_one_event_each() {
     assert_eq!(float(&world, pilot, "pilot", "steer"), -0.25);
     assert_eq!(counts(&world), (1, 1, Some(Value::Bool(false))));
 
-    // Pressed and released between two steps: both are heard.
-    world.set_action("steer", true, 1.0);
+    assert_eq!(world.drain_diagnostics(), []);
+}
+
+/// D-35: an action pressed and released between two steps is held, with
+/// the value it was pressed with, for exactly one step, and is released in
+/// the step after.
+#[test]
+fn a_tap_between_two_steps_is_held_for_one_step() {
+    let mut world = load_clean(&[GAME, PILOT, PILOT_SCRIPT, PILOT_PREFAB]);
+    let pilot = world.spawn("pilot", None).unwrap();
+    let seen = |world: &mycelium_core::World| {
+        (
+            int(world, pilot, "pilot", "pressed"),
+            int(world, pilot, "pilot", "released"),
+            world.field(pilot, "pilot", "held").cloned(),
+            float(world, pilot, "pilot", "steer"),
+        )
+    };
+    world.set_action("jump", true, 1.0);
+    world.set_action("jump", false, 0.0);
+    world.set_action("steer", true, 0.75);
     world.set_action("steer", false, 0.0);
     world.step();
-    assert_eq!(counts(&world), (2, 2, Some(Value::Bool(false))));
-    assert_eq!(
-        world.field(pilot, "pilot", "last"),
-        Some(&Value::Str("steer".to_string()))
-    );
+    assert_eq!(seen(&world), (2, 0, Some(Value::Bool(true)), 0.75));
+    world.step();
+    assert_eq!(seen(&world), (2, 2, Some(Value::Bool(false)), 0.0));
+    world.step();
+    assert_eq!(seen(&world), (2, 2, Some(Value::Bool(false)), 0.0));
+
+    // Pressed again before the step, the release is taken back.
+    world.set_action("jump", true, 1.0);
+    world.set_action("jump", false, 0.0);
+    world.set_action("jump", true, 1.0);
+    world.step();
+    world.step();
+    assert_eq!(seen(&world), (3, 2, Some(Value::Bool(true)), 0.0));
     assert_eq!(world.drain_diagnostics(), []);
 }
 

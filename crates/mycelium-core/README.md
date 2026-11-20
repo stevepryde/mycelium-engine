@@ -1,9 +1,10 @@
 # mycelium-core
 
 The world, its definitions, project loading and hot reload, Nybl behaviour
-hosting and the fixed step; and the tools for checking a game: snapshot and
-restore, game tests, eval and the trace. No window, renderer, clock, socket
-or file watching; builds for `wasm32-unknown-unknown`.
+hosting and the fixed step; the roles a world runs in, its players,
+replication and the wire messages; and the tools for checking a game:
+snapshot and restore, game tests, eval and the trace. No window, renderer,
+clock, socket or file watching; builds for `wasm32-unknown-unknown`.
 
 This file is the reference for what goes in a game's content directory, how
 the engine runs it and how it is checked.
@@ -34,9 +35,9 @@ however you like.
   load it, report it or reload it. Only the test runner reads it. See Game
   tests.
 - The engine declares the component `transform`, the drawing components and
-  the events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`
-  and `action_released`. A game cannot redeclare anything the engine
-  declares, and cannot name a component `id`.
+  the events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`,
+  `action_released`, `player_joined` and `player_left`. A game cannot
+  redeclare anything the engine declares, and cannot name a component `id`.
 
 Load order is settings, components, events, asks, modules, behaviours,
 prefabs. A file that cannot be loaded is reported with its file, and its
@@ -96,6 +97,7 @@ converts. `NaN` and infinities are rejected. An `Entity` is none or an id of
 // health.component.ron
 (
     description: "Hit points.",
+    replicated: true,                  // default false
     fields: (
         hp: (type: Int, default: 10),
         regen: (type: Float),          // default 0.0
@@ -104,10 +106,15 @@ converts. `NaN` and infinities are rejected. An `Entity` is none or an id of
 )
 ```
 
+`replicated: true` makes a server send the component's values to its
+clients, where only the server changes them. Mark what a client's
+presentation reads. See Multiplayer.
+
 `transform` is declared by the engine: `position: Vec2` (default `(0, 0)`),
 `rotation: Float` in radians (default `0`), `scale: Vec2` (default
 `(1, 1)`). It is relative to the parent entity. An entity without a
-`transform` contributes nothing to its children's placement.
+`transform` contributes nothing to its children's placement. It is
+replicated.
 
 ## Events
 
@@ -132,8 +139,10 @@ Engine events:
 | `spawned` | none | to each entity built from a prefab, parent before child |
 | `removed` | none | to an entity being removed and each descendant, children first |
 | `scene_loaded` | `scene: Str` | to every entity, after a scene's entities exist |
-| `action_pressed` | `action: Str` | to every entity, when an input action becomes held |
-| `action_released` | `action: Str` | to every entity, when an input action stops being held |
+| `action_pressed` | `action: Str`, `player: Int` | to every entity, when a player's input action becomes held |
+| `action_released` | `action: Str`, `player: Int` | to every entity, when a player's input action stops being held |
+| `player_joined` | `player: Int` | to every entity, when a player joins |
+| `player_left` | `player: Int` | to every entity, when a player leaves |
 
 Scripts cannot send an event the engine declares: `send` and `send_to` fail
 at their line. That is every event above, the events of the built-in systems
@@ -208,6 +217,9 @@ pub fn on_move(me, event) {
 
 - `components(..)`, once at the top, names the components the handlers
   receive. Each must be declared.
+- `side("authority")`, `side("presentation")` or `side("any")`, once at
+  the top, says which roles run the behaviour. One that says nothing is
+  `authority`. See Multiplayer.
 - A handler is `pub fn on_<event>(me, event)`. `<event>` must be a declared
   event. An answer is `pub fn answer_<ask>(me, params)`; see Asks. Any other
   `pub fn` is an error; helper functions are plain `fn`.
@@ -296,6 +308,7 @@ line.
 | Function | Does |
 | --- | --- |
 | `components(name, ...)` | Declares the handlers' components. Top of the script only. |
+| `side(name)` | Declares where the behaviour runs: `"authority"`, `"presentation"` or `"any"`. Top of the script only. |
 | `time() -> Float` | Simulated seconds since the world began: `tick() / tick_rate`. |
 | `dt() -> Float` | Length of one step in seconds. |
 | `tick() -> Int` | Number of the current step, starting at 1. |
@@ -317,8 +330,9 @@ line.
 | `set(id, component, field, value)` | Requests a change to one field of another entity. |
 | `load_scene(prefab)` | Requests a scene change at the start of the next step. |
 | `ask(id, ask, params?) -> answer` | Puts an ask to one entity and returns its answer at once. See Asks. |
-| `action_held(action) -> Bool` | Whether an input action is held. |
-| `action_value(action) -> Float` | An input action's analog value. |
+| `action_held(action, player?) -> Bool` | Whether a player holds an input action. Without `player`, or with `0`: whether any player does. |
+| `action_value(action, player?) -> Float` | A player's analog value of an input action. Without `player`, or with `0`: the value furthest from 0 that any player gives it, the lowest-numbered player's on a tie. |
+| `players() -> [Int]` | The players' numbers, ascending. |
 | `print(value)` | Reported as a `Log` diagnostic. |
 
 `payload` and `params` are `{"field": value}`; fields left out take their
@@ -333,6 +347,9 @@ are written first and then its requests are applied in the order it made
 them.
 `set` on an entity that is gone, and `remove` of one that is gone, do
 nothing.
+
+On a client `spawn`, `spawn_child`, `remove`, `load_scene` and a `set` of a
+replicated component fail at their line. See Multiplayer.
 
 ## Asks
 
@@ -448,8 +465,8 @@ Reach is by name: a function that mentions a name may reach every function,
 method and constant of that name in the script and its modules. The wiring
 can therefore hold more than a run would do, never less.
 
-`World::definitions().behaviours` holds each behaviour's side (`events`,
-`sends` by handled event, `answers`, `puts`, `modules`). `World::wiring()`
+`World::definitions().behaviours` holds each behaviour's part of it
+(`events`, `sends` by handled event, `answers`, `puts`, `modules`). `World::wiring()`
 turns it round: for each event who handles and sends it, for each ask who
 answers and puts it, and the cycles.
 
@@ -462,24 +479,48 @@ diagnostic naming each event and the behaviour that carries it to the
 next, at the handler of a script that was just loaded. For every send that
 lies on a cycle, the shortest cycle through it is listed.
 
-## Input actions
+## Players and input actions
 
 Scripts read input as named actions, never keys or buttons. `game.ron`
-declares the actions and what is bound to each. The client turns bindings
-into calls to `World::set_action(action, held, value)` before each step.
+declares the actions and what is bound to each. Input belongs to a player.
 
-- An action's state is world state: whether it is held, and its analog
-  value (1 or 0 for a key or button, the deflection for an axis). It stays
-  as set until it is set again.
+- **Players are numbered from 1.** A standalone world has one, the local
+  player, player 1. A server has one for each connection: a player that
+  joins takes the lowest number that is free. A client knows only its own.
+  `players()` lists them.
+- `player_joined` and `player_left` are sent to every entity, with the
+  number in `event.player`. In a standalone game the local player's
+  `player_joined` is queued when the game loads, behind the start scene's
+  `spawned` and `scene_loaded`, so the start scene hears it in the first
+  step. A player that leaves first releases every action it holds, each
+  with its `action_released`.
+- A player is there from the moment it joins, before its `player_joined`
+  is delivered: `players()` already lists it. A handler that gives each
+  player something should check that the player has none yet.
+- **Each player has its own state for every action**: whether it is held,
+  and its analog value (1 or 0 for a key or button, the deflection for an
+  axis). It stays as set until it is set again.
+  `World::set_player_action(player, action, held, value)` sets it, before a
+  step; `World::set_action(action, held, value)` sets the local player's,
+  which is what a client's own keys and buttons drive.
 - When `held` changes, `action_pressed` or `action_released` is sent to
-  every entity, with the action's name in `event.action`. They are
-  delivered at the start of the next step, before `tick`, in the order the
-  changes were made.
-- `action_held(name)` and `action_value(name)` read the state from any
-  handler or answer.
+  every entity, with the action's name in `event.action` and the player's
+  number in `event.player`. They are delivered at the start of the next
+  step, before `tick`, in the order the changes were made.
+- **A tap is held for one step.** An action that becomes held and is
+  released again before the next step still counts as held for that step,
+  with the value it was pressed with. It is released when the step ends,
+  and `action_released` is delivered in the step after. Pressed again
+  before the step, it simply stays held.
+- `action_held(name, player)` and `action_value(name, player)` read one
+  player's state from any handler or answer; a player that is not there
+  holds nothing. Without a player, or with `0`, they read all the players:
+  held by any, and the value furthest from 0.
 - An action that `game.ron` does not declare is an error in a script, at
-  the line that names it. Set from the app, it is reported as an `Input`
-  diagnostic and ignored.
+  the line that names it. `set_player_action` refuses it, a value that is
+  not finite and a player that is not there, and returns why;
+  `set_action` reports the same as an `Input` diagnostic. Either way
+  nothing changes.
 
 ## Events and delivery
 
@@ -516,10 +557,14 @@ One call to `World::step` is one fixed step of `1 / tick_rate` seconds:
 5. Engine systems (Rust) run, in the order they were added.
 6. The queue is delivered until it is empty again.
 7. Entities removed during the step are deleted.
+8. Input actions released before the step saw them held are released.
 
 Time is the tick counter and randomness is one stream seeded when the world
 is created, so the same seed and the same events from outside give the same
-world.
+world, standalone and on a server.
+
+A client's step is 3, 4, 7 and 8. Its tick, scene and entities are the
+server's, and systems do not run there. See Multiplayer.
 
 ## Diagnostics
 
@@ -529,12 +574,12 @@ Each has a `kind`, `file` (path in the content directory), `line` and
 
 | Kind | Means |
 | --- | --- |
-| `Content` | A file could not be loaded. |
+| `Content` | A file could not be loaded; or, on a client, a reload left it with content the server's state no longer fits. |
 | `Script` | A handler failed, or a request could not be carried out. |
 | `EventDropped` | An event was dropped at a loop bound. |
 | `Log` | A script called `print`. |
 | `Wiring` | A load or reload made a cycle in the event wiring possible. |
-| `Input` | The app set an input action that `game.ron` does not declare, or gave it a value that is not finite. |
+| `Input` | The app set an input action that `game.ron` does not declare, gave it a value that is not finite, or set one on a server, which has no local player. |
 
 ## Hot reload
 
@@ -547,7 +592,7 @@ What is loaded again is what derives from the change, and nothing else:
 
 | Changed | Loaded again |
 | --- | --- |
-| A behaviour script | That behaviour. |
+| A behaviour script | That behaviour, its `side` included. |
 | A module | The module and every behaviour that imports it, directly or through another module. |
 | A component | The component and the prefabs that give it values. Behaviours are not. |
 | An event or ask | The declaration. Behaviours are not. |
@@ -647,13 +692,13 @@ A snapshot holds everything that persists from one step to the next:
 
 | Field | Holds |
 | --- | --- |
-| `format` | `1`. |
+| `format` | `2`. |
 | `tick` | Steps taken. |
 | `rng` | The random stream's position. |
 | `next_id` | The id the next entity takes. Ids are never reused. |
 | `root`, `scene`, `scene_name` | The root entity, the scene entity and the scene's prefab. |
 | `pending_scene` | A scene change a handler asked for, due when the next step starts. |
-| `actions` | Each input action that has been set: `held` and `value`. |
+| `players` | Each player: `id` and `actions`, each input action that has been set for it with `held` and `value`, and for a tap that is waiting for its step `fresh` and `release`. |
 | `queue` | The events waiting for the next step, in order: `name`, `target` (an entity id, or `null` for a broadcast) and `payload`. |
 | `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. A removed entity keeps its `parent`, which no longer lists it. |
 
@@ -689,6 +734,9 @@ when:
 A prefab that has been edited or deleted since does not stop a restore:
 the entities come back as they were, and are not brought to the edit.
 
+A client refuses every restore: its state is the server's. A world that
+replicates sends its clients a snapshot after a restore, not a delta.
+
 ## Game tests
 
 A test file is `<name>.test.nybl`, anywhere in the content directory. Each
@@ -718,6 +766,10 @@ pub fn test_holding_up_climbs() {
   prefab is not built and `start_scene` is not loaded. The test puts in
   what it needs with `spawn` or `load_scene`. Nothing carries over from one
   test to the next.
+- The world is standalone: every behaviour runs, whatever its side. It has
+  the local player, player 1, whose `player_joined` the first `step`
+  delivers, ahead of everything the test has queued. `join_player` adds
+  more.
 - A test takes no parameters. A helper is a plain `fn`; any other `pub fn`
   is an error. The top level holds `fn`, `const`, `struct`, `enum`,
   methods and `use`: a top-level `let`, or any other statement, is an
@@ -739,8 +791,8 @@ pub fn test_holding_up_climbs() {
 
 ### Test host API
 
-A test has the whole host API of a behaviour except `components`, and no
-`me`. Unlike in a handler, **every request is carried out at once**:
+A test has the whole host API of a behaviour except `components` and `side`,
+and no `me`. Unlike in a handler, **every request is carried out at once**:
 `spawn` returns the id of an entity that exists, `set` has changed the
 field and `load_scene` has loaded the scene when the call returns. As in a
 game, `spawned` and the events a test sends are delivered by the next
@@ -756,7 +808,9 @@ On top of that (`TEST_API`):
 | Function | Does |
 | --- | --- |
 | `step(n?)` | Advances the world by `n` fixed steps, from 1 to 100,000; one if left out. |
-| `set_action(action, held, value?)` | Sets an input action declared in `game.ron`, as the client does. `value` defaults to 1 when held and 0 when not. |
+| `set_action(action, held, value?, player?)` | Sets an input action declared in `game.ron`, as the client does. `value` defaults to 1 when held and 0 when not; `player` to the local player, 1. |
+| `join_player() -> Int` | Adds a player, as a connection to a server does, and returns its number. |
+| `leave_player(player)` | Removes a player, as a closed connection does. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
 | `assert(condition, message?)` | Fails unless `condition` is `true`. |
 | `assert_eq(actual, expected)` | Fails unless the two are equal. See Comparing. |
@@ -815,6 +869,166 @@ to plain JSON:
 - `content`: what loading the game's content reported, once for the whole
   run.
 
+## Multiplayer
+
+One simulation, three roles. `World::new(seed)` makes a standalone world;
+`World::with_role(seed, role)` makes one for any role.
+
+| `Role` | Runs | Entities | Players |
+| --- | --- | --- | --- |
+| `Standalone` | every behaviour, the systems | its own | the local player, 1 |
+| `Server` | every behaviour but `presentation`, the systems | its own | one for each that joins |
+| `Client` | `presentation` and `any` behaviours | a copy of the server's | its own |
+
+### Sides
+
+A behaviour says what it needs with `side(..)` at the top of its script:
+
+| Side | Needs | Runs |
+| --- | --- | --- |
+| `side("authority")`, or nothing | to decide what happens | standalone, server |
+| `side("presentation")` | to show what happened | standalone, client |
+| `side("any")` | neither | every role |
+
+- An entity has the same behaviours in every role. The role decides which
+  of them run: their handlers, and their answers. An ask whose answerer
+  does not run in this role returns its default.
+- `definitions().behaviours[name].side` holds each behaviour's side.
+- Attaching a behaviour gives the entity the components it declares, on
+  the server too. A client holds less; see below.
+
+### Replicated state
+
+A server sends its clients:
+
+- every entity: that it exists, its parent and its behaviours;
+- the values of the components declared `replicated: true`. The engine's
+  `transform`, `rect`, `circle`, `sprite`, `text` and `camera` are; its
+  `motion`, `collider` and `timer` are not;
+- the root, the scene and its prefab name, and the tick.
+
+Nothing else crosses: not the other components, not events, not the random
+stream, not input, not which prefab an entity was built from.
+
+### A client's world
+
+A client loads the same content and builds nothing from it. It has no
+entity, not even the root, until a snapshot arrives; then its entities are
+the server's, with the server's ids.
+
+- **What runs.** `presentation` and `any` behaviours. They hear `spawned`
+  when an entity appears, `removed` when it goes, `scene_loaded` when the
+  scene is another one, the local player's `action_pressed` and
+  `action_released`, `tick` once for each step the client takes, and the
+  game events sent on the client itself, which stay there. Systems do not
+  run. No player joins or leaves there.
+- **What an entity has.** Its replicated components, and, with default
+  values, the components that are not replicated and that its behaviours
+  running here declare. Those are the client's own: they keep their
+  values through everything the server sends, for as long as a behaviour
+  running here declares them. Any other component is not there: `get`
+  returns `none`.
+- **Behaviours** are the server's list, by name. One the client has not
+  loaded, because the two reloaded at different moments, is kept and runs
+  from the reload that loads it.
+- **What it may change.** Only components that are not replicated. A
+  handler that returns `me` with a replicated component changed fails,
+  like any failing handler; so do `spawn`, `spawn_child`, `remove`,
+  `load_scene` and a `set` of a replicated component, at their line. Eval
+  and the Rust write API refuse the same.
+- **Time.** `tick()` and `time()` are those of the server state held. A
+  client's own step advances neither.
+- **Input.** `set_action` sets the local player's actions, which is what
+  `action_held` and `action_value` read there. Sending them to the server
+  is the session's work.
+- **Reload** works as everywhere, except that an edited prefab changes no
+  entity there: the server's reload does that, and replicates it. If the
+  content then no longer fits the state held (a replicated component is
+  gone, is no longer replicated, or has other fields), the client reports
+  it as a `Content` diagnostic, goes on running what it has under the new
+  definitions, and waits for a snapshot.
+
+### Replication
+
+```rust
+// The server, each step, after input, joins and leaves:
+server.step();
+match server.replicate() {
+    Update::Delta(bytes) => { /* to every client that has had a snapshot */ }
+    Update::Snapshot(bytes) => { /* to every client */ }
+}
+// To a client that has just joined, or has fallen behind:
+let bytes = server.replication_snapshot();
+
+// The client, between two of its steps, in the order they arrived:
+client.begin_session(player)?;       // on the server's welcome
+client.apply_snapshot(&bytes)?;
+client.apply_delta(&bytes)?;
+client.step();
+```
+
+- `replicate()` gives the update of one step: what changed in replicated
+  state since the last call. The world keeps a copy of what it last sent
+  and compares against it, so one delta serves every client.
+- `replication_snapshot()` is the state as of the last `replicate()`,
+  whenever it is called: a client given it can apply the next delta. Before
+  the first `replicate()` it is the state as it is.
+- **`Update::Snapshot` means every client needs it.** No delta leads from
+  what the clients hold to the state now. That is the first update, the
+  update after a reload changed the layout (a replicated component was
+  added, removed, marked or unmarked, or its fields changed), and the
+  update after `World::restore`.
+- **A snapshot describes itself.** It carries its layout: every replicated
+  component's name, and its fields' names and types. A client lays that
+  over what it has loaded, by name; field order does not matter. A delta
+  names the layout it was taken under.
+- Each state sent has a number, one more than the last. A client that
+  applies a snapshot and then every delta after it, in order, holds exactly
+  the server's replicated state after each.
+- **What does not fit is refused**, with the reason, and the client's world
+  is exactly as it was. A snapshot: a component in its layout is not
+  declared here, is not replicated here, or has other fields or types; a
+  value is not of its field's type; its entities do not hold together. A
+  delta: it is not the next in sequence, was taken under another layout
+  than the snapshot held, or changes what is not there. Bytes that are cut
+  short or spoiled are refused the same way and never panic, and no count
+  in them is believed past the bytes that are there.
+- **After a refusal the client waits for a snapshot.** No later delta
+  applies. `awaiting_snapshot()` says why it waits, and is `None` while it
+  holds state deltas apply to. It also waits before its first snapshot and
+  after a reload that no longer fits. A client cannot ask for a snapshot:
+  the session reconnects, or the server sends one.
+- `begin_session(player)` starts over: the client's player takes the
+  number given, the entities held from a session before are removed, and
+  the client waits for a snapshot.
+- Applying changes the world between two steps, like anything else from
+  outside. What was drawn before it is where interpolation starts from.
+
+### Wire messages
+
+`mycelium_core::wire` holds the messages and their bytes, and no transport.
+
+| Message | From | Holds |
+| --- | --- | --- |
+| `ClientMessage::Hello` | client | `protocol`: its `PROTOCOL_VERSION`. `content`: its `content_hash`. |
+| `ClientMessage::Input` | client | The input actions that changed, in order: `action`, `held`, `value`. |
+| `ServerMessage::Welcome` | server | `player`: the client's player number. |
+| `ServerMessage::Refused` | server | `reason`: why the hello was refused. |
+| `ServerMessage::Snapshot` | server | The bytes of `replication_snapshot()` or `Update::Snapshot`. |
+| `ServerMessage::Delta` | server | The bytes of `Update::Delta`. |
+
+- `encode()` gives a message's bytes and `decode(bytes)` reads them back.
+  `decode` is safe on any bytes: what is not exactly one message is refused
+  with a reason.
+- A hello is a byte of 1, the version as four bytes, low byte first, and
+  the 32 bytes of the hash, in every protocol version, so that a server can
+  tell a client of another version why it is refused.
+- `content_hash(source)` is the hash of what a bundle ships: every file of
+  the content but its `.test.nybl` files, by path and bytes. A content
+  directory and the bundle packed from it hash the same.
+- `PROTOCOL_VERSION` covers these messages and the bytes of replicated
+  state.
+
 ## Eval
 
 `World::eval(source)` evaluates a Nybl snippet against the live world,
@@ -826,8 +1040,9 @@ let read = world.eval(r#"get(root(), "score")"#)?;
 world.eval(r#"set(root(), "score", "right", 5)"#)?;
 ```
 
-- The snippet has the host API of a behaviour except `components`, and no
-  `me`. It may `use` the game's modules.
+- The snippet has the host API of a behaviour except `components` and
+  `side`, and no `me`. It may `use` the game's modules. On a client it is
+  refused what a handler there is refused.
 - It returns the value of its last expression as plain JSON, `null` if it
   does not end in one, and what it printed, as `output`. A record is an
   object, a `Vec2` is `{"x", "y"}`, an entity is its id.
@@ -926,9 +1141,16 @@ for report in world.drain_diagnostics() { /* show it */ }
   `field`, `transform`, `world_transform`, `parent`, `children`,
   `behaviours`, `entity_info` (serialises to plain JSON), `definitions`
   (settings, components, events, asks, modules, prefabs, behaviours),
-  `wiring`, `HOST_API`, `TEST_API`.
-- Write: `send`, `set_action`, `spawn`, `remove`, `load_scene`,
-  `create_entity`, `insert_component`, `set_field`.
+  `wiring`, `role`, `players`, `local_player`, `HOST_API`, `TEST_API`.
+- Write: `send`, `set_action`, `set_player_action`, `join_player`,
+  `leave_player`, `spawn`, `remove`, `load_scene`, `create_entity`,
+  `insert_component`, `set_field`.
+- Replicate: `replicate` and `replication_snapshot` where the world has
+  authority; `begin_session`, `apply_snapshot`, `apply_delta` and
+  `awaiting_snapshot` on a client. See Multiplayer.
+- A system added with `add_system` is authority: a client does not run it.
+  A component declared from Rust is replicated when its definition is
+  made `.with_replicated(true)`.
 - Reload: `reload(&source, &changed_paths)`, between steps.
 - Check: `snapshot` and `restore`, `eval`, `set_tracing` and `trace`, all
   between steps; `run_tests(&source, filter)`, which makes its own worlds.

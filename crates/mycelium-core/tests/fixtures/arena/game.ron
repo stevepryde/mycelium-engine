@@ -1,0 +1,15 @@
+// A small game for several players, used by the engine's own tests. Each
+// player has an avatar it steers and fires shots from; `next` moves the
+// game to its other scene.
+(
+    title: "Arena",
+    start_scene: "arena",
+    root: "session",
+    tick_rate: 60,
+    actions: (
+        left: ["KeyA"],
+        right: ["KeyD"],
+        fire: ["Space"],
+        next: ["Enter"],
+    ),
+)

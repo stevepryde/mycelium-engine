@@ -156,14 +156,16 @@ a new one instead of rewriting it.
   number. `action_pressed` and `action_released` carry the player,
   `action_held` and `action_value` take an optional player and mean any
   player without one, and `player_joined` and `player_left` are engine
-  events. Input actions are the only thing a client sends after its hello.
+  events. After its hello a client sends only its input actions and a
+  request for a fresh snapshot.
   *Why:* the same script serves one keyboard and several connections, and a
   client has no message that could carry state.
 - **D-39** The server sends a joining client a full snapshot of replicated
   state and then one delta per step, reliably and in order. A snapshot
   describes its own layout, a client applies only what fits the definitions
-  it has loaded, and the server sends a new snapshot when its layout changes
-  or a client falls behind. A client draws the server's state as it arrives,
+  it has loaded, and the server sends a new snapshot when its layout
+  changes, when a client falls behind and when a client that could not apply
+  what it was sent asks for one. A client draws the server's state as it arrives,
   without prediction.
   *Why:* ordered deltas need no acknowledgement bookkeeping, and a
   self-describing snapshot keeps a server and client that hot reload at

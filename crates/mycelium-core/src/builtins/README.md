@@ -1,10 +1,15 @@
 # Built-in components and events
 
 The engine declares these in every game, beside `transform` and the engine
-events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed` and
-`action_released`. A game cannot redeclare any of them, and scripts cannot
-send `collision` or `timer`. Use them in prefabs and in a behaviour's
-`components(..)` like any other component.
+events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`,
+`action_released`, `player_joined` and `player_left`. A game cannot
+redeclare any of them, and scripts cannot send `collision` or `timer`. Use
+them in prefabs and in a behaviour's `components(..)` like any other
+component.
+
+The drawing components and `transform` are replicated: a server sends them
+to its clients. `motion`, `collider` and `timer` are not, and their systems
+run only where the world has authority: standalone and on a server.
 
 Coordinates are canvas units, y down. Every field is optional in a prefab;
 leave one out and it takes the default shown.

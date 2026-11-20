@@ -22,12 +22,71 @@ pub const SPAWNED: &str = "spawned";
 pub const REMOVED: &str = "removed";
 /// Engine event: broadcast after a scene is loaded. Payload `scene`.
 pub const SCENE_LOADED: &str = "scene_loaded";
-/// Engine event: broadcast when an input action becomes held. Payload
-/// `action`.
+/// Engine event: broadcast when a player's input action becomes held.
+/// Payload `action` and `player`.
 pub const ACTION_PRESSED: &str = "action_pressed";
-/// Engine event: broadcast when an input action stops being held. Payload
-/// `action`.
+/// Engine event: broadcast when a player's input action stops being held.
+/// Payload `action` and `player`.
 pub const ACTION_RELEASED: &str = "action_released";
+/// Engine event: broadcast when a player joins. Payload `player`.
+pub const PLAYER_JOINED: &str = "player_joined";
+/// Engine event: broadcast when a player leaves. Payload `player`.
+pub const PLAYER_LEFT: &str = "player_left";
+
+/// The role a process runs its world in ([`crate::World::with_role`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Role {
+    /// Authority and presentation in one process: a solo game.
+    Standalone,
+    /// Authority without presentation.
+    Server,
+    /// Presentation of a copy of a server's replicated state.
+    Client,
+}
+
+impl Role {
+    /// Whether a world in this role decides what happens: it runs the
+    /// engine's systems and the game's logic, and owns every entity.
+    pub fn is_authority(self) -> bool {
+        self != Role::Client
+    }
+
+    /// Whether a world in this role runs the handlers and answers of a
+    /// behaviour on `side`.
+    pub fn runs(self, side: Side) -> bool {
+        match (self, side) {
+            (Role::Standalone, _) | (_, Side::Any) => true,
+            (Role::Server, side) => side == Side::Authority,
+            (Role::Client, side) => side == Side::Presentation,
+        }
+    }
+}
+
+/// What a behaviour needs of the process it runs in, stated with
+/// `side(..)` at the top of its script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    /// It decides what happens: it runs standalone and on a server.
+    #[default]
+    Authority,
+    /// It shows what happened: it runs standalone and on a client.
+    Presentation,
+    /// It needs neither: it runs in every role.
+    Any,
+}
+
+impl Side {
+    /// The side `side(..)` names in a script.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        match name {
+            "authority" => Some(Side::Authority),
+            "presentation" => Some(Side::Presentation),
+            "any" => Some(Side::Any),
+            _ => None,
+        }
+    }
+}
 
 /// What a content file is, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -105,6 +164,10 @@ pub struct RecordDef {
     /// The declaring file; `None` when the engine declares it.
     pub file: Option<String>,
     pub fields: Vec<FieldDef>,
+    /// For a component: a server sends its values to clients, and a client
+    /// cannot change them. Always `false` for an event.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replicated: bool,
 }
 
 impl RecordDef {
@@ -123,7 +186,14 @@ impl RecordDef {
                     default,
                 })
                 .collect(),
+            replicated: false,
         }
+    }
+
+    /// This component, replicated or not: see [`Self::replicated`].
+    pub fn with_replicated(mut self, replicated: bool) -> Self {
+        self.replicated = replicated;
+        self
     }
 
     pub fn field_index(&self, name: &str) -> Option<usize> {
@@ -138,19 +208,28 @@ impl RecordDef {
     }
 
     /// Read a declaration: `(description: "..", <fields_key>: (name: (type:
-    /// T, default: v), ..))`.
+    /// T, default: v), ..))`. A component, whose fields are under `fields`,
+    /// may also say `replicated: true`.
     pub(crate) fn from_ron(
         name: &str,
         file: &str,
         node: &Node,
         fields_key: &str,
     ) -> Result<Self, ron::Error> {
-        let top = node.as_struct(&["description", fields_key])?;
+        let component = fields_key == "fields";
+        let top = match component {
+            true => node.as_struct(&["description", "replicated", fields_key])?,
+            false => node.as_struct(&["description", fields_key])?,
+        };
         Ok(Self {
             name: name.to_string(),
             description: description(&top)?,
             file: Some(file.to_string()),
             fields: fields_from_ron(top.get(fields_key))?,
+            replicated: match top.get("replicated") {
+                Some(node) => node.as_bool()?,
+                None => false,
+            },
         })
     }
 
@@ -253,6 +332,7 @@ impl AskDef {
                 description: description(&top)?,
                 file: Some(file.to_string()),
                 fields: fields_from_ron(top.get("params"))?,
+                replicated: false,
             },
             answer,
             default,
@@ -509,6 +589,8 @@ impl PrefabNode {
 pub struct BehaviourDef {
     pub name: String,
     pub file: String,
+    /// The roles its handlers and answers run in.
+    pub side: Side,
     /// The components its handlers receive, in declared order.
     pub components: Vec<String>,
     /// The events it handles.
@@ -547,8 +629,15 @@ impl Definitions {
                 ("rotation", FieldType::Float, Value::Float(0.0)),
                 ("scale", FieldType::Vec2, Value::Vec2(1.0, 1.0)),
             ],
-        );
+        )
+        .with_replicated(true);
         defs.components.insert(transform.name.clone(), transform);
+        let action = || {
+            vec![
+                ("action", FieldType::Str, Value::Str(String::new())),
+                ("player", FieldType::Int, Value::Int(0)),
+            ]
+        };
         for event in [
             RecordDef::builtin(
                 TICK,
@@ -572,13 +661,23 @@ impl Definitions {
             ),
             RecordDef::builtin(
                 ACTION_PRESSED,
-                "Broadcast when an input action becomes held. `action` is its name.",
-                vec![("action", FieldType::Str, Value::Str(String::new()))],
+                "Broadcast when a player's input action becomes held. `action` is its name and `player` the player's number.",
+                action(),
             ),
             RecordDef::builtin(
                 ACTION_RELEASED,
-                "Broadcast when an input action stops being held. `action` is its name.",
-                vec![("action", FieldType::Str, Value::Str(String::new()))],
+                "Broadcast when a player's input action stops being held. `action` is its name and `player` the player's number.",
+                action(),
+            ),
+            RecordDef::builtin(
+                PLAYER_JOINED,
+                "Broadcast when a player joins: the local player when a standalone game starts, and each connection on a server. `player` is the player's number.",
+                vec![("player", FieldType::Int, Value::Int(0))],
+            ),
+            RecordDef::builtin(
+                PLAYER_LEFT,
+                "Broadcast when a player leaves, after the actions the player held are released. `player` is the player's number.",
+                vec![("player", FieldType::Int, Value::Int(0))],
             ),
         ] {
             defs.events.insert(event.name.clone(), event);
@@ -586,11 +685,11 @@ impl Definitions {
         defs
     }
 
-    /// Whether any loaded behaviour handles `event`.
-    pub(crate) fn handled(&self, event: &str) -> bool {
+    /// Whether a behaviour that runs in `role` handles `event`.
+    pub(crate) fn handled(&self, event: &str, role: Role) -> bool {
         self.behaviours
             .values()
-            .any(|behaviour| behaviour.events.contains(event))
+            .any(|behaviour| role.runs(behaviour.side) && behaviour.events.contains(event))
     }
 }
 

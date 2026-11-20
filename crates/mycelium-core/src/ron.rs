@@ -100,6 +100,13 @@ impl Node {
         }
     }
 
+    pub fn as_bool(&self) -> Result<bool, Error> {
+        match &self.kind {
+            Kind::Bool(value) => Ok(*value),
+            _ => Err(self.expected("`true` or `false`")),
+        }
+    }
+
     pub fn as_int(&self) -> Result<i64, Error> {
         match &self.kind {
             Kind::Int(value) => Ok(*value),

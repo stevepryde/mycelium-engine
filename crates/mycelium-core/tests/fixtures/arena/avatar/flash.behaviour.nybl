@@ -1,0 +1,29 @@
+side("presentation")
+components("flash", "avatar")
+
+pub fn on_spawned(me, event) {
+    me.flash.appeared += 1
+    return me
+}
+
+pub fn on_tick(me, event) {
+    me.flash.frames += 1
+    return me
+}
+
+pub fn on_action_pressed(me, event) {
+    if event.action == "fire" && event.player == me.avatar.player {
+        me.flash.fired += 1
+    }
+    return me
+}
+
+// The avatar is going, and its components with it: the root keeps count,
+// unless the whole world is going.
+pub fn on_removed(me, event) {
+    let hud = get(root(), "hud")
+    if hud != none {
+        set(root(), "hud", "farewells", hud.farewells + 1)
+    }
+    return me
+}

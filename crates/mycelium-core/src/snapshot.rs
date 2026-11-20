@@ -3,7 +3,8 @@
 //! A snapshot holds everything that persists from one step to the next and
 //! nothing else: the entities with their components, hierarchy, behaviours
 //! and the prefab each was built from, the scene, the tick, the random
-//! stream's position, input actions and the events waiting to be delivered.
+//! stream's position, the players with their input actions and the events
+//! waiting to be delivered.
 //! Definitions and scripts are not in it. They come from content, so a
 //! snapshot is restored into a world that has the same content loaded.
 //!
@@ -16,13 +17,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
-use crate::defs::RecordDef;
+use crate::defs::{RecordDef, Role};
 use crate::step::{Queued, Target};
-use crate::value::{EntityId, FieldType, Value};
-use crate::world::{Action, Entity, Origin, State, World};
+use crate::value::{EntityId, FieldType, PlayerId, Value};
+use crate::world::{Action, Entity, Origin, Player, State, World};
 
-/// The snapshot format this build writes and reads.
-const FORMAT: u32 = 1;
+/// The snapshot format this build writes and reads. Format 1 held one set
+/// of input actions, for a world without players.
+const FORMAT: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,10 +40,19 @@ struct Snapshot {
     scene_name: Option<String>,
     /// A scene change a script asked for, applied when the next step starts.
     pending_scene: Option<String>,
-    actions: BTreeMap<String, Action>,
+    /// The players, in ascending order.
+    players: Vec<SavedPlayer>,
     /// The events waiting to be delivered, first in first.
     queue: Vec<SavedEvent>,
     entities: Vec<SavedEntity>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPlayer {
+    id: PlayerId,
+    /// The input actions that have been set for the player, by name.
+    actions: BTreeMap<String, Action>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,7 +133,14 @@ impl World {
             scene: state.scene,
             scene_name: state.scene_name.clone(),
             pending_scene: state.pending_scene.clone(),
-            actions: state.actions.clone(),
+            players: state
+                .players
+                .iter()
+                .map(|(id, player)| SavedPlayer {
+                    id: *id,
+                    actions: player.actions.clone(),
+                })
+                .collect(),
             queue,
             entities,
         };
@@ -137,7 +155,15 @@ impl World {
     /// behaviour, input action or pending scene that is not declared, or a
     /// value that is missing, unknown or of the wrong type for its field.
     /// So is one whose entities do not hold together as a hierarchy.
+    ///
+    /// A client refuses every snapshot: its state is the server's. A world
+    /// that replicates sends a full snapshot next, not a delta.
     pub fn restore(&mut self, snapshot: &str) -> Result<(), String> {
+        if self.role == Role::Client {
+            return Err(
+                "a client holds the server's state, and takes it only from the server".to_string(),
+            );
+        }
         let snapshot: Snapshot = serde_json::from_str(snapshot)
             .map_err(|error| format!("the snapshot cannot be read: {error}"))?;
         if snapshot.format != FORMAT {
@@ -205,12 +231,24 @@ impl World {
                 link: None,
             });
         }
-        if let Some(name) = snapshot
-            .actions
-            .keys()
-            .find(|name| !defs.settings.actions.contains_key(*name))
-        {
-            return Err(format!("input action `{name}` is not declared in game.ron"));
+        let mut players = BTreeMap::new();
+        for saved in snapshot.players {
+            let id = saved.id;
+            if let Some(name) = saved
+                .actions
+                .keys()
+                .find(|name| !defs.settings.actions.contains_key(*name))
+            {
+                return Err(format!("input action `{name}` is not declared in game.ron"));
+            }
+            let player = Player {
+                actions: saved.actions,
+            };
+            if id.0 == 0 || players.insert(id, player).is_some() {
+                return Err(format!(
+                    "player {id} is in the snapshot twice, or is not numbered from 1"
+                ));
+            }
         }
         if let Some(prefab) = &snapshot.pending_scene
             && !defs.prefabs.contains_key(prefab)
@@ -231,10 +269,13 @@ impl World {
             tick: snapshot.tick,
             rng: snapshot.rng,
             queue,
-            actions: snapshot.actions,
+            players,
         };
         self.chain.clear();
         self.delivered = 0;
+        // The next delta would not say in what order a parent lists its
+        // children, which a restored world may have changed.
+        self.baseline = None;
         Ok(())
     }
 }

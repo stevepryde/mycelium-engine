@@ -415,7 +415,7 @@ pub struct Wiring {
 
 impl World {
     /// Who handles and sends each event, who answers and puts each ask, and
-    /// the cycles among the events. Each behaviour's own side of it is in
+    /// the cycles among the events. Each behaviour's own part of it is in
     /// its [`BehaviourDef`].
     pub fn wiring(&self) -> Wiring {
         let mut wiring = Wiring::default();

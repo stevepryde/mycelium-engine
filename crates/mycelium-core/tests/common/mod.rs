@@ -1,7 +1,10 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
-use mycelium_core::{Diagnostic, DiagnosticKind, EntityId, MemorySource, Value, World};
+use mycelium_core::{
+    ContentSource, Diagnostic, DiagnosticKind, DiskSource, EntityId, EntityInfo, MemorySource,
+    Role, Value, World,
+};
 
 /// In-memory content. A `game.ron` of all defaults is added unless one is
 /// given.
@@ -57,4 +60,54 @@ pub fn only(world: &World, component: &str) -> EntityId {
         "expected one entity with `{component}`, found {found:?}"
     );
     found[0]
+}
+
+/// The fixture game `tests/fixtures/<name>`, held in memory so that a test
+/// can edit it.
+pub fn fixture(name: &str) -> MemorySource {
+    let root = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    let disk = DiskSource::new(root);
+    let mut source = MemorySource::new();
+    for path in disk.list().unwrap() {
+        source = source.with(&path, disk.read(&path).unwrap());
+    }
+    source
+}
+
+/// A world in `role` with `source` loaded, which must load cleanly.
+pub fn world_in(role: Role, source: &MemorySource) -> World {
+    let mut world = World::with_role(7, role);
+    world.load_project(source);
+    assert_eq!(world.drain_diagnostics(), [], "the content should load");
+    world
+}
+
+/// What a world holds of replicated state: the tick, root and scene, and
+/// every entity with its parent, children, behaviours and the values of
+/// its replicated components.
+pub type Replicated = (
+    u64,
+    EntityId,
+    Option<EntityId>,
+    Option<String>,
+    Vec<EntityInfo>,
+);
+
+pub fn replicated(world: &World) -> Replicated {
+    let defs = world.definitions();
+    let entities = world.entities().map(|id| {
+        let mut info = world.entity_info(id).unwrap();
+        // The prefab an entity was built from is the authority's business.
+        info.prefab = None;
+        info.components
+            .retain(|name, _| defs.components[name].replicated);
+        info
+    });
+    (
+        world.tick(),
+        world.root(),
+        world.scene(),
+        world.scene_name().map(str::to_string),
+        entities.collect(),
+    )
 }

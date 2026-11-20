@@ -8,6 +8,26 @@
 
 use crate::{ContentSource, MemorySource};
 
+/// The hash of the content a bundle ships: every file of `source` but its
+/// game tests, by path and bytes, in path order. A content directory and
+/// the bundle packed from it hash the same, so a client and a server can
+/// tell whether they run the same game.
+pub fn content_hash(source: &dyn ContentSource) -> Result<[u8; 32], String> {
+    let mut paths = source.list()?;
+    paths.retain(|path| crate::testing::test_name(path).is_none());
+    paths.sort();
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        let data = source.read(&path)?;
+        // Lengths first, so no two sets of files run together the same.
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(&(data.len() as u64).to_le_bytes());
+        hasher.update(&data);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// The bundle's file name beside an exported executable or web page.
 pub const BUNDLE_FILE: &str = "game.bundle";
 

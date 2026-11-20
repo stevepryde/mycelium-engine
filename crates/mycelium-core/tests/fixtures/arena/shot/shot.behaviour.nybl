@@ -1,0 +1,6 @@
+components("shot")
+
+pub fn on_timer(me, event) {
+    remove(me.id)
+    return me
+}
