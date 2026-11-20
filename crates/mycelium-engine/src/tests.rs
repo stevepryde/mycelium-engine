@@ -8,6 +8,7 @@ use mycelium_core::MemorySource;
 
 use crate::client::Game;
 
+mod network;
 mod server;
 
 /// A game built from in-memory content, collecting its reports.
@@ -17,7 +18,7 @@ fn game(files: &[(&str, &str)]) -> Game {
         .fold(MemorySource::new(), |source, (path, text)| {
             source.with(path, *text)
         });
-    let mut game = Game::new(Arc::new(source), "game/".to_string(), 7);
+    let mut game = Game::new(Arc::new(source), "game/".to_string(), 7, None);
     game.process.collected = Some(Vec::new());
     game
 }
@@ -154,7 +155,7 @@ fn a_game_read_from_its_bundle_draws_as_it_does_from_disk() {
     let disk = mycelium_core::DiskSource::new(&content);
     let bundle = mycelium_core::pack_bundle(&disk).unwrap();
     std::fs::write(release.join(mycelium_core::BUNDLE_FILE), bundle).unwrap();
-    let Some(from_disk) = render(Game::new(Arc::new(disk), "game/".into(), 7)) else {
+    let Some(from_disk) = render(Game::new(Arc::new(disk), "game/".into(), 7, None)) else {
         return;
     };
 
@@ -163,7 +164,7 @@ fn a_game_read_from_its_bundle_draws_as_it_does_from_disk() {
     let source = crate::process::bundle_in(&release)
         .unwrap()
         .expect("a bundle");
-    let from_bundle = render(Game::new(Arc::new(source), "game/".into(), 7)).unwrap();
+    let from_bundle = render(Game::new(Arc::new(source), "game/".into(), 7, None)).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 
     assert_near(&from_bundle, (100, 100), INK, "the sprite's texture");
@@ -600,7 +601,7 @@ mod editor {
         for (path, text) in LAMP_GAME {
             write(path, text);
         }
-        let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7);
+        let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7, None);
         game.process.collected = Some(Vec::new());
         let (mut app, mut client) = driven(game);
         call(&mut app, &mut client, "pause", json!({}));

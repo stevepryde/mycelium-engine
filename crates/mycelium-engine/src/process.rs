@@ -13,9 +13,6 @@ pub(crate) type Source = Arc<dyn ContentSource + Send + Sync>;
 /// wraps it in a `Game`, the server in a `Server`.
 pub(crate) struct Process {
     pub(crate) world: World,
-    /// Read again after loading by a client, for textures, and by an
-    /// editor build, to reload and to run game tests.
-    #[cfg_attr(not(any(feature = "client", feature = "editor")), allow(dead_code))]
     pub(crate) source: Source,
     /// Prefix that turns a content path into a project path: `game/`.
     pub(crate) label: String,
@@ -57,6 +54,21 @@ impl Process {
     pub(crate) fn title(&self) -> &str {
         let title = &self.world.definitions().settings.title;
         if title.is_empty() { "Mycelium" } else { title }
+    }
+
+    /// The hash a session tells the other end which content this process
+    /// runs with. Content that cannot be read is reported, and hashes like
+    /// no other.
+    pub(crate) fn content_hash(&mut self) -> [u8; 32] {
+        mycelium_core::content_hash(self.source.as_ref()).unwrap_or_else(|problem| {
+            self.reports.push(Diagnostic {
+                kind: mycelium_core::DiagnosticKind::Content,
+                file: String::new(),
+                line: None,
+                message: format!("the content cannot be compared with the other end's: {problem}"),
+            });
+            [0; 32]
+        })
     }
 
     /// One fixed step of the world.

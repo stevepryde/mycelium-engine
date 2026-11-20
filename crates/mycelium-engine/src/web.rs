@@ -23,7 +23,7 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
     wasm_bindgen_futures::spawn_local(async move {
         let started = match fetch_bundle().await.and_then(|bytes| unpack_bundle(&bytes)) {
             Ok(source) => {
-                let game = Game::new(Arc::new(source), label, seed());
+                let game = Game::new(Arc::new(source), label, seed(), server().as_deref());
                 let config = game.config.clone();
                 mycelium_client::run(config, game).map_err(Error::Client)
             }
@@ -34,6 +34,15 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+/// The server the page address names: `?connect=<host[:port]>`, or a
+/// `ws://` or `wss://` URL there, percent-encoded as a query value is.
+fn server() -> Option<String> {
+    let query = web_sys::window()?.location().search().ok()?;
+    web_sys::UrlSearchParams::new_with_str(&query)
+        .ok()?
+        .get("connect")
 }
 
 /// The bundle's bytes, from a URL relative to the page.

@@ -50,6 +50,15 @@ message. A lane holding anything unacknowledged admits a message only within
 its 256 KiB outbound bound, so a large message waits (`WouldBlock`) until the
 lane drains. The server takes at most 24 UDP and 32 WebSocket connections.
 
+Lane 0, which carries the session, holds 8192 messages (`INBOUND_MESSAGES`)
+and 8 MiB (`INBOUND_BYTES`) for an end between two of its polls, beside one
+message of up to 4 MiB: eight seconds of deltas at 1000 steps a second, over
+two minutes of them at 60. At the bound UDP and native WebSocket hold the
+sender back. A browser cannot: one that is sent more between two polls is
+disconnected (`InboundOverflow`), its player leaves, and it joins again as a
+new one. A tab in the background runs about once a second, so the bound is
+what keeps it joined. The memory is used only while messages wait.
+
 ## Session
 
 Every message goes reliably, in order, on lane 0.

@@ -5,14 +5,22 @@ calls the entry point of its role: `run` loads the content, opens the
 window, runs the fixed step and draws the world; `serve` loads the same
 content and steps the world with no window and no GPU.
 
+A process runs in one role, and which is decided outside `game/`:
+
+| Role | Started by | World |
+| --- | --- | --- |
+| standalone | `run`, with no `--connect` | its own |
+| server | `serve`, listening on `--port <n>` (7777) | its own, sent to its clients |
+| client | `run` with `--connect <host[:port]>`, or `?connect=` in a browser | a copy of its server's |
+
 ## Features
 
 There is no default feature: a shell names its role's.
 
 | Feature | Adds |
 | --- | --- |
-| `client` | `run`: the window or canvas, rendering and input (`mycelium-client`, so wgpu and winit). |
-| `server` | `serve`: the headless fixed-step loop (`mycelium-server`). Without `client` the build compiles neither wgpu nor winit. Native only. |
+| `client` | `run`: the window or canvas, rendering and input (`mycelium-client`, so wgpu and winit), standalone or as a server's client (`mycelium-net`). |
+| `server` | `serve`: the headless fixed-step loop (`mycelium-server`) and the listener (`mycelium-net`). Without `client` the build compiles neither wgpu nor winit. Native only. |
 | `editor` | For either role, the control channel (`mycelium-editor`): connects out to the dev host when started by one, polls it between steps (also while paused), answers its tools and receives file-change notices. Without it the crate does not depend on `mycelium-editor` and has no control channel. Native only. |
 
 The dev host builds shells with `--features editor`; export builds without.
@@ -45,9 +53,9 @@ mycelium-engine = { workspace = true, features = ["client"] }
 
 A server shell is the same with `serve` and `features = ["server"]`.
 
-`run(content_dir)` runs a standalone process until its window closes, and
-`serve(content_dir)` a server until it is killed. Where they read the game
-from:
+`run(content_dir)` runs a standalone process or a client until its window
+closes, and `serve(content_dir)` a server until it is killed. Where they
+read the game from:
 
 - Built without `editor` (an exported release, or `cargo run -p client`):
   `game.bundle` beside the executable when there is one, so a release needs
@@ -59,8 +67,13 @@ from:
 
 A game that cannot be read is `Error::Content`, whose message names the
 bundle or directory and what is wrong with it; arguments the process cannot
-use are `Error::Arguments`; window, GPU and renderer failures are
-`Error::Client` (with `client`).
+use are `Error::Arguments`; a server that cannot listen is `Error::Listen`,
+which names the port; window, GPU and renderer failures are `Error::Client`
+(with `client`).
+
+`run` takes `--connect <host[:port]>` and nothing else; `serve` takes
+`--port <n>` and nothing else. Any other argument is refused, before the
+game is loaded.
 
 The content directory is relative to the working directory; the dev host
 starts processes in the project root, so it is usually `"game"`. Every
@@ -84,11 +97,47 @@ those with `side("presentation")`, and steps it at `tick_rate` from the
 monotonic clock (`mycelium-server` has the loop). Nothing is drawn and no
 input is read. Diagnostics go where a standalone game's go.
 
-- `--port <n>` names the port, 7777 without it. A value that is not a port
-  number, and any other argument, is refused before the game is loaded.
-  Nothing listens on the port yet: sessions are not wired in.
-- Once running it prints one line to stdout: the title, the tick rate and
-  the port.
+- It listens for UDP and WebSocket clients on one port number
+  (`mycelium_net::listen`): `--port <n>`, 7777 without it, and any free port
+  with `--port 0`. A port it cannot listen on is an error that names it.
+- Once listening it prints one line to stdout: the title, the port it got
+  and the tick rate. Each thing the session does after that is one more
+  line: a player joined or left, a client was refused and why.
+- Every wake of the loop, also while paused, it takes what the clients sent
+  (`ServerSession::receive`): hellos, input and closed connections. After
+  every step it sends (`ServerSession::send`), so a client gets one delta
+  for each step. While an agent has it paused it sends at the tick rate all
+  the same: that is what welcomes a client that joins meanwhile, carries
+  what a tool changed and keeps the connections alive.
+- A client is compared by `content_hash` of what the server has loaded, and
+  after a hot reload by the hash of what it then holds. Players that have
+  joined stay.
+
+## Client of a server
+
+`run` with `--connect <host[:port]>` builds the world with `Role::Client`
+and keeps a `ClientSession` with that server: UDP for `host[:port]` (port
+7777 when it names none), WebSocket for a `ws://` URL. Only the
+`presentation` and `any` behaviours run; the entities are the server's.
+
+- Each frame begins by taking what the server sent. Each step gives the
+  declared actions to the world, as standalone, and to the session, which
+  sends the server what changed.
+- **While it has not joined, the reason is on the canvas**: `Connecting to
+  <address>` at first, and after a failure why it is not connected, in the
+  middle of the canvas over whatever was last drawn. That is the server's
+  own words when it refused the client (the game's files differ, another
+  engine version, no room). The client tries again every two seconds and
+  joins without a restart when the server is there. A `screenshot` shows the
+  message. Each change (connecting, joined as which player, not connected
+  and why) is also logged once, where a script's `print` goes.
+- **What is drawn follows the server's state as it arrives**, not this
+  process's own steps: from where a thing is drawn when new state arrives,
+  it moves to its new place over the length of one step. State from another
+  session (the server was restarted) or from an earlier tick (the server
+  restored a snapshot) is drawn where it is at once.
+- A hot reload gives the session the hash of what is now loaded, for its
+  next hello, and asks for a snapshot if the world waits for one.
 
 ## Running in a browser
 
@@ -107,6 +156,10 @@ module), `run` starts the game on the page and returns at once.
   there too.
 - When the browser has no WebGPU, or the bundle cannot be fetched or read,
   the page says so in place of the game.
+- `?connect=<host[:port]>` in the page address makes the page a client of
+  that server, over WebSocket (`wss://` on an `https:` page); the value may
+  also be a `ws://` or `wss://` URL, percent-encoded. Without it the page
+  runs standalone.
 - The `editor` feature is native only: a browser build has no control
   channel.
 
@@ -156,19 +209,26 @@ Controller bindings match every connected controller.
 A `files_changed` notice from the dev host is applied when the next frame
 starts (on a server, at the next wake of its loop), between steps and also
 while paused: the paths under the content directory go to `World::reload`,
-and on a client a changed image is loaded again. A changed `game.ron`
-applies `title`, `actions`, `background` and the loop bounds at once;
-`canvas` (on a client), `tick_rate`, `start_scene` and `root` take a
+and a process with a window loads a changed image again. A changed
+`game.ron` applies `title`, `actions`, `background` and the loop bounds at
+once; `canvas` (with a window), `tick_rate`, `start_scene` and `root` take a
 restart, which `reload_status` says. The dev host sends the notice for an
 edit ahead of any tool call made after it, so that call sees the edit; a
 `screenshot` is answered with the frame drawn after it arrived.
 
 ## MCP tools the game answers (editor builds)
 
-A standalone game answers them all. A server answers all but `screenshot`,
-`inject_input` and `block_real_input`, which need a window or input
-devices: it refuses those with an error that says to call them on a
-client.
+A standalone game answers them all.
+
+- A server answers all but `screenshot`, `inject_input` and
+  `block_real_input`, which need a window or input devices: it refuses
+  those with an error that says to call them on a client.
+- A client answers all but those that change the server's world: `pause`,
+  `resume`, `step`, `load_scene`, `spawn_prefab` and `restore_world` are
+  refused with an error that says to call them on the server process. Its
+  `inject_input` is its own player's input on the server, `eval` reads its
+  copy of the world and may change only what is not replicated, and
+  `block_real_input` is lifted with `blocked: false`.
 
 | Tool | Does |
 | --- | --- |
@@ -180,7 +240,7 @@ client.
 | `performance` | Tick, paused, entity count, and mean and max step times over the last 120; with a window also fps and frame times |
 | `query_entities` | Id, prefab, parent and component names; filter by `component` or `prefab` (substring); `limit` (default 100) |
 | `inspect_entity` | One entity's components and values, parent, children, behaviours and world transform |
-| `scene_info` | The process's role (`standalone`, `server` or `client`), current scene and its entity, start scene, root entity, tick, paused, every prefab |
+| `scene_info` | The process's role (`standalone`, `server` or `client`), its `players` (on a server those that have joined), on a client its `connection` (connecting, joined as which player, or why not), current scene and its entity, start scene, root entity, tick, paused, every prefab |
 | `load_scene` | Replace the scene with a prefab now |
 | `spawn_prefab` | Spawn a prefab under the scene, optionally at `x`, `y` relative to it |
 | `eval` | `World::eval` of `code`: its value as JSON and what it printed, or the failing line |
@@ -205,6 +265,9 @@ cargo run -p demo-server                    # the same game, headless
 cargo run -p demo-dev                       # dev host: MCP at http://127.0.0.1:7811/mcp
 ```
 
-`myce.ron` names the roles `standalone` and `server`.
+`myce.ron` names the roles `standalone`, `server` and `client`; the server
+listens on port 7812 and the clients connect to it there. Flipping the lamp
+on any client flips it for all: the lamp's behaviour runs on the server and
+the colours it sets are replicated.
 
 Set `CARGO_TARGET_DIR` to the engine's `target/` to share its build.

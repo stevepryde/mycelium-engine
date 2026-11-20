@@ -20,6 +20,8 @@ mod client_tools;
 mod draw;
 #[cfg(any(feature = "client", feature = "server"))]
 mod process;
+#[cfg(feature = "client")]
+mod remote;
 #[cfg(feature = "server")]
 mod server;
 #[cfg(test)]
@@ -44,6 +46,8 @@ pub enum Error {
     Content(String),
     /// The process was started with arguments it cannot use.
     Arguments(String),
+    /// A server could not listen on its port.
+    Listen(String),
     /// The window, the GPU or the renderer failed.
     #[cfg(feature = "client")]
     Client(mycelium_client::Error),
@@ -54,6 +58,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Content(problem) => write!(f, "This game could not be loaded: {problem}"),
             Self::Arguments(problem) => problem.fmt(f),
+            Self::Listen(problem) => write!(f, "This server could not start: {problem}"),
             #[cfg(feature = "client")]
             Self::Client(error) => error.fmt(f),
         }

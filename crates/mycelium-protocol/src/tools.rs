@@ -58,7 +58,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "scene_info",
-            "Read the process's role (standalone, server or client), the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
+            "Read the process's role (standalone, server or client), its players, on a client its connection to the server, the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
             json!({}),
             &[],
         ),
@@ -81,22 +81,27 @@ pub fn game_tools() -> Vec<ToolDef> {
             &[],
         ),
         // Control
-        tool("pause", "Pause the simulation.", json!({}), &[]),
+        tool(
+            "pause",
+            "Pause the simulation. A client refuses it: call it on the server.",
+            json!({}),
+            &[],
+        ),
         tool(
             "resume",
-            "Resume the simulation, and give real input back if `block_real_input` blocked it.",
+            "Resume the simulation, and give real input back if `block_real_input` blocked it. A client refuses it: call it on the server.",
             json!({}),
             &[],
         ),
         tool(
             "step",
-            "Pause the simulation if it is running, then advance it by a number of fixed ticks, spread over frames so the window keeps drawing. Answers once every tick has run, leaving it paused. Calls made meanwhile wait behind it.",
+            "Pause the simulation if it is running, then advance it by a number of fixed ticks, spread over frames so the window keeps drawing. Answers once every tick has run, leaving it paused. Calls made meanwhile wait behind it. A client refuses it: call it on the server.",
             json!({ "ticks": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Ticks to advance (default 1)." } }),
             &[],
         ),
         tool(
             "inject_input",
-            "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused. A server has no input devices: call it on a client.",
+            "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused. On a client it is that client's player on the server. A server has no input devices: call it on a client.",
             json!({
                 "action": { "type": "string", "description": "Input action name from game.ron." },
                 "state": { "type": "string", "enum": ["press", "release", "tap"], "description": "Default tap." }
@@ -111,19 +116,19 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "eval",
-            "Evaluate a Nybl snippet against the live world, with the behaviour host API but no `me`. Returns its last expression's value as JSON and what it printed. Its requests (set, spawn, send, ...) are carried out when it ends; a snippet that fails changes nothing. Changes made this way are not saved to files.",
+            "Evaluate a Nybl snippet against the live world, with the behaviour host API but no `me`. Returns its last expression's value as JSON and what it printed. Its requests (set, spawn, send, ...) are carried out when it ends; a snippet that fails changes nothing. Changes made this way are not saved to files. On a client it reads the copy of the server's world and may change only what is not replicated.",
             json!({ "code": { "type": "string", "description": "Nybl source, e.g. `get(root(), \"score\")`." } }),
             &["code"],
         ),
         tool(
             "load_scene",
-            "Load a scene, replacing the current one.",
+            "Load a scene, replacing the current one. A client refuses it: call it on the server.",
             json!({ "scene": { "type": "string", "description": "Name of the scene's prefab." } }),
             &["scene"],
         ),
         tool(
             "spawn_prefab",
-            "Spawn a single prefab into the current scene and return its entity id.",
+            "Spawn a single prefab into the current scene and return its entity id. A client refuses it: call it on the server.",
             json!({
                 "prefab": { "type": "string", "description": "Prefab name." },
                 "x": { "type": "number", "description": "Position relative to the scene; default the prefab's." },
@@ -140,7 +145,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "restore_world",
-            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions.",
+            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions. A client refuses it: call it on the server.",
             json!({ "snapshot": { "type": "string", "description": "Snapshot name; default the latest." } }),
             &[],
         ),

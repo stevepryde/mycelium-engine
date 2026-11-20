@@ -58,6 +58,15 @@ impl Game {
     /// devices, otherwise on the world.
     fn answer(&mut self, request: Request, ctx: &mut Ctx<'_>) {
         match request.tool.as_str() {
+            tool @ ("pause" | "resume" | "step" | "load_scene" | "spawn_prefab"
+            | "restore_world")
+                if self.remote.is_some() =>
+            {
+                let message = format!(
+                    "`{tool}` changes the server's world, and this process is a client: call it on the server process"
+                );
+                request.respond(ToolOutcome::Error { message });
+            }
             "screenshot" => self.tools.screenshots.push(request),
             "inject_input" => {
                 let result = self.inject_input(&request.args, ctx);
@@ -105,6 +114,12 @@ impl Game {
         }
         if before.title != after.title {
             ctx.set_title(self.process.title());
+        }
+        if let Some(remote) = &mut self.remote {
+            // The next hello carries what is loaded now, and a world left
+            // waiting for a snapshot asks for one.
+            let content = self.process.content_hash();
+            remote.set_content(content);
         }
         // The canvas is sized when the window opens.
         let restart = if before.canvas != after.canvas {

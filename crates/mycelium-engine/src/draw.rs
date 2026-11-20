@@ -76,6 +76,21 @@ impl Drawing {
         }
     }
 
+    /// Where every drawn thing is `alpha` of the way from before to now.
+    pub(crate) fn shown(&self, world: &World, alpha: f32) -> HashMap<EntityId, Transform> {
+        world
+            .entities()
+            .filter(|id| is_drawn(world, *id))
+            .map(|id| (id, self.placed(world, id, alpha)))
+            .collect()
+    }
+
+    /// Draw from `shown` on to where the world places things now. Empty,
+    /// everything is drawn where it is.
+    pub(crate) fn start_from(&mut self, shown: HashMap<EntityId, Transform>) {
+        self.previous = shown;
+    }
+
     /// Fill `frame` with the world drawn `alpha` of the way from before the
     /// latest step to now.
     pub(crate) fn draw(
@@ -218,6 +233,51 @@ impl Drawing {
         if self.reported.insert(key.to_string()) {
             reports.push(report("", message()));
         }
+    }
+}
+
+/// Draw `message` over everything, in the middle of the canvas, on as many
+/// lines as its width takes.
+pub(crate) fn message(frame: &mut Frame, message: &str) {
+    const SIZE: f32 = 18.0;
+    const LINE: f32 = SIZE * 1.4;
+    const PAD: f32 = 12.0;
+    // Above every item a game draws.
+    const Z: f32 = 1.0e6 - 2.0;
+    // The bundled font's average glyph, as a share of its size.
+    const GLYPH: f32 = 0.48;
+    let canvas = frame.canvas_size();
+    let fits = (((canvas.x - 4.0 * PAD) / (SIZE * GLYPH)) as usize).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for word in message.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= fits => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    let longest = lines.iter().map(|line| line.chars().count()).max();
+    let width = longest.unwrap_or(0) as f32 * SIZE * GLYPH + 2.0 * PAD;
+    let height = lines.len() as f32 * LINE + 2.0 * PAD;
+    let center = canvas * 0.5;
+    frame.push_screen(
+        Z,
+        Drawable::rect(center, Vec2::new(width, height), [0.0, 0.0, 0.0, 0.75]),
+    );
+    let top = center.y - height * 0.5 + PAD + (LINE - SIZE) * 0.5;
+    for (row, text) in lines.into_iter().enumerate() {
+        frame.push_screen(
+            Z + 1.0,
+            Drawable::Text {
+                text,
+                position: Vec2::new(center.x, top + row as f32 * LINE),
+                size: SIZE,
+                color: [1.0, 1.0, 1.0, 1.0],
+                align: Align::Center,
+            },
+        );
     }
 }
 

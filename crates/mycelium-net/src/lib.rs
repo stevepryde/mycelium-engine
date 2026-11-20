@@ -7,8 +7,8 @@
 use std::net::Ipv6Addr;
 
 use sgl_net::ClientIo;
-use sgl_net::ReliableConfig;
 use sgl_net::websocket::WebSocketIdentity;
+use sgl_net::{LaneConfig, RELIABLE_LANES, ReliableConfig};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -32,11 +32,31 @@ pub const DEFAULT_PORT: u16 = 7777;
 /// Largest reliable message, so a full world snapshot travels as one.
 pub const MAX_MESSAGE_BYTES: usize = 4 << 20;
 
+/// Messages the session's lane holds for an end between two of its polls:
+/// eight seconds of deltas at 1000 steps a second, the highest `tick_rate`,
+/// and over two minutes of them at 60.
+pub const INBOUND_MESSAGES: usize = 8_192;
+
+/// Bytes of messages the session's lane holds between two polls, beside one
+/// message of up to [`MAX_MESSAGE_BYTES`].
+pub const INBOUND_BYTES: usize = 8 << 20;
+
 /// Lane settings both ends use: `sgl-net`'s defaults with a
-/// [`MAX_MESSAGE_BYTES`] cap.
+/// [`MAX_MESSAGE_BYTES`] cap, and on lane 0, which carries the session,
+/// room for [`INBOUND_MESSAGES`] and [`INBOUND_BYTES`] between two polls.
+///
+/// A browser cannot slow its sender, and a tab in the background runs about
+/// once a second: a server that sends more than the lane holds meanwhile
+/// disconnects it. The other transports hold the sender back at the bound
+/// instead. Nothing is allocated until messages wait.
 pub const RELIABLE: ReliableConfig = ReliableConfig {
     max_message_bytes: MAX_MESSAGE_BYTES,
-    ..ReliableConfig::DEFAULT
+    lanes: {
+        let mut lanes = [LaneConfig::DEFAULT; RELIABLE_LANES];
+        lanes[0].inbound_messages = INBOUND_MESSAGES;
+        lanes[0].inbound_bytes = INBOUND_BYTES;
+        lanes
+    },
 };
 
 /// A client asks for a snapshot, and a server grants one, at most this

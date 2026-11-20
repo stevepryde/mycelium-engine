@@ -1713,11 +1713,13 @@ dependencies = [
  "mycelium-core",
  "mycelium-editor",
  "mycelium-engine",
+ "mycelium-net",
  "mycelium-server",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
 ]
 
 [[package]]

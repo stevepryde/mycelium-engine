@@ -1,39 +1,44 @@
-//! The server: the authoritative world stepped with no window and no GPU.
+//! The server: the authoritative world stepped with no window and no GPU,
+//! and the session that carries it to its clients.
+
+use std::time::Instant;
 
 use mycelium_core::Role;
+use mycelium_net::{Listener, ServerSession, SessionEvent};
 use mycelium_server::{Host, Stepping};
 
 use crate::process::{Process, Source, content, content_label, seed};
 
-/// The port a server uses when not given one.
-const DEFAULT_PORT: u16 = 7777;
-
 /// Run the game as a headless server until the process is killed.
 ///
-/// The game is read as `run` reads it: `game.bundle` beside
-/// the executable when there is one and the build has no `editor` feature,
-/// otherwise `content_dir`, relative to the working directory. The process
-/// takes `--port <n>` (7777 without it).
+/// The game is read as `run` reads it: `game.bundle` beside the executable
+/// when there is one and the build has no `editor` feature, otherwise
+/// `content_dir`, relative to the working directory. The server listens for
+/// UDP and WebSocket clients on the port `--port <n>` names (7777 without
+/// it; 0 for any free port).
 pub fn serve(content_dir: &str) -> Result<(), crate::Error> {
     let port = port(std::env::args().skip(1)).map_err(crate::Error::Arguments)?;
     let label = content_label(content_dir);
     let source = content(content_dir).map_err(crate::Error::Content)?;
-    let mut server = Server::new(source, label, seed());
+    let listener =
+        mycelium_net::listen(port).map_err(|error| crate::Error::Listen(error.to_string()))?;
+    let port = listener.port();
+    let mut server = Server::new(source, label, seed(), listener);
     #[cfg(feature = "editor")]
     server.process.connect();
     server.process.flush();
     let tick_rate = server.process.world.definitions().settings.tick_rate;
     println!(
-        "{}: server running at {tick_rate} ticks per second; port {port} is not open yet",
+        "{}: server listening on port {port} (UDP and WebSocket), {tick_rate} ticks per second",
         server.process.title()
     );
     mycelium_server::run(tick_rate as f32, &mut server);
     Ok(())
 }
 
-/// The port the arguments ask for: `--port <n>`, or [`DEFAULT_PORT`].
+/// The port the arguments ask for: `--port <n>`, or the default.
 pub(crate) fn port(mut args: impl Iterator<Item = String>) -> Result<u16, String> {
-    let mut port = DEFAULT_PORT;
+    let mut port = mycelium_net::DEFAULT_PORT;
     while let Some(arg) = args.next() {
         if arg != "--port" {
             return Err(format!(
@@ -48,32 +53,81 @@ pub(crate) fn port(mut args: impl Iterator<Item = String>) -> Result<u16, String
     Ok(port)
 }
 
-/// The engine's [`Host`]: the process's world, stepped at its tick rate.
+/// The engine's [`Host`]: the process's world, stepped at its tick rate,
+/// and its session with the clients.
+///
+/// Input arrives before a step and every step is followed by a send, so a
+/// client gets one delta for each step. Nothing else may call
+/// `World::replicate`: the session's send does.
 pub(crate) struct Server {
     pub(crate) process: Process,
+    session: ServerSession,
+    /// The session's clock counts from here.
+    started: Instant,
+    /// The length of a step in milliseconds, at least 1.
+    tick_ms: u64,
+    /// When the session last sent.
+    sent_ms: u64,
 }
 
 impl Server {
-    /// Load the content into a new server world.
-    pub(crate) fn new(source: Source, label: String, seed: u64) -> Self {
+    /// Load the content into a new server world that `listener`'s clients
+    /// join.
+    pub(crate) fn new(source: Source, label: String, seed: u64, listener: Listener) -> Self {
+        let mut process = Process::new(source, label, seed, Role::Server);
+        let session = ServerSession::new(Box::new(listener), process.content_hash());
+        let tick_rate = u64::from(process.world.definitions().settings.tick_rate);
         Self {
-            process: Process::new(source, label, seed, Role::Server),
+            process,
+            session,
+            started: Instant::now(),
+            tick_ms: (1000 / tick_rate.max(1)).max(1),
+            sent_ms: 0,
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Replicate the world to the clients and flush the transport.
+    fn send(&mut self) {
+        let now_ms = self.now_ms();
+        let events = self.session.send(&mut self.process.world, now_ms);
+        self.sent_ms = now_ms;
+        log(events);
+    }
+}
+
+/// One line for each thing the session did, on stdout, which a dev host
+/// captures.
+fn log(events: Vec<SessionEvent>) {
+    for event in events {
+        println!("{event}");
     }
 }
 
 impl Host for Server {
     fn wake(&mut self) -> Option<Stepping> {
+        let now_ms = self.now_ms();
+        log(self.session.receive(&mut self.process.world, now_ms));
         #[cfg(feature = "editor")]
         let stepping = self.editor_wake();
         #[cfg(not(feature = "editor"))]
         let stepping = Stepping::Run;
+        // No step follows a paused wake, and only a send welcomes a client,
+        // carries what a tool changed and lets acknowledgements and
+        // keepalives out: while paused, one goes at the tick rate.
+        if stepping == Stepping::Pause && now_ms.saturating_sub(self.sent_ms) >= self.tick_ms {
+            self.send();
+        }
         self.process.flush();
         Some(stepping)
     }
 
     fn step(&mut self) {
         self.process.step();
+        self.send();
     }
 }
 
@@ -90,6 +144,9 @@ impl Server {
             match event {
                 Event::FilesChanged(paths) => {
                     if let Some(reload) = self.process.reload(&paths) {
+                        // Hellos are compared with what is loaded now.
+                        let content = self.process.content_hash();
+                        self.session.set_content(content);
                         self.process.reloaded(reload, Vec::new());
                     }
                 }

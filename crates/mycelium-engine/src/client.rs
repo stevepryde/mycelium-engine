@@ -1,5 +1,6 @@
 //! The client: the world drawn in a window or on a canvas, driven by the
-//! input devices.
+//! input devices. Standalone the world is its own; connected to a server it
+//! is a copy of the server's, and the input goes there.
 
 use mycelium_client::{
     ActionState, App, Bindings, ClientConfig, Color, Ctx, Drawable, Frame, Stepping,
@@ -8,8 +9,10 @@ use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings};
 
 use crate::draw;
 use crate::process::{Process, Source};
+use crate::remote::{Arrived, Remote};
 
-/// Run the game as a standalone process until its window closes.
+/// Run the game until its window closes: as a client of the server that
+/// `--connect <host[:port]>` names, and standalone without it.
 ///
 /// A build without the `editor` feature reads `game.bundle` (the packed
 /// content that export writes) when it is beside the executable. Otherwise,
@@ -20,18 +23,38 @@ use crate::process::{Process, Source};
 pub fn run(content_dir: &str) -> Result<(), crate::Error> {
     use crate::process::{content, content_label, seed};
 
+    let server = server(std::env::args().skip(1)).map_err(crate::Error::Arguments)?;
     let label = content_label(content_dir);
     let source = content(content_dir).map_err(crate::Error::Content)?;
     #[allow(unused_mut)]
-    let mut game = Game::new(source, label, seed());
+    let mut game = Game::new(source, label, seed(), server.as_deref());
     #[cfg(feature = "editor")]
     game.process.connect();
     let config = game.config.clone();
     Ok(mycelium_client::run(config, game)?)
 }
 
-/// The engine's [`App`]: the process's world, how it is drawn, and in
-/// editor builds the tools that need the window or the input devices.
+/// The server the arguments name: `--connect <host[:port]>`, or none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn server(mut args: impl Iterator<Item = String>) -> Result<Option<String>, String> {
+    let mut server = None;
+    while let Some(arg) = args.next() {
+        if arg != "--connect" {
+            return Err(format!(
+                "unknown argument `{arg}`: a game takes `--connect <host[:port]>`"
+            ));
+        }
+        let address = args
+            .next()
+            .ok_or("`--connect` needs a server's address after it: `--connect <host[:port]>`")?;
+        server = Some(address);
+    }
+    Ok(server)
+}
+
+/// The engine's [`App`]: the process's world, how it is drawn, in the
+/// client role its session with the server, and in editor builds the tools
+/// that need the window or the input devices.
 pub(crate) struct Game {
     pub(crate) process: Process,
     pub(crate) config: ClientConfig,
@@ -39,15 +62,24 @@ pub(crate) struct Game {
     /// The canvas background from `game.ron`.
     background: Color,
     pub(crate) drawing: draw::Drawing,
+    /// The session with the server, when this process is a client.
+    pub(crate) remote: Option<Remote>,
     #[cfg(feature = "editor")]
     pub(crate) tools: crate::client_tools::ClientTools,
 }
 
 impl Game {
-    /// Load the content into a new standalone world.
-    pub(crate) fn new(source: Source, label: String, seed: u64) -> Self {
-        let process = Process::new(source, label, seed, Role::Standalone);
+    /// Load the content into a new world: a client's, of the server at
+    /// `server`, or a standalone one.
+    pub(crate) fn new(source: Source, label: String, seed: u64, server: Option<&str>) -> Self {
+        let role = match server {
+            Some(_) => Role::Client,
+            None => Role::Standalone,
+        };
+        let mut process = Process::new(source, label, seed, role);
         let settings = process.world.definitions().settings.clone();
+        let remote =
+            server.map(|address| Remote::new(address, process.content_hash(), settings.tick_rate));
         let config = ClientConfig {
             title: process.title().to_string(),
             canvas: settings.canvas,
@@ -60,6 +92,7 @@ impl Game {
             bindings: Bindings::default(),
             background: [0.0, 0.0, 0.0, 1.0],
             drawing: draw::Drawing::default(),
+            remote,
             #[cfg(feature = "editor")]
             tools: crate::client_tools::ClientTools::default(),
         };
@@ -85,6 +118,34 @@ impl Game {
         // Core accepts only `#rrggbb`, so this parses.
         self.background = draw::parse_color(&settings.background).unwrap_or([0.0, 0.0, 0.0, 1.0]);
     }
+
+    /// In the client role, before the world steps: take what the server
+    /// sent, and report a change in where the session stands.
+    fn receive(&mut self) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        let world = &mut self.process.world;
+        // Where things are drawn now is where they move on from.
+        let shown = self.drawing.shown(world, remote.blend());
+        match remote.receive(world) {
+            Arrived::Nothing => {}
+            Arrived::Step => self.drawing.start_from(shown),
+            Arrived::Jump => self.drawing.start_from(Default::default()),
+        }
+        if let Some(line) = remote.changed() {
+            #[cfg(feature = "editor")]
+            {
+                self.process.tools.connection = Some(line.clone());
+            }
+            self.process.reports.push(Diagnostic {
+                kind: DiagnosticKind::Log,
+                file: String::new(),
+                line: None,
+                message: line,
+            });
+        }
+    }
 }
 
 impl App for Game {
@@ -94,6 +155,7 @@ impl App for Game {
     }
 
     fn frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
+        self.receive();
         #[cfg(feature = "editor")]
         let stepping = self.editor_frame(ctx);
         #[cfg(not(feature = "editor"))]
@@ -117,6 +179,7 @@ impl App for Game {
             .keys()
             .cloned()
             .collect();
+        let mut given = Vec::with_capacity(declared.len());
         for name in declared {
             let action = actions.get(&name);
             // The world sends an event when `held` changes; remember who
@@ -138,12 +201,23 @@ impl App for Game {
                     .action_changed(world.tick() + 1, &name, held, action.injected);
             }
             world.set_action(&name, held, value);
+            given.push((name, held, value));
         }
-        self.drawing.remember(world);
+        match &mut self.remote {
+            // The server is told what this world was: its step decides.
+            Some(remote) => remote.input(
+                given
+                    .iter()
+                    .map(|(name, held, value)| (name.as_str(), *held, *value)),
+            ),
+            // Nothing moves in a client's own step: see `receive`.
+            None => self.drawing.remember(world),
+        }
         self.process.step();
     }
 
     fn draw(&mut self, frame: &mut Frame, alpha: f32) {
+        let alpha = self.remote.as_ref().map_or(alpha, Remote::blend);
         self.drawing
             .draw(&self.process.world, frame, alpha, &mut self.process.reports);
         // The background, under everything in view: drawn rather than set
@@ -151,6 +225,9 @@ impl App for Game {
         let view = frame.canvas_size() / frame.camera.zoom;
         let center = frame.camera.center;
         frame.push(f32::MIN, Drawable::rect(center, view, self.background));
+        if let Some(message) = self.remote.as_ref().and_then(Remote::message) {
+            draw::message(frame, &message);
+        }
         #[cfg(feature = "editor")]
         self.draw_status(frame);
     }

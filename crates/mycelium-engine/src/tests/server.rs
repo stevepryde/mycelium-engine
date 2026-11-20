@@ -94,7 +94,12 @@ fn driven(mut server: Server) -> (Driven, Driver) {
 }
 
 fn score_server() -> (Driven, Driver) {
-    driven(Server::new(memory(SCORE_GAME), "game/".to_string(), 7))
+    driven(Server::new(
+        memory(SCORE_GAME),
+        "game/".to_string(),
+        7,
+        mycelium_net::listen(0).expect("a free port"),
+    ))
 }
 
 /// Make a call and wake the server, with no time passing, until it is
@@ -264,7 +269,7 @@ fn a_presentation_behaviour_runs_standalone_and_not_on_a_server() {
     let reports = app.server.process.collected.as_ref().unwrap();
     assert!(reports.is_empty(), "{reports:?}");
 
-    let mut game = Game::new(memory(SCORE_GAME), "game/".to_string(), 7);
+    let mut game = Game::new(memory(SCORE_GAME), "game/".to_string(), 7, None);
     game.process.collected = Some(Vec::new());
     let mut client = Headless::without_gpu(&game.config);
     client.advance(&mut game, Duration::from_millis(300));
@@ -282,7 +287,12 @@ fn a_server_reloads_a_changed_file_between_steps_and_keeps_the_world() {
         std::fs::write(dir.join(path), text).unwrap();
     }
     let source = Arc::new(DiskSource::new(&dir));
-    let (mut app, mut driver) = driven(Server::new(source, "game/".to_string(), 7));
+    let (mut app, mut driver) = driven(Server::new(
+        source,
+        "game/".to_string(),
+        7,
+        mycelium_net::listen(0).expect("a free port"),
+    ));
     driver.advance(&mut app, Duration::from_millis(300));
 
     std::fs::write(

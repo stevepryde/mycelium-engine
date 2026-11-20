@@ -172,3 +172,72 @@ fn udp_and_websocket_clients_share_one_listener() {
         assert!(*from_client == large(seed + 100), "{} server", client.name);
     }
 }
+
+/// A browser tab in the background runs about once a second and cannot slow
+/// its sender: a lane must hold what a server sends meanwhile, or the client
+/// is disconnected. The native WebSocket client stops reading at the same
+/// bound, so what one late poll returns is what a lane holds.
+#[test]
+fn a_client_polled_late_holds_two_seconds_of_deltas_at_the_highest_tick_rate() {
+    // `tick_rate` goes up to 1000 steps a second, each with one delta.
+    const DELTAS: usize = 2_000;
+    let mut server = listen(0).expect("listen on a free port");
+    let start = Instant::now();
+    let now_ms = move || u64::try_from(start.elapsed().as_millis()).expect("test time fits");
+    let address = format!("ws://127.0.0.1:{}", server.port());
+    let mut client = connect(&address, 0).expect("WebSocket connect");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut conn = None;
+    let mut connected = false;
+    while conn.is_none() || !connected {
+        assert!(Instant::now() < deadline, "timed out connecting");
+        for event in server.poll(now_ms()) {
+            if let ServerEvent::Connected { conn: id } = event {
+                conn = Some(id);
+            }
+        }
+        connected |= client.poll(now_ms()).contains(&ClientEvent::Connected);
+        client.flush(now_ms());
+        server.flush(now_ms());
+        thread::sleep(Duration::from_millis(1));
+    }
+    let conn = conn.expect("connected");
+
+    // The server sends on; the client is not polled.
+    let delta = [7u8; 64];
+    let mut sent = 0;
+    let mut settle = None;
+    loop {
+        assert!(Instant::now() < deadline, "timed out after {sent} deltas");
+        while sent < DELTAS {
+            match server.send(conn, Delivery::RELIABLE_ORDERED, &delta) {
+                Ok(()) => sent += 1,
+                Err(SendError::WouldBlock) => break,
+                Err(error) => panic!("send failed: {error}"),
+            }
+        }
+        for event in server.poll(now_ms()) {
+            assert!(
+                !matches!(event, ServerEvent::Disconnected { .. }),
+                "{event:?}"
+            );
+        }
+        server.flush(now_ms());
+        thread::sleep(Duration::from_millis(1));
+        // Once all are sent, give them half a second to arrive.
+        if sent == DELTAS {
+            let since = *settle.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(500) {
+                break;
+            }
+        }
+    }
+
+    let held = client
+        .poll(now_ms())
+        .into_iter()
+        .filter(|event| matches!(event, ClientEvent::Message { .. }))
+        .count();
+    assert_eq!(held, DELTAS, "one late poll returns every delta");
+}

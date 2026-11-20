@@ -44,6 +44,9 @@ const TEST_STACK: usize = 64 << 20;
 pub(crate) struct Tools {
     pub(crate) link: Option<EditorLink>,
     pub(crate) paused: bool,
+    /// On a client, where its session with the server stands, as last
+    /// reported: `scene_info` shows it.
+    pub(crate) connection: Option<String>,
     /// What the dev host sent, waiting while a `step` call runs.
     pub(crate) inbox: VecDeque<Event>,
     /// The `step` call running, over as many frames or wakes as it takes.
@@ -462,7 +465,7 @@ impl Process {
             .values()
             .map(|p| json!({ "name": p.name, "description": p.description, "file": format!("{}{}", self.label, p.file) }))
             .collect();
-        json_text(&json!({
+        let mut out = json!({
             "role": role_name(self.world.role()),
             "scene": self.world.scene_name(),
             "scene_entity": self.world.scene(),
@@ -470,8 +473,13 @@ impl Process {
             "start_scene": defs.settings.start_scene,
             "tick": self.world.tick(),
             "paused": self.tools.paused,
+            "players": self.world.players().collect::<Vec<_>>(),
             "prefabs": prefabs,
-        }))
+        });
+        if let Some(connection) = &self.tools.connection {
+            out["connection"] = json!(connection);
+        }
+        json_text(&out)
     }
 
     fn spawn_prefab(&mut self, args: &Json) -> Result<Vec<Content>, String> {
