@@ -62,7 +62,7 @@ Lifecycle, run by the dev host:
 | `rebuild` | Build one role or all, returning compiler errors |
 | `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
 | `export` | Export for one `target`, `native` or `web` (see below); returns the output directory and every file with its size, or the compiler's errors |
-| `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, embedded at build time from `docs/guide/` |
+| `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, `multiplayer`, embedded at build time from `docs/guide/` |
 
 The server's MCP instructions tell an agent to read the `overview` guide first.
 
