@@ -29,9 +29,11 @@ url = "http://127.0.0.1:7801/mcp"
 
 The dev host builds each game process with `cargo build -p <package>
 --features editor` and runs it from the repository root with the role's
-`args`. `myce.ron` names the roles it can start; `myce new` writes three:
-`standalone`, `server` and `client` (topic `multiplayer`). A change to
-`myce.ron` or to the dev shell needs the dev host restarted.
+`args`. `myce.ron` names the roles it can start; `myce new` writes five:
+`standalone`, `server` and `client` (topic `multiplayer`), and `web` and
+`web-client`, the client shell in a browser page, alone or joining the
+`server` (see [In a browser](#in-a-browser)). A change to `myce.ron` or to
+the dev shell needs the dev host restarted.
 
 ## Tools
 
@@ -45,10 +47,10 @@ Lifecycle, run by the dev host:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `list_processes` | | See the roles and every process: id (`<role>-<n>`, such as `client-2`), role, running or exited, pid, connected. |
-| `start_process` | `role` | Build and start a game under a new id, beside any already running. Returns once it has connected (or after 10 s), or with the compiler errors. |
-| `stop_process` | `process` | Kill a game. Its logs stay readable. |
-| `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
+| `list_processes` | | See the roles and every process: id (`<role>-<n>`, such as `client-2`), role, running or exited, pid, connected, and a page's `url`. |
+| `start_process` | `role` | Build and start a game under a new id, beside any already running; for a browser role, serve a new page and open it. Returns once it has connected (or after 10 s), or with the compiler errors. |
+| `stop_process` | `process` | Kill a game, or stop a page. Its logs stay readable. |
+| `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world; a page loads itself again in its tab. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
 | `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic, oldest first. |
 | `export` | `target`: `native`, `web` or `server` | Build a release into `export/<target>/`. See [Export](#export). |
@@ -150,6 +152,50 @@ controls back.
 `load_scene`, `inject_input` and `restore_world` do is never saved and is
 gone when the process restarts. Files are the only source of truth: to keep
 a change, edit the file.
+
+## In a browser
+
+A role with `browser: true` in `myce.ron` runs the client shell as a page in
+the person's browser instead of a window. It is a development build with
+the editor, so hot reload and every game tool work on it as on a window.
+(The `web` export is a release without the editor: see [Export](#export).)
+
+```ron
+"web": (package: "client", browser: true),
+"web-client": (package: "client", browser: true, args: ["--connect", "127.0.0.1:8801"]),
+```
+
+- A browser role's `args` must be `--name value` pairs. Each becomes a
+  query pair in the page address: `--connect 127.0.0.1:8801` gives
+  `connect=127.0.0.1:8801`, which makes the page a client of that server
+  (topic `multiplayer`), refusing what a client refuses. `start_process`
+  refuses any other `args`.
+- `start_process` builds the shell for the browser, serves it from the dev
+  host and opens it in the person's browser, which needs WebGPU. The build
+  needs `rustup target add wasm32-unknown-unknown` once, and the first one
+  is slow. A dev host started with `BROWSER=none` opens nothing: open the
+  `url` yourself or ask the person to.
+- The page is a process like any other, `web-1` say, with `"pid": null` and
+  its address in `"url"`. It is `running` from `start_process` until
+  `stop_process`, with or without a tab; `connected` says whether a tab has
+  it open now.
+- **No tab attached** (closed, or never opened): a game tool's error result
+  gives the `url` to open. Opening or reloading that address attaches a tab
+  again under the same id, with a fresh world. A second tab at it replaces
+  the first, which stops.
+- `restart_process` rebuilds, and the tab loads itself again (a new tab is
+  opened if none is attached). `stop_process` closes the page's channel: the
+  game stops and the page says so.
+
+What differs from a window:
+
+- `run_tests` runs on the page's one thread: the page stops drawing until
+  the tests are done.
+- `read_logs` has no `[stderr]` lines. A page's log is what it sends (prints,
+  diagnostics, a panic or a failure to start) and the dev host's `[host]`
+  lines.
+- A background tab gets about one frame a second from the browser, and the
+  page answers tools once a frame: keep its tab visible while you work on it.
 
 ## Hot reload
 

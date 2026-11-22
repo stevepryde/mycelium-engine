@@ -52,7 +52,9 @@ them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
 2. Call `start_process` with role `standalone`. The dev host builds the game
    and starts it in a window; the call returns once it is connected. For a
    networked game, start a `server` and a `client` per player instead
-   (topic `multiplayer`), and pass `process` to every game tool.
+   (topic `multiplayer`), and pass `process` to every game tool. Roles
+   `web` and `web-client` run the same game in a browser page instead of a
+   window (topic `workflow`).
 3. Edit files under `game/` with your own file tools. Each saved change is
    applied to the running game between two steps, keeping the world's state.
    There are no file tools in MCP.

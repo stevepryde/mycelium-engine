@@ -12,8 +12,9 @@ revision `Cargo.lock` pins.
    `.mcp.json`; the server is named `game`).
 3. Call the `read_guide` tool with topic `overview` first, then the other
    topics it names, before writing any game content.
-4. Call `start_process` with role `standalone` to run the game. Edit files in
-   `game/`; a running game reloads them without a restart.
+4. Call `start_process` with role `standalone` to run the game, or `web` to
+   run it in a browser page. Edit files in `game/`; a running game reloads
+   them without a restart.
 
 ## Rules
 

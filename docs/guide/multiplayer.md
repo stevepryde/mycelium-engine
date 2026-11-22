@@ -307,11 +307,14 @@ machine with no GPU. `myce.ron` names a role for each:
         // The server and its clients agree on a port in their arguments.
         "server": (package: "server", args: ["--port", "7813"]),
         "client": (package: "client", args: ["--connect", "127.0.0.1:7813"]),
+        // The client shell in a browser page (topic `workflow`).
+        "web": (package: "client", browser: true),
+        "web-client": (package: "client", browser: true, args: ["--connect", "127.0.0.1:7813"]),
     },
 )
 ```
 
-- `myce new` writes these three roles; the game port is 1000 above the MCP
+- `myce new` writes these five roles; the game port is 1000 above the MCP
   port.
 - The server listens for UDP and WebSocket on one port number, on every
   IPv4 interface: `--port <n>`, 7777 without it, any free port with
@@ -337,7 +340,10 @@ start_process {"role": "client"}     -> client-1, player 1
 start_process {"role": "client"}     -> client-2, player 2
 ```
 
-Each starts beside those already running. With several processes running,
+Each starts beside those already running. `start_process {"role":
+"web-client"}` adds a client in a browser page (`web-client-1`), which
+joins over WebSocket and takes every client tool as a native client does.
+With several processes running,
 **pass `process` to every game tool**: without it the call fails with
 `several processes are running (client-1, client-2, server-1); pass
 `process``.

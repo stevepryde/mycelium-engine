@@ -82,7 +82,8 @@ content read, textures included, goes through one `ContentSource`. Settings come
 `game.ron`: `title` names the window, `tick_rate` sets the fixed step,
 `canvas` sizes the canvas, `background` fills it and `actions` binds the
 input actions. The same shell builds for the browser, where `run` reads the
-game bundle instead (see [Running in a browser](#running-in-a-browser)).
+game bundle instead, or in an editor build on a page the dev host serves the
+files it sends (see [Running in a browser](#running-in-a-browser)).
 
 Each step, the state of every action `game.ron` declares goes to
 `World::set_action`, then the world steps once. Diagnostics from the world,

@@ -28,8 +28,9 @@ dev host alone.
         // The server and its clients agree on the game port.
         "server": (package: "server", args: ["--port", "8801"]),
         "client": (package: "client", args: ["--connect", "127.0.0.1:8801"]),
-        // The client shell in a browser page, joining the same server.
-        "web": (package: "client", browser: true, args: ["--connect", "127.0.0.1:8801"]),
+        // The client shell in a browser page: alone, and joining the same server.
+        "web": (package: "client", browser: true),
+        "web-client": (package: "client", browser: true, args: ["--connect", "127.0.0.1:8801"]),
     },
 )
 ```
@@ -37,7 +38,7 @@ dev host alone.
 Each role is built with `cargo build -p <package> --features editor` in the project root
 and its executable is run from the project root with the role's `args`. A role may also give
 `bin: Some("name")`, which picks the binary when a package has several. `myce new` writes the
-three roles above, with the game port 1000 above the MCP port.
+five roles above, with the game port 1000 above the MCP port.
 
 A role with `browser: true` (default `false`) runs in a browser page instead (see
 [Pages](#pages)). Its `args` must be `--name value` pairs, which become query pairs in the page
@@ -124,7 +125,8 @@ names starting with `.`.
 ## Process environment
 
 The dev host sets `MYCELIUM_CONTROL_URL` (the `ws://127.0.0.1:<port>` control channel) and
-`MYCELIUM_PROCESS_ID` on every process it starts. A process whose protocol or engine version
+`MYCELIUM_PROCESS_ID` on every native process it starts; a page gets both in its address
+(see [Pages](#pages)). A process whose protocol or engine version
 differs from the dev host's is refused.
 
 ## Pages
@@ -144,7 +146,7 @@ the game's files, but never spawns or kills it.
   no-store`, and nothing outside it.
 - **Address.** `http://127.0.0.1:<web port>/<role>/?process=<id>&control=<control URL>`
   followed by the role's query pairs, every value percent-encoded, e.g.
-  `http://127.0.0.1:52001/web/?process=web-1&control=ws%3A%2F%2F127.0.0.1%3A52000&connect=127.0.0.1%3A8801`.
+  `http://127.0.0.1:52001/web-client/?process=web-client-1&control=ws%3A%2F%2F127.0.0.1%3A52000&connect=127.0.0.1%3A8801`.
   It is the status's `url`.
 - **Opening it.** With the program the `BROWSER` environment variable names (the address as
   its only argument), or when it is unset the platform's opener (`open` on macOS, `cmd /C
@@ -153,9 +155,11 @@ the game's files, but never spawns or kills it.
   `BROWSER=none` and open the address themselves.
 - **Lifecycle.** A page has no pid (`"pid": null`). It is `running` from `start_process` until
   `stop_process`, which marks it exited (`"exit": "stopped"`) and closes its tab's control
-  channel; `connected` says whether a tab has it open now. A tab reloaded or opened again at
-  the address attaches again under the same id, and a second tab replaces the first, whose
-  channel closes. `restart_process` rebuilds and sends an attached tab `restart`, so it loads
+  channel with the reason `the dev host stopped this page`; `connected` says whether a tab
+  has it open now. A tab reloaded or opened again at the address attaches again under the
+  same id, and a second tab replaces the first, whose channel closes with the reason `this
+  page was opened in another tab`. The page shows the reason after `Stopped: `.
+  `restart_process` rebuilds and sends an attached tab `restart`, so it loads
   itself again, or opens the page when no tab is attached, then waits for the new
   connection. A tool forwarded to a page with no tab open is an error that gives the address.
   Its log is what the page sends plus the dev host's `[host]` lines.

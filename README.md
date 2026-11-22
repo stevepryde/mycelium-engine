@@ -16,10 +16,10 @@ myce export server                 # the headless server in export/server/
 
 `myce new` depends on the engine's Git repository by default; `--engine <path>` uses a local
 checkout instead, and `--port <n>` picks the MCP port. Its `myce.ron` has the roles
-`standalone`, `server` and `client`; the game server listens 1000 above the MCP port
-(8801) and the clients connect there. Inside a game repository, `myce dev` (or plain `myce`)
-runs that repository's own dev shell, so the dev host matches the engine its `Cargo.lock`
-pins. Point a coding agent at the MCP URL (Claude Code reads the generated
+`standalone`, `server` and `client`, and `web` and `web-client` for the client in a browser
+page; the game server listens 1000 above the MCP port (8801) and the clients connect there.
+Inside a game repository, `myce dev` (or plain `myce`) runs that repository's own dev shell,
+so the dev host matches the engine its `Cargo.lock` pins. Point a coding agent at the MCP URL (Claude Code reads the generated
 `.mcp.json`) and have it call `read_guide` with topic `overview`. The guides are in
 [`docs/guide/`](docs/guide/overview.md).
 
