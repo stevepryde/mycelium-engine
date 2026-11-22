@@ -361,13 +361,16 @@ impl Host {
 
     /// Attach a control link to a running process. `pid` must match the process the host
     /// spawned under `id`.
-    pub fn attach(&self, id: &str, pid: u32, link: Link) -> Result<(), String> {
+    pub fn attach(&self, id: &str, pid: Option<u32>, link: Link) -> Result<(), String> {
         let mut procs = self.lock();
         let p = procs
             .by_id
             .get_mut(id)
-            .filter(|p| p.exit.is_none() && p.pid == Some(pid))
-            .ok_or_else(|| format!("no running process `{id}` with pid {pid}"))?;
+            .filter(|p| p.exit.is_none() && pid.is_some() && p.pid == pid)
+            .ok_or_else(|| match pid {
+                Some(pid) => format!("no running process `{id}` with pid {pid}"),
+                None => format!("no running process `{id}`"),
+            })?;
         p.push_log(
             false,
             format!("[host] control channel connected: {}", link.name),

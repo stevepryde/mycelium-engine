@@ -3,6 +3,11 @@
 //! The control channel is a WebSocket carrying one JSON message per text frame. A game
 //! process connects out to the dev host (AUTH-4), sends [`GameMessage::Hello`] first, and
 //! gets [`HostMessage::Welcome`] or [`HostMessage::Refused`] back.
+//!
+//! A game process is a native process the dev host spawned, or a browser page it serves. A
+//! page cannot read the project's files, so the host sends it their bytes on this channel
+//! ([`HostMessage::Content`]), and cannot be killed and started again, so the host asks it to
+//! load itself again ([`HostMessage::Restart`]).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +17,7 @@ mod tools;
 pub use tools::{ToolDef, game_tools};
 
 /// Version of the control channel wire format. Bump on any incompatible change.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Engine version compiled into this build. The dev host refuses a game built from a
 /// different engine version (AUTH-5).
@@ -22,6 +27,13 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
 /// Set by the dev host on every process it spawns: the id the host addresses it by.
 pub const ENV_PROCESS_ID: &str = "MYCELIUM_PROCESS_ID";
+
+/// In the address of a page the dev host serves, what [`ENV_CONTROL_URL`] is to a native
+/// process: `?control=ws://127.0.0.1:<port>`.
+pub const QUERY_CONTROL_URL: &str = "control";
+/// In the address of a page the dev host serves, what [`ENV_PROCESS_ID`] is to a native
+/// process: `?process=<id>`.
+pub const QUERY_PROCESS_ID: &str = "process";
 
 /// How a game's log line about a hot reload begins. The dev host keeps these
 /// lines among errors, so that a reload that fixed an error follows it.
@@ -49,7 +61,8 @@ pub struct Hello {
     pub process_id: Option<String>,
     /// `client`, `server` or `standalone`.
     pub role: String,
-    pub pid: u32,
+    /// The operating system's id of a native process; `None` from a browser page.
+    pub pid: Option<u32>,
     /// Human-readable name, e.g. the game title.
     pub name: String,
 }
@@ -86,6 +99,24 @@ pub enum HostMessage {
     /// Files under the project changed. Paths are relative to the project root, with `/`
     /// separators, e.g. `game/ball/ball.ron`.
     FilesChanged { paths: Vec<String> },
+    /// Sent to a browser page only, which holds the project's files in memory. Once after
+    /// [`HostMessage::Welcome`], with every file under `game/`; then before each
+    /// [`HostMessage::FilesChanged`], with the files that notice names. Never sent to a
+    /// native process, which reads the files itself.
+    Content { files: Vec<ContentFile> },
+    /// Sent to a browser page only: its shell was rebuilt, so it loads itself again. The
+    /// host kills a native process and starts it again instead.
+    Restart,
+}
+
+/// One project file as [`HostMessage::Content`] carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentFile {
+    /// Path relative to the project root, with `/` separators, e.g. `game/ball/ball.ron`.
+    pub path: String,
+    /// The file's bytes in base64 (standard alphabet, padded), or `None` when the file is
+    /// gone.
+    pub data: Option<String>,
 }
 
 /// Result of a game-side tool.

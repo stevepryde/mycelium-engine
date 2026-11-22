@@ -204,7 +204,7 @@ async fn version_mismatched_hello_is_refused() {
         engine_version: ENGINE_VERSION.into(),
         process_id: Some("standalone-1".into()),
         role: "standalone".into(),
-        pid: std::process::id(),
+        pid: Some(std::process::id()),
         name: "impostor".into(),
     };
 

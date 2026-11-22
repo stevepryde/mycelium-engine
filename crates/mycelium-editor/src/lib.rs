@@ -95,7 +95,7 @@ impl EditorLink {
             engine_version: ENGINE_VERSION.to_string(),
             process_id: std::env::var(ENV_PROCESS_ID).ok(),
             role: role.to_string(),
-            pid: std::process::id(),
+            pid: Some(std::process::id()),
             name: name.to_string(),
         };
         let (out_tx, out_rx) = mpsc::channel();
@@ -196,6 +196,8 @@ fn run(
                 reply: Some(reply.clone()),
             }),
             HostMessage::FilesChanged { paths } => Event::FilesChanged(paths),
+            // For a browser page only.
+            HostMessage::Content { .. } | HostMessage::Restart => continue,
         };
         if in_tx.send(event).is_err() {
             return Ok(());
