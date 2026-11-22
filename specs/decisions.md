@@ -189,3 +189,16 @@ a new one instead of rewriting it.
   role's feature, `client` or `server`, and forwards `editor`.
   *Why:* the server build must not compile wgpu or winit, and Cargo ignores
   `default-features = false` on a member unless the workspace also sets it.
+- **D-43** A browser page is a game process. The dev host builds a role
+  marked `browser: true` for the browser with the editor feature, serves it
+  on a loopback listener of its own and opens it in the person's browser.
+  The page's address carries what a native process reads from its
+  environment, and the page gets the game's files on the control channel,
+  ahead of each change notice. It lives while its channel does: the host
+  stops it by closing the channel and restarts it by telling it to load
+  itself again. The control channel refuses a page from any other origin.
+  Follows D-13.
+  *Why:* a page cannot read the project or be spawned and killed. Files on
+  the one ordered channel keep an edit ahead of the tool call that follows
+  it, where a fetch could arrive behind it. A WebSocket on loopback is open
+  to every site a browser visits unless its origin is checked.

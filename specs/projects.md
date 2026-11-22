@@ -45,7 +45,8 @@ provisional.
   builds with it; export builds without it ([ARCH-8](architecture.md)). Each
   shell names its role's engine feature, `client` or `server`
   ([D-42](decisions.md)).
-- **PROJ-7** An editor build reads `game/` from disk. A release build reads a
+- **PROJ-7** An editor build reads `game/` from disk, or in a browser from
+  the dev host ([D-43](decisions.md)). A release build reads a
   packed bundle and must run with no project directory, Rust toolchain or dev
   host present. A build without `editor` reads `game.bundle` beside its
   executable when there is one, and the content directory otherwise.

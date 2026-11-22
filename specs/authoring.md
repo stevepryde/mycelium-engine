@@ -43,11 +43,15 @@ agent --MCP--> dev host <--control channel-- client | server | standalone
 - **AUTH-9** The agent must be able to check its own work with no person
   involved: see the game, read its state, drive it and step it.
 - **AUTH-10** The control channel is a trusted local development tool. The
-  dev host accepts loopback connections only ([D-10](decisions.md)).
+  dev host accepts loopback connections only, and from a browser only its
+  own pages ([D-10](decisions.md), [D-43](decisions.md)).
 - **AUTH-11** There is no editing interface for people. At most, an in-game
   overlay shows status and errors ([D-8](decisions.md)).
-- **AUTH-12** Authoring runs against native processes first. A browser client
-  joins the control channel later ([D-13](decisions.md)).
+- **AUTH-12** A browser build of the client takes part in authoring as a
+  native process does. The dev host builds, serves and opens it as a page,
+  the page joins the control channel, and hot reload and every capability
+  below work against it. Having no disk, the page gets the files under
+  `game/` from the dev host ([D-43](decisions.md)).
 - **AUTH-13** A person may watch and play the game the agent is working on.
   The window must keep drawing while the agent steps the game, must show
   when the agent has paused it or taken the controls, and the agent must be
