@@ -151,6 +151,8 @@ impl<A: App> Runner<A> {
             self.error = Some(error);
         }
         #[cfg(target_arch = "wasm32")]
+        self.app.failed(&error);
+        #[cfg(target_arch = "wasm32")]
         match error {
             Error::Gpu(detail) => {
                 crate::web::log_error(&format!("WebGPU: {detail}"));

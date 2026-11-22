@@ -134,8 +134,9 @@ at once and the app runs from the browser's events:
   (scrolling, the context menu, and shortcuts such as F5). Controllers come
   from the Gamepad API, which reports one only after a button on it is
   pressed while the page has focus.
-- A failure to start does not return from `run`: it is shown on the page and
-  logged to the console. `show_failure(message)` (browser only) shows a
+- A failure to start does not return from `run`: the app's `failed(error)`
+  (browser only) is called, then it is shown on the page and logged to the
+  console. `show_failure(message)` (browser only) shows a
   message of the app's own the same way. Without WebGPU the message is
   "This game needs WebGPU, which this browser does not provide."
 - `Headless::new` and `capture()` are native only; `Headless::without_gpu`

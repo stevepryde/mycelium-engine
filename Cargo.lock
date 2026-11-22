@@ -1679,10 +1679,12 @@ name = "mycelium-dev"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "mycelium-core",
  "mycelium-protocol",
  "notify",
+ "percent-encoding",
  "rmcp",
  "ron",
  "serde",
@@ -1700,6 +1702,8 @@ dependencies = [
  "mycelium-protocol",
  "serde_json",
  "tungstenite 0.30.0",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]

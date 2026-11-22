@@ -17,7 +17,7 @@ client = ["dep:mycelium-client", "dep:mycelium-net", "dep:web-time"]
 server = ["dep:mycelium-server", "dep:mycelium-net"]
 # The control channel to the dev host and the tool handlers, for either
 # role. Dev builds only.
-editor = ["dep:mycelium-editor", "dep:serde_json", "dep:base64"]
+editor = ["dep:mycelium-editor", "dep:serde_json", "dep:base64", "dep:web-time"]
 
 [dependencies]
 mycelium-core.workspace = true
@@ -27,15 +27,17 @@ mycelium-net = { workspace = true, optional = true }
 mycelium-editor = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
-# The client's clock, which is the browser's on a page.
+# The client's clock and the editor's timings, which are the browser's on a
+# page.
 web-time = { version = "1.1", optional = true }
 
-# The browser entry point: fetching the bundle and writing to the console.
+# The browser entry point: fetching the bundle (or, in an editor build, joining
+# the dev host) and writing to the console.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["console", "Location", "Response", "UrlSearchParams", "Window"] }
+web-sys = { version = "0.3", features = ["console", "Document", "Location", "Response", "UrlSearchParams", "Window"] }
 
 [dev-dependencies]
 # The crate's own tests build with every feature, so that a plain

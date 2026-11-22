@@ -91,6 +91,12 @@ pub trait App {
     /// process without returning from `run`, so the app is never dropped:
     /// close here what a peer waits on, such as a network connection.
     fn exit(&mut self) {}
+
+    /// Called once in a browser when the client cannot start or go on (no
+    /// WebGPU, no canvas), before the page shows it in place of the game.
+    /// Natively [`run`](crate::run) returns the error instead.
+    #[cfg(target_arch = "wasm32")]
+    fn failed(&mut self, _error: &Error) {}
 }
 
 /// What an app can do from [`App::init`] and [`App::frame`].

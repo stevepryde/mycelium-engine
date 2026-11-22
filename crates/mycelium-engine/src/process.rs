@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mycelium_core::{ContentSource, Diagnostic, Role, World};
 
 /// Content as the engine holds it: shared with the thread that runs game
-/// tests in editor builds.
+/// tests in native editor builds.
 pub(crate) type Source = Arc<dyn ContentSource + Send + Sync>;
 
 /// The world of this process and what every role does with it. The client
@@ -74,7 +74,7 @@ impl Process {
     /// One fixed step of the world.
     pub(crate) fn step(&mut self) {
         #[cfg(feature = "editor")]
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         self.world.step();
         #[cfg(feature = "editor")]
         self.tools.stepped(started.elapsed());
@@ -99,11 +99,12 @@ impl Process {
                 let line = report.line.map(|l| format!(":{l}")).unwrap_or_default();
                 format!(" {}{}{line}", self.label, report.file)
             };
-            // A dev host captures stderr too, so a report it is sent
-            // directly would appear twice in its logs.
-            #[cfg(feature = "editor")]
+            // A dev host captures a native process's stderr too, so a
+            // report it is sent directly would appear twice in its logs. A
+            // page's console reaches no dev host: it gets every report.
+            #[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
             let direct = self.tools.link.is_some();
-            #[cfg(not(feature = "editor"))]
+            #[cfg(any(not(feature = "editor"), target_arch = "wasm32"))]
             let direct = false;
             if !direct {
                 let line = format!("{:?}{file}: {}", report.kind, report.message);

@@ -3,6 +3,9 @@
 //! `inject_input`, `block_real_input`), what a reload changes in the window,
 //! and the status line over the game. The tools the world answers are in
 //! `tools.rs`.
+//!
+//! On a page the dev host also sends the game's files, a screenshot is read
+//! back without blocking, and the game stops when the channel closes.
 
 use std::time::Duration;
 
@@ -25,25 +28,42 @@ pub(crate) struct ClientTools {
     /// Screenshots asked for, answered once the frame drawn after the
     /// request (and after any reload that came before it) exists.
     screenshots: Vec<Request>,
+    /// A page reads this frame back once it is drawn, for screenshots asked
+    /// for in it.
+    #[cfg(target_arch = "wasm32")]
+    capturing: bool,
 }
 
 impl Game {
     /// Per frame, stepping or not: answer the dev host, apply file changes
     /// and decide whether the simulation runs.
     pub(crate) fn editor_frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
+        #[cfg(target_arch = "wasm32")]
+        if self.page_closed(ctx) {
+            return Stepping::Pause;
+        }
         self.process.tools.frame_started();
         // Called from here, capture reads the previous frame: the one drawn
         // after these requests arrived.
+        #[cfg(not(target_arch = "wasm32"))]
         for request in std::mem::take(&mut self.tools.screenshots) {
             request.respond(outcome(screenshot(ctx)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.tools.capturing = false;
         }
         self.process.begin_tools();
         while let Some(event) = self.process.next_event() {
             match event {
                 Event::FilesChanged(paths) => self.files_changed(&paths, ctx),
                 Event::Request(request) => self.answer(request, ctx),
+                #[cfg(target_arch = "wasm32")]
+                Event::Content(files) => self.process.take_content(files),
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        self.capture(ctx);
         match self.process.pace() {
             Pace::Steps(left) => Stepping::StepsWithin {
                 steps: u32::try_from(left).unwrap_or(u32::MAX),
@@ -203,6 +223,10 @@ impl Game {
     /// Draw the status line, unless a screenshot is waiting for this frame:
     /// screenshots show the game's own picture only.
     pub(crate) fn draw_status(&self, frame: &mut Frame) {
+        #[cfg(target_arch = "wasm32")]
+        if self.tools.capturing {
+            return;
+        }
         let status = self.status();
         if status.is_empty() || !self.tools.screenshots.is_empty() {
             return;
@@ -232,15 +256,58 @@ impl Game {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Game {
+    /// Answer the screenshots asked for in this frame with this frame, read
+    /// back once it is drawn: a page cannot wait for the GPU in a frame.
+    fn capture(&mut self, ctx: &Ctx<'_>) {
+        let requests = std::mem::take(&mut self.tools.screenshots);
+        if requests.is_empty() {
+            return;
+        }
+        self.tools.capturing = true;
+        // Spawned here, it starts after this frame is drawn, and reads it.
+        let capture = ctx.capture_async();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = capture
+                .await
+                .and_then(|capture| capture.to_png())
+                .map(png)
+                .map_err(|e| e.to_string());
+            for request in requests {
+                request.respond(outcome(result.clone()));
+            }
+        });
+    }
+
+    /// Stop the game once the page's channel to the dev host has closed:
+    /// the host stopped this process, another page took its place, or the
+    /// host exited. The page says why in place of the game.
+    fn page_closed(&mut self, ctx: &mut Ctx<'_>) -> bool {
+        let tools = &mut self.process.tools;
+        let Some(why) = tools.link.as_ref().and_then(|link| link.closed()) else {
+            return false;
+        };
+        tools.link = None;
+        ctx.quit();
+        mycelium_client::show_failure(&format!("Stopped: {why}"));
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn screenshot(ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
-    let png = ctx
-        .capture()
+    ctx.capture()
         .and_then(|capture| capture.to_png())
-        .map_err(|e| e.to_string())?;
-    Ok(vec![Content::Image {
-        data: base64::engine::general_purpose::STANDARD.encode(png),
+        .map(png)
+        .map_err(|e| e.to_string())
+}
+
+fn png(bytes: Vec<u8>) -> Vec<Content> {
+    vec![Content::Image {
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
         mime_type: "image/png".to_string(),
-    }])
+    }]
 }
 
 fn outcome(result: Result<Vec<Content>, String>) -> ToolOutcome {

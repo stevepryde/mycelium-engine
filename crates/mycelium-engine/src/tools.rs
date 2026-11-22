@@ -9,8 +9,9 @@
 //! [`Process::reload`], then [`Process::pace`].
 
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mycelium_core::{
     ContentSource, Diagnostic, DiagnosticKind, EntityId, FieldDef, HOST_API, HostFunction,
@@ -20,6 +21,8 @@ use mycelium_editor::{
     Content, EditorLink, Event, LogLevel, RELOAD_LOG, Request, Severity, ToolOutcome,
 };
 use serde_json::{Value as Json, json};
+// The browser's clock on a page, where `std`'s panics.
+use web_time::Instant;
 
 use crate::process::Process;
 
@@ -38,6 +41,7 @@ const RECENT_REPORTS: usize = 20;
 const TRACE_LIMIT: usize = 20;
 /// Stack of the thread game tests run on. Deep script nesting overflows a
 /// spawned thread's 2 MiB in an unoptimised build.
+#[cfg(not(target_arch = "wasm32"))]
 const TEST_STACK: usize = 64 << 20;
 
 #[derive(Default)]
@@ -59,7 +63,12 @@ pub(crate) struct Tools {
     frame_times: VecDeque<Duration>,
     step_times: VecDeque<Duration>,
     /// Game test runs in progress, each on its own thread.
+    #[cfg(not(target_arch = "wasm32"))]
     tests: Vec<(Request, JoinHandle<TestReport>)>,
+    /// A page's game files, which the dev host sends: the content source,
+    /// changed in place by [`Process::take_content`].
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) files: Option<std::sync::Arc<mycelium_core::MemorySource>>,
     /// Named snapshots, oldest first.
     snapshots: VecDeque<(String, String)>,
     snapshots_taken: u64,
@@ -186,7 +195,9 @@ fn push_sample(samples: &mut VecDeque<Duration>, sample: Duration) {
 }
 
 impl Process {
-    /// Connect to the dev host, if one started this process.
+    /// Connect to the dev host, if one started this process. A page joins
+    /// its dev host before it has a world: see `web.rs`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn connect(&mut self) {
         self.tools.link = EditorLink::connect(role_name(self.world.role()), self.title());
     }
@@ -195,6 +206,7 @@ impl Process {
     /// tests that have finished and a `step` call whose last step has run,
     /// and take what the dev host sent.
     pub(crate) fn begin_tools(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.finish_tests();
         // A `step` call is answered in the frame after its last step, which
         // drew the world as the steps left it.
@@ -795,6 +807,7 @@ impl Process {
 
     /// Run the game's tests on a thread of their own; the answer goes back
     /// from a later frame, when they are done.
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_tests(&mut self, request: Request) {
         let filter = request
             .args
@@ -814,6 +827,17 @@ impl Process {
         }
     }
 
+    /// Run the game's tests now and answer: a page has no threads, so the
+    /// game waits for them.
+    #[cfg(target_arch = "wasm32")]
+    fn start_tests(&mut self, request: Request) {
+        let filter = request.args.get("filter").and_then(Json::as_str);
+        let report = mycelium_core::run_tests(self.source.as_ref(), filter);
+        let content = test_report(&self.label, &report);
+        request.respond(ToolOutcome::Ok { content });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn finish_tests(&mut self) {
         let (done, running) = std::mem::take(&mut self.tools.tests)
             .into_iter()
@@ -831,6 +855,73 @@ impl Process {
             request.respond(outcome);
         }
     }
+}
+
+/// A page's content: the dev host sends the game's files on the channel,
+/// as a page cannot read them.
+#[cfg(target_arch = "wasm32")]
+impl Process {
+    /// Join the dev host a page connected to: `link` is the channel, and
+    /// `files` the source the world was loaded from, which the host's
+    /// changes go to.
+    pub(crate) fn attach(
+        &mut self,
+        link: EditorLink,
+        files: std::sync::Arc<mycelium_core::MemorySource>,
+    ) {
+        self.tools.link = Some(link);
+        self.tools.files = Some(files);
+    }
+
+    /// Take the files the dev host sent ahead of the notice that they
+    /// changed, so that the reload reads them.
+    pub(crate) fn take_content(&mut self, files: Vec<mycelium_editor::ContentFile>) {
+        let Some(held) = &mut self.tools.files else {
+            return;
+        };
+        // Let go of the source the world runs from, so that the files
+        // change in place rather than in a copy.
+        self.source = std::sync::Arc::new(mycelium_core::MemorySource::new());
+        let problems = put_files(std::sync::Arc::make_mut(held), &self.label, files);
+        self.source = held.clone();
+        self.reports.extend(problems);
+    }
+}
+
+/// Put files the dev host sent a page into `source`: their bytes, or gone.
+/// Paths are project paths; those outside the content directory, which
+/// `label` names, are not the game's. A file that cannot be decoded is left
+/// as it was and reported.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn put_files(
+    source: &mut mycelium_core::MemorySource,
+    label: &str,
+    files: Vec<mycelium_editor::ContentFile>,
+) -> Vec<Diagnostic> {
+    use base64::Engine as _;
+
+    let mut problems = Vec::new();
+    for file in files {
+        let Some(path) = file.path.strip_prefix(label) else {
+            continue;
+        };
+        let Some(data) = file.data else {
+            source.remove(path);
+            continue;
+        };
+        match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => source.insert(path, bytes),
+            Err(error) => problems.push(Diagnostic {
+                kind: DiagnosticKind::Content,
+                file: path.to_string(),
+                line: None,
+                message: format!(
+                    "the dev host sent this file as base64 that does not decode: {error}"
+                ),
+            }),
+        }
+    }
+    problems
 }
 
 fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
@@ -900,7 +991,7 @@ fn entity_arg(args: &Json) -> Result<EntityId, String> {
 }
 
 /// The role as the control channel and the tools name it.
-fn role_name(role: Role) -> &'static str {
+pub(crate) fn role_name(role: Role) -> &'static str {
     match role {
         Role::Standalone => "standalone",
         Role::Server => "server",

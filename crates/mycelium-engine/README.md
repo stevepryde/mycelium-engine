@@ -21,7 +21,7 @@ There is no default feature: a shell names its role's.
 | --- | --- |
 | `client` | `run`: the window or canvas, rendering and input (`mycelium-client`, so wgpu and winit), standalone or as a server's client (`mycelium-net`). |
 | `server` | `serve`: the headless fixed-step loop (`mycelium-server`) and the listener (`mycelium-net`). Without `client` the build compiles neither wgpu nor winit. Native only. |
-| `editor` | For either role, the control channel (`mycelium-editor`): connects out to the dev host when started by one, polls it between steps (also while paused), answers its tools and receives file-change notices. Without it the crate does not depend on `mycelium-editor` and has no control channel. Native only. |
+| `editor` | For either role, the control channel (`mycelium-editor`): connects out to the dev host when started by one, polls it between steps (also while paused), answers its tools and receives file-change notices. A client built for the browser joins the dev host that serves its page (see [In a page the dev host serves](#in-a-page-the-dev-host-serves)). Without it the crate does not depend on `mycelium-editor` and has no control channel. |
 
 The dev host builds shells with `--features editor`; export builds without.
 
@@ -63,7 +63,7 @@ read the game from:
   reason to fall back to disk. Without a bundle it reads the content
   directory, and fails if there is none.
 - Built with `editor` (under the dev host): always the content directory,
-  so edits reload.
+  so edits reload. In a browser, the files the dev host sends.
 
 A game that cannot be read is `Error::Content`, whose message names the
 bundle or directory and what is wrong with it; arguments the process cannot
@@ -153,6 +153,8 @@ module), `run` starts the game on the page and returns at once.
 - Content is `game.bundle` (`mycelium_core::BUNDLE_FILE`), fetched from
   beside the page and unpacked into the world; sprite textures come from it
   too. `content_dir` only names the content in diagnostics (`game/ball/..`).
+  On a page the dev host serves, an editor build's content is the files the
+  host sends instead (below).
 - The canvas fills the viewport and letterboxes the game's canvas; the
   fixed step, the input bindings and the action names are the native ones
   (`mycelium-client`'s README has the browser details).
@@ -165,8 +167,31 @@ module), `run` starts the game on the page and returns at once.
   that server, over WebSocket (`wss://` on an `https:` page); the value may
   also be a `ws://` or `wss://` URL, percent-encoded. Without it the page
   runs standalone.
-- The `editor` feature is native only: a browser build has no control
-  channel.
+- A build without `editor` has no control channel.
+
+### In a page the dev host serves
+
+An editor build on a page whose address names a dev host's process and
+control channel, `?process=<id>&control=<ws url>`, is that host's process,
+as a native process it spawned is. Without both parameters it runs as the
+release page does.
+
+- It connects to the control URL and says hello as `client` when the
+  address has `connect=` and `standalone` otherwise, named by the page's
+  title. It fetches no bundle: its content is the files under `game/` the
+  host sends once it has welcomed the page, held in memory. The host sends
+  changed files ahead of each `files_changed` notice, and the reload reads
+  them, as natively it reads the disk.
+- Every tool answers as it does natively (below). The status line shows on
+  the page.
+- Reports go to the console and to the host. A panic, and a failure to start
+  (no WebGPU), also reach the host as an error log line, after which the
+  page closes the channel: it cannot go on.
+- When the host refuses the page, or cannot be reached, the page says so with
+  the host's reason. When the channel closes after that (the host stopped the
+  process, another page took its place, or the host exited), the game stops
+  and the page shows `Stopped: <reason>`. `restart` from the host loads the
+  page again.
 
 `myce export web` builds the shell for the browser and writes the directory
 to host (`mycelium-dev`'s README has the details). Every URL in it is
@@ -219,7 +244,9 @@ and a process with a window loads a changed image again. A changed
 once; `canvas` (with a window), `tick_rate`, `start_scene` and `root` take a
 restart, which `reload_status` says. The dev host sends the notice for an
 edit ahead of any tool call made after it, so that call sees the edit; a
-`screenshot` is answered with the frame drawn after it arrived.
+`screenshot` is answered with the frame drawn after it arrived. A page
+the dev host serves gets the changed files with the notice (see
+[In a page the dev host serves](#in-a-page-the-dev-host-serves)).
 
 ## MCP tools the game answers (editor builds)
 
@@ -252,7 +279,7 @@ A standalone game answers them all.
 | `eval` | `World::eval` of `code`: its value as JSON and what it printed, or the failing line |
 | `read_trace` | The trace (on in editor builds), filtered by `entity`, `event`, `exclude` (event names to leave out) and `changed` (`component` or `component.field`); the last `limit` events (default 20) |
 | `snapshot_world`, `restore_world` | Up to 16 named snapshots held in the process (`name`, default `s1`, `s2`, ...); restore takes `snapshot` (default the latest) and refuses, unchanged, one that no longer fits. A server keeps its players and their input through a restore, and refuses a snapshot taken with other players than are joined |
-| `run_tests` | `mycelium_core::run_tests` on the content, optional `filter`, on a thread with a 64 MiB stack; answered when done, while the game runs on |
+| `run_tests` | `mycelium_core::run_tests` on the content, optional `filter`, on a thread with a 64 MiB stack; answered when done, while the game runs on. A page has no threads: it runs them in the frame, and the game waits |
 | `describe_game` | Settings, actions, components (`replicated: true` on those a server sends to its clients), events, asks, prefabs, behaviours with their `side` and wiring, modules, event cycles, `HOST_API` and `TEST_API`, as compact JSON |
 | `reload_status` | The last reload (files changed, definitions reloaded, settings applied or needing a restart), every content file failing to load with file and line, and the last 20 reports other than prints |
 

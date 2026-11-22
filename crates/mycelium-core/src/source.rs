@@ -28,8 +28,18 @@ impl MemorySource {
 
     /// Add or replace one file.
     pub fn with(mut self, path: &str, content: impl Into<Vec<u8>>) -> Self {
-        self.files.insert(path.to_string(), content.into());
+        self.insert(path, content);
         self
+    }
+
+    /// Add or replace one file in place.
+    pub fn insert(&mut self, path: &str, content: impl Into<Vec<u8>>) {
+        self.files.insert(path.to_string(), content.into());
+    }
+
+    /// Drop one file, if it is there.
+    pub fn remove(&mut self, path: &str) {
+        self.files.remove(path);
     }
 }
 

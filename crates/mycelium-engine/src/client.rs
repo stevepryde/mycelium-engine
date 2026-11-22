@@ -241,4 +241,11 @@ impl App for Game {
     fn exit(&mut self) {
         self.remote = None;
     }
+
+    /// A page tells its dev host why it cannot run the game, which the page
+    /// itself shows: the host sees no console.
+    #[cfg(all(target_arch = "wasm32", feature = "editor"))]
+    fn failed(&mut self, error: &mycelium_client::Error) {
+        mycelium_editor::fail(&format!("this page cannot run the game: {error}"));
+    }
 }

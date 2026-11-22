@@ -1,5 +1,6 @@
 //! The browser entry point: the game's content is the bundle beside the
-//! page.
+//! page or, in an editor build on a page the dev host serves, the files the
+//! host sends.
 
 use std::sync::Arc;
 
@@ -11,29 +12,87 @@ use web_sys::console;
 use crate::Error;
 use crate::client::Game;
 
-/// Start the game on the page and return at once: fetch [`BUNDLE_FILE`]
-/// from beside the page, load it into the world and run until the page
-/// closes. A failure to start is shown on the page. `content_dir` only names
-/// the content in diagnostics, as it does natively.
+/// Start the game on the page and return at once: load the game, run it
+/// until the page closes, and show on the page why it cannot start.
+///
+/// The game is [`BUNDLE_FILE`], fetched from beside the page. An editor
+/// build on a page whose address names a dev host's process and control
+/// channel (`?process=<id>&control=<ws url>`) joins that host instead, and
+/// runs the files it sends, of which `content_dir` (`game`) is the
+/// directory; elsewhere `content_dir` only names the content in
+/// diagnostics, as it does natively.
 pub fn run(content_dir: &str) -> Result<(), Error> {
     std::panic::set_hook(Box::new(|panic| {
-        console::error_1(&panic.to_string().into());
+        let message = panic.to_string();
+        console::error_1(&message.as_str().into());
+        // The dev host sees no console, and a page cannot go on after a
+        // panic.
+        #[cfg(feature = "editor")]
+        mycelium_editor::fail(&message);
     }));
     let label = format!("{}/", content_dir.trim_end_matches('/'));
     wasm_bindgen_futures::spawn_local(async move {
-        let started = match fetch_bundle().await.and_then(|bytes| unpack_bundle(&bytes)) {
-            Ok(source) => {
-                let game = Game::new(Arc::new(source), label, seed(), server().as_deref());
-                let config = game.config.clone();
-                mycelium_client::run(config, game).map_err(Error::Client)
-            }
-            Err(problem) => Err(Error::Content(format!("{BUNDLE_FILE}: {problem}"))),
-        };
-        if let Err(error) = started {
-            mycelium_client::show_failure(&error.to_string());
+        // The dev host's channel is closed by now, if it was ever open.
+        if let Err(problem) = start(label).await {
+            mycelium_client::show_failure(&problem);
         }
     });
     Ok(())
+}
+
+/// Load the game and start it, or say why it cannot start.
+async fn start(label: String) -> Result<(), String> {
+    let server = server();
+    #[cfg(feature = "editor")]
+    if let Some(game) = join_dev_host(&label, server.as_deref()) {
+        return play(game.await?);
+    }
+    let source = fetch_bundle()
+        .await
+        .and_then(|bytes| unpack_bundle(&bytes))
+        .map_err(|problem| Error::Content(format!("{BUNDLE_FILE}: {problem}")).to_string())?;
+    play(Game::new(
+        Arc::new(source),
+        label,
+        seed(),
+        server.as_deref(),
+    ))
+}
+
+/// Run `game` on the page until it closes.
+fn play(game: Game) -> Result<(), String> {
+    let config = game.config.clone();
+    mycelium_client::run(config, game).map_err(|error| Error::Client(error).to_string())
+}
+
+/// Join the dev host the page address names, if it names one, and build
+/// the game from the files it sends. The page's title names it to the host.
+#[cfg(feature = "editor")]
+fn join_dev_host(
+    label: &str,
+    server: Option<&str>,
+) -> Option<impl Future<Output = Result<Game, String>>> {
+    let role = match server {
+        Some(_) => mycelium_core::Role::Client,
+        None => mycelium_core::Role::Standalone,
+    };
+    let title = web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| document.title())
+        .unwrap_or_default();
+    let connecting = mycelium_editor::EditorLink::connect(crate::tools::role_name(role), &title)?;
+    let label = label.to_string();
+    let server = server.map(str::to_string);
+    Some(async move {
+        let (link, files) = connecting.await?;
+        let mut source = mycelium_core::MemorySource::new();
+        let problems = crate::tools::put_files(&mut source, &label, files);
+        let source = Arc::new(source);
+        let mut game = Game::new(source.clone(), label, seed(), server.as_deref());
+        game.process.reports.extend(problems);
+        game.process.attach(link, source);
+        Ok(game)
+    })
 }
 
 /// The server the page address names: `?connect=<host[:port]>`, or a
