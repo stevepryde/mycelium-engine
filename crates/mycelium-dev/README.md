@@ -166,8 +166,9 @@ the game's files, but never spawns or kills it.
 - **Files.** A page cannot read the project, so on attaching it gets `welcome`, then one
   `content` message with every file under `game/` (tests included, names starting with `.`
   left out), base64 encoded; and each `files_changed` notice to it follows a `content` with the
-  same paths, carrying their new bytes, or none for a file that is gone. Native processes get
-  neither `content` nor `restart`.
+  same paths, carrying their new bytes, or none for a file that is gone. A file the host
+  cannot read is left out and noted in the page's log, so the page keeps the version it has.
+  Native processes get neither `content` nor `restart`.
 - **Origin.** Any page in a browser may open a WebSocket to loopback, so a control
   connection carrying an `Origin` header is refused at the handshake (HTTP 403) unless it is
   the web listener's own, `http://127.0.0.1:<web port>`. A connection without one, from a

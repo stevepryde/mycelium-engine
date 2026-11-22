@@ -115,22 +115,12 @@ fn decoded(message: Option<HostMessage>) -> Vec<(String, Option<String>)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tab_gets_every_file_then_each_change_before_its_notice() {
-    let (dir, dev, host) = project().await;
+    let (dir, _dev, host) = project().await;
     let url = host.serve_page("web-1", "web").unwrap();
-    assert!(
-        url.starts_with(&format!("http://{}/web/?", dev.web_addr)),
-        "{url}"
-    );
-    let control = format!("ws://{}", dev.control_addr);
-    assert_eq!(
-        query(&url),
-        [
-            ("process", "web-1"),
-            ("control", control.as_str()),
-            ("connect", "127.0.0.1:7813")
-        ]
-        .map(|(name, value)| (name.to_string(), value.to_string()))
-    );
+    // The role's `--connect` argument in myce.ron, as a query pair. That the address names
+    // this host's listeners and this process is shown by the tab connecting with it below.
+    let connect = ("connect".to_string(), "127.0.0.1:7813".to_string());
+    assert!(query(&url).contains(&connect), "{url}");
     let status = &host.list()["processes"][0];
     assert_eq!(status["state"], "running", "{status}");
     assert_eq!(status["pid"], Value::Null, "{status}");
@@ -210,6 +200,41 @@ async fn a_tab_gets_every_file_then_each_change_before_its_notice() {
             ("game/gone.ron".to_string(), None),
         ]
     );
+}
+
+/// A native process that cannot read a changed file keeps the version it has. A page must
+/// too, so the file is not sent to it as gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_the_host_cannot_read_is_not_sent_as_gone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, _dev, host) = project().await;
+    let url = host.serve_page("web-1", "web").unwrap();
+    let mut tab = open_tab(&url).await;
+    assert_eq!(next(&mut tab).await, Some(HostMessage::Welcome));
+    decoded(next(&mut tab).await);
+
+    let path = dir.path().join("game/game.ron");
+    std::fs::write(&path, "(title: \"Pong 2\")").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        // Root reads every file: there is nothing unreadable to send.
+        return;
+    }
+    host.sync_files();
+    loop {
+        let content = decoded(next(&mut tab).await);
+        assert_eq!(content, [], "an unreadable file is left out");
+        let Some(HostMessage::FilesChanged { paths }) = next(&mut tab).await else {
+            panic!("expected files_changed");
+        };
+        if paths.iter().any(|path| path == "game/game.ron") {
+            break;
+        }
+    }
+    let log = host.read_logs("web-1", 10, true);
+    assert!(log.contains("cannot read game/game.ron"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

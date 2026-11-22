@@ -156,17 +156,26 @@ impl Host {
     }
 
     /// The project files at `paths` as a page is sent them: their bytes now, or none for a
-    /// file that is gone or cannot be read.
-    fn content(&self, paths: impl IntoIterator<Item = String>) -> Vec<ContentFile> {
-        paths
-            .into_iter()
-            .map(|path| {
-                let data = std::fs::read(self.root.join(&path))
-                    .ok()
-                    .map(|bytes| BASE64_STANDARD.encode(bytes));
-                ContentFile { path, data }
-            })
-            .collect()
+    /// file that is gone. A file that is there but cannot be read is left out, so that the
+    /// page keeps the version it has, as a native process does; the second list says why
+    /// for each.
+    fn content(&self, paths: impl IntoIterator<Item = String>) -> (Vec<ContentFile>, Vec<String>) {
+        let mut files = Vec::new();
+        let mut unreadable = Vec::new();
+        for path in paths {
+            let data = match std::fs::read(self.root.join(&path)) {
+                Ok(bytes) => Some(BASE64_STANDARD.encode(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    unreadable.push(format!(
+                        "[host] cannot read {path}: {e}; the page keeps the version it has"
+                    ));
+                    continue;
+                }
+            };
+            files.push(ContentFile { path, data });
+        }
+        (files, unreadable)
     }
 
     fn lock(&self) -> MutexGuard<'_, Processes> {
@@ -580,8 +589,11 @@ impl Host {
                 None => format!("no running page `{id}`"),
             })?;
         let _ = link.tx.send(HostMessage::Welcome);
-        if let Some(files) = files {
+        if let Some((files, unreadable)) = files {
             let _ = link.tx.send(HostMessage::Content { files });
+            for problem in unreadable {
+                p.push_log(true, problem);
+            }
         }
         if p.link.is_some() && p.url.is_some() {
             p.push_log(false, "[host] a new tab replaces the page's tab".into());
@@ -633,19 +645,27 @@ impl Host {
     /// Send every connected process a `files_changed` notice for `paths`, a page the
     /// files' bytes immediately before it.
     fn notify(&self, paths: Vec<String>) {
-        let procs = self.lock();
-        let mut content = None;
-        for p in procs.by_id.values() {
+        // Read before the processes are locked, since files can be large. No page attaches
+        // meanwhile: that takes the files lock, which the caller holds.
+        let pages = self.lock().by_id.values().any(|p| p.url.is_some());
+        let content = pages.then(|| self.content(paths.iter().cloned()));
+        for p in self.lock().by_id.values_mut() {
             let Some(link) = &p.link else { continue };
-            if p.url.is_some() {
-                let files = content.get_or_insert_with(|| self.content(paths.iter().cloned()));
+            let mut problems = Vec::new();
+            if p.url.is_some()
+                && let Some((files, unreadable)) = &content
+            {
                 let _ = link.tx.send(HostMessage::Content {
                     files: files.clone(),
                 });
+                problems = unreadable.clone();
             }
             let _ = link.tx.send(HostMessage::FilesChanged {
                 paths: paths.clone(),
             });
+            for problem in problems {
+                p.push_log(true, problem);
+            }
         }
     }
 
@@ -663,7 +683,10 @@ impl Host {
                 return Err(format!("process `{id}` is gone: exited with {exit}"));
             }
             let link = p.link.as_mut().ok_or_else(|| match &p.url {
-                Some(url) => format!("process `{id}` has no page open; open {url}"),
+                Some(url) => format!(
+                    "process `{id}` has no page open; open {url}, or call read_logs if a page \
+                     was open and closed"
+                ),
                 None => {
                     format!("process `{id}` is running but has not connected its control channel")
                 }

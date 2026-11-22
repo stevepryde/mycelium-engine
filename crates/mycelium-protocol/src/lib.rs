@@ -101,8 +101,9 @@ pub enum HostMessage {
     FilesChanged { paths: Vec<String> },
     /// Sent to a browser page only, which holds the project's files in memory. Once after
     /// [`HostMessage::Welcome`], with every file under `game/`; then before each
-    /// [`HostMessage::FilesChanged`], with the files that notice names. Never sent to a
-    /// native process, which reads the files itself.
+    /// [`HostMessage::FilesChanged`], with the files that notice names, less any the host
+    /// could not read: the page keeps its version of those. Never sent to a native process,
+    /// which reads the files itself.
     Content { files: Vec<ContentFile> },
     /// Sent to a browser page only: its shell was rebuilt, so it loads itself again. The
     /// host kills a native process and starts it again instead.

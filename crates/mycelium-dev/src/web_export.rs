@@ -80,7 +80,7 @@ pub(crate) fn build_page(project: &Path, name: &str, role: &RoleConfig) -> Resul
     std::fs::create_dir_all(&staging).map_err(io)?;
     // Names kept, so a page's stack traces have them.
     write_page(&wasm, &title, false, &staging)?;
-    // Replaced in one step, so a page loading meanwhile gets one build or the other.
+    // Written whole beside it first, so a page never loads a build half written.
     let io = |e: std::io::Error| format!("{}: {e}", dir.display());
     remove_dir(&dir).map_err(io)?;
     std::fs::rename(&staging, &dir).map_err(io)?;
