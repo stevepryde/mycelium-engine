@@ -28,6 +28,8 @@ dev host alone.
         // The server and its clients agree on the game port.
         "server": (package: "server", args: ["--port", "8801"]),
         "client": (package: "client", args: ["--connect", "127.0.0.1:8801"]),
+        // The client shell in a browser page, joining the same server.
+        "web": (package: "client", browser: true, args: ["--connect", "127.0.0.1:8801"]),
     },
 )
 ```
@@ -36,6 +38,11 @@ Each role is built with `cargo build -p <package> --features editor` in the proj
 and its executable is run from the project root with the role's `args`. A role may also give
 `bin: Some("name")`, which picks the binary when a package has several. `myce new` writes the
 three roles above, with the game port 1000 above the MCP port.
+
+A role with `browser: true` (default `false`) runs in a browser page instead (see
+[Pages](#pages)). Its `args` must be `--name value` pairs, which become query pairs in the page
+address (`--connect 127.0.0.1:8801` gives `connect=127.0.0.1:8801`); `start_process` refuses
+anything else with an error saying so.
 
 ## Connecting an agent
 
@@ -58,12 +65,12 @@ Lifecycle, run by the dev host:
 
 | Tool | Does |
 | --- | --- |
-| `list_processes` | Roles from `myce.ron`, and every process: id (`<role>-<n>`), role, running or exited, pid, connected |
-| `start_process` | Build a role and start a new process (`role`), beside any already running; returns once it has connected, or after 10 s |
-| `stop_process` | Kill a process; its logs stay readable |
-| `restart_process` | Stop, rebuild and start again under the same id |
+| `list_processes` | Roles from `myce.ron`, and every process: id (`<role>-<n>`), role, running or exited, pid, connected, and a page's `url` |
+| `start_process` | Build a role and start a new process (`role`), beside any already running, or open a new page; returns once it has connected, or after 10 s |
+| `stop_process` | Kill a process, or stop a page; its logs stay readable |
+| `restart_process` | Stop, rebuild and start again under the same id; a page reloads in its tab |
 | `rebuild` | Build one role or all, returning compiler errors |
-| `read_logs` | Captured stdout/stderr, game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
+| `read_logs` | Captured stdout/stderr (a page has none), game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
 | `export` | Export for one `target`, `native`, `web` or `server` (see below); returns the output directory and every file with its size, or the compiler's errors |
 | `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `workflow`, `multiplayer`, embedded at build time from `docs/guide/` |
 
@@ -119,6 +126,49 @@ names starting with `.`.
 The dev host sets `MYCELIUM_CONTROL_URL` (the `ws://127.0.0.1:<port>` control channel) and
 `MYCELIUM_PROCESS_ID` on every process it starts. A process whose protocol or engine version
 differs from the dev host's is refused.
+
+## Pages
+
+A browser role's process is a page: the dev host builds it, serves it, opens it and sends it
+the game's files, but never spawns or kills it.
+
+- **Build.** `cargo build -p <package> --features editor --target wasm32-unknown-unknown` in
+  the dev profile, with the JS glue generated in process as for the web export, keeping
+  function names for stack traces. `index.html` (the export's page, titled from `game.ron`),
+  `game.js`, `game_bg.wasm` and any `snippets/` are written to
+  `<target>/wasm32-unknown-unknown/debug/mycelium-dev/<role>/` under cargo's target directory,
+  replacing the previous build. `start_process`, `restart_process` and `rebuild` all build it.
+- **Web listener.** A loopback HTTP listener on a port of its own (`DevHost::web_addr`),
+  apart from the MCP endpoint and the control channel, serves each built browser role under
+  `/<role>/`: only `.html`, `.js` and `.wasm` files of that build, with `Cache-Control:
+  no-store`, and nothing outside it.
+- **Address.** `http://127.0.0.1:<web port>/<role>/?process=<id>&control=<control URL>`
+  followed by the role's query pairs, every value percent-encoded, e.g.
+  `http://127.0.0.1:52001/web/?process=web-1&control=ws%3A%2F%2F127.0.0.1%3A52000&connect=127.0.0.1%3A8801`.
+  It is the status's `url`.
+- **Opening it.** With the program the `BROWSER` environment variable names (the address as
+  its only argument), or when it is unset the platform's opener (`open` on macOS, `cmd /C
+  start` on Windows, `xdg-open` elsewhere), or not at all when it is `none`. Failing to open is
+  noted in the process's log, not an error; anyone may open the `url`. Headless runs set
+  `BROWSER=none` and open the address themselves.
+- **Lifecycle.** A page has no pid (`"pid": null`). It is `running` from `start_process` until
+  `stop_process`, which marks it exited (`"exit": "stopped"`) and closes its tab's control
+  channel; `connected` says whether a tab has it open now. A tab reloaded or opened again at
+  the address attaches again under the same id, and a second tab replaces the first, whose
+  channel closes. `restart_process` rebuilds and sends an attached tab `restart`, so it loads
+  itself again, or opens the page when no tab is attached, then waits for the new
+  connection. A tool forwarded to a page with no tab open is an error that gives the address.
+  Its log is what the page sends plus the dev host's `[host]` lines.
+- **Files.** A page cannot read the project, so on attaching it gets `welcome`, then one
+  `content` message with every file under `game/` (tests included, names starting with `.`
+  left out), base64 encoded; and each `files_changed` notice to it follows a `content` with the
+  same paths, carrying their new bytes, or none for a file that is gone. Native processes get
+  neither `content` nor `restart`.
+- **Origin.** Any page in a browser may open a WebSocket to loopback, so a control
+  connection carrying an `Origin` header is refused at the handshake (HTTP 403) unless it is
+  the web listener's own, `http://127.0.0.1:<web port>`. A connection without one, from a
+  native process, is accepted as before. A page's hello names a running browser process and
+  has no pid.
 
 ## File changes
 

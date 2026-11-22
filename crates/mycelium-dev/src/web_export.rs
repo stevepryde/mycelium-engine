@@ -1,4 +1,4 @@
-//! Packaging a game for the browser.
+//! Building a game for the browser: the release export, and the dev host's page.
 //!
 //! The JS glue is generated in process by `wasm-bindgen-cli-support`, never
 //! by an installed `wasm-bindgen` command. That crate and the `wasm-bindgen`
@@ -9,8 +9,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
-use mycelium_core::{BUNDLE_FILE, World, unpack_bundle};
+use mycelium_core::{BUNDLE_FILE, ContentSource, DiskSource, World, unpack_bundle};
 use serde_json::Value;
 use wasm_bindgen_cli_support::Bindgen;
 
@@ -45,17 +46,55 @@ pub(crate) fn export_web(
     bundle: &[u8],
     out_dir: &Path,
 ) -> Result<(), String> {
-    let title = title(bundle)?;
-    let wasm = build(project, role)?;
+    let title = title(&unpack_bundle(bundle)?);
+    let wasm = build(project, role, Profile::Release)?;
+    // Function names for stack traces are what native's stripped symbols
+    // are: a quarter of the module.
+    write_page(&wasm, &title, true, out_dir)?;
+    let path = out_dir.join(BUNDLE_FILE);
+    std::fs::write(&path, bundle).map_err(|e| format!("{}: {e}", path.display()))
+}
 
+/// Held while a page is written, so that two builds of one role (a
+/// `rebuild` beside a `restart_process`) do not write one directory at once.
+static PAGE_BUILD: Mutex<()> = Mutex::new(());
+
+/// Build the shell of the role named `name` for the browser, as the dev host
+/// runs it (with the `editor` feature, in the dev profile), and write the
+/// page, the wasm and its glue to a directory for that role under cargo's
+/// target directory, replacing what was there. Returns the directory. The
+/// page gets the game's files on the control channel, so no bundle is
+/// written.
+pub(crate) fn build_page(project: &Path, name: &str, role: &RoleConfig) -> Result<PathBuf, String> {
+    let wasm = build(project, role, Profile::Dev)?;
+    let pages = wasm
+        .parent()
+        .ok_or_else(|| format!("{}: no directory", wasm.display()))?
+        .join("mycelium-dev");
+    let dir = pages.join(name);
+    let staging = pages.join(format!("{name}.new"));
+    let title = title(&DiskSource::new(project.join("game")));
+    let _building = PAGE_BUILD.lock().unwrap_or_else(|e| e.into_inner());
+    let io = |e: std::io::Error| format!("{}: {e}", staging.display());
+    remove_dir(&staging).map_err(io)?;
+    std::fs::create_dir_all(&staging).map_err(io)?;
+    // Names kept, so a page's stack traces have them.
+    write_page(&wasm, &title, false, &staging)?;
+    // Replaced in one step, so a page loading meanwhile gets one build or the other.
+    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
+    remove_dir(&dir).map_err(io)?;
+    std::fs::rename(&staging, &dir).map_err(io)?;
+    Ok(dir)
+}
+
+/// Write the glue for `wasm`, the module and the page titled `title` to `out_dir`.
+fn write_page(wasm: &Path, title: &str, remove_names: bool, out_dir: &Path) -> Result<(), String> {
     let mut output = Bindgen::new()
-        .input_path(&wasm)
+        .input_path(wasm)
         .web(true)
         .map_err(glue)?
         .typescript(false)
-        // What native's stripped symbols are: function names for stack
-        // traces, a quarter of the module.
-        .remove_name_section(true)
+        .remove_name_section(remove_names)
         // The glue finds the module beside itself, wherever it is hosted.
         .omit_default_module_path(false)
         .out_name(STEM)
@@ -63,29 +102,29 @@ pub(crate) fn export_web(
         .map_err(glue)?;
     // JS that crates embed in the wasm is written beside the glue, in `snippets/`.
     output.emit(out_dir).map_err(glue)?;
-
-    let write = |name: &str, bytes: &[u8]| {
-        let path = out_dir.join(name);
-        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
-    };
-    write(
-        "index.html",
-        PAGE.replace("{{title}}", &escape(&title)).as_bytes(),
-    )?;
-    write(BUNDLE_FILE, bundle)
+    let path = out_dir.join("index.html");
+    std::fs::write(&path, PAGE.replace("{{title}}", &escape(title)))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The title the game in `bundle` gives its window.
-fn title(bundle: &[u8]) -> Result<String, String> {
-    let source = unpack_bundle(bundle)?;
+/// Remove `dir` and everything in it, if it exists.
+fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The title the game in `source` gives its window.
+fn title(source: &dyn ContentSource) -> String {
     let mut world = World::new(0);
-    world.load_project(&source);
+    world.load_project(source);
     let title = &world.definitions().settings.title;
-    Ok(if title.is_empty() {
+    if title.is_empty() {
         "Mycelium".to_string()
     } else {
         title.clone()
-    })
+    }
 }
 
 fn glue(error: impl std::fmt::Display) -> String {
@@ -97,16 +136,29 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-/// Build `role`'s binary for the browser in release mode, without the
-/// `editor` feature, and return the wasm module.
-fn build(project: &Path, role: &RoleConfig) -> Result<PathBuf, String> {
+/// How the shell is built for the browser.
+#[derive(Clone, Copy)]
+enum Profile {
+    /// Release, without features, with [`PROFILE`]: what export ships.
+    Release,
+    /// The dev profile with the `editor` feature: what the dev host serves.
+    Dev,
+}
+
+/// Build `role`'s binary for the browser and return the wasm module.
+fn build(project: &Path, role: &RoleConfig, profile: Profile) -> Result<PathBuf, String> {
     let package = &role.package;
     let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cargo
         .current_dir(project)
-        .args(["build", "--release", "--target", TARGET, "-p", package])
-        .args(PROFILE.iter().flat_map(|value| ["--config", value]))
-        .arg("--message-format=json-render-diagnostics");
+        .args(["build", "--target", TARGET, "-p", package]);
+    match profile {
+        Profile::Release => cargo
+            .arg("--release")
+            .args(PROFILE.iter().flat_map(|value| ["--config", value])),
+        Profile::Dev => cargo.args(["--features", "editor"]),
+    };
+    cargo.arg("--message-format=json-render-diagnostics");
     if let Some(bin) = &role.bin {
         cargo.args(["--bin", bin]);
     }

@@ -1,4 +1,8 @@
 //! Control channel listener: game processes connect here over WebSocket.
+//!
+//! Any page a browser has open may open a WebSocket to loopback, and says where it came from
+//! in `Origin`. So a connection with an `Origin` is accepted only from the dev host's own
+//! pages; a native process sends none.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    Callback, ErrorResponse, Request, Response,
+};
+use tokio_tungstenite::tungstenite::http::{StatusCode, header};
 
 use crate::host::{Host, Link};
 
@@ -25,10 +33,29 @@ pub async fn serve(listener: TcpListener, host: Arc<Host>) {
         let conn = next_conn.fetch_add(1, Ordering::Relaxed);
         let host = host.clone();
         tokio::spawn(async move {
-            if let Ok(ws) = tokio_tungstenite::accept_async(stream).await {
+            let check = OriginCheck(host.web_origin.clone());
+            if let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, check).await {
                 connection(ws, host, conn).await;
             }
         });
+    }
+}
+
+/// Accepts a handshake that carries no `Origin`, or this one; refuses any other.
+struct OriginCheck(String);
+
+impl Callback for OriginCheck {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        match request.headers().get(header::ORIGIN) {
+            Some(sent) if sent.as_bytes() != self.0.as_bytes() => {
+                let mut refused = ErrorResponse::new(Some(
+                    "only the dev host's own pages may open the control channel".into(),
+                ));
+                *refused.status_mut() = StatusCode::FORBIDDEN;
+                Err(refused)
+            }
+            _ => Ok(response),
+        }
     }
 }
 
@@ -80,11 +107,11 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
         tx,
         pending: HashMap::new(),
     };
+    // Queues the welcome, and a page's files, ahead of anything else.
     if let Err(reason) = host.attach(&id, hello.pid, link) {
         send(&mut ws, &HostMessage::Refused { reason }).await;
         return;
     }
-    send(&mut ws, &HostMessage::Welcome).await;
 
     let (mut sink, mut stream) = ws.split();
     loop {
@@ -122,4 +149,6 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
         }
     }
     host.detach(&id, conn);
+    // Says goodbye properly when the host dropped the link: a stopped or replaced page.
+    let _ = sink.close().await;
 }

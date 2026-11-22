@@ -8,13 +8,15 @@ publish.workspace = true
 mycelium-core.workspace = true
 mycelium-protocol.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 notify = "8"
+percent-encoding = "2"
 rmcp = { version = "3.11", features = ["server", "transport-streamable-http-server"] }
 ron = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal", "fs"] }
 tokio-tungstenite = "0.30"
 # Generates the browser export's JS glue in process. Left unpinned on purpose:
 # it and the `wasm-bindgen` a game links both require one exact

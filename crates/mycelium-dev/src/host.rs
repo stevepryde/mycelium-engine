@@ -1,13 +1,22 @@
 //! Shared dev host state: supervised game processes, their logs and control links.
+//!
+//! A game process is a native process the host spawns and kills, or a page: a browser build
+//! the host serves and opens but never spawns or kills. A page is running from
+//! `start_process` until `stop_process`, whether or not a browser tab is attached to it.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mycelium_protocol::{ENV_CONTROL_URL, ENV_PROCESS_ID, HostMessage, ToolOutcome};
+use base64::prelude::{BASE64_STANDARD, Engine};
+use mycelium_protocol::{
+    ContentFile, ENV_CONTROL_URL, ENV_PROCESS_ID, HostMessage, QUERY_CONTROL_URL, QUERY_PROCESS_ID,
+    ToolOutcome,
+};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -24,14 +33,26 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// calls queued behind it, take as long as its steps.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// What a page address percent-encodes: all but the characters URLs never reserve.
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 pub struct Host {
     pub root: PathBuf,
     pub config: ProjectConfig,
     pub control_url: String,
+    /// `http://127.0.0.1:<port>` of the web listener that serves pages: where page addresses
+    /// point, and the only `Origin` the control channel accepts.
+    pub web_origin: String,
     processes: Mutex<Processes>,
     next_request: AtomicU64,
     /// The files under `game/` as last sent to the processes.
     files: Mutex<BTreeMap<String, Stamp>>,
+    /// The last build of each browser role, by role name.
+    pages: Mutex<HashMap<String, PathBuf>>,
 }
 
 #[derive(Default)]
@@ -45,7 +66,10 @@ struct Process {
     role: String,
     /// Distinguishes runs of the same id across restarts.
     run: u64,
+    /// `None` for a page.
     pid: Option<u32>,
+    /// A page's address; `None` for a native process.
+    url: Option<String>,
     /// `None` while running, otherwise how it ended.
     exit: Option<String>,
     kill: Option<oneshot::Sender<()>>,
@@ -75,7 +99,7 @@ impl Process {
     }
 
     fn status(&self, id: &str) -> Value {
-        json!({
+        let mut status = json!({
             "id": id,
             "role": self.role,
             "state": if self.exit.is_none() { "running" } else { "exited" },
@@ -83,37 +107,66 @@ impl Process {
             "pid": self.pid,
             "connected": self.link.is_some(),
             "name": self.link.as_ref().map(|l| &l.name),
-        })
+        });
+        if let Some(url) = &self.url {
+            status["url"] = json!(url);
+        }
+        status
     }
 }
 
 impl Host {
-    pub fn new(root: PathBuf, config: ProjectConfig, control_url: String) -> Host {
+    pub fn new(
+        root: PathBuf,
+        config: ProjectConfig,
+        control_url: String,
+        web_origin: String,
+    ) -> Host {
         let files = Mutex::new(watch::scan(&root));
         Host {
             root,
             config,
             control_url,
+            web_origin,
             processes: Mutex::default(),
             next_request: AtomicU64::new(1),
             files,
+            pages: Mutex::default(),
         }
     }
 
+    fn lock_files(&self) -> MutexGuard<'_, BTreeMap<String, Stamp>> {
+        self.files.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Look at the files under `game/` now and send every connected process
-    /// a `files_changed` notice for those that changed since the last look.
-    /// A tool call forwarded after this reaches each process behind the
-    /// notice, on the same channel.
+    /// a `files_changed` notice for those that changed since the last look,
+    /// a page their bytes first. A tool call forwarded after this reaches
+    /// each process behind the notice, on the same channel.
     pub fn sync_files(&self) {
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut files = self.lock_files();
         let now = watch::scan(&self.root);
         let paths = watch::changed(&files, &now);
         *files = now;
         if !paths.is_empty() {
             // Sent while the lock is held, so notices go out in the order
             // the changes were seen.
-            self.broadcast(HostMessage::FilesChanged { paths });
+            self.notify(paths);
         }
+    }
+
+    /// The project files at `paths` as a page is sent them: their bytes now, or none for a
+    /// file that is gone or cannot be read.
+    fn content(&self, paths: impl IntoIterator<Item = String>) -> Vec<ContentFile> {
+        paths
+            .into_iter()
+            .map(|path| {
+                let data = std::fs::read(self.root.join(&path))
+                    .ok()
+                    .map(|bytes| BASE64_STANDARD.encode(bytes));
+                ContentFile { path, data }
+            })
+            .collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, Processes> {
@@ -168,25 +221,141 @@ impl Host {
         })
     }
 
-    /// Build a role's shell with the `editor` feature and return its executable.
+    /// Build a role's shell with the `editor` feature. Returns a native role's executable, or
+    /// the directory the web listener serves a browser role from.
     pub async fn build(&self, role: &str) -> Result<PathBuf, String> {
-        build(&self.root, self.role(role)?, Build::Editor).await
+        let config = self.role(role)?;
+        if !config.browser {
+            return build(&self.root, config, Build::Editor).await;
+        }
+        // The browser build runs cargo synchronously; keep it off the async workers.
+        let (root, name, config) = (self.root.clone(), role.to_string(), config.clone());
+        let dir = tokio::task::spawn_blocking(move || {
+            crate::web_export::build_page(&root, &name, &config)
+        })
+        .await
+        .map_err(|e| format!("browser build stopped: {e}"))??;
+        self.set_page_dir(role, dir.clone());
+        Ok(dir)
     }
 
-    /// Build and start a new process in `role`. Returns its status once it has connected or
-    /// [`CONNECT_TIMEOUT`] has passed.
-    pub async fn start(self: &std::sync::Arc<Self>, role: &str) -> Result<Value, String> {
-        let exe = self.build(role).await?;
+    /// Serve the browser role `role` from `dir` from now on.
+    pub(crate) fn set_page_dir(&self, role: &str, dir: PathBuf) {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        pages.insert(role.to_string(), dir);
+    }
+
+    /// The directory of the last build of the browser role `role`, if it has been built.
+    pub fn page_dir(&self, role: &str) -> Option<PathBuf> {
+        let pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        pages.get(role).cloned()
+    }
+
+    /// Build and start a new process in `role`, or for a browser role open a new page.
+    /// Returns its status once it has connected or [`CONNECT_TIMEOUT`] has passed.
+    pub async fn start(self: &Arc<Self>, role: &str) -> Result<Value, String> {
+        let config = self.role(role)?;
+        if config.browser {
+            config.query(role)?;
+        }
+        let built = self.build(role).await?;
         let id = {
             let mut procs = self.lock();
             let index = procs.next_index.entry(role.to_string()).or_insert(0);
             *index += 1;
             format!("{role}-{index}")
         };
-        self.spawn(&id, role, &exe)?;
-        Ok(self.wait_connected(&id).await)
+        if config.browser {
+            let url = self.serve_page(&id, role)?;
+            self.open_page(&id, &url);
+        } else {
+            self.spawn(&id, role, &built)?;
+        }
+        Ok(self.wait_connected(&id, None).await)
     }
 
+    /// Register a page under `id` in the browser role `role`, running and with no tab
+    /// attached yet, and return its address.
+    pub(crate) fn serve_page(&self, id: &str, role: &str) -> Result<String, String> {
+        let encode = |text: &str| utf8_percent_encode(text, QUERY_VALUE).to_string();
+        let mut url = format!(
+            "{}/{}/?{QUERY_PROCESS_ID}={}&{QUERY_CONTROL_URL}={}",
+            self.web_origin,
+            encode(role),
+            encode(id),
+            encode(&self.control_url)
+        );
+        for (name, value) in self.role(role)?.query(role)? {
+            url.push_str(&format!("&{}={}", encode(name), encode(value)));
+        }
+        let mut procs = self.lock();
+        procs.next_run += 1;
+        let run = procs.next_run;
+        let mut process = Process {
+            role: role.to_string(),
+            run,
+            pid: None,
+            url: Some(url.clone()),
+            exit: None,
+            kill: None,
+            log: VecDeque::new(),
+            link: None,
+        };
+        process.push_log(false, format!("[host] serving the page at {url}"));
+        procs.by_id.insert(id.to_string(), process);
+        Ok(url)
+    }
+
+    /// Open `url` in a browser for process `id`: with the program `BROWSER` names, or the
+    /// platform's opener when it is unset, or not at all when it is `none`. A failure is only
+    /// noted in the process's log, since the address is in its status for anyone to open.
+    fn open_page(self: &Arc<Self>, id: &str, url: &str) {
+        let mut command = match std::env::var_os("BROWSER") {
+            Some(program) if program == "none" => return,
+            Some(program) => {
+                let mut command = Command::new(program);
+                command.arg(url);
+                command
+            }
+            None => opener(url),
+        };
+        let program = command
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .into_owned();
+        let spawned = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                let text = format!("[host] cannot open the page with `{program}`: {e}");
+                return self.push_log(id, true, text);
+            }
+        };
+        self.push_log(
+            id,
+            false,
+            format!("[host] opening the page with `{program}`"),
+        );
+        let host = self.clone();
+        let id = id.to_string();
+        tokio::spawn(async move {
+            match child.wait().await {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    let text = format!("[host] `{program}` could not open the page: {status}");
+                    host.push_log(&id, true, text);
+                }
+                Err(e) => host.push_log(&id, true, format!("[host] `{program}`: {e}")),
+            }
+        });
+    }
+
+    /// Kill a native process, or stop a page: mark it exited and close its tab's channel.
     pub async fn stop(&self, id: &str) -> Result<Value, String> {
         let kill = {
             let mut procs = self.lock();
@@ -194,6 +363,11 @@ impl Host {
                 .by_id
                 .get_mut(id)
                 .ok_or_else(|| format!("no process `{id}`"))?;
+            if p.url.is_some() && p.exit.is_none() {
+                p.exit = Some("stopped".into());
+                p.link = None;
+                p.push_log(true, "[host] page stopped".into());
+            }
             p.kill.take()
         };
         if let Some(kill) = kill {
@@ -208,18 +382,43 @@ impl Host {
         Ok(self.status(id))
     }
 
-    /// Stop, rebuild and start a process again under the same id.
-    pub async fn restart(self: &std::sync::Arc<Self>, id: &str) -> Result<Value, String> {
-        let role = self
+    /// Stop, rebuild and start a process again under the same id. A page is rebuilt and its
+    /// tab told to load itself again, or opened again when no tab is attached.
+    pub async fn restart(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        let (role, url) = self
             .lock()
             .by_id
             .get(id)
-            .map(|p| p.role.clone())
+            .map(|p| (p.role.clone(), p.url.clone()))
             .ok_or_else(|| format!("no process `{id}`"))?;
+        if let Some(url) = url {
+            self.build(&role).await?;
+            let previous = self.reload_page(id);
+            if previous.is_none() {
+                self.open_page(id, &url);
+            }
+            return Ok(self.wait_connected(id, previous).await);
+        }
         self.stop(id).await?;
         let exe = self.build(&role).await?;
         self.spawn(id, &role, &exe)?;
-        Ok(self.wait_connected(id).await)
+        Ok(self.wait_connected(id, None).await)
+    }
+
+    /// Mark page `id` running again and send its attached tab, if any, `restart`. Returns the
+    /// connection of that tab, which the tab replaces once it has loaded again.
+    pub(crate) fn reload_page(&self, id: &str) -> Option<u64> {
+        let mut procs = self.lock();
+        procs.next_run += 1;
+        let run = procs.next_run;
+        let p = procs.by_id.get_mut(id)?;
+        p.run = run;
+        p.exit = None;
+        let link = p.link.as_ref()?;
+        let _ = link.tx.send(HostMessage::Restart);
+        let conn = link.conn;
+        p.push_log(false, "[host] rebuilt; the page loads itself again".into());
+        Some(conn)
     }
 
     fn status(&self, id: &str) -> Value {
@@ -230,14 +429,14 @@ impl Host {
             .unwrap_or(Value::Null)
     }
 
-    async fn wait_connected(&self, id: &str) -> Value {
+    /// Wait for process `id` to connect on any connection but `previous`, or exit, or
+    /// [`CONNECT_TIMEOUT`] to pass, and return its status.
+    async fn wait_connected(&self, id: &str, previous: Option<u64>) -> Value {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
-            let done = self
-                .lock()
-                .by_id
-                .get(id)
-                .is_none_or(|p| p.link.is_some() || p.exit.is_some());
+            let done = self.lock().by_id.get(id).is_none_or(|p| {
+                p.exit.is_some() || p.link.as_ref().is_some_and(|l| Some(l.conn) != previous)
+            });
             if done {
                 break;
             }
@@ -246,7 +445,7 @@ impl Host {
         self.status(id)
     }
 
-    fn spawn(self: &std::sync::Arc<Self>, id: &str, role: &str, exe: &Path) -> Result<(), String> {
+    fn spawn(self: &Arc<Self>, id: &str, role: &str, exe: &Path) -> Result<(), String> {
         let config = self.role(role)?;
         let mut child = Command::new(exe)
             .args(&config.args)
@@ -271,6 +470,7 @@ impl Host {
                     role: role.to_string(),
                     run,
                     pid: None,
+                    url: None,
                     exit: None,
                     kill: None,
                     log: VecDeque::new(),
@@ -315,7 +515,7 @@ impl Host {
     }
 
     async fn capture(
-        self: std::sync::Arc<Self>,
+        self: Arc<Self>,
         id: String,
         run: u64,
         stream: impl AsyncRead + Unpin,
@@ -359,22 +559,38 @@ impl Host {
         entries[entries.len().saturating_sub(tail)..].join("\n")
     }
 
-    /// Attach a control link to a running process. `pid` must match the process the host
-    /// spawned under `id`.
+    /// Attach a control link to a running process and send it `welcome`. A native process's
+    /// `pid` must match the process the host spawned under `id`; a page has none, is sent
+    /// every file under `game/` next, and replaces any tab attached before it.
     pub fn attach(&self, id: &str, pid: Option<u32>, link: Link) -> Result<(), String> {
+        // Held until the link is in place, so that no change falls between a page's files
+        // and the notices that follow them.
+        let _files = self.lock_files();
+        let files = pid
+            .is_none()
+            .then(|| self.content(watch::scan(&self.root).into_keys()));
         let mut procs = self.lock();
         let p = procs
             .by_id
             .get_mut(id)
-            .filter(|p| p.exit.is_none() && pid.is_some() && p.pid == pid)
+            .filter(|p| p.exit.is_none() && p.url.is_some() == pid.is_none())
+            .filter(|p| p.url.is_some() || p.pid == pid)
             .ok_or_else(|| match pid {
                 Some(pid) => format!("no running process `{id}` with pid {pid}"),
-                None => format!("no running process `{id}`"),
+                None => format!("no running page `{id}`"),
             })?;
+        let _ = link.tx.send(HostMessage::Welcome);
+        if let Some(files) = files {
+            let _ = link.tx.send(HostMessage::Content { files });
+        }
+        if p.link.is_some() && p.url.is_some() {
+            p.push_log(false, "[host] a new tab replaces the page's tab".into());
+        }
         p.push_log(
             false,
             format!("[host] control channel connected: {}", link.name),
         );
+        // A tab this replaces has its channel closed when its link is dropped here.
         p.link = Some(link);
         Ok(())
     }
@@ -400,11 +616,22 @@ impl Host {
         }
     }
 
-    pub fn broadcast(&self, message: HostMessage) {
-        for p in self.lock().by_id.values() {
-            if let Some(link) = &p.link {
-                let _ = link.tx.send(message.clone());
+    /// Send every connected process a `files_changed` notice for `paths`, a page the
+    /// files' bytes immediately before it.
+    fn notify(&self, paths: Vec<String>) {
+        let procs = self.lock();
+        let mut content = None;
+        for p in procs.by_id.values() {
+            let Some(link) = &p.link else { continue };
+            if p.url.is_some() {
+                let files = content.get_or_insert_with(|| self.content(paths.iter().cloned()));
+                let _ = link.tx.send(HostMessage::Content {
+                    files: files.clone(),
+                });
             }
+            let _ = link.tx.send(HostMessage::FilesChanged {
+                paths: paths.clone(),
+            });
         }
     }
 
@@ -421,8 +648,11 @@ impl Host {
             if let Some(exit) = &p.exit {
                 return Err(format!("process `{id}` is gone: exited with {exit}"));
             }
-            let link = p.link.as_mut().ok_or_else(|| {
-                format!("process `{id}` is running but has not connected its control channel")
+            let link = p.link.as_mut().ok_or_else(|| match &p.url {
+                Some(url) => format!("process `{id}` has no page open; open {url}"),
+                None => {
+                    format!("process `{id}` is running but has not connected its control channel")
+                }
             })?;
             link.tx
                 .send(HostMessage::Request {
@@ -445,6 +675,30 @@ impl Host {
                 ))
             }
         }
+    }
+}
+
+/// The platform's program that opens `url` in the default browser.
+fn opener(url: &str) -> Command {
+    #[cfg(windows)]
+    {
+        // `start` is a `cmd` builtin; its first quoted argument is a window title. The
+        // address is quoted as is, since `cmd` does not unquote as programs do and would
+        // otherwise end the command at its `&`.
+        let mut command = Command::new("cmd");
+        command.raw_arg(format!("/C start \"\" \"{url}\""));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut command = Command::new(program);
+        command.arg(url);
+        command
     }
 }
 

@@ -16,6 +16,9 @@ mod control;
 mod export;
 mod host;
 mod mcp;
+mod pages;
+#[cfg(test)]
+mod tests;
 mod watch;
 mod web_export;
 
@@ -29,11 +32,19 @@ pub struct DevHost {
     pub mcp_addr: SocketAddr,
     /// Address of the control channel listener.
     pub control_addr: SocketAddr,
+    /// Address of the web listener, which serves each browser role's page under
+    /// `http://{web_addr}/<role>/`.
+    pub web_addr: SocketAddr,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
 /// Start the dev host for the project at `project_root` on the current Tokio runtime.
 pub async fn start(project_root: &Path) -> std::io::Result<DevHost> {
+    Ok(serve(project_root).await?.0)
+}
+
+/// [`start`], also returning the state its servers share.
+async fn serve(project_root: &Path) -> std::io::Result<(DevHost, Arc<host::Host>)> {
     let root = project_root.canonicalize()?;
     let config = ProjectConfig::load(&root)?;
     let loopback = Ipv4Addr::LOCALHOST;
@@ -44,13 +55,23 @@ pub async fn start(project_root: &Path) -> std::io::Result<DevHost> {
         .await
         .map_err(|e| std::io::Error::new(e.kind(), format!("MCP port {}: {e}", config.mcp_port)))?;
     let mcp_addr = mcp.local_addr()?;
+    // Apart from the MCP endpoint, which refuses requests from pages.
+    let web = TcpListener::bind((loopback, 0)).await?;
+    let web_addr = web.local_addr()?;
 
     let host = Arc::new(host::Host::new(
         root.clone(),
         config,
         format!("ws://{control_addr}"),
+        format!("http://{web_addr}"),
     ));
     tokio::spawn(control::serve(control, host.clone()));
+    let pages = pages::router(host.clone());
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(web, pages).await {
+            eprintln!("mycelium-dev: web server stopped: {e}");
+        }
+    });
 
     let watcher = if root.join("game").is_dir() {
         Some(watch::watch(host.clone()).map_err(std::io::Error::other)?)
@@ -61,7 +82,7 @@ pub async fn start(project_root: &Path) -> std::io::Result<DevHost> {
 
     let mut sessions = LocalSessionManager::default();
     sessions.session_config.keep_alive = None;
-    let handler = mcp::McpHandler { host };
+    let handler = mcp::McpHandler { host: host.clone() };
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(sessions),
@@ -76,11 +97,13 @@ pub async fn start(project_root: &Path) -> std::io::Result<DevHost> {
         }
     });
 
-    Ok(DevHost {
+    let dev_host = DevHost {
         mcp_addr,
         control_addr,
+        web_addr,
         _watcher: watcher,
-    })
+    };
+    Ok((dev_host, host))
 }
 
 /// Run the dev host for the project at `project_root` until Ctrl-C. Game processes it

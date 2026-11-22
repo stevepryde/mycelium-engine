@@ -52,12 +52,12 @@ fn host_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "list_processes",
-            "List the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected.",
+            "List the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected. A browser role's process is a page: no pid, its address in `url`, connected while a tab has it open.",
             schema(json!({ "type": "object", "properties": {} })),
         ),
         Tool::new(
             "start_process",
-            "Build the role's shell with the editor feature and start a new process in that role, beside any already running (e.g. a server and two clients). Returns once it has connected (or after 10 s).",
+            "Build the role's shell with the editor feature and start a new process in that role, beside any already running (e.g. a server and two clients). A browser role's shell is built for the browser and served as a page, which is opened in a browser; the result gives its `url`. Returns once it has connected (or after 10 s).",
             schema(json!({
                 "type": "object",
                 "properties": { "role": { "type": "string", "description": "Role name from myce.ron." } },
@@ -66,17 +66,17 @@ fn host_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "stop_process",
-            "Kill a game process. Its logs stay readable.",
+            "Kill a game process, or stop a page and close its tab's control channel. Its logs stay readable.",
             schema(json!({ "type": "object", "properties": process })),
         ),
         Tool::new(
             "restart_process",
-            "Stop a process, rebuild its shell and start it again under the same id. Use after changing Rust code.",
+            "Stop a process, rebuild its shell and start it again under the same id; a page reloads in its tab. Use after changing Rust code.",
             schema(json!({ "type": "object", "properties": process })),
         ),
         Tool::new(
             "rebuild",
-            "Build shells with the editor feature without starting anything. Returns compiler errors on failure.",
+            "Build shells with the editor feature without starting anything, a browser role's for the browser. Returns compiler errors on failure.",
             schema(json!({
                 "type": "object",
                 "properties": { "role": { "type": "string", "description": "Role to build; all roles if omitted." } },
@@ -103,7 +103,7 @@ fn host_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "read_logs",
-            "Read a process's captured stdout and stderr, game log lines and diagnostics (errors with file and line).",
+            "Read a process's captured stdout and stderr (a page has none), game log lines and diagnostics (errors with file and line).",
             schema(json!({
                 "type": "object",
                 "properties": {
