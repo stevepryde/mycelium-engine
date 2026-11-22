@@ -19,6 +19,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Callback, ErrorResponse, Request, Response,
 };
 use tokio_tungstenite::tungstenite::http::{StatusCode, header};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use crate::host::{Host, Link};
 
@@ -114,16 +116,18 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
     }
 
     let (mut sink, mut stream) = ws.split();
-    loop {
+    // Why the host closes the channel, when it is the one closing it.
+    let why = loop {
         tokio::select! {
             outgoing = rx.recv() => match outgoing {
                 Some(message) => {
                     let Ok(text) = serde_json::to_string(&message) else { continue };
                     if sink.send(Message::text(text)).await.is_err() {
-                        break;
+                        break None;
                     }
                 }
-                None => break,
+                // The host dropped the link: a stopped or replaced page says which.
+                None => break host.closed_why(&id, conn),
             },
             incoming = next_message(&mut stream) => match incoming {
                 Some(Ok(GameMessage::Response { id: request, outcome })) => {
@@ -144,11 +148,18 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
                 }
                 Some(Ok(GameMessage::Hello(_))) => {}
                 Some(Err(e)) => host.push_log(&id, true, format!("[host] bad control message: {e}")),
-                None => break,
+                None => break None,
             },
         }
-    }
+    };
     host.detach(&id, conn);
-    // Says goodbye properly when the host dropped the link: a stopped or replaced page.
+    // Says goodbye properly, with the reason a page shows when there is one.
+    if let Some(reason) = why {
+        let frame = CloseFrame {
+            code: CloseCode::Normal,
+            reason: reason.into(),
+        };
+        let _ = sink.send(Message::Close(Some(frame))).await;
+    }
     let _ = sink.close().await;
 }

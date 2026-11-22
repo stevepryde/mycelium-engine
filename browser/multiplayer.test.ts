@@ -13,8 +13,9 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Browser, Page } from "playwright";
+import type { Browser } from "playwright";
 import {
+  consoleLines,
   count,
   decode,
   type Expectation,
@@ -24,12 +25,13 @@ import {
   hex,
   type Image,
   launch,
-  myceExecutable,
+  Lines,
+  Mcp,
   openPage,
   REPO,
   run,
   serve,
-  TARGET_DIR,
+  startDevHost,
 } from "./harness";
 
 const BUILD = 900_000;
@@ -92,113 +94,9 @@ function ink(image: Image): boolean[][] {
   });
 }
 
-/// The lines a process writes to one of its streams, kept as they come.
-class Lines {
-  readonly all: string[] = [];
-  private closed = false;
-
-  constructor(stream: ReadableStream<Uint8Array>) {
-    void this.read(stream);
-  }
-
-  private async read(stream: ReadableStream<Uint8Array>) {
-    const decoder = new TextDecoder();
-    let rest = "";
-    for await (const chunk of stream) {
-      rest += decoder.decode(chunk, { stream: true });
-      const lines = rest.split("\n");
-      rest = lines.pop() ?? "";
-      this.all.push(...lines);
-    }
-    if (rest) this.all.push(rest);
-    this.closed = true;
-  }
-
-  /// The first line from index `from` on that matches `pattern`, waiting up
-  /// to `timeout` ms for it to be written.
-  async wait(pattern: RegExp, what: string, timeout: number, from = 0): Promise<RegExpMatchArray> {
-    const deadline = Date.now() + timeout;
-    for (;;) {
-      for (const line of this.all.slice(from)) {
-        const found = line.match(pattern);
-        if (found) return found;
-      }
-      if (this.closed || Date.now() > deadline) {
-        const ended = this.closed ? "the stream ended" : `not within ${timeout} ms`;
-        throw new Error([`${what}: ${ended}; it wrote:`, ...this.all.slice(-40)].join("\n"));
-      }
-      await Bun.sleep(25);
-    }
-  }
-}
-
-type Content = { type: string; text?: string; data?: string };
-
-/// An MCP session with a dev host: streamable HTTP, JSON-RPC.
-class Mcp {
-  private session = "";
-  private id = 0;
-
-  constructor(private readonly url: string) {}
-
-  private async post(message: object): Promise<Response> {
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-    };
-    if (this.session) headers["mcp-session-id"] = this.session;
-    const response = await fetch(this.url, { method: "POST", headers, body: JSON.stringify(message) });
-    if (!response.ok) throw new Error(`MCP ${response.status}: ${await response.text()}`);
-    return response;
-  }
-
-  async open() {
-    const init = await this.post({
-      jsonrpc: "2.0",
-      id: 0,
-      method: "initialize",
-      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "browser-tests", version: "0" } },
-    });
-    await init.text();
-    this.session = init.headers.get("mcp-session-id") ?? "";
-    if (!this.session) throw new Error("the dev host gave no MCP session");
-    await (await this.post({ jsonrpc: "2.0", method: "notifications/initialized" })).text();
-  }
-
-  /// Call a tool; its content, or an error with the tool's message.
-  async tool(name: string, args: object = {}): Promise<Content[]> {
-    const id = ++this.id;
-    const body = await (
-      await this.post({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
-    ).text();
-    // The answer comes as server-sent events, or as one JSON body.
-    const messages = body
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trim());
-    if (messages.length === 0) messages.push(body);
-    const reply = messages
-      .filter((text) => text.startsWith("{"))
-      .map((text) => JSON.parse(text))
-      .find((message) => message.id === id);
-    if (!reply) throw new Error(`${name}: no answer in ${body.slice(0, 500)}`);
-    if (reply.error) throw new Error(`${name}: ${JSON.stringify(reply.error)}`);
-    const content: Content[] = reply.result.content;
-    if (reply.result.isError) {
-      throw new Error(`${name} ${JSON.stringify(args)}: ${content.map((part) => part.text).join("\n")}`);
-    }
-    return content;
-  }
-
-  async json(name: string, args: object = {}) {
-    return JSON.parse((await this.tool(name, args))[0].text ?? "");
-  }
-}
-
 let server: ReturnType<typeof Bun.spawn> | undefined;
 let serverLog: Lines;
 let devHost: ReturnType<typeof Bun.spawn> | undefined;
-let devHostLog: Lines;
 let mcp: Mcp | undefined;
 let native = "";
 let nativePid = 0;
@@ -226,16 +124,7 @@ beforeAll(async () => {
   const ready = await serverLog.wait(/server listening on port (\d+)/, "the exported server's ready line", 20_000);
   expect(Number(ready[1])).toBe(PORT);
 
-  devHost = Bun.spawn([myceExecutable(), "dev"], {
-    cwd: PROJECT,
-    env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
-    stdout: "inherit",
-    stderr: "pipe",
-  });
-  devHostLog = new Lines(devHost.stderr as ReadableStream<Uint8Array>);
-  const endpoint = await devHostLog.wait(/MCP endpoint at (http:\S+)/, "Pong's dev host", 120_000);
-  mcp = new Mcp(endpoint[1]);
-  await mcp.open();
+  ({ child: devHost, mcp } = await startDevHost(PROJECT));
 
   web = serve(page);
   browser = await launch();
@@ -266,10 +155,8 @@ afterAll(async () => {
 }, 60_000);
 
 /// A screenshot of the native client's window.
-async function nativeShot(): Promise<Uint8Array> {
-  const image = (await mcp!.tool("screenshot", { process: native })).find((part) => part.type === "image");
-  if (!image?.data) throw new Error("the native client's screenshot has no image");
-  return Buffer.from(image.data, "base64");
+function nativeShot(): Promise<Uint8Array> {
+  return mcp!.screenshot(native);
 }
 
 /// The native client's texts, as the scene places them: the left and right
@@ -300,17 +187,6 @@ async function expectTexts(what: string, ok: (texts: Awaited<ReturnType<typeof n
 
 function inject(action: string, state: "press" | "release" | "tap") {
   return mcp!.tool("inject_input", { process: native, action, state });
-}
-
-/// The page's console, where a client logs each change in where its session
-/// stands, as `Log: <change>`.
-function consoleLines(page: Page): Lines {
-  const stream = new TransformStream<Uint8Array, Uint8Array>();
-  const writer = stream.writable.getWriter();
-  const encoder = new TextEncoder();
-  page.on("console", (message) => void writer.write(encoder.encode(`${message.text()}\n`)));
-  page.on("close", () => void writer.close());
-  return new Lines(stream.readable);
 }
 
 test(

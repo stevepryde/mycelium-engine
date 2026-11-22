@@ -595,6 +595,20 @@ impl Host {
         Ok(())
     }
 
+    /// Why the host closed page `id`'s channel `conn`, which the page shows: it was stopped,
+    /// or another tab took its place. `None` for a native process.
+    pub fn closed_why(&self, id: &str, conn: u64) -> Option<&'static str> {
+        let procs = self.lock();
+        let p = procs.by_id.get(id).filter(|p| p.url.is_some())?;
+        if p.exit.is_some() {
+            Some("the dev host stopped this page")
+        } else if p.link.as_ref().is_some_and(|l| l.conn != conn) {
+            Some("this page was opened in another tab")
+        } else {
+            None
+        }
+    }
+
     pub fn detach(&self, id: &str, conn: u64) {
         if let Some(p) = self.lock().by_id.get_mut(id)
             && p.link.as_ref().is_some_and(|l| l.conn == conn)
