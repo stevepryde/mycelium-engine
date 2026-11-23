@@ -3,6 +3,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde_json::Value as Json;
 
 use crate::ron::{self, Kind, Node};
 
@@ -198,6 +199,39 @@ impl FieldType {
                 .collect::<Result<_, _>>()
                 .map(Value::List),
             (_, value) => Err(format!("expected {self}, found {}", type_name(&value))),
+        }
+    }
+
+    /// Read JSON using the declared type. Entity IDs must fit a positive Nybl integer.
+    pub(crate) fn value_from_json(&self, json: &Json) -> Result<Value, String> {
+        let number = |json: &Json| json.as_f64();
+        let read = match (self, json) {
+            (FieldType::Bool, Json::Bool(value)) => Some(Value::Bool(*value)),
+            (FieldType::Int, json) => json.as_i64().map(Value::Int),
+            (FieldType::Float, json) => number(json).map(Value::Float),
+            (FieldType::Str, Json::String(value)) => Some(Value::Str(value.clone())),
+            (FieldType::Vec2, Json::Object(map)) if map.len() == 2 => map
+                .get("x")
+                .and_then(number)
+                .zip(map.get("y").and_then(number))
+                .map(|(x, y)| Value::Vec2(x, y)),
+            (FieldType::Entity, Json::Null) => Some(Value::Entity(None)),
+            (FieldType::Entity, json) => json
+                .as_i64()
+                .filter(|id| *id > 0)
+                .map(|id| Value::Entity(Some(EntityId(id as u64)))),
+            (FieldType::List(item), Json::Array(items)) => {
+                return items
+                    .iter()
+                    .map(|json| item.value_from_json(json))
+                    .collect::<Result<_, _>>()
+                    .map(Value::List);
+            }
+            _ => None,
+        };
+        match read {
+            Some(value) => self.check(value),
+            None => Err(format!("expected {self}, found {json}")),
         }
     }
 

@@ -20,8 +20,8 @@ revision `Cargo.lock` pins.
 
 - Everything that makes the game lives in `game/`. Do not edit `shells/`
   unless the game needs a Rust host function.
-- All state is component data. A handler returns `me`; scripts have no
-  top-level `let`.
+- Use components for entity state and `export_var` for state shared by a
+  behaviour. A handler returns `me`.
 - Check your work through MCP (`reload_status`, `read_logs`, `screenshot`,
   `inspect_entity`, `run_tests`) after every change. A file that fails to
   load leaves the old version running.

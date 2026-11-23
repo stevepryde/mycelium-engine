@@ -584,6 +584,14 @@ impl PrefabNode {
     }
 }
 
+/// A behaviour variable declared with `export_var`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExportDef {
+    #[serde(rename = "type")]
+    pub ty: FieldType,
+    pub default: Value,
+}
+
 /// What the engine learned from loading one behaviour script.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BehaviourDef {
@@ -593,6 +601,8 @@ pub struct BehaviourDef {
     pub side: Side,
     /// The components its handlers receive, in declared order.
     pub components: Vec<String>,
+    /// Variables shared by every entity running this behaviour in the world.
+    pub exports: BTreeMap<String, ExportDef>,
     /// The events it handles.
     pub events: BTreeSet<String>,
     /// The game modules it imports, directly or through another module.

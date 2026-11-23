@@ -35,6 +35,14 @@ The dev host builds each game process with `cargo build -p <package>
 `server` (see [In a browser](#in-a-browser)). A change to `myce.ron` or to
 the dev shell needs the dev host restarted.
 
+## Edit an exported variable
+
+Call `list_exports` to read the current values grouped by behaviour.
+`describe_game` gives each export's type and default. For instance, call
+`set_export` with `{"behaviour":"mover","name":"steps","value":20}`.
+The next handler reads 20, even if you made the edit while paused.
+With several processes running, pass the desired `process` id.
+
 ## Tools
 
 Every tool that acts on a game takes an optional `process` id (from
@@ -508,7 +516,7 @@ latest). Restoring and stepping gives exactly the world that stepping the
 original gave: the same entities, values, random draws and events, step
 after step.
 
-A snapshot holds world state only: entities, components, the queued events,
+A snapshot holds world state only: entities, components, exported variables, the queued events,
 input action state, the tick and the random stream's position. Definitions
 and scripts come from files, so a snapshot can be restored after you edit a
 behaviour, and the restored world runs the new code. A restore is refused,

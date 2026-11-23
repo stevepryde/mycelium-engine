@@ -1,7 +1,7 @@
 # The world
 
 A world is entities. An entity is an id, a set of components and an
-optional parent. Components hold all state. Behaviours are Nybl scripts that
+optional parent. Components hold per-entity state. Behaviours are Nybl scripts that
 react to events. Prefabs describe entities; a scene is a prefab. Engine
 systems written in Rust do the per-frame work (see topic `builtins`).
 
@@ -352,7 +352,7 @@ fn show(me) {
   event sent, no entity spawned, no random number used. The failure is
   reported once per source line while the script stays loaded, and the game
   continues.
-- No top-level `let`: all state lives in components. Use `const`.
+- Use `const` for constants. Declare shared mutable state with `export_var`.
 - `use std.math`, `std.iter`, `std.collections`, `std.string` and
   `std.json` are available, and `use <name>` imports game module `<name>`.
   Nybl's own `rand` is disabled; use `random()` and its kin.
@@ -361,6 +361,32 @@ fn show(me) {
   fewer when the recursive call sits inside nested blocks. Exceeding one
   fails the call (`Too much nested code across active
   function calls`). Use loops, not recursion.
+
+### Exported variables
+
+In `mover.behaviour.nybl`, declare a variable at the top and read or write
+it by name inside a handler.
+
+```nybl
+export_var("steps", "Int", 0)
+
+pub fn on_tick(me, event) {
+    set_var("steps", get_var("steps") + 1)
+    return me
+}
+```
+
+Every entity running `mover` in this world contributes to the same count.
+Another behaviour can export its own `steps`. Exports use the component
+field types, including `Vec2` (a default such as `[0, 0]`), `Entity` and
+`List(Int)`. A handler sees its own writes immediately. If it fails, the
+writes are discarded. An ask can read its behaviour's exports.
+
+Hot reload keeps each named value that fits its declaration, even if you
+edit the default. New or incompatible variables take the declared default.
+Removing a declaration removes its value. A failed reload keeps the last
+working declarations and values. World snapshots include exports. Each
+game process owns its own copy, and a fresh world starts from defaults.
 
 ### Nybl in brief
 

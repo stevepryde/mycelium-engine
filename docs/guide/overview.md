@@ -82,9 +82,9 @@ fast-forwarding it or hold the controls (topic `workflow`).
 Each is explained where it belongs; these are the ones that cost the most
 when missed.
 
-- **State lives only in components.** A script has no top-level `let` and
-  keeps nothing between calls. Anything that must persist is a component
-  field. Use `const` for constants.
+- **Components hold per-entity state.** Use `export_var` for a variable
+  shared by all entities running one behaviour. Both survive hot reload.
+  Use `const` for constants.
 - **A handler returns `me`.** `pub fn on_hit(me, event) { ...; return me }`.
   Returning nothing, or forgetting the `return`, fails the handler, and a
   failed handler changes nothing at all.

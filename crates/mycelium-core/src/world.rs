@@ -72,6 +72,7 @@ pub(crate) struct Player {
 /// definitions are not here: they are rebuilt from content.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct State {
+    pub exports: BTreeMap<String, BTreeMap<String, Value>>,
     pub entities: BTreeMap<EntityId, Entity>,
     pub next_id: u64,
     pub root: EntityId,
@@ -217,6 +218,7 @@ impl World {
         let root = EntityId(1);
         let local = (role != Role::Server).then_some(PlayerId(1));
         let mut state = State {
+            exports: BTreeMap::new(),
             entities: BTreeMap::new(),
             next_id: 2,
             root,
@@ -274,6 +276,59 @@ impl World {
         }
         self.defs.events.insert(def.name.clone(), def);
         Ok(())
+    }
+
+    /// Current values of exported variables, by behaviour and variable name.
+    pub fn exports(&self) -> &BTreeMap<String, BTreeMap<String, Value>> {
+        &self.state.exports
+    }
+
+    /// Edit one exported variable in this world at a step boundary.
+    pub fn set_export(
+        &mut self,
+        behaviour: &str,
+        name: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let def = self
+            .defs
+            .behaviours
+            .get(behaviour)
+            .ok_or_else(|| format!("unknown behaviour `{behaviour}`"))?;
+        let export = def
+            .exports
+            .get(name)
+            .ok_or_else(|| format!("behaviour `{behaviour}` has no export `{name}`"))?;
+        let value = export
+            .ty
+            .value_from_json(value)
+            .map_err(|err| format!("{behaviour}.{name}: {err}"))?;
+        self.state
+            .exports
+            .get_mut(behaviour)
+            .unwrap()
+            .insert(name.to_string(), value);
+        Ok(())
+    }
+
+    /// Install the variables of a successfully loaded behaviour. A live
+    /// value keeps its name across edits as long as it fits the new type.
+    pub(crate) fn adopt_exports(&mut self, behaviour: &str) {
+        let mut old = self.state.exports.remove(behaviour).unwrap_or_default();
+        let defs = &self.defs.behaviours[behaviour].exports;
+        if !defs.is_empty() {
+            let values = defs
+                .iter()
+                .map(|(name, def)| {
+                    let value = old
+                        .remove(name)
+                        .and_then(|v| def.ty.check(v).ok())
+                        .unwrap_or_else(|| def.default.clone());
+                    (name.clone(), value)
+                })
+                .collect();
+            self.state.exports.insert(behaviour.to_string(), values);
+        }
     }
 
     /// The role this world was made for.

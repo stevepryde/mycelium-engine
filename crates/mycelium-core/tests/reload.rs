@@ -984,3 +984,57 @@ fn a_queued_event_survives_a_change_to_its_declaration() {
     assert_eq!(game.world.drain_diagnostics(), []);
     assert_eq!(int(&game.world, target, "counter", "n"), 34);
 }
+
+#[test]
+fn exported_variables_follow_the_running_behaviour_across_edits() {
+    let path = "adder.behaviour.nybl";
+    let script = r#"
+export_var("total", "Int", 4)
+components("counter")
+pub fn on_poke(me, event) {
+    set_var("total", get_var("total") + 1)
+    me.counter.n = get_var("total")
+    return me
+}
+"#;
+    let mut game = Game::new(&[COUNTER, POKE, ADDER_PREFAB, (path, script)]);
+    let first = game.world.spawn("adder", None).unwrap();
+    let second = game.world.spawn("adder", None).unwrap();
+    assert!(game.poke().is_empty());
+    assert_eq!(int(&game.world, first, "counter", "n"), 5);
+    assert_eq!(int(&game.world, second, "counter", "n"), 6);
+    let snapshot = game.world.snapshot();
+
+    let broken = script.replace("return me", r#"panic("discard write")"#);
+    assert!(game.save(path, &broken).failed.is_empty());
+    assert!(!game.poke().is_empty());
+    assert_eq!(game.world.exports()["adder"]["total"], Value::Int(6));
+
+    let duplicate = format!("{script}\nexport_var(\"total\", \"Int\", 0)");
+    assert!(!game.save(path, &duplicate).failed.is_empty());
+    let diagnostics = game.world.drain_diagnostics();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("declared twice")),
+        "{diagnostics:?}"
+    );
+    assert_eq!(game.world.exports()["adder"]["total"], Value::Int(6));
+
+    let edited = script.replace(", 4)", ", 90)").replace("+ 1", "+ 2");
+    assert!(game.save(path, &edited).failed.is_empty());
+    assert!(game.poke().is_empty());
+    assert_eq!(int(&game.world, second, "counter", "n"), 10);
+    game.world.restore(&snapshot).unwrap();
+    assert_eq!(game.world.exports()["adder"]["total"], Value::Int(6));
+
+    assert!(
+        game.save(path, r#"export_var("total", "Str", "new")"#)
+            .failed
+            .is_empty()
+    );
+    assert!(game.world.restore(&snapshot).is_err());
+    assert_eq!(game.world.exports()["adder"]["total"].as_str(), Some("new"));
+    assert!(game.save(path, "").failed.is_empty());
+    assert!(!game.world.exports().contains_key("adder"));
+}

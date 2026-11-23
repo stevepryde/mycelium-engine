@@ -122,7 +122,11 @@ impl World {
         self.scripts
             .retain(|name, _| self.defs.behaviours.contains_key(name));
         let loaded: BTreeSet<String> = scripts.keys().cloned().collect();
+        self.state
+            .exports
+            .retain(|name, _| self.defs.behaviours.contains_key(name));
         for (name, script) in scripts {
+            self.adopt_exports(&name);
             self.scripts.insert(name, RefCell::new(script));
         }
         self.adopt(&old);

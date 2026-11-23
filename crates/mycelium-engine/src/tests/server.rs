@@ -279,6 +279,46 @@ fn a_presentation_behaviour_runs_standalone_and_not_on_a_server() {
 }
 
 #[test]
+fn editing_an_export_while_paused_changes_the_next_step() {
+    let scorer = format!(
+        "export_var(\"points\", \"Int\", 1)\nexport_var(\"history\", \"List(Entity)\", [])\n{}",
+        SCORER.replace("+ 1", "+ get_var(\"points\")")
+    );
+    let mut source = (*memory(SCORE_GAME)).clone();
+    source.insert("scorer.behaviour.nybl", scorer);
+    let (mut app, mut driver) = driven(Server::new(
+        Arc::new(source),
+        "game/".to_string(),
+        7,
+        mycelium_net::listen(0).unwrap(),
+    ));
+    text(&mut app, &mut driver, "pause", json!({}));
+    let description = json_of(&mut app, &mut driver, "describe_game", json!({}));
+    assert_eq!(
+        description["behaviours"]["scorer"]["exports"]["history"]["default"],
+        json!([])
+    );
+    let out_of_range = json!({"behaviour":"scorer", "name":"history", "value":[u64::MAX]});
+    assert!(matches!(
+        call(&mut app, &mut driver, "set_export", out_of_range),
+        ToolOutcome::Error { .. }
+    ));
+    let edit = |value: Json| json!({"behaviour":"scorer", "name":"points", "value":value});
+    text(&mut app, &mut driver, "set_export", edit(json!(5)));
+    assert!(matches!(
+        call(&mut app, &mut driver, "set_export", edit(json!("bad"))),
+        ToolOutcome::Error { .. }
+    ));
+    assert_eq!(
+        json_of(&mut app, &mut driver, "list_exports", json!({}))["scorer"]["points"],
+        5
+    );
+    assert_eq!(app.server.process.world.tick(), 0);
+    text(&mut app, &mut driver, "step", json!({}));
+    assert_eq!(count(&app.server.process.world, "score", "points"), 5);
+}
+
+#[test]
 fn a_server_reloads_a_changed_file_between_steps_and_keeps_the_world() {
     let dir = std::env::temp_dir().join(format!("mycelium-engine-server-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

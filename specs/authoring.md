@@ -16,7 +16,7 @@ agent --MCP--> dev host <--control channel-- client | server | standalone
 
 - **AUTH-1** Project files are the only source of truth for authored content.
   The agent is a coding agent working in the game repository and edits them
-  with its own tools; a running game changes only by reloading files. No
+  with its own tools; runtime edits to exported variables affect the selected process only. No
   authored state exists only in a running process
   ([D-3](decisions.md), [D-17](decisions.md)).
 - **AUTH-2** The dev host is the single MCP endpoint for a project, served
@@ -68,7 +68,7 @@ Capabilities, not tool names.
 | --- | --- |
 | Lifecycle | Start, stop and restart processes; rebuild shells; export |
 | Observe | Take a screenshot; query entities, components and scenes; read logs, errors and performance figures; read the recent trace of events, the handlers that ran and what they changed |
-| Control | Pause, resume and step the simulation; inject input actions; evaluate Nybl against the live world; load a scene or a single prefab |
+| Control | Read and set exported variables; pause, resume and step the simulation; inject input actions; evaluate Nybl against the live world; load a scene or a single prefab |
 | Isolate | Snapshot and restore the world; run game tests headless ([WORLD-14](world.md), [WORLD-15](world.md)) |
 | Reference | Read the declared components, events, actions and host API of the running game ([WORLD-16](world.md)) |
 

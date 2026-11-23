@@ -3,7 +3,7 @@
 //! A snapshot holds everything that persists from one step to the next and
 //! nothing else: the entities with their components, hierarchy, behaviours
 //! and the prefab each was built from, the scene, the tick, the random
-//! stream's position, the players with their input actions and the events
+//! stream's position, exported variables, players with their input actions and events
 //! waiting to be delivered.
 //! Definitions and scripts are not in it. They come from content, so a
 //! snapshot is restored into a world that has the same content loaded.
@@ -19,7 +19,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, RecordDef, Role};
 use crate::step::{Queued, Target};
-use crate::value::{EntityId, FieldType, PlayerId, Value};
+use crate::value::{EntityId, PlayerId, Value};
 use crate::world::{Action, Entity, Origin, Player, State, World};
 
 /// The snapshot format this build writes and reads. Format 1 held one set
@@ -45,6 +45,8 @@ struct Snapshot {
     /// The events waiting to be delivered, first in first.
     queue: Vec<SavedEvent>,
     entities: Vec<SavedEntity>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exports: BTreeMap<String, BTreeMap<String, Json>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,6 +128,19 @@ impl World {
             .collect();
         let snapshot = Snapshot {
             format: FORMAT,
+            exports: state
+                .exports
+                .iter()
+                .map(|(behaviour, values)| {
+                    (
+                        behaviour.clone(),
+                        values
+                            .iter()
+                            .map(|(key, value)| (key.clone(), serde_json::json!(value)))
+                            .collect(),
+                    )
+                })
+                .collect(),
             tick: state.tick,
             rng: state.rng,
             next_id: state.next_id,
@@ -180,6 +195,40 @@ impl World {
             ));
         }
         let defs = &self.defs;
+
+        let mut exports = BTreeMap::new();
+        for (behaviour, values) in &snapshot.exports {
+            let def = defs
+                .behaviours
+                .get(behaviour)
+                .ok_or_else(|| format!("snapshot names unknown behaviour `{behaviour}`"))?;
+            for name in values.keys() {
+                if !def.exports.contains_key(name) {
+                    return Err(format!("behaviour `{behaviour}` has no export `{name}`"));
+                }
+            }
+        }
+        for (behaviour, def) in &defs.behaviours {
+            if def.exports.is_empty() {
+                continue;
+            }
+            let mut values = BTreeMap::new();
+            for (key, export) in &def.exports {
+                let value = match snapshot
+                    .exports
+                    .get(behaviour)
+                    .and_then(|vars| vars.get(key))
+                {
+                    Some(json) => export
+                        .ty
+                        .value_from_json(json)
+                        .map_err(|err| format!("{behaviour}.{key}: {err}"))?,
+                    None => export.default.clone(),
+                };
+                values.insert(key.clone(), value);
+            }
+            exports.insert(behaviour.clone(), values);
+        }
 
         let mut entities = BTreeMap::new();
         for saved in snapshot.entities {
@@ -311,6 +360,7 @@ impl World {
 
         // Everything fits. From here on nothing can fail.
         self.state = State {
+            exports,
             entities,
             next_id: snapshot.next_id,
             root: snapshot.root,
@@ -433,41 +483,10 @@ fn record_from_json(def: &RecordDef, fields: &Map<String, Json>) -> Result<Vec<V
             let json = fields
                 .get(&field.name)
                 .ok_or_else(|| format!("`{name}` is missing its field `{}`", field.name))?;
-            value_from_json(json, &field.ty).map_err(|why| format!("{name}.{}: {why}", field.name))
+            field
+                .ty
+                .value_from_json(json)
+                .map_err(|why| format!("{name}.{}: {why}", field.name))
         })
         .collect()
-}
-
-/// Read one value as a `ty`. The declared type decides the reading: a
-/// number is an entity id for an `Entity` field.
-fn value_from_json(json: &Json, ty: &FieldType) -> Result<Value, String> {
-    let number = |json: &Json| json.as_f64();
-    let read = match (ty, json) {
-        (FieldType::Bool, Json::Bool(value)) => Some(Value::Bool(*value)),
-        (FieldType::Int, json) => json.as_i64().map(Value::Int),
-        (FieldType::Float, json) => number(json).map(Value::Float),
-        (FieldType::Str, Json::String(value)) => Some(Value::Str(value.clone())),
-        (FieldType::Vec2, Json::Object(map)) if map.len() == 2 => map
-            .get("x")
-            .and_then(number)
-            .zip(map.get("y").and_then(number))
-            .map(|(x, y)| Value::Vec2(x, y)),
-        (FieldType::Entity, Json::Null) => Some(Value::Entity(None)),
-        (FieldType::Entity, json) => json
-            .as_u64()
-            .filter(|id| *id > 0)
-            .map(|id| Value::Entity(Some(EntityId(id)))),
-        (FieldType::List(item), Json::Array(items)) => {
-            return items
-                .iter()
-                .map(|json| value_from_json(json, item))
-                .collect::<Result<_, _>>()
-                .map(Value::List);
-        }
-        _ => None,
-    };
-    match read {
-        Some(value) => ty.check(value),
-        None => Err(format!("expected {ty}, found {json}")),
-    }
 }

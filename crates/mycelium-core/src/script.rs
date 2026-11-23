@@ -21,8 +21,8 @@ use serde_json::Value as Json;
 use sgl_core::SplitMix64;
 
 use crate::defs::{
-    AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, Overrides, RecordDef, Role, Settings,
-    Side,
+    AskDef, BehaviourDef, Definitions, ExportDef, FileKind, ModuleDef, Overrides, RecordDef, Role,
+    Settings, Side,
 };
 use crate::diagnostics::Diagnostic;
 use crate::project::Files;
@@ -75,7 +75,7 @@ const OUTSIDE: &str = "";
 /// The host functions that would change the world, which a script may not
 /// call while it answers an ask. The random stream's position is part of
 /// the world.
-const CHANGES_THE_WORLD: [&str; 10] = [
+const CHANGES_THE_WORLD: [&str; 11] = [
     "random",
     "random_range",
     "random_int",
@@ -86,6 +86,7 @@ const CHANGES_THE_WORLD: [&str; 10] = [
     "send_to",
     "set",
     "load_scene",
+    "set_var",
 ];
 
 /// One function a script can call.
@@ -108,6 +109,21 @@ pub const HOST_API: &[HostFunction] = &[
         name: "side",
         signature: "side(name)",
         description: "Declare where this behaviour runs: \"authority\" (standalone and server; what a script that says nothing gets), \"presentation\" (standalone and client) or \"any\" (every role). Call once, at the top of the script.",
+    },
+    HostFunction {
+        name: "export_var",
+        signature: "export_var(name, type, default)",
+        description: "Declare a typed engine variable at behaviour load, shared by its entities in this process. For example: export_var(\"speed\", \"Float\", 2.5).",
+    },
+    HostFunction {
+        name: "get_var",
+        signature: "get_var(name) -> value",
+        description: "Read this behaviour's exported variable, including writes earlier in this handler.",
+    },
+    HostFunction {
+        name: "set_var",
+        signature: "set_var(name, value)",
+        description: "Set this behaviour's exported variable. Writes commit when the handler succeeds.",
     },
     HostFunction {
         name: "time",
@@ -428,6 +444,7 @@ pub(crate) struct Outcome {
 
 /// What a handler that returned normally produced.
 pub(crate) struct Returned {
+    pub writes: BTreeMap<String, Value>,
     /// The entity's declared components, as returned.
     pub components: Vec<(String, Vec<Value>)>,
     /// Requests, each with the script line that made it.
@@ -486,7 +503,7 @@ impl Script {
                 problems.push(at(
                     Some(statement.line),
                     format!(
-                        "top-level `let {name}` is not allowed in a behaviour: state lives in components, where it survives reloads and saves. Use `const` for a constant"
+                        "top-level `let {name}` is not allowed in a behaviour: use components for entity state or `export_var` for state shared by this behaviour. Use `const` for a constant"
                     ),
                 ));
             }
@@ -611,6 +628,7 @@ impl Script {
             file: file.to_string(),
             side,
             components,
+            exports: host.exports,
             events: handlers.keys().cloned().collect(),
             modules: program.modules,
             sends,
@@ -670,6 +688,7 @@ impl Script {
         Outcome {
             result: result.map(|components| Returned {
                 components,
+                writes: host.writes,
                 effects: host.effects,
                 rng: host.rng,
                 next_id: host.next_id,
@@ -1033,6 +1052,9 @@ struct Host<'a> {
     limited: Option<&'static str>,
     /// Components named by `components(..)` while loading, with the line.
     declared: Vec<(String, u32)>,
+    exports: BTreeMap<String, ExportDef>,
+    /// Pending writes of the top-level handler. Answers only see their own behaviour.
+    writes: BTreeMap<String, Value>,
     /// Sides named by `side(..)` while loading, with the line.
     sides: Vec<(String, u32)>,
     rng: u64,
@@ -1172,6 +1194,8 @@ impl<'a> Host<'a> {
             limited: limited(defs, behaviour, role),
             declared: Vec::new(),
             sides: Vec::new(),
+            exports: BTreeMap::new(),
+            writes: BTreeMap::new(),
             rng: world.map_or(0, |(state, _)| state.rng),
             next_id: world.map_or(0, |(state, _)| state.next_id),
             effects: Vec::new(),
@@ -1374,6 +1398,22 @@ impl<'a> Host<'a> {
                         self.declared.push((component.to_string(), line));
                     }
                 }
+                "export_var" => {
+                    count(3, 3)?;
+                    let key = text(0)?;
+                    crate::defs::check_name(key)?;
+                    if self.exports.contains_key(key) {
+                        return Err(format!("export `{key}` is declared twice"));
+                    }
+                    let ty = crate::ron::parse(text(1)?)
+                        .and_then(|node| FieldType::from_ron(&node))
+                        .map_err(|err| format!("export `{key}`: {}", err.message))?;
+                    let default = from_script(&args[2], &ty)
+                        .map_err(|err| format!("export `{key}`: {err}"))?;
+                    self.budget.queue(key.len() + default.bytes());
+                    self.exports
+                        .insert(key.to_string(), ExportDef { ty, default });
+                }
                 "side" => {
                     count(1, 1)?;
                     let side = text(0)?;
@@ -1470,10 +1510,37 @@ impl<'a> Host<'a> {
             count(0, 0)?;
         }
         let result = match name {
-            "components" | "side" => {
+            "components" | "side" | "export_var" => {
                 return Err(format!(
                     "`{name}` must be called at the top of the script, not from a handler"
                 ));
+            }
+            "get_var" | "set_var" => {
+                let arity = if name == "get_var" { 1 } else { 2 };
+                count(arity, arity)?;
+                let key = text(0)?;
+                let behaviour = self
+                    .running
+                    .last()
+                    .and_then(|name| defs.behaviours.get(*name))
+                    .ok_or_else(|| format!("`{name}` needs a running behaviour"))?;
+                let export = behaviour.exports.get(key).ok_or_else(|| {
+                    format!("behaviour `{}` has no export `{key}`", behaviour.name)
+                })?;
+                if name == "set_var" {
+                    let value = from_script(&args[1], &export.ty)?;
+                    self.budget.queue(key.len() + value.bytes());
+                    self.writes.insert(key.to_string(), value);
+                    Nv::None
+                } else {
+                    let pending = if self.running.len() == 1 {
+                        self.writes.get(key)
+                    } else {
+                        None
+                    };
+                    let value = pending.unwrap_or_else(|| &state.exports[&behaviour.name][key]);
+                    to_script(value).map_err(|error| error.message)?
+                }
             }
             "time" => Nv::Number(state.tick as f64 * dt),
             "dt" => Nv::Number(dt),

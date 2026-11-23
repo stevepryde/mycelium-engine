@@ -399,6 +399,8 @@ impl Process {
             "performance" => Ok(self.performance()),
             "query_entities" => query_entities(&self.world, args),
             "inspect_entity" => inspect_entity(&self.world, args),
+            "list_exports" => Ok(text(json!(self.world.exports()).to_string())),
+            "set_export" => self.set_export(args),
             "scene_info" => Ok(self.scene_info()),
             "load_scene" => string_arg(args, "scene").and_then(|scene| {
                 self.world.load_scene(scene)?;
@@ -594,6 +596,17 @@ impl Process {
         Ok(text(out.to_string()))
     }
 
+    fn set_export(&mut self, args: &Json) -> Result<Vec<Content>, String> {
+        let behaviour = string_arg(args, "behaviour")?;
+        let name = string_arg(args, "name")?;
+        let value = args.get("value").ok_or("missing `value`")?;
+        self.world.set_export(behaviour, name, value)?;
+        Ok(text(format!(
+            "set {behaviour}.{name} at tick {}",
+            self.world.tick()
+        )))
+    }
+
     fn snapshot_world(&mut self, args: &Json) -> Result<Vec<Content>, String> {
         self.tools.snapshots_taken += 1;
         let name = match args.get("name").and_then(Json::as_str) {
@@ -713,6 +726,7 @@ impl Process {
                     "file": format!("{label}{}", def.file),
                     "side": def.side,
                     "components": def.components,
+                    "exports": def.exports,
                     "handles": handles,
                     "answers": def.answers,
                     "puts": def.puts,
@@ -1079,8 +1093,7 @@ fn test_report(label: &str, report: &TestReport) -> Vec<Content> {
 }
 
 /// Drop nulls, empty strings, and empty lists and objects, inside objects:
-/// they say nothing an agent needs to read. A change's `old` and `new` are
-/// kept whatever they hold.
+/// preserve declared defaults and both sides of a traced change.
 fn compact(value: &mut Json) {
     match value {
         Json::Object(map) => {
@@ -1088,7 +1101,7 @@ fn compact(value: &mut Json) {
                 compact(item);
             }
             map.retain(|key, item| match item {
-                _ if key == "old" || key == "new" => true,
+                _ if matches!(key.as_str(), "old" | "new" | "default") => true,
                 Json::Null => false,
                 Json::String(s) => !s.is_empty(),
                 Json::Array(items) => !items.is_empty(),

@@ -80,6 +80,22 @@ pub fn game_tools() -> Vec<ToolDef> {
             }),
             &[],
         ),
+        tool(
+            "list_exports",
+            "Read live exported variables, grouped by behaviour and variable name, in this game process. See describe_game for types and defaults.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "set_export",
+            "Set a behaviour's exported variable immediately in this process, including while paused. Pass its value as JSON. The edit survives hot reload.",
+            json!({
+                "behaviour": { "type": "string" },
+                "name": { "type": "string" },
+                "value": { "description": "Value matching the export's declared type." }
+            }),
+            &["behaviour", "name", "value"],
+        ),
         // Control
         tool(
             "pause",

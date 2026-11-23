@@ -1,8 +1,8 @@
 # World model
 
-Entities carry data, behaviours react to events, and nothing else holds
-state. The engine's own systems do the per-frame work in Rust; scripts make
-the decisions ([D-19](decisions.md)).
+Entities carry data. Behaviours react to events and can export shared
+variables to the world. The engine’s systems do the per-frame work in Rust
+and scripts make the decisions ([D-19](decisions.md)).
 
 The exact file names and formats, handler signature, script host API and step
 order are in the [core reference](../crates/mycelium-core/README.md).
@@ -10,8 +10,9 @@ order are in the [core reference](../crates/mycelium-core/README.md).
 | Concept | What it is |
 | --- | --- |
 | Entity | An id, a set of components and an optional parent. |
-| Component | A named, typed record declared in RON. All persistent state. |
+| Component | A named, typed record of entity state declared in RON. |
 | Behaviour | One Nybl script that handles events for the entities it is attached to. |
+| Exported variable | A named, typed value owned by the world and shared by the entities running one behaviour. |
 | Event | A named, typed payload declared in RON, sent by the engine or a script. Says something happened; returns nothing. |
 | Ask | A named, typed question declared in RON, put to one entity. Returns an answer; changes nothing. |
 | Module | A Nybl file of shared functions that behaviours import. Holds no state. |
@@ -19,9 +20,11 @@ order are in the [core reference](../crates/mycelium-core/README.md).
 
 ## Requirements
 
-- **WORLD-1** All persistent state is component data
+- **WORLD-1** Persistent game state lives in components and exported behaviour variables
   ([ARCH-3](architecture.md)). Components are declared in RON with field types
-  and defaults, and the engine validates every value against its declaration.
+  and defaults. Behaviours declare their exports with types and defaults. The
+  engine validates writes, preserves compatible exports on reload and exposes
+  their live values through MCP in the selected process.
 - **WORLD-2** An entity may have a parent. A child's transform is relative to
   its parent, and a child is removed with it. A world with no hierarchy is
   valid.

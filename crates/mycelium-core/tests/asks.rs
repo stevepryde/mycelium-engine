@@ -148,6 +148,7 @@ fn an_effect_while_answering_is_refused_and_changes_nothing() {
         "remove(me.id)",
         "load_scene(\"thing\")",
         "let drawn = random()",
+        r#"set_var("counter", 99)"#,
     ];
     for effect in effects {
         let (mut world, attacker, meddler) = world_with_answer(effect);

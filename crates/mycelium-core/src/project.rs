@@ -272,6 +272,7 @@ impl World {
                 let problems = match read(source, &files, &self.defs, kind, name, path) {
                     Ok((loaded, doubts)) => {
                         if let Some(script) = loaded.install(&mut self.defs, name) {
+                            self.adopt_exports(name);
                             self.scripts.insert(name.to_string(), RefCell::new(script));
                         }
                         doubts

@@ -2,8 +2,8 @@
 //! and hot reload, Nybl behaviour hosting and the fixed step.
 //!
 //! A game is content: RON definitions and Nybl behaviour scripts. This crate
-//! loads it through a [`ContentSource`], holds every bit of persistent state
-//! as component data in a [`World`], and advances that world one fixed
+//! loads it through a [`ContentSource`], holds persistent game state
+//! in a [`World`], and advances that world one fixed
 //! [`World::step`] at a time. It has no window, renderer, clock or socket,
 //! and builds for `wasm32-unknown-unknown`.
 //!
@@ -45,9 +45,9 @@ mod world;
 
 pub use bundle::{BUNDLE_FILE, content_hash, pack_bundle, unpack_bundle};
 pub use defs::{
-    ACTION_PRESSED, ACTION_RELEASED, AskDef, BehaviourDef, Definitions, FieldDef, FileKind,
-    ModuleDef, Overrides, PLAYER_JOINED, PLAYER_LEFT, PrefabDef, PrefabNode, REMOVED, RecordDef,
-    Role, SCENE_LOADED, SPAWNED, Settings, Side, TICK, TRANSFORM,
+    ACTION_PRESSED, ACTION_RELEASED, AskDef, BehaviourDef, Definitions, ExportDef, FieldDef,
+    FileKind, ModuleDef, Overrides, PLAYER_JOINED, PLAYER_LEFT, PrefabDef, PrefabNode, REMOVED,
+    RecordDef, Role, SCENE_LOADED, SPAWNED, Settings, Side, TICK, TRANSFORM,
 };
 pub use diagnostics::{Diagnostic, DiagnosticKind};
 pub use eval::{EvalError, Evaluated};

@@ -375,6 +375,13 @@ impl World {
         }
         match outcome.result {
             Ok(returned) => {
+                if !returned.writes.is_empty() {
+                    self.state
+                        .exports
+                        .get_mut(behaviour)
+                        .unwrap()
+                        .extend(returned.writes);
+                }
                 self.state.rng = returned.rng;
                 self.state.next_id = returned.next_id;
                 if let Some(entity) = self.state.entities.get_mut(&id) {

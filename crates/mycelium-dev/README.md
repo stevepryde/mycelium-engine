@@ -81,7 +81,7 @@ Game-side tools, forwarded to a process (declared in `mycelium-protocol`, listed
 game running): `screenshot`, `query_entities`, `inspect_entity`, `scene_info`, `performance`,
 `read_trace`, `pause`, `resume`, `step`, `inject_input`, `block_real_input`, `eval`,
 `load_scene`, `spawn_prefab`, `snapshot_world`, `restore_world`, `run_tests`, `describe_game`,
-`reload_status`. Their
+`reload_status`, `list_exports`, `set_export`. Their
 arguments are in `mycelium-protocol`'s catalogue and the `workflow` guide.
 
 Every tool that targets a process takes an optional `process` id; it defaults to the only

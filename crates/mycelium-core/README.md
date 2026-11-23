@@ -234,7 +234,10 @@ pub fn on_move(me, event) {
   entities, no event sent, no entity spawned, no random number consumed. The
   failure is reported once per source line for as long as the script stays
   loaded, and the game continues.
-- Top-level `let` is an error: all state lives in components. Use `const`
+- Use `export_var("speed", "Float", 2.5)` at load to share a typed variable across this
+  behaviour’s entities. Read it with `get_var("speed")` and write with `set_var("speed", 3.0)`.
+  The engine keeps it across hot reloads and includes it in world snapshots.
+- Top-level `let` is an error: components hold per-entity state. Use `const`
   for constants.
 - `use std.math`, `std.iter`, `std.collections`, `std.string` and `std.json`
   are available, and `use <name>` imports the game module `<name>`; see
