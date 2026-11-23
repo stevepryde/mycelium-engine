@@ -92,6 +92,14 @@ go to stderr (in a browser, to the console) and, in editor builds, to the
 dev host's `read_logs` and `reload_status`. Each drawing problem is reported
 once. Editor builds keep the world's trace on.
 
+A standalone shell can call `run_with_observer("game", move |world| { ... })`
+to read game-authored cues or persist selected component fields. The engine
+calls the closure once after each completed fixed step, including editor
+steps, on desktop and in the browser. The first call sees the result of the
+first step. Use `World::field` to read a typed `Value` and `World::set_field`
+to restore a field for the next step. Keep the callback short because it
+runs on the game thread before drawing. Connected clients skip the callback.
+
 ## Server
 
 `serve` builds the world with `Role::Server`, so every behaviour runs but

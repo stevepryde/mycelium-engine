@@ -10,7 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::console;
 
 use crate::Error;
-use crate::client::Game;
+use crate::client::{Game, Observer};
 
 /// Start the game on the page and return at once: load the game, run it
 /// until the page closes, and show on the page why it cannot start.
@@ -22,6 +22,10 @@ use crate::client::Game;
 /// directory; elsewhere `content_dir` only names the content in
 /// diagnostics, as it does natively.
 pub fn run(content_dir: &str) -> Result<(), Error> {
+    launch(content_dir, None)
+}
+
+pub(crate) fn launch(content_dir: &str, observer: Option<Observer>) -> Result<(), Error> {
     std::panic::set_hook(Box::new(|panic| {
         let message = panic.to_string();
         console::error_1(&message.as_str().into());
@@ -33,36 +37,33 @@ pub fn run(content_dir: &str) -> Result<(), Error> {
     let label = format!("{}/", content_dir.trim_end_matches('/'));
     wasm_bindgen_futures::spawn_local(async move {
         // The dev host's channel is closed by now, if it was ever open.
-        if let Err(problem) = start(label).await {
+        let result = load(label)
+            .await
+            .and_then(|game| game.play(observer).map_err(|error| error.to_string()));
+        if let Err(problem) = result {
             mycelium_client::show_failure(&problem);
         }
     });
     Ok(())
 }
 
-/// Load the game and start it, or say why it cannot start.
-async fn start(label: String) -> Result<(), String> {
+/// Load the game from the dev host or the bundle beside the page.
+async fn load(label: String) -> Result<Game, String> {
     let server = server();
     #[cfg(feature = "editor")]
     if let Some(game) = join_dev_host(&label, server.as_deref()) {
-        return play(game.await?);
+        return game.await;
     }
     let source = fetch_bundle()
         .await
         .and_then(|bytes| unpack_bundle(&bytes))
         .map_err(|problem| Error::Content(format!("{BUNDLE_FILE}: {problem}")).to_string())?;
-    play(Game::new(
+    Ok(Game::new(
         Arc::new(source),
         label,
         seed(),
         server.as_deref(),
     ))
-}
-
-/// Run `game` on the page until it closes.
-fn play(game: Game) -> Result<(), String> {
-    let config = game.config.clone();
-    mycelium_client::run(config, game).map_err(|error| Error::Client(error).to_string())
 }
 
 /// Join the dev host the page address names, if it names one, and build

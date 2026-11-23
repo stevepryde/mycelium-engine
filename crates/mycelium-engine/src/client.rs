@@ -5,11 +5,26 @@
 use mycelium_client::{
     ActionState, App, Bindings, ClientConfig, Color, Ctx, Drawable, Frame, Stepping,
 };
-use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings};
+use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings, World};
 
 use crate::draw;
 use crate::process::{Process, Source};
 use crate::remote::{Arrived, Remote};
+
+pub(crate) type Observer = Box<dyn FnMut(&mut World)>;
+
+/// Run the client as with [`crate::run`], calling `observer` after every
+/// completed standalone step, including steps requested by the editor.
+/// The observer runs on the game thread before drawing. Its writes are
+/// visible to the next step. A client connected to a server skips it.
+pub fn run_with_observer(
+    content_dir: &str,
+    observer: impl FnMut(&mut World) + 'static,
+) -> Result<(), crate::Error> {
+    #[cfg(target_arch = "wasm32")]
+    use crate::web::launch;
+    launch(content_dir, Some(Box::new(observer)))
+}
 
 /// Run the game until its window closes: as a client of the server that
 /// `--connect <host[:port]>` names, and standalone without it. Any other
@@ -22,6 +37,11 @@ use crate::remote::{Arrived, Remote};
 /// `"game"`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(content_dir: &str) -> Result<(), crate::Error> {
+    launch(content_dir, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn launch(content_dir: &str, observer: Option<Observer>) -> Result<(), crate::Error> {
     use crate::process::{content, content_label, seed};
 
     let server = server(std::env::args().skip(1)).map_err(crate::Error::Arguments)?;
@@ -31,8 +51,7 @@ pub fn run(content_dir: &str) -> Result<(), crate::Error> {
     let mut game = Game::new(source, label, seed(), server.as_deref());
     #[cfg(feature = "editor")]
     game.process.connect();
-    let config = game.config.clone();
-    Ok(mycelium_client::run(config, game)?)
+    game.play(observer)
 }
 
 /// The server the arguments name: `--connect <host[:port]>`, or none.
@@ -64,6 +83,8 @@ pub(crate) struct Game {
     pub(crate) drawing: draw::Drawing,
     /// The session with the server, when this process is a client.
     pub(crate) remote: Option<Remote>,
+    /// Installed by the game shell only for standalone play.
+    observer: Option<Observer>,
     #[cfg(feature = "editor")]
     pub(crate) tools: crate::client_tools::ClientTools,
 }
@@ -93,6 +114,7 @@ impl Game {
             background: [0.0, 0.0, 0.0, 1.0],
             drawing: draw::Drawing::default(),
             remote,
+            observer: None,
             #[cfg(feature = "editor")]
             tools: crate::client_tools::ClientTools::default(),
         };
@@ -100,6 +122,17 @@ impl Game {
         let [r, g, b, _] = game.background;
         game.config.clear_color = [r, g, b];
         game
+    }
+
+    pub(crate) fn play(mut self, observer: Option<Observer>) -> Result<(), crate::Error> {
+        self.set_observer(observer);
+        Ok(mycelium_client::run(self.config.clone(), self)?)
+    }
+
+    pub(crate) fn set_observer(&mut self, observer: Option<Observer>) {
+        if self.remote.is_none() {
+            self.observer = observer;
+        }
     }
 
     /// Take the bindings and background from `settings`, reporting binding
@@ -217,6 +250,9 @@ impl App for Game {
             None => self.drawing.remember(world),
         }
         self.process.step();
+        if let Some(observer) = &mut self.observer {
+            observer(&mut self.process.world);
+        }
     }
 
     fn draw(&mut self, frame: &mut Frame, alpha: f32) {

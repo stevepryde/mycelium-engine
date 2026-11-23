@@ -33,6 +33,10 @@ mod web;
 
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub use client::run;
+#[cfg(feature = "client")]
+pub use client::run_with_observer;
+#[cfg(feature = "client")]
+pub use mycelium_core::{EntityId, Value, World};
 #[cfg(feature = "server")]
 pub use server::serve;
 #[cfg(all(feature = "client", target_arch = "wasm32"))]

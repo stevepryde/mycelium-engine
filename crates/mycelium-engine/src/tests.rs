@@ -48,6 +48,48 @@ pub fn on_tick(me, event) {
 }
 "#;
 
+#[test]
+fn standalone_observer_sees_script_changes_and_writes_back_between_steps() {
+    use mycelium_client::{ActionState, App};
+    use mycelium_core::Value;
+
+    let mut game = game(&[
+        ("game.ron", r#"(start_scene: "scene")"#),
+        ("scene.prefab.ron", r#"(behaviours: ["mover"])"#),
+        ("mover.behaviour.nybl", MOVER),
+    ]);
+    game.set_observer(Some(Box::new(|world| {
+        let id = world.scene().unwrap();
+        let (x, y) = world
+            .field(id, "transform", "position")
+            .unwrap()
+            .as_vec2()
+            .unwrap();
+        world
+            .set_field(id, "transform", "position", Value::Vec2(x * 2.0, y))
+            .unwrap();
+    })));
+    for _ in 0..2 {
+        game.step(&ActionState::default(), 1.0 / 60.0);
+    }
+    // MOVER adds 20 each tick: the shell sees 20, then 60.
+    let world = &game.process.world;
+    assert_eq!(
+        world.transform(world.scene().unwrap()).unwrap().position.x,
+        120.0
+    );
+}
+
+#[test]
+fn connected_client_skips_the_standalone_observer() {
+    use mycelium_client::{ActionState, App};
+
+    let source = Arc::new(MemorySource::new().with("game.ron", "()"));
+    let mut game = Game::new(source, "game/".into(), 7, Some("127.0.0.1:1"));
+    game.set_observer(Some(Box::new(|_| panic!("called for a network client"))));
+    game.step(&ActionState::default(), 1.0 / 60.0);
+}
+
 fn assert_near(capture: &Capture, (x, y): (u32, u32), expected: [u8; 3], what: &str) {
     let got = capture.pixel(x, y).unwrap();
     let close = got.iter().zip(expected).all(|(g, e)| g.abs_diff(e) <= 3);
