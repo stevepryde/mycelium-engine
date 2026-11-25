@@ -11,7 +11,7 @@ unsafe_code = "forbid"
 sgl-2d.workspace = true
 sgl-core.workspace = true
 sgl-input.workspace = true
-# The versions sgl-2d 0.8.1 builds on: its renderer takes this winit's
+# The versions sgl-2d builds on: its renderer takes this winit's
 # window, and its textures are decoded with this image crate.
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -17,7 +17,7 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
 nybl-lang = "0.5.0"
-sgl-core = "0.8.1"
-sgl-2d = "0.8.1"
-sgl-input = "0.8.1"
-sgl-net = "0.8.1"
+sgl-core = "0.10.0"
+sgl-2d = "0.10.0"
+sgl-input = "0.10.0"
+sgl-net = "0.10.0"

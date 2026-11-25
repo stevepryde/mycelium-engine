@@ -725,12 +725,6 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
-
-[[package]]
-name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
@@ -741,7 +735,6 @@ version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
 dependencies = [
- "hashbrown 0.15.5",
  "ttf-parser",
 ]
 
@@ -1024,24 +1017,13 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
  "serde",
  "serde_core",
 ]
@@ -1052,7 +1034,7 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
- "foldhash 0.2.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -2844,13 +2826,13 @@ dependencies = [
 
 [[package]]
 name = "sgl-2d"
-version = "0.8.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd60f601388381958bb7e4e0b55b3f281b5d8abf66944f26023b795ec149f666"
+checksum = "088ec3236bffe63dac507ba0edd4855618cbf852beb435519515d80904e86bcb"
 dependencies = [
  "bytemuck",
  "fontdue",
- "futures",
+ "futures-util",
  "glam",
  "image",
  "js-sys",
@@ -2858,6 +2840,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sgl-core",
+ "sgl-webgpu",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -2868,9 +2851,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-core"
-version = "0.8.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c27f718c0db5c036b1b149bd5212313e63292822c5ff30af26e1abe3f7eab125"
+checksum = "2362c55d161d7bc3b2c305b797b8ddcf1b8e84d16e01dd93e6763f40b94a8054"
 dependencies = [
  "blake3",
  "fastrand",
@@ -2879,9 +2862,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-input"
-version = "0.8.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd1d42f521d2e222521008b650b4ff447ebee47d297d06d1d7c82ca6383a784e"
+checksum = "787a3a3ae1119fd8f6acad44e6810e0f975a1b23abfff413ce3f32630051c3cb"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -2891,9 +2874,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-net"
-version = "0.8.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb3393e1a311eb20f3316108ce508f3558040cd9b17f8e0826e7c0e8553310b0"
+checksum = "46bc3f3509e511a67068c5c78a635dd6873550153b0483d72c78d97c82755220"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
@@ -2902,6 +2885,21 @@ dependencies = [
  "tungstenite 0.29.0",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "sgl-webgpu"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c872e56eafdbcaa3026dc8418e04e90b690f8053302282774012aebe951fc27"
+dependencies = [
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+ "wgpu-types",
 ]
 
 [[package]]
