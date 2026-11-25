@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
-use sgl_core::math::Vec2;
+use sgl_core::math::{Mat4, Vec2, Vec3};
 
 use crate::defs::{
-    Definitions, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM,
+    Definitions, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM, TRANSFORM3D,
 };
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::replication::{Baseline, Replica};
@@ -121,6 +122,32 @@ impl Transform {
             rotation: self.rotation + child.rotation,
             scale: self.scale * child.scale,
         }
+    }
+}
+
+/// An entity's local 3D transform, in right-handed, Y-up coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform3d {
+    /// Translation in metres.
+    pub position: Vec3,
+    /// Intrinsic X, Y, Z Euler angles in radians.
+    pub rotation: Vec3,
+    pub scale: Vec3,
+}
+
+impl Transform3d {
+    pub fn orientation(self) -> Quat {
+        Quat::from_euler(
+            EulerRot::XYZ,
+            self.rotation.x,
+            self.rotation.y,
+            self.rotation.z,
+        )
+    }
+
+    /// Local to parent, using column vectors: T × Rx × Ry × Rz × S.
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.orientation(), self.position)
     }
 }
 
@@ -501,6 +528,40 @@ impl World {
             .iter()
             .rev()
             .fold(Transform::IDENTITY, |world, local| world.then(local))
+    }
+
+    /// The entity's local 3D transform, or `None` if it has none.
+    pub fn transform3d(&self, id: EntityId) -> Option<Transform3d> {
+        let values = self.state.alive(id)?.components.get(TRANSFORM3D)?;
+        let vector = |index| {
+            let value: &Value = values.get(index)?;
+            let (x, y, z) = value.as_vec3()?;
+            Some(Vec3::new(x as f32, y as f32, z as f32))
+        };
+        Some(Transform3d {
+            position: vector(0)?,
+            rotation: vector(1)?,
+            scale: vector(2)?,
+        })
+    }
+
+    /// Local-to-world matrix, including the entity and all ancestors with
+    /// a `transform3d`. A matrix preserves shear from non-uniform scales.
+    pub fn world_transform3d(&self, id: EntityId) -> Mat4 {
+        let mut world = Mat4::IDENTITY;
+        let mut next = Some(id);
+        while let Some(id) = next {
+            if let Some(local) = self.transform3d(id) {
+                world = local.matrix() * world;
+            }
+            next = self.parent(id);
+        }
+        world
+    }
+
+    /// The lowest live entity id with a `camera3d` component.
+    pub fn active_camera3d(&self) -> Option<EntityId> {
+        self.entities_with(&["camera3d"]).next()
     }
 
     /// One entity as plain data.

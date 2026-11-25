@@ -1,6 +1,4 @@
-//! Builds the client's draw list from the world's drawing components
-//! (`rect`, `circle`, `sprite`, `text`, `camera`), as documented in
-//! `mycelium_core::builtins`.
+//! Builds the client's 2D draw list and optional 3D scene from world components.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +7,9 @@ use mycelium_core::{
     Component, ContentSource, Diagnostic, DiagnosticKind, EntityId, Transform, Value, World,
 };
 
+#[cfg(feature = "render-3d")]
+mod scene3d;
+
 /// The components that put something on screen.
 const DRAWABLES: [&str; 4] = ["rect", "circle", "sprite", "text"];
 
@@ -16,10 +17,20 @@ const DRAWABLES: [&str; 4] = ["rect", "circle", "sprite", "text"];
 pub(crate) struct Drawing {
     /// Textures by content path; `None` for one that failed to load.
     textures: HashMap<String, Option<(TextureId, Vec2)>>,
-    /// World transforms of drawn entities before the latest step.
-    previous: HashMap<EntityId, Transform>,
+    previous: Placements,
+    #[cfg(feature = "render-3d")]
+    pub(crate) models: scene3d::Models,
     /// Problems already reported, so each is reported once.
     reported: HashSet<String>,
+}
+
+/// Snapshot of the placements being interpolated, including a remote client's
+/// partially shown step when a newer packet arrives.
+#[derive(Default)]
+pub(crate) struct Placements {
+    flat: HashMap<EntityId, Transform>,
+    #[cfg(feature = "render-3d")]
+    locals: HashMap<EntityId, scene3d::Local>,
 }
 
 impl Drawing {
@@ -58,36 +69,48 @@ impl Drawing {
         }
     }
 
-    /// Forget textures loaded from these content paths, so they load again.
+    /// Read changed assets again and show newly authored 3D placements immediately.
     #[cfg(feature = "editor")]
-    pub(crate) fn forget_textures(&mut self, paths: &[String]) {
-        for path in paths {
+    pub(crate) fn reloaded(&mut self, reload: &crate::tools::Reload) {
+        #[cfg(feature = "render-3d")]
+        if reload
+            .report
+            .reloaded
+            .iter()
+            .any(|entry| entry.kind == mycelium_core::FileKind::Prefab)
+        {
+            // A prefab edit takes effect between ticks. A pose from the old
+            // definition is no starting point for this frame's interpolation.
+            self.previous.locals.clear();
+        }
+        for path in &reload.changed {
             self.textures.remove(path);
+            #[cfg(feature = "render-3d")]
+            self.models.invalidate(path);
         }
     }
 
     /// Record where drawn things are before a step, to interpolate from.
     pub(crate) fn remember(&mut self, world: &World) {
-        self.previous.clear();
-        for id in world.entities() {
-            if is_drawn(world, id) {
-                self.previous.insert(id, world.world_transform(id));
-            }
+        self.previous = self.shown(world, 1.0);
+    }
+
+    pub(crate) fn shown(&self, world: &World, alpha: f32) -> Placements {
+        Placements {
+            flat: world
+                .entities()
+                .filter(|id| is_drawn(world, *id))
+                .map(|id| (id, self.placed(world, id, alpha)))
+                .collect(),
+            #[cfg(feature = "render-3d")]
+            locals: world
+                .entities_with(&["transform3d"])
+                .filter_map(|id| self.local3d(world, id, alpha).map(|local| (id, local)))
+                .collect(),
         }
     }
 
-    /// Where every drawn thing is `alpha` of the way from before to now.
-    pub(crate) fn shown(&self, world: &World, alpha: f32) -> HashMap<EntityId, Transform> {
-        world
-            .entities()
-            .filter(|id| is_drawn(world, *id))
-            .map(|id| (id, self.placed(world, id, alpha)))
-            .collect()
-    }
-
-    /// Draw from `shown` on to where the world places things now. Empty,
-    /// everything is drawn where it is.
-    pub(crate) fn start_from(&mut self, shown: HashMap<EntityId, Transform>) {
+    pub(crate) fn start_from(&mut self, shown: Placements) {
         self.previous = shown;
     }
 
@@ -100,6 +123,8 @@ impl Drawing {
         alpha: f32,
         reports: &mut Vec<Diagnostic>,
     ) {
+        #[cfg(feature = "render-3d")]
+        self.draw3d(world, frame, alpha, reports);
         let mut camera_done = false;
         for id in world.entities() {
             if !is_drawn(world, id) {
@@ -198,9 +223,9 @@ impl Drawing {
     }
 
     /// An entity's world transform, interpolated from before the latest step.
-    fn placed(&self, world: &World, id: EntityId, alpha: f32) -> Transform {
+    pub(crate) fn placed(&self, world: &World, id: EntityId, alpha: f32) -> Transform {
         let now = world.world_transform(id);
-        match self.previous.get(&id) {
+        match self.previous.flat.get(&id) {
             Some(before) if alpha < 1.0 => Transform {
                 position: before.position.lerp(now.position, alpha),
                 rotation: before.rotation + (now.rotation - before.rotation) * alpha,

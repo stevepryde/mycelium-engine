@@ -47,7 +47,7 @@ pub use bundle::{BUNDLE_FILE, content_hash, pack_bundle, unpack_bundle};
 pub use defs::{
     ACTION_PRESSED, ACTION_RELEASED, AskDef, BehaviourDef, Definitions, ExportDef, FieldDef,
     FileKind, ModuleDef, Overrides, PLAYER_JOINED, PLAYER_LEFT, PrefabDef, PrefabNode, REMOVED,
-    RecordDef, Role, SCENE_LOADED, SPAWNED, Settings, Side, TICK, TRANSFORM,
+    RecordDef, Role, SCENE_LOADED, SPAWNED, Settings, Side, TICK, TRANSFORM, TRANSFORM3D,
 };
 pub use diagnostics::{Diagnostic, DiagnosticKind};
 pub use eval::{EvalError, Evaluated};
@@ -64,4 +64,4 @@ pub use trace::{
 };
 pub use value::{EntityId, FieldType, PlayerId, Value};
 pub use wiring::{AskWiring, EventWiring, Wiring, WiringCycle, WiringStep};
-pub use world::{Component, EntityInfo, System, Transform, World};
+pub use world::{Component, EntityInfo, System, Transform, Transform3d, World};

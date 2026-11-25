@@ -43,13 +43,14 @@ issues, not in these files.
 - **ARCH-9** Everything an agent needs to know or do to build, run, inspect,
   test and release a game must be reachable through project files or the
   control channel.
-- **ARCH-10** 2D on `sgl-2d` comes first. The world model must not rule out
-  3D on `sgl-3d` ([D-5](decisions.md)).
+- **ARCH-10** The client must support 2D on `sgl-2d` and offer 3D on
+  `sgl-3d` through `render-3d` ([D-5](decisions.md)). Both use the same
+  world and authoring tools. A client using a 3D camera must still draw
+  screen-space 2D items.
 
 ## Stack
 
-- Rust 2024. `sgl-core`, `sgl-net`, `sgl-input`, `sgl-2d`, and later
-  `sgl-3d`.
+- Rust 2024. `sgl-core`, `sgl-net`, `sgl-input`, `sgl-2d` and `sgl-3d`.
 - `nybl-lang` for scripting, on its tree-walker first. Which Nybl engine runs
   scripts stays an internal choice, changed only on a measurement of engine
   workloads ([D-18](decisions.md)).
@@ -68,7 +69,7 @@ issues, not in these files.
 | `mycelium-protocol` | Control channel messages and MCP tool definitions, shared by the dev host and game processes. |
 | `mycelium-editor` | In-process half of the control channel: reload, introspection, capture, input injection. |
 | `mycelium-dev` | Dev host: MCP endpoint, process supervision, build and export. Never linked by a game process. |
-| `mycelium-engine` | Facade that games depend on. Features select the role (`client`, `server`) and `editor`; there is no default ([D-42](decisions.md)). |
+| `mycelium-engine` | Facade that games depend on. Select `client` or `server`, and enable `editor` and `render-3d` as needed ([D-42](decisions.md)). |
 | `myce` (binary) | The command: creates a game repository, and inside one runs that game's pinned dev host ([PROJ-10](projects.md)). |
 
 ## Open questions

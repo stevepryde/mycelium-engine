@@ -1,0 +1,7 @@
+(
+    description: "The shared piece and its count of successful moves.",
+    replicated: true,
+    fields: (
+        moves: (type: Int),
+    ),
+)

@@ -4,6 +4,7 @@ mod common;
 
 use common::{load, load_clean};
 use mycelium_core::{DiagnosticKind, EntityId, FileKind, Value, World};
+use sgl_core::math::Vec3;
 
 const HEALTH: (&str, &str) = (
     "actors/health.component.ron",
@@ -191,6 +192,113 @@ fn a_child_transform_is_relative_to_its_parent() {
     assert!((place.position.y - 70.0).abs() < 1e-3, "{place:?}");
     assert!((place.rotation - quarter as f32).abs() < 1e-6);
     assert_eq!((place.scale.x, place.scale.y), (2.0, 2.0));
+}
+
+#[test]
+fn a_scripted_3d_move_survives_restore_and_replication() {
+    use mycelium_core::{Role, Target, Update};
+    let content = common::source(&[
+        ("shift.event.ron", "(payload: (by: (type: Vec3)))"),
+        (
+            "move_child.behaviour.nybl",
+            r#"
+components("transform3d")
+export_var("last", "Vec3", vec3(0, 0, 0))
+pub fn on_shift(me, event) {
+    let p = me.transform3d.position
+    me.transform3d.position = vec3(p.x + event.by.x, p.y + event.by.y, p.z + event.by.z)
+    set_var("last", me.transform3d.position)
+    return me
+}
+"#,
+        ),
+        (
+            "family.prefab.ron",
+            r#"(
+            components: (transform3d: (position: (10, 2, 3),
+                rotation: (1.5707963267948966, 1.5707963267948966, 0), scale: (2, 1, 3))),
+            children: [(components: (transform: (position: (100, 200))), children: [(
+                components: (transform3d: (rotation: (0, 0, 0.7853981633974483))),
+                behaviours: ["move_child"],
+            )])],
+        )"#,
+        ),
+    ]);
+    let mut server = common::world_in(Role::Server, &content);
+    let parent = server.spawn("family", None).unwrap();
+    let child = server.children(server.children(parent)[0])[0];
+    let mut client = common::world_in(Role::Client, &content);
+    client
+        .apply_snapshot(&server.replication_snapshot())
+        .unwrap();
+
+    server
+        .send(
+            "shift",
+            Target::Entity(child),
+            &[("by", Value::Vec3(1.0, 2.0, 3.0))],
+        )
+        .unwrap();
+    server.step();
+    assert_eq!(server.drain_diagnostics(), []);
+    let Update::Delta(bytes) = server.replicate() else {
+        panic!("expected a move delta")
+    };
+    client.apply_delta(&bytes).unwrap();
+    let mut restored = common::world_in(Role::Server, &content);
+    restored.restore(&server.snapshot()).unwrap();
+    assert_eq!(
+        restored.exports()["move_child"]["last"],
+        Value::Vec3(1.0, 2.0, 3.0)
+    );
+
+    for world in [&server, &restored, &client] {
+        let matrix = world.world_transform3d(child);
+        // Parent scales the moved offset to (2, 2, 9). Its two quarter turns
+        // take that to (9, 2, 2) before translation. The 2D ancestor has no effect.
+        assert!(
+            matrix
+                .transform_point3(Vec3::ZERO)
+                .abs_diff_eq(Vec3::new(19.0, 4.0, 5.0), 1e-5)
+        );
+        // Child turns +X 45 degrees before the parent's non-uniform scaling.
+        let root2 = std::f32::consts::SQRT_2;
+        assert!(
+            matrix
+                .transform_vector3(Vec3::X)
+                .abs_diff_eq(Vec3::new(0.0, root2, root2 * 0.5), 1e-5)
+        );
+        assert_eq!(
+            world.world_transform(child).position.to_array(),
+            [100.0, 200.0]
+        );
+    }
+}
+
+#[test]
+fn vec3_fields_reject_wrong_dimensions_and_nonfinite_coordinates() {
+    let (_, reports) = load(&[(
+        "bad.prefab.ron",
+        "(components: (transform3d: (position: (1, 2))))",
+    )]);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].message.contains("Vec3"), "{reports:?}");
+    let mut world = load_clean(&[]);
+    let id = world.root();
+    world.insert_component(id, "transform3d").unwrap();
+    world.insert_component(id, "transform").unwrap();
+    for invalid in [Value::Vec2(1.0, 2.0), Value::Vec3(1.0, 2.0, f64::NAN)] {
+        assert!(
+            world
+                .set_field(id, "transform3d", "position", invalid)
+                .is_err()
+        );
+    }
+    assert!(
+        world
+            .eval(r#"set(root(), "transform", "position", vec3(1, 2, 3))"#)
+            .is_err()
+    );
 }
 
 /// WORLD-2, issue #2: a world with no hierarchy works.

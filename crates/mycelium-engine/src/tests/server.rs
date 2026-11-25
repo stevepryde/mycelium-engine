@@ -172,6 +172,52 @@ fn a_server_steps_at_the_tick_rate_and_pauses_steps_and_resumes_as_asked() {
 }
 
 #[test]
+fn spawning_a_mesh_overrides_only_the_requested_local_axes() {
+    let (mut app, mut driver) = driven(Server::new(
+        memory(&[
+            ("game.ron", r#"(start_scene:"room")"#),
+            (
+                "room.prefab.ron",
+                "(components:(transform3d:(position:(0,10,20))))",
+            ),
+            (
+                "prop.prefab.ron",
+                "(components:(mesh3d:(),transform3d:(position:(1,2,3))))",
+            ),
+        ]),
+        "game/".into(),
+        7,
+        mycelium_net::listen(0).expect("a free port"),
+    ));
+    for (args, expected) in [
+        (
+            json!({"prefab":"prop","x":8}),
+            json!({"x":8.0,"y":12.0,"z":23.0}),
+        ),
+        (
+            json!({"prefab":"prop","z":-4}),
+            json!({"x":1.0,"y":12.0,"z":16.0}),
+        ),
+    ] {
+        text(&mut app, &mut driver, "spawn_prefab", args);
+        let id = app
+            .server
+            .process
+            .world
+            .entities_with(&["mesh3d"])
+            .last()
+            .unwrap();
+        let entity = json_of(
+            &mut app,
+            &mut driver,
+            "inspect_entity",
+            json!({"entity":id}),
+        );
+        assert_eq!(entity["world_transform3d"]["position"], expected);
+    }
+}
+
+#[test]
 fn a_server_answers_the_world_tools() {
     let (mut app, mut driver) = score_server();
     driver.advance(&mut app, Duration::from_millis(300));

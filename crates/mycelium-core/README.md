@@ -34,7 +34,7 @@ however you like.
 - A test file is never part of the game: a world that is played does not
   load it, report it or reload it. Only the test runner reads it. See Game
   tests.
-- The engine declares the component `transform`, the drawing components and
+- The engine declares `transform`, `transform3d`, the drawing components and
   the events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`,
   `action_released`, `player_joined` and `player_left`. A game cannot
   redeclare anything the engine declares, and cannot name a component `id`.
@@ -82,6 +82,7 @@ Components and event payloads are records of typed fields.
 | `Float` | `0.0` | `1.5` or `3` | float |
 | `Str` | `""` | `"text"` | string |
 | `Vec2` | `(0.0, 0.0)` | `(1.0, 2.0)` | struct with `x` and `y`; make one with `vec2(x, y)` |
+| `Vec3` | `(0.0, 0.0, 0.0)` | `(1.0, 2.0, 3.0)` | struct with `x`, `y`, `z`, constructed with `vec3(x, y, z)` |
 | `Entity` | `None` | `None` only | an entity id (int), or `none` |
 | `List(T)` | `[]` | `[a, b]` | array |
 
@@ -115,6 +116,14 @@ presentation reads. See Multiplayer.
 `(1, 1)`). It is relative to the parent entity. An entity without a
 `transform` contributes nothing to its children's placement. It is
 replicated.
+
+`transform3d` has three `Vec3` fields. Local `position` is in metres,
+`rotation` holds intrinsic XYZ Euler angles in radians, and `scale` is a
+multiplier along each local axis. Position and rotation default to zero
+and scale defaults to one on each axis. The space is right-handed with
++Y up. Cameras face local −Z. With column vectors, each local matrix is
+`T × Rx × Ry × Rz × S` and the world matrix is the parent's world matrix
+times the local matrix. Each hierarchy uses only its own transform type.
 
 ## Events
 
@@ -319,6 +328,7 @@ line.
 | `random_range(low, high) -> Float` | Random float in `[low, high)`. |
 | `random_int(low, high) -> Int` | Random integer in `[low, high)`; `high` is excluded. |
 | `vec2(x, y) -> Vec2` | A Vec2 value. |
+| `vec3(x, y, z) -> Vec3` | A Vec3 value. Also available in exported variable defaults. |
 | `root() -> Int` | Id of the root entity. |
 | `scene() -> Int or none` | Id of the current scene entity. |
 | `parent(id) -> Int or none` | An entity's parent. |
@@ -708,7 +718,8 @@ A snapshot holds everything that persists from one step to the next:
 | `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. A removed entity keeps its `parent`, which no longer lists it. |
 
 Component and payload values are written by field name, as
-`{"component": {"field": value}}`: a `Vec2` as `{"x", "y"}`, an `Entity` as
+`{"component": {"field": value}}`: a vector as an object with `x`, `y`,
+and (for `Vec3`) `z`, an `Entity` as
 its id or `null`. `prefab` and `origin` are what the entity was built from
 and its place in that build, which is how a later prefab edit finds it.
 
@@ -841,7 +852,7 @@ On top of that (`TEST_API`):
 
 `assert_eq` compares as `==` does (`1 == 1.0`, lists item by item), and
 goes further for records. A record is what the engine hands a script: a
-component from `get`, a Vec2, an event's payload.
+component from `get`, a vector, an event's payload.
 
 - A record equals a map with the same fields and equal values, in any
   order, at any depth:
@@ -849,6 +860,7 @@ component from `get`, a Vec2, an event's payload.
   The map names every field. To check some, compare them one by one:
   `assert_eq(get(game, "game").lives, 3)`.
 - A Vec2 equals `vec2(x, y)` and `{"x": x, "y": y}`; not `[x, y]`.
+- A Vec3 equals `vec3(x, y, z)` and `{"x": x, "y": y, "z": z}`.
 - Two components equal each other when they are the same component with
   equal values.
 - The failure names the first field that differs:
@@ -856,7 +868,7 @@ component from `get`, a Vec2, an event's payload.
   `no such field` for a side that lacks it. A float without a fraction
   prints as `208`.
 
-`assert_near` takes two numbers, or two Vec2s, components, maps or lists,
+`assert_near` takes two numbers, vectors, components, maps or lists,
 and compares them the same way with every number inside within
 `tolerance`: `assert_near(get(ball, "transform").position, vec2(0.0, 208.0), 0.01)`.
 
@@ -932,7 +944,8 @@ A server sends its clients:
 
 - every entity: that it exists, its parent and its behaviours;
 - the values of the components declared `replicated: true`. The engine's
-  `transform`, `rect`, `circle`, `sprite`, `text` and `camera` are; its
+  `transform`, `rect`, `circle`, `sprite`, `text`, `camera`, `transform3d`,
+  `mesh3d`, `camera3d` and `directional_light3d` are; its
   `motion`, `collider` and `timer` are not;
 - the root, the scene and its prefab name, and the tick.
 
@@ -1059,7 +1072,7 @@ client.step();
   the content but its `.test.nybl` files, by path and bytes. A content
   directory and the bundle packed from it hash the same.
 - `PROTOCOL_VERSION` covers these messages and the bytes of replicated
-  state.
+  state. Version 2 adds the `Vec3` type to the replicated component layout.
 
 ## Eval
 
@@ -1077,7 +1090,7 @@ world.eval(r#"set(root(), "score", "right", 5)"#)?;
   refused what a handler there is refused.
 - It returns the value of its last expression as plain JSON, `null` if it
   does not end in one, and what it printed, as `output`. A record is an
-  object, a `Vec2` is `{"x", "y"}`, an entity is its id.
+  object, a vector is an object with its named coordinates, an entity is its id.
 - As in a handler, its requests change nothing while it runs: `get` shows
   the world as it was. When it ends normally they are carried out at once,
   in the order it made them. `load_scene` loads the scene then, not at the
@@ -1170,7 +1183,8 @@ for report in world.drain_diagnostics() { /* show it */ }
 ```
 
 - Read: `entities`, `entities_with(&["sprite", "transform"])`, `component`,
-  `field`, `transform`, `world_transform`, `parent`, `children`,
+  `field`, `transform`, `world_transform`, `transform3d`, `world_transform3d`,
+  `active_camera3d`, `parent`, `children`,
   `behaviours`, `entity_info` (serialises to plain JSON), `definitions`
   (settings, components, events, asks, modules, prefabs, behaviours),
   `wiring`, `role`, `players`, `local_player`, `HOST_API`, `TEST_API`.

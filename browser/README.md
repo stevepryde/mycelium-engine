@@ -75,5 +75,12 @@ the browser once for each profile.
   first, `stop_process` stops it, and each stopped tab shows why. Last, the
   `server` role and the `web-client` role run together: the page joins the
   server, and after an edit both reload and the page stays joined.
+- `switch-room.test.ts`: plays the exported 3D room in a browser, opens the
+  door from a native client on the dedicated server, then checks that the
+  late-joining browser sees the open door and that a move updates both
+  clients. In a copy of the project, it moves the switch, replaces the GLB
+  and edits the hinge behaviour through the live authoring workflow. It
+  checks the room and HUD in both the MCP screenshot and the browser.
+  Ports 7831 and 7833 must be free.
 
 The screenshots each check passed or failed on are left in `shots/`.

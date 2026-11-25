@@ -271,6 +271,9 @@ fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Float(a), Value::Float(b)) => same(a, b),
         (Value::Vec2(ax, ay), Value::Vec2(bx, by)) => same(ax, bx) && same(ay, by),
+        (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) => {
+            same(ax, bx) && same(ay, by) && same(az, bz)
+        }
         (Value::List(a), Value::List(b)) => same_values(a, b),
         (a, b) => a == b,
     }
@@ -287,6 +290,7 @@ fn encode_type(ty: &FieldType, out: &mut Writer) {
         FieldType::Float => out.u8(2),
         FieldType::Str => out.u8(3),
         FieldType::Vec2 => out.u8(4),
+        FieldType::Vec3 => out.u8(7),
         FieldType::Entity => out.u8(5),
         FieldType::List(item) => {
             out.u8(6);
@@ -305,6 +309,7 @@ fn decode_type(reader: &mut Reader<'_>, depth: u32) -> Result<FieldType, String>
         5 => FieldType::Entity,
         6 if depth < MAX_TYPE_DEPTH => FieldType::List(Box::new(decode_type(reader, depth + 1)?)),
         6 => return Err("a type in the layout nests lists too deep".to_string()),
+        7 => FieldType::Vec3,
         other => return Err(format!("{other} is not a field type")),
     })
 }
@@ -322,6 +327,11 @@ fn encode_value(value: &Value, out: &mut Writer) {
         Value::Vec2(x, y) => {
             out.f64(*x);
             out.f64(*y);
+        }
+        Value::Vec3(x, y, z) => {
+            out.f64(*x);
+            out.f64(*y);
+            out.f64(*z);
         }
         Value::Entity(id) => encode_id(*id, out),
         Value::List(items) => {
@@ -341,6 +351,7 @@ fn decode_value(reader: &mut Reader<'_>, ty: &FieldType) -> Result<Value, String
         FieldType::Float => Value::Float(reader.f64()?),
         FieldType::Str => Value::Str(reader.str()?.to_string()),
         FieldType::Vec2 => Value::Vec2(reader.f64()?, reader.f64()?),
+        FieldType::Vec3 => Value::Vec3(reader.f64()?, reader.f64()?, reader.f64()?),
         FieldType::Entity => Value::Entity(decode_id(reader)?),
         FieldType::List(item) => {
             let mut items = Vec::new();

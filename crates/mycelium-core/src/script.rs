@@ -161,6 +161,11 @@ pub const HOST_API: &[HostFunction] = &[
         description: "A Vec2 value, with fields `x` and `y`.",
     },
     HostFunction {
+        name: "vec3",
+        signature: "vec3(x, y, z) -> Vec3",
+        description: "A Vec3 value, with fields `x`, `y` and `z`.",
+    },
+    HostFunction {
         name: "root",
         signature: "root() -> Int",
         description: "The id of the root entity, which outlives scene changes.",
@@ -954,6 +959,15 @@ fn vec2_to_script(x: f64, y: f64) -> Result<Nv, NyblError> {
     Nv::try_new_struct(ENGINE_MODULE.to_string(), "vec2".to_string(), fields, 0)
 }
 
+fn vec3_to_script(x: f64, y: f64, z: f64) -> Result<Nv, NyblError> {
+    let fields = vec![
+        ("x".to_string(), Nv::Number(x)),
+        ("y".to_string(), Nv::Number(y)),
+        ("z".to_string(), Nv::Number(z)),
+    ];
+    Nv::try_new_struct(ENGINE_MODULE.to_string(), "vec3".to_string(), fields, 0)
+}
+
 fn to_script(value: &Value) -> Result<Nv, NyblError> {
     Ok(match value {
         Value::Bool(value) => Nv::Bool(*value),
@@ -961,6 +975,7 @@ fn to_script(value: &Value) -> Result<Nv, NyblError> {
         Value::Float(value) => Nv::Number(*value),
         Value::Str(value) => Nv::from(value.as_str()),
         Value::Vec2(x, y) => vec2_to_script(*x, *y)?,
+        Value::Vec3(x, y, z) => vec3_to_script(*x, *y, *z)?,
         Value::Entity(Some(id)) => Nv::Int(id.0 as i64),
         Value::Entity(None) => Nv::None,
         Value::List(items) => {
@@ -987,10 +1002,24 @@ fn from_script(value: &Nv, ty: &FieldType) -> Result<Value, String> {
         (FieldType::Vec2, Nv::Array(items)) if items.len() == 2 => number(&items[0])
             .zip(number(&items[1]))
             .map(|(x, y)| Value::Vec2(x, y)),
+        (FieldType::Vec2, Nv::Struct(record))
+            if record.module_path() == ENGINE_MODULE && record.type_name() == "vec3" =>
+        {
+            None
+        }
         (FieldType::Vec2, value) => member(value, "x")
             .and_then(number)
             .zip(member(value, "y").and_then(number))
             .map(|(x, y)| Value::Vec2(x, y)),
+        (FieldType::Vec3, Nv::Array(items)) if items.len() == 3 => number(&items[0])
+            .zip(number(&items[1]))
+            .zip(number(&items[2]))
+            .map(|((x, y), z)| Value::Vec3(x, y, z)),
+        (FieldType::Vec3, value) => member(value, "x")
+            .and_then(number)
+            .zip(member(value, "y").and_then(number))
+            .zip(member(value, "z").and_then(number))
+            .map(|((x, y), z)| Value::Vec3(x, y, z)),
         (FieldType::Entity, Nv::None) => Some(Value::Entity(None)),
         (FieldType::Entity, Nv::Int(id)) if *id > 0 => {
             Some(Value::Entity(Some(EntityId(*id as u64))))
@@ -1385,6 +1414,14 @@ impl<'a> Host<'a> {
             }
         };
         let outside = self.outside;
+
+        // A constructor has no world state, so exported defaults can use it too.
+        if name == "vec3" {
+            count(3, 3)?;
+            return vec3_to_script(number(0)?, number(1)?, number(2)?)
+                .map(Some)
+                .map_err(|error| error.message);
+        }
 
         let Some((state, _)) = self.world else {
             if !HOST_API.iter().any(|function| function.name == name) {

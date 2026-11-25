@@ -35,10 +35,12 @@ feature in any folders you like under `game/`.
 > `enum`, `struct`.
 - A name is unique per kind across the game: two `ball.prefab.ron` in
   different folders is an error. A component and a prefab may share a name.
-- Any other `.ron` or `.nybl` file is reported as an error. Files with other
-  extensions are assets (images for sprites) and are otherwise ignored.
-- The engine declares `transform`, the built-in components and the engine
-  events. A game cannot redeclare them, and cannot name a component `id`.
+- Any other `.ron` or `.nybl` file is reported as an error. Sprite images
+  and 3D models are assets referenced by paths relative to `game/` (topics
+  `builtins` and `3d`).
+- The engine declares `transform`, `transform3d`, the other built-in
+  components and the engine events. A game cannot redeclare them, and
+  cannot name a component `id`.
 - Content loads in this order: settings, components, events, asks, modules,
   behaviours, prefabs. A file that cannot load is reported with its file
   and line and left out; the rest still loads.
@@ -60,6 +62,7 @@ Components, event payloads and ask parameters are records of typed fields.
 | `Float` | `0.0` | `1.5` or `3` | float |
 | `Str` | `""` | `"text"` | string |
 | `Vec2` | `(0.0, 0.0)` | `(1.0, 2.0)` | record with `x` and `y`; make one with `vec2(x, y)` |
+| `Vec3` | `(0.0, 0.0, 0.0)` | `(1.0, 2.0, 3.0)` | record with `x`, `y` and `z`; make one with `vec3(x, y, z)` |
 | `Entity` | `None` | `None` only | an entity id (int), or `none` |
 | `List(T)` | `[]` | `[a, b]` | array |
 
@@ -164,6 +167,9 @@ The rest of the paddle game's components:
 `rotation: Float` in radians (default `0`) and `scale: Vec2` (default
 `(1, 1)`). It is relative to the parent entity. An entity without a
 `transform` adds nothing to its children's placement. It is replicated.
+
+`transform3d` is the replicated 3D transform. Its `position`, `rotation`
+and `scale` fields are `Vec3`. See topic `3d` for defaults and coordinates.
 
 ## Events
 
@@ -482,7 +488,7 @@ Not in Nybl, each a common first mistake:
 | `a // b` | `//` starts a comment | `(a / b).floor()` |
 | `x ** 2` | no `**` | `x.pow(2)` or `x * x` |
 | `a and b`, `not a` | no word operators | `a && b`, `!a` |
-| `v + w`, `v * 2.0`, `v.length()` on a Vec2 | a Vec2 has fields only | work on `v.x` and `v.y`: `vec2(v.x * 2.0, v.y * 2.0)`, `(v.x * v.x + v.y * v.y).sqrt()` |
+| `v + w`, `v * 2.0`, `v.length()` on a Vec2 or Vec3 | vectors have fields only | work on each field: `vec2(v.x * 2.0, v.y * 2.0)`, `(v.x * v.x + v.y * v.y).sqrt()` |
 
 ### Host API
 
@@ -500,6 +506,7 @@ wrong name, field or value type fails the handler at that line.
 | `random_range(low, high) -> Float` | Random float in `[low, high)`. |
 | `random_int(low, high) -> Int` | Random integer in `[low, high)`. |
 | `vec2(x, y) -> Vec2` | A Vec2 value. |
+| `vec3(x, y, z) -> Vec3` | A Vec3 value. |
 | `root() -> Int` | Id of the root entity. |
 | `scene() -> Int or none` | Id of the current scene entity. |
 | `parent(id) -> Int or none` | An entity's parent. |

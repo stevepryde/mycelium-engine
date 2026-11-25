@@ -20,8 +20,8 @@ server and the dev host) that link the engine, whose revision `Cargo.lock` pins.
 
 ## Rules
 
-- Everything that makes the game lives in `game/`. Do not edit `shells/`
-  unless the game needs a Rust host function.
+- Game content lives in `game/`. Edit `shells/` for Rust host functions or
+  to enable 3D rendering as described in topic `3d`.
 - Use components for entity state and `export_var` for state shared by a
   behaviour. A handler returns `me`.
 - Check your work through MCP (`reload_status`, `read_logs`, `screenshot`,

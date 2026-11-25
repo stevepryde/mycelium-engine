@@ -35,8 +35,8 @@ impl fmt::Display for PlayerId {
     }
 }
 
-/// One field value. Serialises to plain JSON: a `Vec2` as `{"x", "y"}`, an
-/// entity reference as its id or `null`.
+/// One field value. In JSON, vectors have named coordinates and entity
+/// references are ids or `null`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),
@@ -44,6 +44,7 @@ pub enum Value {
     Float(f64),
     Str(String),
     Vec2(f64, f64),
+    Vec3(f64, f64, f64),
     /// A reference to an entity, or none. It may name an entity that has
     /// since been removed.
     Entity(Option<EntityId>),
@@ -82,6 +83,13 @@ impl Value {
     pub fn as_vec2(&self) -> Option<(f64, f64)> {
         match self {
             Value::Vec2(x, y) => Some((*x, *y)),
+            _ => None,
+        }
+    }
+
+    pub fn as_vec3(&self) -> Option<(f64, f64, f64)> {
+        match self {
+            Value::Vec3(x, y, z) => Some((*x, *y, *z)),
             _ => None,
         }
     }
@@ -125,6 +133,13 @@ impl Serialize for Value {
                 map.serialize_entry("y", y)?;
                 map.end()
             }
+            Value::Vec3(x, y, z) => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("x", x)?;
+                map.serialize_entry("y", y)?;
+                map.serialize_entry("z", z)?;
+                map.end()
+            }
             Value::Entity(value) => value.serialize(serializer),
             Value::List(items) => items.serialize(serializer),
         }
@@ -140,6 +155,7 @@ pub enum FieldType {
     Float,
     Str,
     Vec2,
+    Vec3,
     Entity,
     List(Box<FieldType>),
 }
@@ -152,6 +168,7 @@ impl fmt::Display for FieldType {
             FieldType::Float => f.write_str("Float"),
             FieldType::Str => f.write_str("Str"),
             FieldType::Vec2 => f.write_str("Vec2"),
+            FieldType::Vec3 => f.write_str("Vec3"),
             FieldType::Entity => f.write_str("Entity"),
             FieldType::List(item) => write!(f, "List({item})"),
         }
@@ -167,6 +184,7 @@ impl FieldType {
             FieldType::Float => Value::Float(0.0),
             FieldType::Str => Value::Str(String::new()),
             FieldType::Vec2 => Value::Vec2(0.0, 0.0),
+            FieldType::Vec3 => Value::Vec3(0.0, 0.0, 0.0),
             FieldType::Entity => Value::Entity(None),
             FieldType::List(_) => Value::List(Vec::new()),
         }
@@ -190,9 +208,14 @@ impl FieldType {
             (FieldType::Vec2, Value::Vec2(x, y)) if x.is_finite() && y.is_finite() => {
                 Ok(Value::Vec2(x, y))
             }
-            (FieldType::Float, Value::Float(_)) | (FieldType::Vec2, Value::Vec2(..)) => {
-                Err(format!("expected a finite {self}"))
+            (FieldType::Vec3, Value::Vec3(x, y, z))
+                if x.is_finite() && y.is_finite() && z.is_finite() =>
+            {
+                Ok(Value::Vec3(x, y, z))
             }
+            (FieldType::Float, Value::Float(_))
+            | (FieldType::Vec2, Value::Vec2(..))
+            | (FieldType::Vec3, Value::Vec3(..)) => Err(format!("expected a finite {self}")),
             (FieldType::List(item), Value::List(values)) => values
                 .into_iter()
                 .map(|value| item.check(value))
@@ -215,6 +238,16 @@ impl FieldType {
                 .and_then(number)
                 .zip(map.get("y").and_then(number))
                 .map(|(x, y)| Value::Vec2(x, y)),
+            (FieldType::Vec3, Json::Object(map)) if map.len() == 3 => {
+                match (
+                    map.get("x").and_then(number),
+                    map.get("y").and_then(number),
+                    map.get("z").and_then(number),
+                ) {
+                    (Some(x), Some(y), Some(z)) => Some(Value::Vec3(x, y, z)),
+                    _ => None,
+                }
+            }
             (FieldType::Entity, Json::Null) => Some(Value::Entity(None)),
             (FieldType::Entity, json) => json
                 .as_i64()
@@ -243,7 +276,8 @@ impl FieldType {
     fn from_ron_at(node: &Node, depth: u32) -> Result<Self, ron::Error> {
         let unknown = || {
             node.error(
-                "expected a type: Bool, Int, Float, Str, Vec2, Entity or List(<type>)".to_string(),
+                "expected a type: Bool, Int, Float, Str, Vec2, Vec3, Entity or List(<type>)"
+                    .to_string(),
             )
         };
         match &node.kind {
@@ -253,6 +287,7 @@ impl FieldType {
                 "Float" => Ok(FieldType::Float),
                 "Str" => Ok(FieldType::Str),
                 "Vec2" => Ok(FieldType::Vec2),
+                "Vec3" => Ok(FieldType::Vec3),
                 "Entity" => Ok(FieldType::Entity),
                 _ => Err(unknown()),
             },
@@ -281,6 +316,11 @@ impl FieldType {
                 node.describe()
             ))
         };
+        let number = |item: &Node| match item.kind {
+            Kind::Float(value) => Ok(value),
+            Kind::Int(value) => Ok(value as f64),
+            _ => Err(mismatch()),
+        };
         match (self, &node.kind) {
             (FieldType::Bool, Kind::Bool(value)) => Ok(Value::Bool(*value)),
             (FieldType::Int, Kind::Int(value)) => Ok(Value::Int(*value)),
@@ -288,13 +328,13 @@ impl FieldType {
             (FieldType::Float, Kind::Int(value)) => Ok(Value::Float(*value as f64)),
             (FieldType::Str, Kind::Str(value)) => Ok(Value::Str(value.clone())),
             (FieldType::Vec2, Kind::Tuple(None, items)) if items.len() == 2 => {
-                let number = |item: &Node| match item.kind {
-                    Kind::Float(value) => Ok(value),
-                    Kind::Int(value) => Ok(value as f64),
-                    _ => Err(mismatch()),
-                };
                 Ok(Value::Vec2(number(&items[0])?, number(&items[1])?))
             }
+            (FieldType::Vec3, Kind::Tuple(None, items)) if items.len() == 3 => Ok(Value::Vec3(
+                number(&items[0])?,
+                number(&items[1])?,
+                number(&items[2])?,
+            )),
             (FieldType::Entity, Kind::Ident(name)) if name == "None" => Ok(Value::Entity(None)),
             (FieldType::List(item), Kind::List(nodes)) => nodes
                 .iter()
@@ -313,6 +353,7 @@ impl FieldType {
             FieldType::Float => "a Float".into(),
             FieldType::Str => "a Str (a string)".into(),
             FieldType::Vec2 => "a Vec2 (`(x, y)`)".into(),
+            FieldType::Vec3 => "a Vec3 (`(x, y, z)`)".into(),
             FieldType::Entity => "an Entity (only `None` can be written in a file)".into(),
             FieldType::List(item) => format!("a List({item}) (`[..]`)"),
         }
@@ -326,6 +367,7 @@ fn type_name(value: &Value) -> &'static str {
         Value::Float(_) => "Float",
         Value::Str(_) => "Str",
         Value::Vec2(..) => "Vec2",
+        Value::Vec3(..) => "Vec3",
         Value::Entity(_) => "Entity",
         Value::List(_) => "List",
     }

@@ -1,0 +1,11 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+editor = ["mycelium-engine/editor"]
+
+[dependencies]
+mycelium-engine = { workspace = true, features = ["client", "render-3d"] }

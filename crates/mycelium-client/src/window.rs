@@ -6,7 +6,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sgl_2d::canvas::{Context, Renderer};
+#[cfg(feature = "render-3d")]
+use crate::present3d::Context;
+#[cfg(not(feature = "render-3d"))]
+use sgl_2d::canvas::Context;
+use sgl_2d::canvas::Renderer;
 use sgl_input::{EventType, GamepadId, Gamepads};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
@@ -100,6 +104,15 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
 fn install(ready: &ReadyGraphics, config: &ClientConfig, context: Result<Context, Error>) {
     let graphics = context.map(|context| {
         let (w, h) = config.canvas;
+        #[cfg(feature = "render-3d")]
+        let renderer = Renderer::headless(
+            &context,
+            w,
+            h,
+            config.clear_color,
+            sgl_2d::canvas::LightingSpace::Gamma,
+        );
+        #[cfg(not(feature = "render-3d"))]
         let renderer = Renderer::new(&context, w, h, config.clear_color);
         let scene = Scene::new(&context, renderer);
         Graphics { context, scene }
@@ -226,15 +239,27 @@ impl<A: App> Runner<A> {
         if let (Some(title), Some(window)) = (self.driver.title.take(), &self.window) {
             window.set_title(&title);
         }
-        let surface = graphics.context.acquire();
-        graphics
-            .scene
-            .render_window(&graphics.context, surface.as_ref());
-        if let Some(surface) = surface {
+        #[cfg(feature = "render-3d")]
+        {
+            graphics.scene.render_offscreen(&graphics.context);
             if let Some(window) = &self.window {
-                window.pre_present_notify();
+                graphics
+                    .context
+                    .present(graphics.scene.canvas_view(), window);
             }
-            surface.present();
+        }
+        #[cfg(not(feature = "render-3d"))]
+        {
+            let surface = graphics.context.acquire();
+            graphics
+                .scene
+                .render_window(&graphics.context, surface.as_ref());
+            if let Some(surface) = surface {
+                if let Some(window) = &self.window {
+                    window.pre_present_notify();
+                }
+                surface.present();
+            }
         }
         if self.driver.quit {
             event_loop.exit();

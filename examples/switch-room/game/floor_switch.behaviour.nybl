@@ -1,0 +1,12 @@
+components("transform3d", "mesh3d")
+
+pub fn on_piece_moved(me, event) {
+    let cell = me.transform3d.position
+    if event.position.x == cell.x && event.position.z == cell.z {
+        me.mesh3d.color = "#6ef2b4"
+        send("switch_pressed")
+    } else {
+        me.mesh3d.color = "#f3c76a"
+    }
+    return me
+}

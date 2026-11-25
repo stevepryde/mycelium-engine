@@ -16,7 +16,7 @@ use crate::value::PlayerId;
 
 /// The version of these messages and of the replicated state they carry.
 /// A client and a server of different versions do not talk.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// One input action of a client's player, as it now is.
 #[derive(Clone, Debug, PartialEq)]

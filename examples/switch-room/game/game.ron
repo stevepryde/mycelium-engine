@@ -1,0 +1,12 @@
+(
+    title: "Switch Room",
+    start_scene: "main",
+    canvas: (800, 600),
+    background: "#142033",
+    actions: (
+        move_up: ["KeyW", "ArrowUp"],
+        move_down: ["KeyS", "ArrowDown"],
+        move_left: ["KeyA", "ArrowLeft"],
+        move_right: ["KeyD", "ArrowRight"],
+    ),
+)

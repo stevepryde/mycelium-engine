@@ -1,0 +1,232 @@
+//! Extract the presentation from local simulation values. GPU resources stay
+//! in the client and never enter a snapshot or a replicated component.
+
+use std::collections::{HashMap, HashSet};
+
+use mycelium_client::{Camera3d, Ctx, Frame, Mat4, Mesh3d, MeshInstance3d, Quat, Sun3d, Vec3};
+use mycelium_core::{ContentSource, Diagnostic, EntityId, World};
+
+use super::{Drawing, number, text};
+
+#[derive(Clone, Copy)]
+pub(super) struct Local {
+    position: Vec3,
+    rotation: Quat,
+    scale: Vec3,
+}
+
+impl Drawing {
+    pub(super) fn local3d(&self, world: &World, id: EntityId, alpha: f32) -> Option<Local> {
+        let t = world.transform3d(id)?;
+        let current = Local {
+            position: t.position,
+            rotation: t.orientation(),
+            scale: t.scale,
+        };
+        let Some(before) = self.previous.locals.get(&id).filter(|_| alpha < 1.0) else {
+            return Some(current);
+        };
+        Some(Local {
+            position: before.position.lerp(current.position, alpha),
+            rotation: before.rotation.slerp(current.rotation, alpha),
+            scale: before.scale.lerp(current.scale, alpha),
+        })
+    }
+
+    /// Compose each interpolated local pose once, even when several meshes,
+    /// the camera and a light ride on the same moving parent.
+    fn placed3d(
+        &self,
+        world: &World,
+        id: EntityId,
+        alpha: f32,
+        placed: &mut HashMap<EntityId, Mat4>,
+    ) -> Mat4 {
+        let mut chain = Vec::new();
+        let mut next = Some(id);
+        let mut matrix = Mat4::IDENTITY;
+        while let Some(ancestor) = next {
+            if let Some(known) = placed.get(&ancestor) {
+                matrix = *known;
+                break;
+            }
+            chain.push(ancestor);
+            next = world.parent(ancestor);
+        }
+        for ancestor in chain.into_iter().rev() {
+            if let Some(t) = self.local3d(world, ancestor, alpha) {
+                matrix *= Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.position);
+            }
+            placed.insert(ancestor, matrix);
+        }
+        matrix
+    }
+
+    pub(super) fn draw3d(
+        &mut self,
+        world: &World,
+        frame: &mut Frame,
+        alpha: f32,
+        reports: &mut Vec<Diagnostic>,
+    ) {
+        let Some(camera) = world.active_camera3d() else {
+            return;
+        };
+        let mut placed = HashMap::new();
+        let component = world.component(camera, "camera3d").expect("active camera");
+        let mut fov = number(&component, "fov_y").to_radians();
+        if !(fov > 0.0 && fov < std::f32::consts::PI) {
+            self.once(reports, "camera3d.fov_y", || {
+                format!(
+                    "entity {camera}: camera3d.fov_y must be between 0 and 180 degrees; using 60"
+                )
+            });
+            fov = 60.0_f32.to_radians();
+        }
+        frame.scene3d.camera = Some(Camera3d {
+            world: self.placed3d(world, camera, alpha, &mut placed),
+            fov_y: fov,
+            near: 0.1,
+        });
+        for id in world.entities_with(&["mesh3d"]) {
+            let component = world.component(id, "mesh3d").expect("mesh entity");
+            let path = text(&component, "model");
+            let mesh = if path.is_empty() {
+                let Some(color) = self.color(id, "mesh3d", &component, reports) else {
+                    continue;
+                };
+                match text(&component, "shape") {
+                    "box" => Mesh3d::Box(color),
+                    "sphere" => Mesh3d::Sphere(color),
+                    unknown => {
+                        self.once(reports, &format!("mesh3d.shape={unknown}"), || {
+                            format!("entity {id}: mesh3d.shape `{unknown}` must be box or sphere")
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                Mesh3d::Model(path.to_owned())
+            };
+            frame.scene3d.meshes.push(MeshInstance3d {
+                entity: id.0,
+                world: self.placed3d(world, id, alpha, &mut placed),
+                mesh,
+            });
+        }
+        for id in world.entities_with(&["directional_light3d"]) {
+            let component = world
+                .component(id, "directional_light3d")
+                .expect("light entity");
+            let Some([r, g, b, _]) = self.color(id, "directional_light3d", &component, reports)
+            else {
+                continue;
+            };
+            let illuminance = number(&component, "illuminance");
+            if !illuminance.is_finite() || illuminance < 0.0 {
+                self.once(reports, "directional_light3d.illuminance", || {
+                    format!("entity {id}: directional_light3d.illuminance must be finite and nonnegative")
+                });
+                continue;
+            }
+            let matrix = self.placed3d(world, id, alpha, &mut placed);
+            let Some(direction) = matrix.transform_vector3(Vec3::NEG_Z).try_normalize() else {
+                continue;
+            };
+            frame.scene3d.lights.push(Sun3d {
+                direction,
+                color: [r, g, b],
+                illuminance,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Models {
+    paths: HashMap<String, Load>,
+}
+
+enum Load {
+    #[cfg(feature = "editor")]
+    Dirty,
+    Pending,
+    Finished,
+}
+
+impl Models {
+    #[cfg(feature = "editor")]
+    pub(crate) fn invalidate(&mut self, path: &str) {
+        if let Some(state) = self.paths.get_mut(path) {
+            *state = Load::Dirty;
+        }
+    }
+
+    #[cfg(all(feature = "editor", target_arch = "wasm32"))]
+    pub(crate) fn loading(&self) -> bool {
+        self.paths
+            .values()
+            .any(|state| matches!(state, Load::Pending))
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        world: &World,
+        source: &dyn ContentSource,
+        ctx: &mut Ctx<'_>,
+    ) -> Vec<(String, Result<(), String>)> {
+        let mut updates = Vec::new();
+        if ctx.canvas().is_none() {
+            return updates;
+        }
+        let referenced: HashSet<&str> = world
+            .entities_with(&["mesh3d"])
+            .filter_map(|id| world.field(id, "mesh3d", "model")?.as_str())
+            .filter(|path| !path.is_empty())
+            .collect();
+        self.paths.retain(|path, _| {
+            let keep = referenced.contains(path.as_str());
+            if !keep {
+                ctx.unload_model(path);
+                // The inspector should only show failures for live references.
+                updates.push((path.clone(), Ok(())));
+            }
+            keep
+        });
+        for path in referenced {
+            if matches!(self.paths.get(path), Some(Load::Pending | Load::Finished)) {
+                continue;
+            }
+            // The watcher and bundle both use slash-separated, game-relative
+            // paths. Read exactly the path that a future edit will invalidate.
+            let bytes = if path.contains(['\\', ':'])
+                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                Err(
+                    "mesh3d.model must be a slash-separated path relative to the game directory"
+                        .to_owned(),
+                )
+            } else {
+                source.read(path)
+            };
+            let result =
+                bytes.and_then(|bytes| ctx.load_model(path, bytes).map_err(|e| e.to_string()));
+            let state = match result {
+                Ok(()) => Load::Pending,
+                Err(error) => {
+                    ctx.cancel_model_load(path);
+                    updates.push((path.to_owned(), Err(error)));
+                    Load::Finished
+                }
+            };
+            self.paths.insert(path.to_owned(), state);
+        }
+        for (path, result) in ctx.model_updates() {
+            if let Some(state @ Load::Pending) = self.paths.get_mut(&path) {
+                *state = Load::Finished;
+                updates.push((path, result));
+            }
+        }
+        updates
+    }
+}

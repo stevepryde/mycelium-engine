@@ -1,8 +1,8 @@
 //! Components that describe how an entity is drawn. They are data only: the
 //! client draws them, and a headless process ignores them.
 //!
-//! Every drawable is placed by its entity's world transform. `color` is
-//! `#rrggbb` or `#rrggbbaa`. Higher `z` draws on top. `screen: true` places
+//! Every drawable is placed by its entity's 2D or 3D world transform. `color` is
+//! `#rrggbb` or `#rrggbbaa`. In 2D, higher `z` draws on top. `screen: true` places
 //! the entity in canvas coordinates, unaffected by the camera.
 
 use crate::{FieldType, RecordDef, Value, World};
@@ -52,6 +52,32 @@ pub(crate) fn declare(world: &mut World) {
             "camera",
             "The view is centred on this entity. With several cameras, the lowest entity id is used. With none, world (0, 0) is the canvas's top-left corner and one world unit is one canvas pixel, so the canvas shows the world from (0, 0) to its (width, height).",
             vec![("zoom", FieldType::Float, Value::Float(1.0))],
+        ),
+        RecordDef::builtin(
+            "mesh3d",
+            "Draw a 3D shape or a model. A nonempty model path overrides the shape.",
+            vec![
+                ("shape", FieldType::Str, Value::Str("box".into())),
+                ("model", FieldType::Str, Value::Str(String::new())),
+                ("color", FieldType::Str, white()),
+            ],
+        ),
+        RecordDef::builtin(
+            "camera3d",
+            "Perspective camera looking along local -Z. The camera with the lowest entity id is active.",
+            vec![("fov_y", FieldType::Float, Value::Float(60.0))],
+        ),
+        RecordDef::builtin(
+            "directional_light3d",
+            "A directional light shining along local -Z.",
+            vec![
+                ("color", FieldType::Str, white()),
+                (
+                    "illuminance",
+                    FieldType::Float,
+                    Value::Float(std::f64::consts::PI),
+                ),
+            ],
         ),
     ];
     for def in defs {

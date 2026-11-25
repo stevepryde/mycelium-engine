@@ -52,13 +52,13 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "inspect_entity",
-            "Read one entity: its components and their values, its parent, children and behaviours, and its world transform.",
+            "Read one entity: its components and their values, its parent, children and behaviours, its world transform and, for 3D placement, its world position and matrix (four columns).",
             json!({ "entity": { "type": "integer", "minimum": 1, "description": "Entity id." } }),
             &["entity"],
         ),
         tool(
             "scene_info",
-            "Read the process's role (standalone, server or client), its players, on a client its connection to the server, the loaded scene, the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
+            "Read the process's role (standalone, server or client), its players, on a client its connection to the server, the loaded scene, the active 3D camera entity (lowest id), the root entity, the tick, whether paused, and every prefab (any prefab can be loaded as a scene).",
             json!({}),
             &[],
         ),
@@ -148,7 +148,8 @@ pub fn game_tools() -> Vec<ToolDef> {
             json!({
                 "prefab": { "type": "string", "description": "Prefab name." },
                 "x": { "type": "number", "description": "Position relative to the scene; default the prefab's." },
-                "y": { "type": "number", "description": "Position relative to the scene; default the prefab's." }
+                "y": { "type": "number", "description": "Position relative to the scene; default the prefab's." },
+                "z": { "type": "number", "description": "Depth in metres relative to the scene. Positions use transform3d when the prefab has it or z is supplied. Omitted axes keep their authored values." }
             }),
             &["prefab"],
         ),

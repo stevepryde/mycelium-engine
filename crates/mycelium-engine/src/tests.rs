@@ -9,6 +9,8 @@ use mycelium_core::MemorySource;
 use crate::client::Game;
 
 mod network;
+#[cfg(feature = "render-3d")]
+mod scene3d;
 mod server;
 
 /// A game built from in-memory content, collecting its reports.

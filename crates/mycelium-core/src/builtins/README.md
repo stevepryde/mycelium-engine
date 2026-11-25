@@ -1,20 +1,20 @@
 # Built-in components and events
 
-The engine declares these in every game, beside `transform` and the engine
+The engine declares these in every game, beside `transform`, `transform3d` and the engine
 events `tick`, `spawned`, `removed`, `scene_loaded`, `action_pressed`,
 `action_released`, `player_joined` and `player_left`. A game cannot
 redeclare any of them, and scripts cannot send `collision` or `timer`. Use
 them in prefabs and in a behaviour's `components(..)` like any other
 component.
 
-The drawing components and `transform` are replicated: a server sends them
+The drawing components, `transform` and `transform3d` are replicated: a server sends them
 to its clients. `motion`, `collider` and `timer` are not, and their systems
 run only where the world has authority: standalone and on a server.
 
-Coordinates are canvas units, y down. Every field is optional in a prefab;
+2D coordinates are canvas units, y down. Every field is optional in a prefab;
 leave one out and it takes the default shown.
 
-## Drawing
+## 2D drawing
 
 Data only: the client draws them, a headless world ignores them. Each is
 placed by its entity's world transform. `color` is `#rrggbb` or `#rrggbbaa`.
@@ -35,6 +35,20 @@ coordinates, unaffected by the camera.
 `rect`, `circle`, `sprite` and `text` also have `color: Str` (default
 `"#ffffff"`), `z: Float` (default `0.0`) and `screen: Bool` (default
 `false`).
+
+## 3D drawing
+
+Use `transform3d` to place meshes, cameras and lights in a right-handed
+space with metres as units and +Y up. Cameras and lights face local −Z.
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `mesh3d` | `shape` | `Str` | `"box"` | Built-in box or sphere. |
+| | `model` | `Str` | `""` | GLB path in the content directory. A nonempty path takes priority over the shape. |
+| | `color` | `Str` | `"#ffffff"` | Base colour for the primitive. |
+| `camera3d` | `fov_y` | `Float` | `60.0` | Perspective vertical field of view in degrees. The lowest camera entity id is active. |
+| `directional_light3d` | `color` | `Str` | `"#ffffff"` | Light colour. |
+| | `illuminance` | `Float` | π | Strength of the directional light. |
 
 ## Movement and collision
 

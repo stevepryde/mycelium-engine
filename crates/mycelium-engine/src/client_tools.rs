@@ -62,8 +62,6 @@ impl Game {
                 Event::Content(files) => self.process.take_content(files),
             }
         }
-        #[cfg(target_arch = "wasm32")]
-        self.capture(ctx);
         match self.process.pace() {
             Pace::Steps(left) => Stepping::StepsWithin {
                 steps: u32::try_from(left).unwrap_or(u32::MAX),
@@ -139,7 +137,7 @@ impl Game {
         let Some(reload) = self.process.reload(paths) else {
             return;
         };
-        self.drawing.forget_textures(&reload.changed);
+        self.drawing.reloaded(&reload);
         let before = &reload.before;
         let after = self.process.world.definitions().settings.clone();
         if before.actions != after.actions || before.background != after.background {
@@ -162,6 +160,11 @@ impl Game {
             Vec::new()
         };
         self.process.reloaded(reload, restart);
+        #[cfg(feature = "render-3d")]
+        {
+            self.load_models(ctx);
+            self.process.flush();
+        }
     }
 
     fn inject_input(&mut self, args: &Json, ctx: &mut Ctx<'_>) -> Result<Vec<Content>, String> {
@@ -212,7 +215,7 @@ impl Game {
         if self.tools.real_blocked {
             status.push("Agent has the controls: your input is ignored".to_string());
         }
-        match tools.failing.len() {
+        match tools.failing_count() {
             0 => {}
             1 => status.push("1 game file fails to load".to_string()),
             n => status.push(format!("{n} game files fail to load")),
@@ -260,7 +263,11 @@ impl Game {
 impl Game {
     /// Answer the screenshots asked for in this frame with this frame, read
     /// back once it is drawn: a page cannot wait for the GPU in a frame.
-    fn capture(&mut self, ctx: &Ctx<'_>) {
+    pub(crate) fn capture(&mut self, ctx: &Ctx<'_>) {
+        #[cfg(feature = "render-3d")]
+        if self.drawing.models.loading() {
+            return;
+        }
         let requests = std::mem::take(&mut self.tools.screenshots);
         if requests.is_empty() {
             return;

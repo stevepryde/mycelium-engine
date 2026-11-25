@@ -13,6 +13,8 @@ use crate::wiring::FileWiring;
 
 /// The built-in transform component.
 pub const TRANSFORM: &str = "transform";
+/// The built-in spatial transform component.
+pub const TRANSFORM3D: &str = "transform3d";
 
 /// Engine event: broadcast once per step. Payload `dt`.
 pub const TICK: &str = "tick";
@@ -642,6 +644,18 @@ impl Definitions {
         )
         .with_replicated(true);
         defs.components.insert(transform.name.clone(), transform);
+        let transform3d = RecordDef::builtin(
+            TRANSFORM3D,
+            "Local 3D position in metres, intrinsic XYZ Euler rotation in radians, and scale. Right-handed, Y up.",
+            vec![
+                ("position", FieldType::Vec3, Value::Vec3(0.0, 0.0, 0.0)),
+                ("rotation", FieldType::Vec3, Value::Vec3(0.0, 0.0, 0.0)),
+                ("scale", FieldType::Vec3, Value::Vec3(1.0, 1.0, 1.0)),
+            ],
+        )
+        .with_replicated(true);
+        defs.components
+            .insert(transform3d.name.clone(), transform3d);
         let action = || {
             vec![
                 ("action", FieldType::Str, Value::Str(String::new())),

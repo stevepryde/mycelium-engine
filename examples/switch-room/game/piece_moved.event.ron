@@ -1,0 +1,7 @@
+(
+    description: "The piece moved to a new cell.",
+    payload: (
+        position: (type: Vec3),
+        moves: (type: Int),
+    ),
+)

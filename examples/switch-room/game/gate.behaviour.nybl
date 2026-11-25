@@ -1,0 +1,8 @@
+components("transform3d", "gate")
+
+pub fn on_switch_pressed(me, event) {
+    me.gate.open = true
+    // The door mesh is offset from this pivot, so it swings about its edge.
+    me.transform3d.rotation.y = 1.570796
+    return me
+}

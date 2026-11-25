@@ -168,12 +168,13 @@ export async function expectScreenshot(
   const deadline = Date.now() + 20_000;
   for (;;) {
     const shot = typeof source === "function" ? await source() : await source.screenshot();
-    const wrong = check(decode(shot));
+    const image = decode(shot);
+    const wrong = check(image);
     if (wrong.length === 0 || Date.now() > deadline) {
       mkdirSync(SHOTS, { recursive: true });
       await Bun.write(join(SHOTS, `${name}.png`), shot);
       if (wrong.length > 0) throw new Error([`${name}:`, ...wrong, ...errors].join("\n"));
-      return;
+      return image;
     }
     await new Promise((done) => setTimeout(done, 100));
   }

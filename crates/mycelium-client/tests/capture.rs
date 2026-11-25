@@ -133,3 +133,114 @@ fn the_camera_moves_world_items_but_not_screen_items() {
         .count();
     assert!(text_ink > 40, "screen text stays put");
 }
+
+/// The nearer blue sphere hides the red box. Removing it uncovers the box.
+/// Its second blue instance stays visible. The white HUD sits above both.
+#[test]
+#[cfg(feature = "render-3d")]
+fn depth_and_screen_hud_survive_capture_and_instance_removal() {
+    use mycelium_client::{Camera3d, Mat4, Mesh3d, MeshInstance3d, Sun3d, Vec3};
+
+    struct Room {
+        show_near: bool,
+        illuminance: f32,
+        camera_x: f32,
+        side_scale: f32,
+        errors: Vec<String>,
+    }
+    impl App for Room {
+        fn frame(&mut self, ctx: &mut Ctx<'_>) -> mycelium_client::Stepping {
+            self.errors.extend(ctx.scene_errors());
+            mycelium_client::Stepping::Pause
+        }
+        fn step(&mut self, _: &ActionState, _: f32) {}
+        fn draw(&mut self, frame: &mut Frame, _: f32) {
+            frame.scene3d.camera = Some(Camera3d {
+                world: Mat4::from_translation(Vec3::new(self.camera_x, 0., 0.)),
+                fov_y: 60_f32.to_radians(),
+                near: 0.1,
+            });
+            frame.scene3d.lights.push(Sun3d {
+                direction: Vec3::NEG_Z,
+                illuminance: self.illuminance,
+                color: [1.; 3],
+            });
+            for (entity, x, z, mesh) in [
+                (1, 0., -3., Mesh3d::Sphere(BLUE)),
+                (2, 1.5, -3., Mesh3d::Sphere(BLUE)),
+                (3, 0., -4., Mesh3d::Box(RED)),
+            ] {
+                if entity == 1 && !self.show_near {
+                    continue;
+                }
+                let scale = if entity == 2 { self.side_scale } else { 1. };
+                frame.scene3d.meshes.push(MeshInstance3d {
+                    entity,
+                    world: Mat4::from_translation(Vec3::new(x, 0., z))
+                        * Mat4::from_scale(Vec3::splat(scale)),
+                    mesh,
+                });
+            }
+            frame.push_screen(0., Drawable::text("HUD", Vec2::new(10., 4.), 16., WHITE));
+        }
+    }
+    let config = ClientConfig {
+        canvas: (160, 100),
+        ..Default::default()
+    };
+    let mut client = match Headless::new(&config) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("skipped: {e}");
+            return;
+        }
+    };
+    let mut room = Room {
+        show_near: true,
+        illuminance: 3.,
+        camera_x: 0.,
+        side_scale: 1.,
+        errors: Vec::new(),
+    };
+    let mut render = |room: &mut Room| {
+        client.advance(room, Duration::ZERO);
+        client.capture().unwrap()
+    };
+    let capture = render(&mut room);
+    let blue = |pixel: [u8; 4]| pixel[2] > 80 && pixel[2] > pixel[0].saturating_add(36);
+    let red = |pixel: [u8; 4]| pixel[0] > 80 && pixel[0] > pixel[2].saturating_add(36);
+    assert!(blue(capture.pixel(80, 50).unwrap()));
+    assert!(
+        (4..23)
+            .flat_map(|y| (10..50).map(move |x| (x, y)))
+            .filter(|&(x, y)| capture.pixel(x, y).unwrap()[..3]
+                .iter()
+                .all(|value| *value > 170))
+            .count()
+            > 25,
+        "glyphs appear in the captured screen channel"
+    );
+    room.show_near = false;
+    let capture = render(&mut room);
+    let lit = capture.pixel(80, 50).unwrap();
+    assert!(red(lit));
+    assert!(blue(capture.pixel(123, 50).unwrap()));
+    room.illuminance = 0.;
+    let filled = render(&mut room).pixel(80, 50).unwrap();
+    assert!(
+        filled[0] > 15 && lit[0] > filled[0] + 10,
+        "light and fill {lit:?} {filled:?}"
+    );
+    room.camera_x = 1.5;
+    assert!(blue(render(&mut room).pixel(80, 50).unwrap()));
+
+    // A singular pose on a live rigid instance is refused by SGL. The
+    // remainder of the scene keeps drawing and fixing the scale restores it.
+    room.side_scale = 0.;
+    assert_near(&render(&mut room), 80, 50, BLACK);
+    render(&mut room);
+    room.side_scale = 1.;
+    assert!(blue(render(&mut room).pixel(80, 50).unwrap()));
+    assert_eq!(room.errors.len(), 1, "one diagnostic for the invalid pose");
+    assert!(room.errors[0].contains("entity 2"));
+}

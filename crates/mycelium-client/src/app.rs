@@ -122,6 +122,56 @@ impl Ctx<'_> {
         scene.load_texture(gpu, bytes)
     }
 
+    /// Decode and upload a shared static GLB. Retrieve its result with `model_updates`.
+    #[cfg(feature = "render-3d")]
+    pub fn load_model(&mut self, path: &str, bytes: Vec<u8>) -> Result<(), Error> {
+        let (gpu, scene) = self.graphics()?;
+        let world = scene.world3d(gpu);
+        world
+            .models
+            .load(&mut world.scene, &gpu.device, &gpu.queue, path, bytes);
+        Ok(())
+    }
+
+    /// Call from each [`App::frame`] to install completed browser decodes and
+    /// collect load and replacement results by game-relative path.
+    #[cfg(feature = "render-3d")]
+    pub fn model_updates(&mut self) -> Vec<(String, Result<(), String>)> {
+        self.graphics()
+            .map(|(gpu, scene)| scene.model_updates(gpu))
+            .unwrap_or_default()
+    }
+
+    /// Stop an outstanding model decode. Its last successful upload stays available.
+    #[cfg(feature = "render-3d")]
+    pub fn cancel_model_load(&mut self, path: &str) {
+        if let Ok((_, scene)) = self.graphics()
+            && let Some(world) = scene.loaded_world3d()
+        {
+            world.models.cancel(path);
+        }
+    }
+
+    /// Stop loading this path and release its model after its last instance is removed.
+    #[cfg(feature = "render-3d")]
+    pub fn unload_model(&mut self, path: &str) {
+        if let Ok((_, scene)) = self.graphics()
+            && let Some(world) = scene.loaded_world3d()
+        {
+            world.models.unload(path);
+        }
+    }
+
+    /// Recoverable 3D placement and resource failures from the last draws.
+    #[cfg(feature = "render-3d")]
+    pub fn scene_errors(&mut self) -> Vec<String> {
+        self.graphics()
+            .ok()
+            .and_then(|(_, scene)| scene.loaded_world3d())
+            .map(|world| std::mem::take(&mut world.reports))
+            .unwrap_or_default()
+    }
+
     /// A texture's size in pixels.
     pub fn texture_size(&self, texture: TextureId) -> Option<(u32, u32)> {
         self.graphics

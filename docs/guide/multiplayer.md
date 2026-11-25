@@ -49,9 +49,9 @@ beside `components(..)`:
   replicated (below); it cannot `spawn`, `spawn_child`, `remove` or
   `load_scene` either. It is refused in every role, standalone included, so
   what a client would refuse fails wherever the behaviour runs, a game test
-  among them. Every component the engine draws (`transform`, `rect`,
-  `circle`, `sprite`, `text`, `camera`) is replicated, so this behaviour
-  fails standalone and on a client alike (it does not run on a server):
+  among them. The built-in 2D and 3D drawing components are replicated,
+  so this behaviour fails standalone and on a client alike (it does not
+  run on a server):
 
   ```nybl
   // game/fx/blink.behaviour.nybl (not part of Pong)

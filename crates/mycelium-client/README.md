@@ -1,6 +1,6 @@
 # mycelium-client
 
-Window or browser canvas, 2D rendering on `sgl-2d`, input, and the fixed-step
+Window or browser canvas, rendering, input, and the fixed-step
 frame loop. It knows nothing about the game world: an app implements `App`
 and describes each frame as a draw list.
 
@@ -74,6 +74,17 @@ draws first and equal `z` keeps push order.
 
 Colours are straight-alpha sRGB `[f32; 4]`. Text uses the bundled IBM Plex
 Sans Regular (SIL Open Font License 1.1, `assets/fonts/OFL.txt`).
+
+## 3D scenes
+
+Enable the `render-3d` Cargo feature and set `frame.scene3d.camera` to draw
+a perspective scene. Submit meshes with their stable entity IDs and world
+matrices each draw. The client retains the corresponding SGL instances and
+shares models across entities. Screen-space items draw over the world on the
+same logical canvas. Both layers appear in captures.
+
+For project components, lights, models and coordinates, see the
+[3D authoring guide](../../docs/guide/3d.md).
 
 ## Capture
 

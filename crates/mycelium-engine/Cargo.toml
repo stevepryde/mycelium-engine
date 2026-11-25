@@ -13,6 +13,8 @@ unsafe_code = "forbid"
 # The window or canvas, rendering and input: `run`, standalone or connected
 # to a server.
 client = ["dep:mycelium-client", "dep:mycelium-net", "dep:web-time"]
+# Opt in to SGL 3D on shells with the client role.
+render-3d = ["mycelium-client?/render-3d"]
 # The headless fixed-step loop and the listener: `serve`.
 server = ["dep:mycelium-server", "dep:mycelium-net"]
 # The control channel to the dev host and the tool handlers, for either
@@ -40,7 +42,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["console", "Document", "Location", "Response", "UrlSearchParams", "Window"] }
 
 [dev-dependencies]
-# The crate's own tests build with every feature, so that a plain
-# `cargo test` runs them all.
+# The ordinary test suite exercises both roles and the editor. The 3D GPU
+# integration tests run with --features render-3d.
 mycelium-engine = { path = ".", features = ["client", "server", "editor"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -69,12 +69,12 @@ pub const TEST_API: &[HostFunction] = &[
     HostFunction {
         name: "assert_eq",
         signature: "assert_eq(actual, expected)",
-        description: "Fail the test unless the two values are equal: as `==` has it, and a component or Vec2 also equals a map of the same fields and values. The failure names the field that differs.",
+        description: "Fail the test unless the two values are equal: as `==` has it, and a component or vector also equals a map of the same fields and values. The failure names the field that differs.",
     },
     HostFunction {
         name: "assert_near",
         signature: "assert_near(actual, expected, tolerance)",
-        description: "As assert_eq, with two numbers equal when they are within `tolerance` of each other: for two numbers, or two Vec2s, components, maps or lists.",
+        description: "As assert_eq, with two numbers equal when they are within `tolerance` of each other: for two numbers, vectors, components, maps or lists.",
     },
 ];
 

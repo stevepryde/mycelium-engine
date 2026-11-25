@@ -152,6 +152,26 @@ impl Game {
         self.background = draw::parse_color(&settings.background).unwrap_or([0.0, 0.0, 0.0, 1.0]);
     }
 
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn load_models(&mut self, ctx: &mut Ctx<'_>) {
+        let updates =
+            self.drawing
+                .models
+                .load(&self.process.world, self.process.source.as_ref(), ctx);
+        for (path, result) in updates {
+            #[cfg(feature = "editor")]
+            self.process.tools.model_result(&path, &result);
+            if let Err(message) = result {
+                self.process.reports.push(Diagnostic {
+                    kind: DiagnosticKind::Content,
+                    file: path,
+                    line: None,
+                    message,
+                });
+            }
+        }
+    }
+
     /// In the client role, before the world steps: take what the server
     /// sent, and report a change in where the session stands.
     fn receive(&mut self) {
@@ -199,6 +219,20 @@ impl App for Game {
             ctx,
             &mut self.process.reports,
         );
+        #[cfg(feature = "render-3d")]
+        {
+            self.load_models(ctx);
+            self.process
+                .reports
+                .extend(ctx.scene_errors().into_iter().map(|message| Diagnostic {
+                    kind: DiagnosticKind::Content,
+                    file: String::new(),
+                    line: None,
+                    message,
+                }));
+        }
+        #[cfg(all(feature = "editor", target_arch = "wasm32"))]
+        self.capture(ctx);
         self.process.flush();
         stepping
     }
@@ -259,6 +293,11 @@ impl App for Game {
         let alpha = self.remote.as_ref().map_or(alpha, Remote::blend);
         self.drawing
             .draw(&self.process.world, frame, alpha, &mut self.process.reports);
+        #[cfg(feature = "render-3d")]
+        {
+            let [r, g, b, _] = self.background;
+            frame.scene3d.background = [r, g, b];
+        }
         // The background, under everything in view: drawn rather than set
         // as the clear colour so that a reloaded `game.ron` shows at once.
         let view = frame.canvas_size() / frame.camera.zoom;

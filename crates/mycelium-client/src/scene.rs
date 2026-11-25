@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use sgl_2d::assets::{Assets, Handle, Texture};
+#[cfg(not(feature = "render-3d"))]
+use sgl_2d::canvas::Context;
 use sgl_2d::canvas::text::{TextChannel, TextRenderer, TextStyle};
-use sgl_2d::canvas::{
-    Camera, Context, DrawList, Gpu, LightFrame, Overlay, Renderer, Shape, SpriteInstance,
-};
+use sgl_2d::canvas::{Camera, DrawList, Gpu, LightFrame, Overlay, Renderer, Shape, SpriteInstance};
 use sgl_core::math::Vec2;
 
 use crate::Error;
@@ -59,6 +59,8 @@ impl Capture {
 /// The renderer and everything it draws with.
 pub(crate) struct Scene {
     renderer: Renderer,
+    #[cfg(feature = "render-3d")]
+    world3d: Option<Box<crate::scene3d::World3d>>,
     textures: Assets<Texture>,
     text: TextRenderer,
     white: Handle<Texture>,
@@ -75,6 +77,8 @@ impl Scene {
         let canvas = renderer.target_size();
         Self {
             renderer,
+            #[cfg(feature = "render-3d")]
+            world3d: None,
             textures,
             text: TextRenderer::new(FONT).expect("the bundled font parses"),
             white,
@@ -110,6 +114,30 @@ impl Scene {
         self.canvas
     }
 
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn world3d(&mut self, gpu: &Gpu) -> &mut crate::scene3d::World3d {
+        self.world3d
+            .get_or_insert_with(|| Box::new(crate::scene3d::World3d::new(gpu, self.canvas)))
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn loaded_world3d(&mut self) -> Option<&mut crate::scene3d::World3d> {
+        self.world3d.as_deref_mut()
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn model_updates(&mut self, gpu: &Gpu) -> Vec<(String, Result<(), String>)> {
+        let Some(world) = self.world3d.as_mut() else {
+            return Vec::new();
+        };
+        world.models.poll(&mut world.scene, &gpu.device, &gpu.queue)
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn canvas_view(&self) -> &wgpu::TextureView {
+        self.renderer.scene_view()
+    }
+
     /// Translate `frame` into the draw list and upload any glyph pages it
     /// needed.
     pub(crate) fn prepare(&mut self, gpu: &Gpu, frame: &Frame) {
@@ -118,7 +146,16 @@ impl Scene {
         camera.zoom = frame.camera.zoom;
         self.camera = camera;
         self.list.clear();
+        #[cfg(feature = "render-3d")]
+        if self.world3d.is_some() || frame.scene3d.camera.is_some() {
+            let size = self.canvas;
+            self.world3d(gpu).prepare(gpu, size, &frame.scene3d);
+        }
         for item in &frame.items {
+            #[cfg(feature = "render-3d")]
+            if frame.scene3d.camera.is_some() && item.space == Space::World {
+                continue;
+            }
             let (out, channel) = match item.space {
                 Space::World => (&mut self.list.world, TextChannel::World),
                 Space::Screen => (&mut self.list.screen, TextChannel::Screen),
@@ -203,11 +240,16 @@ impl Scene {
             };
             // A glyph page the device refuses leaves only its glyphs undrawn.
             let _ = self.renderer.upload_texture(gpu, page, pixels);
+            #[cfg(feature = "render-3d")]
+            if let Some(world) = &mut self.world3d {
+                world.update_glyph_page(gpu, page, pixels);
+            }
         }
     }
 
     /// Render the prepared list into the canvas target and, when the window
     /// has a swapchain frame, letterbox it into the window.
+    #[cfg(not(feature = "render-3d"))]
     pub(crate) fn render_window(
         &mut self,
         context: &Context,
@@ -224,6 +266,17 @@ impl Scene {
 
     /// Render the prepared list into the canvas target only.
     pub(crate) fn render_offscreen(&mut self, gpu: &Gpu) {
+        #[cfg(feature = "render-3d")]
+        if let Some(world) = &mut self.world3d
+            && world.render(
+                gpu,
+                self.renderer.scene_view(),
+                &mut self.list,
+                &self.textures,
+            )
+        {
+            return;
+        }
         self.renderer
             .render_scene(gpu, &mut self.list, &self.camera, &LightFrame::default());
     }

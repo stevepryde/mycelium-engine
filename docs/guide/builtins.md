@@ -10,7 +10,10 @@ client draws a game correctly without any mark. `motion`, `collider` and
 `timer` are not replicated, and movement, collision and timers run only
 standalone and on a server (topic `multiplayer`).
 
-Units: positions and sizes are canvas units (one unit is one canvas pixel
+The replicated components `transform3d`, `mesh3d`, `camera3d` and
+`directional_light3d` are covered in topic `3d`.
+
+In 2D, positions and sizes are canvas units (one unit is one canvas pixel
 at camera zoom 1), +x right and **+y down**. Rotations are radians,
 clockwise on screen. Velocities are units per second, times seconds. A
 colour is `#rrggbb` or `#rrggbbaa`; anything else is reported and that item

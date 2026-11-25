@@ -715,6 +715,7 @@ fn a_negative_zero_reaches_the_client() {
     let me = game.join(&content);
     game.step();
     let avatar = only(&game.server, "avatar");
+    game.server.insert_component(avatar, "transform3d").unwrap();
     let place = |game: &mut Game, zero: f64| {
         let server = &mut game.server;
         let (rotation, scale) = (Value::Float(zero), Value::Vec2(zero, 1.0));
@@ -724,8 +725,22 @@ fn a_negative_zero_reaches_the_client() {
         server
             .set_field(avatar, "transform", "scale", scale)
             .unwrap();
+        server
+            .set_field(
+                avatar,
+                "transform3d",
+                "position",
+                Value::Vec3(1.0, 2.0, zero),
+            )
+            .unwrap();
         game.step();
         let client = &game.clients[me].1;
+        let (_, _, z) = client
+            .field(avatar, "transform3d", "position")
+            .unwrap()
+            .as_vec3()
+            .unwrap();
+        assert_eq!(z.to_bits(), zero.to_bits());
         (
             client.field(avatar, "transform", "rotation").cloned(),
             client.field(avatar, "transform", "scale").cloned(),

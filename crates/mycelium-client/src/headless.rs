@@ -26,6 +26,9 @@ impl Headless {
         use sgl_2d::canvas::LightingSpace;
         use sgl_2d::canvas::Renderer;
 
+        #[cfg(feature = "render-3d")]
+        let gpu = crate::present3d::headless()?;
+        #[cfg(not(feature = "render-3d"))]
         let gpu = Gpu::headless().map_err(|e| Error::Gpu(e.to_string()))?;
         let renderer = Renderer::headless(
             &gpu,

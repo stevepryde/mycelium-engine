@@ -147,6 +147,8 @@ pub struct DrawItem {
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub camera: Camera2d,
+    #[cfg(feature = "render-3d")]
+    pub scene3d: crate::SceneFrame3d,
     pub items: Vec<DrawItem>,
     canvas: Vec2,
 }
@@ -159,6 +161,8 @@ impl Frame {
                 center: canvas * 0.5,
                 zoom: 1.0,
             },
+            #[cfg(feature = "render-3d")]
+            scene3d: Default::default(),
             items: Vec::new(),
             canvas,
         }
@@ -166,6 +170,8 @@ impl Frame {
 
     pub(crate) fn reset(&mut self) {
         self.items.clear();
+        #[cfg(feature = "render-3d")]
+        self.scene3d.reset();
         self.camera = Camera2d {
             center: self.canvas * 0.5,
             zoom: 1.0,

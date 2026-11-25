@@ -488,7 +488,7 @@ fn a_client_joins_a_restarted_server_and_draws_its_state_where_it_is() {
         }
     };
     assert_ne!(near, far, "the new server's ball is somewhere else");
-    let drawn_from = player.game.drawing.shown(player.world(), 0.0)[&id];
+    let drawn_from = player.game.drawing.placed(player.world(), id, 0.0);
     assert_eq!(drawn_from.position.x, near, "not drawn from {far}");
 }
 

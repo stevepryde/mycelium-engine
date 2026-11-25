@@ -1,6 +1,6 @@
 # Overview
 
-You are building a 2D game with Mycelium Engine. The game is Nybl scripts
+You are building a game with Mycelium Engine. The game is Nybl scripts
 and RON data. It runs while you work on it: you edit files, the running game
 reloads them, and you check the result through MCP tools.
 
@@ -12,11 +12,13 @@ need the engine's source. Read them with the `read_guide` tool:
 | `overview` | This page: the repository, the loop of work, the rules that bite. |
 | `world` | Every file kind and its format, behaviours and the script host API, asks, modules, wiring, the step order. |
 | `builtins` | The components and events the engine provides: drawing, camera, movement, collision, timers, input actions and binding names. |
+| `3d` | Enable 3D rendering, author a scene and use models and a 2D HUD. |
 | `workflow` | The MCP tools and when to use each, hot reload, game tests, snapshots, eval, the trace, debugging. |
 | `multiplayer` | The standalone, server and client roles, behaviour sides, replicated state, players, running and testing a networked game. |
 
 Read `world` and `builtins` before writing game content, `workflow`
-before your first check, and `multiplayer` before making a game networked.
+before your first check, `3d` before making a 3D game, and `multiplayer`
+before making a game networked.
 
 ## The repository
 
@@ -40,8 +42,9 @@ my-game/
 ```
 
 Everything that makes the game what it is lives in `game/`. `shells/` holds
-small Rust programs that link the engine; leave them alone. Changing
-them, `Cargo.toml` or `myce.ron` needs a rebuild and restart, not a reload.
+small Rust programs that link the engine. A 3D game enables `render-3d`
+in the client shell's manifest once (topic `3d`). Changing a shell,
+`Cargo.toml` or `myce.ron` needs a rebuild and restart.
 
 ## The loop of work
 
@@ -109,11 +112,11 @@ when missed.
   `min(x, y)` fails with "Function `min` not found". `clamp` and `PI` need
   `use std.math`. Loops use `range(0, n)`, not `0..n`. Topic `world`, "What
   scripts can call", lists everything there is.
-- **y points down.** Positions are canvas units with +x right and +y down;
+- **In 2D, y points down.** Positions are canvas units with +x right and +y down;
   "up" on screen is negative y. Rotations are radians, clockwise on screen.
   Velocities are units per second. Times are seconds. Colours are
   `#rrggbb` or `#rrggbbaa`.
-- **Where (0, 0) is depends on the camera.** With a `camera` entity the
+- **In 2D, where (0, 0) is depends on the camera.** With a `camera` entity the
   view is centred on it; the template's start scene has one at (0, 0), so
   the visible area of a 960 x 540 canvas is x -480..480, y -270..270.
   Without a camera, world (0, 0) is the top-left corner of the canvas and

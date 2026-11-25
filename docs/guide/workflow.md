@@ -84,7 +84,7 @@ Control:
 | `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back; on a client, which refuses `resume`, only `blocked: false`. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
 | `load_scene` | `scene` | Replace the scene with a prefab now. Returns the new scene entity's id. |
-| `spawn_prefab` | `prefab`, `x`, `y` | Spawn one prefab under the scene, at `x`, `y` relative to it if given (else where the prefab puts it). Returns its id. |
+| `spawn_prefab` | `prefab`, `x`, `y`, `z` | Spawn one prefab under the scene. Coordinates use `transform3d` if the prefab has it or you pass `z`. Omitted axes keep their authored values. Returns its id. |
 
 Isolate:
 
@@ -100,7 +100,7 @@ Reference:
 | --- | --- | --- |
 | `reload_status` | | What the last reload loaded, the settings that need a restart, and every file that fails to load now. **Call it after every save.** |
 | `describe_game` | | Read what the loaded content declares, with each behaviour's wiring, and the host and test APIs. |
-| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `workflow`, `multiplayer`. |
+| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `3d`, `workflow`, `multiplayer`. |
 
 ### Stepping
 
@@ -426,12 +426,12 @@ Test-only functions:
 | `leave_player(player)` | Removes a player, as a closed connection does. |
 | `seed(n)` | Restarts the random stream from seed `n`. |
 | `assert(condition, message?)` | Fails unless `condition` is `true`. |
-| `assert_eq(actual, expected)` | Fails unless equal: `1 == 1.0`, lists item by item, and a component or Vec2 against another or against a map of the same fields. |
-| `assert_near(actual, expected, tolerance)` | As `assert_eq`, with numbers equal when within `tolerance`: two numbers, or two Vec2s, components, maps or lists. Use it for anything computed from floats. |
+| `assert_eq(actual, expected)` | Fails unless equal: `1 == 1.0`, lists item by item, and components or vectors against records or maps of the same fields. |
+| `assert_near(actual, expected, tolerance)` | As `assert_eq`, with numbers equal when within `tolerance`. Use it for anything computed from floats. |
 
 A component from `get` equals a map that names every field, in any order
-and at any depth, and a Vec2 equals `vec2(x, y)` or `{"x": x, "y": y}`
-(not `[x, y]`):
+and at any depth. Compare a `Vec2` with `vec2(x, y)` or `{"x": x, "y": y}`,
+and a `Vec3` with `vec3(x, y, z)` or `{"x": x, "y": y, "z": z}`.
 
 ```nybl
 assert_eq(get(game, "game"), {"score": 0, "lives": 3, "state": "serve"})

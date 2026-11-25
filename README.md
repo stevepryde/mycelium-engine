@@ -23,6 +23,13 @@ so the dev host matches the engine its `Cargo.lock` pins. Point a coding agent a
 `.mcp.json`) and have it call `read_guide` with topic `overview`. The guides are in
 [`docs/guide/`](docs/guide/overview.md).
 
+## 3D games
+
+Enable `render-3d` in the client shell to author 3D scenes in RON and Nybl
+for native and web. The [3D guide](docs/guide/3d.md) shows how to place
+meshes, load a GLB, add a HUD, check changes through MCP and export the
+game. The [Switch Room example](examples/switch-room) uses all of these.
+
 ## Repository
 
 - `specs/`: [architecture](specs/architecture.md), [world model](specs/world.md), [game projects](specs/projects.md), [authoring](specs/authoring.md), [multiplayer](specs/multiplayer.md) and [decisions](specs/decisions.md). Planned work is in GitHub [milestones](https://github.com/stevepryde/mycelium-engine/milestones) and issues.

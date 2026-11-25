@@ -20,14 +20,15 @@ There is no default feature: a shell names its role's.
 | Feature | Adds |
 | --- | --- |
 | `client` | `run`: the window or canvas, rendering and input (`mycelium-client`, so wgpu and winit), standalone or as a server's client (`mycelium-net`). |
+| `render-3d` | Enables perspective rendering and GLB models for a shell with `client`. A 3D camera selects the 3D view and screen-space HUD. |
 | `server` | `serve`: the headless fixed-step loop (`mycelium-server`) and the listener (`mycelium-net`). Without `client` the build compiles neither wgpu nor winit. Native only. |
 | `editor` | For either role, the control channel (`mycelium-editor`): connects out to the dev host when started by one, polls it between steps (also while paused), answers its tools and receives file-change notices. A client built for the browser joins the dev host that serves its page (see [In a page the dev host serves](#in-a-page-the-dev-host-serves)). Without it the crate does not depend on `mycelium-editor` and has no control channel. |
 
 The dev host builds shells with `--features editor`; export builds without.
 
-The crate's own tests need every feature, and get them from a
-dev-dependency on the crate itself: `cargo test -p mycelium-engine` and
-`cargo test --workspace` run them all with no `--features`.
+Run `cargo test -p mycelium-engine` for both roles and their editor tools.
+Add `--features render-3d` to exercise 3D placement, model loading and live
+replacement through the offscreen GPU renderer.
 
 ## Shells
 

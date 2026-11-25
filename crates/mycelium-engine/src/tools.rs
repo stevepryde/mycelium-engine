@@ -77,6 +77,9 @@ pub(crate) struct Tools {
     last_reload: Option<Json>,
     /// Every content file whose present content is not what is running.
     pub(crate) failing: Vec<Diagnostic>,
+    /// Model loading runs in the client, independently of world definition reloads.
+    #[cfg(all(feature = "client", feature = "render-3d"))]
+    model_failures: std::collections::BTreeMap<String, Diagnostic>,
     /// The latest reports other than prints, each with its tick and the
     /// number of reloads before it, less those about a file that has
     /// loaded since.
@@ -107,7 +110,7 @@ pub(crate) struct Reload {
     pub(crate) changed: Vec<String>,
     /// `game.ron` as it was before.
     pub(crate) before: Settings,
-    report: ReloadReport,
+    pub(crate) report: ReloadReport,
 }
 
 struct Recent {
@@ -117,6 +120,40 @@ struct Recent {
 }
 
 impl Tools {
+    #[cfg(all(feature = "client", feature = "render-3d"))]
+    pub(crate) fn model_result(&mut self, path: &str, result: &Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if self.model_failures.remove(path).is_some() {
+                    self.recent.retain(|recent| recent.report.file != path);
+                }
+            }
+            Err(message) => {
+                self.model_failures.insert(
+                    path.to_string(),
+                    Diagnostic {
+                        file: path.to_string(),
+                        line: None,
+                        kind: DiagnosticKind::Content,
+                        message: message.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn failures(&self) -> impl Iterator<Item = &Diagnostic> {
+        let iter = self.failing.iter();
+        #[cfg(all(feature = "client", feature = "render-3d"))]
+        let iter = iter.chain(self.model_failures.values());
+        iter
+    }
+
+    #[cfg(feature = "client")]
+    pub(crate) fn failing_count(&self) -> usize {
+        self.failures().count()
+    }
+
     /// Learn which content files failed to load at start.
     pub(crate) fn started(&mut self, world: &mut World, source: &dyn ContentSource) {
         // A reload of nothing tries only the files that failed, reports
@@ -485,6 +522,7 @@ impl Process {
             "scene_entity": self.world.scene(),
             "root_entity": self.world.root(),
             "start_scene": defs.settings.start_scene,
+            "active_camera3d": self.world.active_camera3d(),
             "tick": self.world.tick(),
             "paused": self.tools.paused,
             "players": self.world.players().collect::<Vec<_>>(),
@@ -502,7 +540,23 @@ impl Process {
         let id = self.world.spawn(prefab, Some(parent))?;
         let x = args.get("x").and_then(Json::as_f64);
         let y = args.get("y").and_then(Json::as_f64);
-        if x.is_some() || y.is_some() {
+        let z = args.get("z").and_then(Json::as_f64);
+        if z.is_some()
+            || ((x.is_some() || y.is_some()) && self.world.component(id, "transform3d").is_some())
+        {
+            self.world.insert_component(id, "transform3d")?;
+            let (px, py, pz) = self
+                .world
+                .field(id, "transform3d", "position")
+                .and_then(Value::as_vec3)
+                .unwrap_or_default();
+            self.world.set_field(
+                id,
+                "transform3d",
+                "position",
+                Value::Vec3(x.unwrap_or(px), y.unwrap_or(py), z.unwrap_or(pz)),
+            )?;
+        } else if x.is_some() || y.is_some() {
             self.world.insert_component(id, "transform")?;
             let (old_x, old_y) = self
                 .world
@@ -796,7 +850,7 @@ impl Process {
     }
 
     fn reload_status(&self) -> Vec<Content> {
-        let failing: Vec<String> = self.tools.failing.iter().map(|d| self.located(d)).collect();
+        let failing: Vec<String> = self.tools.failures().map(|d| self.located(d)).collect();
         let recent: Vec<String> = self
             .tools
             .recent
@@ -976,6 +1030,19 @@ fn inspect_entity(world: &World, args: &Json) -> Result<Vec<Content>, String> {
         "rotation": placed.rotation,
         "scale": { "x": placed.scale.x, "y": placed.scale.y },
     });
+    let has_3d = ["mesh3d", "camera3d", "directional_light3d"]
+        .iter()
+        .any(|kind| world.component(id, kind).is_some())
+        || std::iter::successors(Some(id), |ancestor| world.parent(*ancestor))
+            .any(|ancestor| world.component(ancestor, "transform3d").is_some());
+    if has_3d {
+        let matrix = world.world_transform3d(id);
+        let p = matrix.w_axis;
+        entity["world_transform3d"] = json!({
+            "position": { "x": p.x, "y": p.y, "z": p.z },
+            "matrix": matrix.to_cols_array_2d(),
+        });
+    }
     Ok(json_text(&entity))
 }
 
@@ -1049,6 +1116,7 @@ fn fields(fields: &[FieldDef]) -> Json {
 fn value_text(value: &Value) -> String {
     match value {
         Value::Vec2(x, y) => format!("({x:?}, {y:?})"),
+        Value::Vec3(x, y, z) => format!("({x:?}, {y:?}, {z:?})"),
         Value::Float(x) => format!("{x:?}"),
         Value::Entity(None) => "None".into(),
         other => serde_json::to_string(other).unwrap_or_default(),

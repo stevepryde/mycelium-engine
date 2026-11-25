@@ -1,0 +1,7 @@
+components("text")
+
+pub fn on_piece_moved(me, event) {
+    let moves = event.moves
+    me.text.text = "Moves: {moves}"
+    return me
+}
