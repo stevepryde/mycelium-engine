@@ -50,7 +50,9 @@ issues, not in these files.
 
 ## Stack
 
-- Rust 2024. `sgl-core`, `sgl-net`, `sgl-input`, `sgl-2d` and `sgl-3d`.
+- Rust 2024. SGL 0.11 for rendering, input, transport and deterministic helpers.
+  `sgl-physics` provides kinematic physics for 2D and 3D. Mycelium uses its
+  box cast for built-in 2D collision.
 - `nybl-lang` for scripting, on its tree-walker first. Which Nybl engine runs
   scripts stays an internal choice, changed only on a measurement of engine
   workloads ([D-18](decisions.md)).
@@ -74,5 +76,5 @@ issues, not in these files.
 
 ## Open questions
 
-- Physics beyond `sgl-core` arcade collision.
+- Exposing more of `sgl-physics` through the engine's components and scripts.
 - AOT-compiling scripts with `nybl-compile` for release builds.

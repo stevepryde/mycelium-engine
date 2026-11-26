@@ -77,7 +77,9 @@ that process performs ([D-6](decisions.md)).
 - A view of the world that differs per client, such as a camera that follows
   the local player.
 - Client prediction and lag compensation. A client draws the server's state
-  as it arrives, blended over one step.
+  as it arrives, blended over one step. SGL 0.11 shows how to send
+  `sgl-physics` mover state over `sgl-net` and replay pending client input
+  with `sgl-core::prediction`. See the [networked mover example](https://github.com/stevepryde/sgl/blob/v0.11.0/examples/sgl-physics/examples/net_mover.rs).
 - Limits to lift before a public server: replicated state must fit one
   4 MiB message, a few hostile UDP peers can exhaust the shared inbound
   budget, and a native client looks up its server's name on the frame

@@ -3,8 +3,8 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
-use sgl_core::collision::{Aabb, sweep_aabb};
 use sgl_core::math::Vec2;
+use sgl_physics::{ALL_LAYERS, Collider, Shape as PhysicsShape, cast};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct V {
@@ -149,9 +149,11 @@ pub(super) fn sweep(a: &Body, delta: V, b: &Body) -> Option<(f64, V)> {
     match (a.shape, b.shape) {
         (Shape::Box { half: ha }, Shape::Box { half: hb }) => {
             // Relative to `a`, so the f32 sweep works with small numbers.
-            let body = Aabb::new(Vec2::ZERO, ha.to_f32());
-            let target = Aabb::new((-p).to_f32(), hb.to_f32());
-            let hit = sweep_aabb(&body, delta.to_f32(), &target)?;
+            let body = PhysicsShape::Box { half: ha.to_f32() };
+            let target = Collider::new(0, PhysicsShape::Box { half: hb.to_f32() }, (-p).to_f32());
+            let hit = cast(&body, Vec2::ZERO, delta.to_f32(), &[target][..], ALL_LAYERS)
+                .ok()
+                .flatten()?;
             Some((
                 f64::from(hit.t),
                 V::new(f64::from(hit.normal.x), f64::from(hit.normal.y)),

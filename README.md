@@ -2,6 +2,12 @@
 
 An AI-first game engine. An AI agent builds a game while it runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and data, by pointing MCP at the running game, and ships it as a standalone executable for native or web. Rendering, input and transports come from [SGL](https://github.com/stevepryde/sgl). The model borrows ideas from [Mycelium Substrate](https://github.com/stevepryde/mycelium-substrate) without depending on it.
 
+SGL 0.11 includes built-in 2D and 3D kinematic physics through `sgl-physics`.
+Mycelium uses it for 2D box sweeps and replicates the resulting transforms
+from the server. SGL's mover can also work with `sgl-net` and `sgl-core`
+prediction helpers for server snapshots and client input replay.
+See the [SGL physics guide](https://github.com/stevepryde/sgl/blob/v0.11.0/crates/sgl-physics/README.md#determinism-and-the-network).
+
 ## Getting started
 
 ```sh

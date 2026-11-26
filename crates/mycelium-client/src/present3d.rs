@@ -1,9 +1,5 @@
 //! Window presentation for clients that negotiate an SGL3D device. The game
 //! renders and captures at logical resolution; the surface is only a display.
-//! SGL 0.10's canvas constructor fixes the device limits and couples its
-//! letterbox pass to a 2D world clear. The upstream changes are tracked in
-//! [SGL #925](https://github.com/stevepryde/sgl/issues/925) and
-//! [#926](https://github.com/stevepryde/sgl/issues/926).
 use std::{ops::Deref, sync::Arc};
 
 use sgl_2d::canvas::{Gpu, fit_fractional};
