@@ -55,6 +55,17 @@ impl ModelRig {
         Ok(RigInfo::new(Arc::new(asset.rig)).map(Self))
     }
 
+    /// Each named node's transform in the model's space at rest.
+    pub fn rest(&self) -> HashMap<String, Mat4> {
+        let rest: Vec<Transform> = self.0.rig.nodes.iter().map(|node| node.rest).collect();
+        let globals = globals(&self.0.rig, &rest);
+        self.0
+            .nodes
+            .iter()
+            .map(|(name, &node)| (name.clone(), globals[node]))
+            .collect()
+    }
+
     /// The bones of `entity`'s model as its `animation3d` and
     /// `bone_rotation3d` children pose them at the end of the latest step:
     /// each named node's transform in the model's space. A misnamed clip
@@ -236,16 +247,20 @@ pub(crate) fn pose(
                 }
             }
         }
+        // The lowest layer shows in full: two clips fading at different
+        // rates must not reveal the bind pose between them. Higher layers
+        // override it by their total weight.
+        let strength = |total: f32| if start == 0 { 1.0 } else { total.min(1.0) };
         for (n, &total) in node_total.iter().enumerate() {
             if total > 0.0 {
-                pose.nodes[n] = mix(pose.nodes[n], mixed.nodes[n], total.min(1.0));
+                pose.nodes[n] = mix(pose.nodes[n], mixed.nodes[n], strength(total));
             }
         }
         for (m, &node) in morph_nodes.iter().enumerate() {
             let total = node_total[node];
             if total > 0.0 {
                 pose.morph_weights[m] +=
-                    (mixed.morph_weights[m] - pose.morph_weights[m]) * total.min(1.0);
+                    (mixed.morph_weights[m] - pose.morph_weights[m]) * strength(total);
             }
         }
         for layer in group.iter().filter(|layer| layer.additive) {

@@ -73,7 +73,7 @@ world has authority. The client samples and blends the clips. The
 | | `weight` | `Float` | `1.0` | Target weight. |
 | | `fade` | `Float` | `0.0` | Seconds `blend` takes per unit of change towards `weight`. Zero is immediate. |
 | | `blend` | `Float` | `0.0` | Kept by the engine: the weight shown. |
-| | `layer` | `Int` | `0` | Layers apply in ascending order and override those below by their total weight. Clips in one layer mix by weight. |
+| | `layer` | `Int` | `0` | Layers apply in ascending order. Clips in one layer mix by weight. The lowest layer shows in full; each one above overrides those below by its total weight. |
 | | `mask` | `List(Str)` | `[]` | Bones whose subtrees the clip poses. Empty poses all of them. |
 | | `exclude` | `List(Str)` | `[]` | Bones whose subtrees it leaves alone. |
 | | `additive` | `Bool` | `false` | Add the clip's change from its first frame. |

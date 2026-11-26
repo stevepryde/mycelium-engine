@@ -534,6 +534,21 @@ fn a_clip_bends_a_skinned_model_and_carries_a_bone_attachment() {
         "an excluded bone keeps its rest pose"
     );
     assert!(!lit(&excluded, 96, 80), "an excluded bone does not bend");
+
+    // A fading base clip still shows its whole pose, never part bind pose.
+    let world = &mut game.process.world;
+    world
+        .set_field(clip, "animation3d", "exclude", Value::List(Vec::new()))
+        .unwrap();
+    world
+        .set_field(clip, "animation3d", "weight", Value::Float(0.3))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let faded = client.capture().unwrap();
+    assert!(
+        !lit(&faded, 80, 66) && lit(&faded, 96, 80),
+        "the lowest layer shows in full"
+    );
     let reports = game.process.collected.take().unwrap_or_default();
     assert!(reports.is_empty(), "unexpected reports: {reports:?}");
 }
