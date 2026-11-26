@@ -185,6 +185,7 @@ impl Host {
     pub fn list(&self) -> Value {
         let procs = self.lock();
         json!({
+            "project_root": self.root,
             "roles": self.config.roles.keys().collect::<Vec<_>>(),
             "processes": procs.by_id.iter().map(|(id, p)| p.status(id)).collect::<Vec<_>>(),
         })

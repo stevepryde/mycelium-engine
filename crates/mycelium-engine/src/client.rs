@@ -5,7 +5,7 @@
 use mycelium_client::{
     ActionState, App, Bindings, ClientConfig, Color, Ctx, Drawable, Frame, Stepping,
 };
-use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings, World};
+use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings, Value, World};
 
 use crate::draw;
 use crate::process::{Process, Source};
@@ -81,6 +81,9 @@ pub(crate) struct Game {
     /// The canvas background from `game.ron`.
     background: Color,
     pub(crate) drawing: draw::Drawing,
+    /// The interpolated camera that drew what the player is pointing at.
+    #[cfg(feature = "render-3d")]
+    drawn_camera: Option<mycelium_client::Camera3d>,
     /// The session with the server, when this process is a client.
     pub(crate) remote: Option<Remote>,
     /// Installed by the game shell only for standalone play.
@@ -113,6 +116,8 @@ impl Game {
             bindings: Bindings::default(),
             background: [0.0, 0.0, 0.0, 1.0],
             drawing: draw::Drawing::default(),
+            #[cfg(feature = "render-3d")]
+            drawn_camera: None,
             remote,
             observer: None,
             #[cfg(feature = "editor")]
@@ -132,6 +137,50 @@ impl Game {
     pub(crate) fn set_observer(&mut self, observer: Option<Observer>) {
         if self.remote.is_none() {
             self.observer = observer;
+        }
+    }
+
+    fn sample_pointer(&mut self, actions: &ActionState) {
+        let world = &mut self.process.world;
+        let entities: Vec<_> = world.entities_with(&["pointer"]).collect();
+        if entities.is_empty() {
+            return;
+        }
+        let position = actions.pointer();
+        #[cfg(feature = "render-3d")]
+        let ray = position
+            .and_then(|p| self.drawn_camera?.ray(p, self.config.canvas))
+            .map(|(origin, direction)| {
+                let value =
+                    |v: mycelium_client::Vec3| Value::Vec3(v.x.into(), v.y.into(), v.z.into());
+                (value(origin), value(direction))
+            });
+        #[cfg(not(feature = "render-3d"))]
+        let ray = None;
+        let (origin, direction) = ray.unwrap_or((Value::Vec3(0., 0., 0.), Value::Vec3(0., 0., 0.)));
+        let point = position.unwrap_or_default();
+        let press = actions.pointer_press().unwrap_or_default();
+        let fields = [
+            ("focused", Value::Bool(actions.focused())),
+            ("inside", Value::Bool(position.is_some())),
+            ("position", Value::Vec2(point.x.into(), point.y.into())),
+            (
+                "press_inside",
+                Value::Bool(actions.pointer_press().is_some()),
+            ),
+            (
+                "press_position",
+                Value::Vec2(press.x.into(), press.y.into()),
+            ),
+            ("ray_origin", origin),
+            ("ray_direction", direction),
+        ];
+        for id in entities {
+            for (field, value) in &fields {
+                world
+                    .set_field(id, "pointer", field, value.clone())
+                    .expect("local built-in pointer field");
+            }
         }
     }
 
@@ -238,6 +287,7 @@ impl App for Game {
     }
 
     fn step(&mut self, actions: &ActionState, _dt: f32) {
+        self.sample_pointer(actions);
         let world = &mut self.process.world;
         let declared: Vec<String> = world
             .definitions()
@@ -297,6 +347,7 @@ impl App for Game {
         {
             let [r, g, b, _] = self.background;
             frame.scene3d.background = [r, g, b];
+            self.drawn_camera = frame.scene3d.camera;
         }
         // The background, under everything in view: drawn rather than set
         // as the clear colour so that a reloaded `game.ron` shows at once.

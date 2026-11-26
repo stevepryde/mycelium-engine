@@ -43,7 +43,6 @@ struct Runner<A> {
     pad_ids: BTreeMap<GamepadId, u32>,
     next_pad: u32,
     last_frame: Option<Instant>,
-    focused: bool,
     occluded: bool,
     /// A window size that arrived while the renderer was away: still
     /// starting, or lent to a capture.
@@ -79,7 +78,6 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
         pad_ids: BTreeMap::new(),
         next_pad: 0,
         last_frame: None,
-        focused: true,
         occluded: false,
         resize: None,
         #[cfg(not(target_arch = "wasm32"))]
@@ -198,10 +196,10 @@ impl<A: App> Runner<A> {
                 }
                 EventType::ButtonReleased(button) => input.pad_button(pad, button, false),
                 // Unfocused, controller input is drained but not acted on.
-                EventType::ButtonPressed(button) if self.focused => {
+                EventType::ButtonPressed(button) => {
                     input.pad_button(pad, button, true);
                 }
-                EventType::AxisChanged(axis, value) if self.focused => {
+                EventType::AxisChanged(axis, value) => {
                     input.pad_axis(pad, axis, value);
                 }
                 _ => {}
@@ -241,11 +239,14 @@ impl<A: App> Runner<A> {
         }
         #[cfg(feature = "render-3d")]
         {
+            graphics.scene.presentation = graphics.context.surface_size();
             graphics.scene.render_offscreen(&graphics.context);
             if let Some(window) = &self.window {
-                graphics
-                    .context
-                    .present(graphics.scene.canvas_view(), window);
+                graphics.context.present(
+                    graphics.scene.presentation_view(),
+                    graphics.scene.canvas(),
+                    window,
+                );
             }
         }
         #[cfg(not(feature = "render-3d"))]
@@ -332,17 +333,43 @@ impl<A: App> ApplicationHandler for Runner<A> {
         let input = &mut self.driver.input;
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => match self.graphics.borrow_mut().as_mut() {
-                Some(Ok(graphics)) => graphics.context.resize(size.width, size.height),
-                _ => self.resize = Some((size.width, size.height)),
-            },
-            WindowEvent::Occluded(occluded) => self.occluded = occluded,
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if !focused {
-                    input.release_all();
+            WindowEvent::Resized(size) => {
+                if let Some(window) = &self.window {
+                    input.resize_pointer(
+                        (size.width, size.height),
+                        self.config.canvas,
+                        window.scale_factor() as f32,
+                    );
+                }
+                match self.graphics.borrow_mut().as_mut() {
+                    Some(Ok(graphics)) => graphics.context.resize(size.width, size.height),
+                    _ => self.resize = Some((size.width, size.height)),
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    input.resize_pointer(
+                        (size.width, size.height),
+                        self.config.canvas,
+                        scale_factor as f32,
+                    );
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    input.cursor_moved(
+                        crate::Vec2::new(position.x as f32, position.y as f32),
+                        (size.width, size.height),
+                        self.config.canvas,
+                        window.scale_factor() as f32,
+                    );
+                }
+            }
+            WindowEvent::CursorLeft { .. } => input.cursor_left(),
+            WindowEvent::Occluded(occluded) => self.occluded = occluded,
+            WindowEvent::Focused(focused) => input.set_window_focused(focused),
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     input.key(key, event.state == ElementState::Pressed);

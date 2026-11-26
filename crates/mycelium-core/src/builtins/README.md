@@ -8,7 +8,7 @@ them in prefabs and in a behaviour's `components(..)` like any other
 component.
 
 The drawing components, `transform` and `transform3d` are replicated: a server sends them
-to its clients. `motion`, `collider` and `timer` are not, and their systems
+to its clients. The `graphics3d` settings apply locally. `motion`, `collider` and `timer` are not, and their systems
 run only where the world has authority: standalone and on a server.
 
 2D coordinates are canvas units, y down. Every field is optional in a prefab;
@@ -49,6 +49,8 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | `camera3d` | `fov_y` | `Float` | `60.0` | Perspective vertical field of view in degrees. The lowest camera entity id is active. |
 | `directional_light3d` | `color` | `Str` | `"#ffffff"` | Light colour. |
 | | `illuminance` | `Float` | π | Strength of the directional light. |
+| `graphics3d` | `resolution` | `Str` | `"canvas"` | Authored resolution (`"canvas"`) or physical presentation pixels (`"native"`, or capped at `"720p"` or `"1080p"`). The lowest settings entity ID wins. |
+| | `smaa` | `Str` | `"off"` | 3D edge smoothing. Select `"low"`, `"medium"`, `"high"` or `"ultra"` to enable it. |
 
 ## Movement and collision
 

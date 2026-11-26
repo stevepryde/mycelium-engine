@@ -26,7 +26,9 @@ pub use headless::Headless;
 pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};
 #[cfg(feature = "render-3d")]
-pub use scene3d::{Camera3d, Mesh3d, MeshInstance3d, SceneFrame3d, Sun3d};
+pub use scene3d::{
+    Camera3d, Mesh3d, MeshInstance3d, Resolution3d, SceneFrame3d, SmaaQuality, Sun3d,
+};
 #[cfg(feature = "render-3d")]
 pub use sgl_3d::glam::{Mat4, Quat, Vec3};
 #[cfg(target_arch = "wasm32")]

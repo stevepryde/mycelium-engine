@@ -53,7 +53,7 @@ fn host_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "list_processes",
-            "List the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected. A browser role's process is a page: no pid, its address in `url`, connected while a tab has it open.",
+            "List the host's canonical project_root, the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected. A browser role's process is a page: no pid, its address in `url`, connected while a tab has it open.",
             schema(json!({ "type": "object", "properties": {} })),
         ),
         Tool::new(

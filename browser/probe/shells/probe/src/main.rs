@@ -4,6 +4,7 @@
 //! - `window.probeHeld`: the held actions among `mouse` (left button),
 //!   `pad` (south button) and `stick` (left stick pushed left), in that
 //!   order, comma separated, as of the latest step.
+//! - `window.probeReleaseFocused`: effective focus on the latest mouse release.
 //! - `window.probeCapture`: the PNG of a capture, as a `Uint8Array`, taken
 //!   when `capture` (C) is pressed; or the error as a string.
 
@@ -59,6 +60,9 @@ fn main() {
                 .filter(|name| actions.get(name).held)
                 .collect();
             report("probeHeld", &held.join(",").into());
+            if actions.released("mouse") {
+                report("probeReleaseFocused", &actions.focused().into());
+            }
             self.capture |= actions.get("capture").pressed;
         }
 

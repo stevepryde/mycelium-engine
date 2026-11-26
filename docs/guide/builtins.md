@@ -212,6 +212,46 @@ in step 6 of the same step, collisions first. A velocity or position a
 handler sets then is used from the next step's movement. A game rarely
 needs a `tick` handler: set a velocity, react to `collision` and `timer`.
 
+## Pointer
+
+Add `pointer: ()` to an entity or declare `components("pointer")` in its
+behaviour. Each fixed step samples the local cursor before action and tick
+handlers run. Bind a named action to `MouseLeft` for clicks.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `focused` | Bool | Effective local input focus. Defaults to true. |
+| `inside` | Bool | True when the local cursor has a position inside the logical canvas. |
+| `position` | Vec2 | Canvas pixels from the top left, +x right and +y down. |
+| `press_inside` | Bool | True for one step when the first physical left-button press since the previous step occurred inside the canvas. |
+| `press_position` | Vec2 | Canvas position at that press, or zero when `press_inside` is false. |
+| `ray_origin` | Vec3 | World position of the eye of the last drawn 3D camera. |
+| `ray_direction` | Vec3 | Unit world direction through the cursor. Zero when no ray is available. |
+
+Before the first cursor motion, in a letterbox bar, after the cursor
+leaves or the window loses focus, and while real input is blocked,
+`inside` is false and the live position and ray are zero. A 2D client and a 3D client
+that has yet to draw a camera both supply canvas coordinates with a zero ray.
+
+For click hit testing, read `press_position` when `press_inside` is true in
+the named action's press handler. Moving the cursor, releasing the button,
+or leaving the canvas after button-down preserves the press until the next
+step. Losing focus or blocking real input discards a pending press.
+An injected action supplies no physical press position.
+
+When the window or browser canvas loses focus, the step that releases its
+held controls sees `focused` false, even if focus returned between steps.
+Handlers can use this to cancel a held action and suspend game logic.
+While the editor blocks real input, `focused` reads true so injected
+actions and manual steps can drive a background window.
+
+The pointer stays on the local process. A connected client can use it in
+a presentation behaviour that declares the component. Server input carries
+named actions only. Headless game tests can set the fields directly, such
+as `set(id, "pointer", "press_position", vec2(40.0, 80.0))` and
+`set(id, "pointer", "press_inside", true)`, then send the bound action with
+`set_action`.
+
 ## Input actions
 
 Scripts never see keys or buttons, only named actions. `game.ron` declares

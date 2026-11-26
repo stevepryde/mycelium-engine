@@ -61,6 +61,8 @@ pub(crate) struct Scene {
     renderer: Renderer,
     #[cfg(feature = "render-3d")]
     world3d: Option<Box<crate::scene3d::World3d>>,
+    #[cfg(feature = "render-3d")]
+    pub(crate) presentation: (u32, u32),
     textures: Assets<Texture>,
     text: TextRenderer,
     white: Handle<Texture>,
@@ -79,6 +81,8 @@ impl Scene {
             renderer,
             #[cfg(feature = "render-3d")]
             world3d: None,
+            #[cfg(feature = "render-3d")]
+            presentation: canvas,
             textures,
             text: TextRenderer::new(FONT).expect("the bundled font parses"),
             white,
@@ -134,8 +138,11 @@ impl Scene {
     }
 
     #[cfg(feature = "render-3d")]
-    pub(crate) fn canvas_view(&self) -> &wgpu::TextureView {
-        self.renderer.scene_view()
+    pub(crate) fn presentation_view(&self) -> &wgpu::TextureView {
+        self.world3d
+            .as_ref()
+            .and_then(|world| world.output())
+            .unwrap_or_else(|| self.renderer.scene_view())
     }
 
     /// Translate `frame` into the draw list and upload any glyph pages it
@@ -271,6 +278,7 @@ impl Scene {
             && world.render(
                 gpu,
                 self.renderer.scene_view(),
+                self.presentation,
                 &mut self.list,
                 &self.textures,
             )
@@ -284,6 +292,10 @@ impl Scene {
     /// Read the most recently rendered canvas back.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn capture(&self, gpu: &Gpu) -> Result<Capture, Error> {
+        #[cfg(feature = "render-3d")]
+        if let Some(world) = &self.world3d {
+            world.copy_to_canvas(gpu, self.renderer.scene_view());
+        }
         let (width, height) = self.canvas;
         let rgba = self
             .renderer
@@ -300,6 +312,10 @@ impl Scene {
     /// browser maps the copy once control returns to it.
     #[cfg(target_arch = "wasm32")]
     pub(crate) async fn capture_async(&self, gpu: &Gpu) -> Result<Capture, Error> {
+        #[cfg(feature = "render-3d")]
+        if let Some(world) = &self.world3d {
+            world.copy_to_canvas(gpu, self.renderer.scene_view());
+        }
         let (width, height) = self.canvas;
         let rgba = self
             .renderer

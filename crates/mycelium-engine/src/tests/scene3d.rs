@@ -227,3 +227,51 @@ fn a_bundled_model_keeps_both_placements_through_a_failed_reload_and_recovers() 
     let status = call(&mut game, &mut client, "reload_status", json!({}));
     assert_eq!(status["failing"], json!([]), "{status}");
 }
+
+#[test]
+fn live_graphics_settings_smooth_an_existing_mesh_silhouette() {
+    let mut game = game(&[
+        ("game.ron", r#"(start_scene:"room", canvas:(160,120))"#),
+        (
+            "room.prefab.ron",
+            r##"(children:[
+            (components:(graphics3d:())),
+            (components:(camera3d:(), transform3d:(position:(0,0,3)))),
+            (components:(mesh3d:(color:"#ffffff"), transform3d:(rotation:(0,0,0.4)))),
+        ])"##,
+        ),
+    ]);
+    let mut client = Headless::new(&game.config).expect("3D integration requires a GPU");
+    client.advance(&mut game, Duration::ZERO);
+    let original = client.capture().unwrap();
+    let settings = game
+        .process
+        .world
+        .entities_with(&["graphics3d"])
+        .next()
+        .unwrap();
+    game.process
+        .world
+        .set_field(settings, "graphics3d", "smaa", Value::Str("high".into()))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let smooth = client.capture().unwrap();
+    // Compare pixels just outside the previously hard, diagonal silhouette.
+    let background = original.pixel(0, 0).unwrap()[0];
+    let new_edge_pixels = original
+        .rgba
+        .chunks_exact(4)
+        .zip(smooth.rgba.chunks_exact(4))
+        .filter(|(off, on)| off[0] == background && on[0] > background.saturating_add(5))
+        .count();
+    assert!(
+        new_edge_pixels > 12,
+        "SMAA smoothed {new_edge_pixels} outside edge pixels"
+    );
+    game.process.world.remove(settings);
+    client.advance(&mut game, Duration::ZERO);
+    assert!(
+        client.capture().unwrap().rgba == original.rgba,
+        "removing settings should restore the original silhouette"
+    );
+}

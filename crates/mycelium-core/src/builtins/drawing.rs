@@ -80,6 +80,17 @@ pub(crate) fn declare(world: &mut World) {
             ],
         ),
     ];
+    // Graphics preferences belong to the local client, including in a networked game.
+    world
+        .declare_component(RecordDef::builtin(
+            "graphics3d",
+            "Local 3D rendering settings. The lowest entity id wins.",
+            vec![
+                ("resolution", FieldType::Str, Value::Str("canvas".into())),
+                ("smaa", FieldType::Str, Value::Str("off".into())),
+            ],
+        ))
+        .expect("built-in graphics settings are valid and declared once");
     for def in defs {
         world
             .declare_component(def.with_replicated(true))

@@ -1,14 +1,17 @@
 //! The authored world as a retained SGL scene. The frame carries no GPU handles.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, hash_map::Entry};
 
 use sgl_2d::assets::{Assets, Texture};
 use sgl_2d::canvas::blit::SCENE_FORMAT;
 use sgl_2d::canvas::sprite::SpritePass;
-use sgl_2d::canvas::{Camera, DrawList, Gpu, LightingSpace, srgb_to_linear};
+use sgl_2d::canvas::{Camera, DrawList, Gpu, LightingSpace, fit_fractional, srgb_to_linear};
 use sgl_3d::glam::{Mat4, Vec3};
 use sgl_3d::settings::{Antialiasing, RenderPreset, SceneResolution, Settings};
 use sgl_3d::{FrameInput, InstanceId, InstanceState, MaterialId, Mobility, ModelId, ViewOutput};
+
+pub use sgl_3d::settings::SmaaQuality;
 
 use crate::models3d::Models3d;
 
@@ -22,6 +25,45 @@ pub struct Camera3d {
     pub fov_y: f32,
     /// Positive near clipping distance in metres. The far plane is at infinity.
     pub near: f32,
+}
+
+impl Camera3d {
+    fn render_camera(self, canvas: (u32, u32)) -> Option<sgl_3d::Camera> {
+        let view = self.world.inverse();
+        if !view.is_finite()
+            || !(self.fov_y > 0. && self.fov_y < std::f32::consts::PI)
+            || !self.near.is_finite()
+            || self.near <= 0.
+            || canvas.0 == 0
+            || canvas.1 == 0
+        {
+            return None;
+        }
+        Some(sgl_3d::Camera {
+            view,
+            eye: self.world.transform_point3(Vec3::ZERO),
+            projection: sgl_3d::perspective(
+                self.fov_y,
+                canvas.0 as f32 / canvas.1 as f32,
+                self.near,
+            ),
+        })
+    }
+
+    /// A world-space ray through a point on the logical canvas, starting at
+    /// the eye. The direction is unit length, including for a parented camera.
+    pub fn ray(self, position: crate::Vec2, canvas: (u32, u32)) -> Option<(Vec3, Vec3)> {
+        let camera = self.render_camera(canvas)?;
+        // The near plane has depth 1 in SGL's reversed-Z projection.
+        let near_clip = Vec3::new(
+            2. * position.x / canvas.0 as f32 - 1.,
+            1. - 2. * position.y / canvas.1 as f32,
+            1.,
+        );
+        let near_eye = camera.projection.inverse().project_point3(near_clip);
+        let direction = self.world.transform_vector3(near_eye).try_normalize()?;
+        Some((camera.eye, direction))
+    }
 }
 
 /// Opaque primitives one metre across with an sRGB base colour, or a game-relative GLB.
@@ -48,9 +90,23 @@ pub struct Sun3d {
     pub illuminance: f32,
 }
 
+/// Canvas uses authored pixels. Other modes fit the canvas aspect ratio to
+/// the physical presentation area, with optional limits on scene resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Resolution3d {
+    #[default]
+    Canvas,
+    Hd,
+    FullHd,
+    Native,
+}
+
 /// With a camera, the 3D world draws beneath the frame's screen-space items.
 #[derive(Clone, Debug, Default)]
 pub struct SceneFrame3d {
+    pub resolution: Resolution3d,
+    /// SMAA quality for the 3D world. None disables antialiasing.
+    pub smaa: Option<SmaaQuality>,
     pub camera: Option<Camera3d>,
     pub meshes: Vec<MeshInstance3d>,
     /// SGL draws the first two directional lights.
@@ -60,6 +116,8 @@ pub struct SceneFrame3d {
 
 impl SceneFrame3d {
     pub(crate) fn reset(&mut self) {
+        self.resolution = Resolution3d::default();
+        self.smaa = None;
         self.camera = None;
         self.meshes.clear();
         self.lights.clear();
@@ -67,24 +125,7 @@ impl SceneFrame3d {
     }
 
     fn view_input(&self, canvas: (u32, u32)) -> Option<FrameInput> {
-        let camera = self.camera?;
-        let view = camera.world.inverse();
-        if !view.is_finite()
-            || !(camera.fov_y > 0. && camera.fov_y < std::f32::consts::PI)
-            || !camera.near.is_finite()
-            || camera.near <= 0.
-        {
-            return None;
-        }
-        let mut input = FrameInput::new(sgl_3d::Camera {
-            view,
-            eye: camera.world.transform_point3(Vec3::ZERO),
-            projection: sgl_3d::perspective(
-                camera.fov_y,
-                canvas.0 as f32 / canvas.1 as f32,
-                camera.near,
-            ),
-        });
+        let mut input = FrameInput::new(self.camera?.render_camera(canvas)?);
         input.backdrop = sgl_3d::Backdrop::Color(self.background.map(srgb_to_linear));
         input.hemisphere_light = sgl_3d::HemisphereLight {
             sky_color: [1., 1., 1.],
@@ -114,6 +155,10 @@ pub(crate) struct World3d {
     renderer: sgl_3d::Renderer,
     view: sgl_3d::View,
     settings: Settings,
+    resolution: Resolution3d,
+    /// The composed image when its physical dimensions differ from the canvas.
+    output: Option<wgpu::TextureView>,
+    capture_blitter: OnceCell<wgpu::util::TextureBlitter>,
     hud: SpritePass,
     input: Option<FrameInput>,
     instances: HashMap<u64, Placed>,
@@ -164,6 +209,9 @@ impl World3d {
             renderer,
             view,
             settings,
+            resolution: Resolution3d::Canvas,
+            output: None,
+            capture_blitter: OnceCell::new(),
             hud: SpritePass::new(
                 &gpu.device,
                 &gpu.queue,
@@ -189,6 +237,19 @@ impl World3d {
     }
 
     pub(crate) fn prepare(&mut self, gpu: &Gpu, canvas: (u32, u32), frame: &SceneFrame3d) {
+        self.resolution = frame.resolution;
+        self.settings.scene_resolution = match frame.resolution {
+            Resolution3d::Hd => SceneResolution::Hd,
+            Resolution3d::FullHd => SceneResolution::FullHd,
+            Resolution3d::Canvas | Resolution3d::Native => SceneResolution::Full,
+        };
+        self.settings.antialiasing = match frame.smaa {
+            Some(quality) => {
+                self.settings.smaa_quality = quality;
+                Antialiasing::Smaa
+            }
+            None => Antialiasing::Off,
+        };
         self.input = frame.view_input(canvas);
         let previous_faults = std::mem::take(&mut self.faults);
         if frame.camera.is_some() && self.input.is_none() {
@@ -293,18 +354,77 @@ impl World3d {
         Ok(primitive.model)
     }
 
-    /// Draw into the canvas that SGL2D also presents and reads back.
+    pub(crate) fn output(&self) -> Option<&wgpu::TextureView> {
+        self.output.as_ref()
+    }
+
+    pub(crate) fn copy_to_canvas(&self, gpu: &Gpu, canvas: &wgpu::TextureView) {
+        if let Some(output) = &self.output {
+            let blitter = self.capture_blitter.get_or_init(|| {
+                wgpu::util::TextureBlitterBuilder::new(&gpu.device, SCENE_FORMAT)
+                    .sample_type(wgpu::FilterMode::Linear)
+                    .build()
+            });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            blitter.copy(&gpu.device, &mut encoder, output, canvas);
+            gpu.queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Draw the world and HUD into a single image for presentation and capture.
     pub(crate) fn render(
         &mut self,
         gpu: &Gpu,
-        target: &wgpu::TextureView,
+        canvas: &wgpu::TextureView,
+        presentation: (u32, u32),
         list: &mut DrawList,
         textures: &Assets<Texture>,
     ) -> bool {
         let Some(input) = self.input.as_ref() else {
+            self.output = None;
             return false;
         };
-        let size = (target.texture().width(), target.texture().height());
+        let logical = (canvas.texture().width(), canvas.texture().height());
+        let size = match self.resolution {
+            Resolution3d::Canvas => logical,
+            _ => {
+                let rect = fit_fractional(presentation.0, presentation.1, logical.0, logical.1);
+                (
+                    rect.width.round().max(1.) as u32,
+                    rect.height.round().max(1.) as u32,
+                )
+            }
+        };
+        if size == logical {
+            self.output = None;
+        } else if self
+            .output
+            .as_ref()
+            .is_none_or(|view| (view.texture().width(), view.texture().height()) != size)
+        {
+            self.output = Some(
+                gpu.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("3D presentation image"),
+                        size: wgpu::Extent3d {
+                            width: size.0,
+                            height: size.1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: SCENE_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default()),
+            );
+        }
+        let target = self.output.as_ref().unwrap_or(canvas);
+        self.view
+            .resize(&gpu.device, [size.0, size.1], 1., &self.settings);
         list.sort();
         for sprite in &list.screen {
             if !self.hud.has_texture(sprite.texture)
@@ -315,7 +435,7 @@ impl World3d {
                     .upload(&gpu.device, &gpu.queue, sprite.texture, pixels);
             }
         }
-        let screen = Camera::screen_view_proj(size.0, size.1);
+        let screen = Camera::screen_view_proj(logical.0, logical.1);
         self.hud.prepare(
             &gpu.device,
             &gpu.queue,
@@ -324,7 +444,7 @@ impl World3d {
             Default::default(),
             screen,
             size,
-            1.,
+            size.0 as f32 / logical.0 as f32,
         );
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         self.renderer.render(
@@ -359,5 +479,77 @@ impl World3d {
         gpu.queue.submit([encoder.finish()]);
         self.renderer.finish_frame(&mut self.scene);
         true
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{Drawable, Frame, Vec2, present3d, scene::Scene};
+    use sgl_2d::canvas::Renderer;
+    use sgl_3d::glam::Quat;
+    use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn pointer_ray_hits_the_ground_under_a_rotated_camera() {
+        let camera = Camera3d {
+            world: Mat4::from_rotation_translation(
+                Quat::from_rotation_x(-FRAC_PI_2),
+                Vec3::new(5., 10., 3.),
+            ),
+            fov_y: FRAC_PI_2,
+            near: 0.1,
+        };
+        // Looking straight down from 10 metres, a 90° vertical view spans
+        // 20 metres over 100 pixels. Right ten pixels and up ten moves by
+        // two metres east and two north.
+        let (origin, direction) = camera.ray(crate::Vec2::new(110., 40.), (200, 100)).unwrap();
+        let hit = origin - direction * (origin.y / direction.y);
+        assert!(hit.distance(Vec3::new(7., 0., 1.)) < 0.0001);
+        assert!((direction.length() - 1.).abs() < 0.0001);
+    }
+
+    #[test]
+    fn changing_resolution_resizes_geometry_and_keeps_the_composed_capture_in_canvas_units() {
+        let gpu = present3d::headless().expect("3D integration requires a GPU");
+        let renderer = Renderer::headless(&gpu, 200, 40, [0.; 3], LightingSpace::Gamma);
+        let mut scene = Scene::new(&gpu, renderer);
+        let mut frame = Frame::new((200, 40));
+        frame.scene3d.camera = Some(Camera3d {
+            world: Mat4::IDENTITY,
+            fov_y: 1.,
+            near: 0.1,
+        });
+        frame.scene3d.meshes.push(MeshInstance3d {
+            entity: 1,
+            mesh: Mesh3d::Box([1., 0., 0., 1.]),
+            world: Mat4::from_translation(Vec3::new(0., 0., -3.)),
+        });
+        frame.push_screen(
+            0.,
+            Drawable::rect(Vec2::new(182., 30.), Vec2::new(6., 6.), [0., 1., 0., 1.]),
+        );
+        for (resolution, window, geometry) in [
+            (Resolution3d::Hd, (2400, 700), [1280, 256]),
+            (Resolution3d::FullHd, (2400, 700), [1920, 384]),
+            (Resolution3d::Native, (2400, 700), [2400, 480]),
+            (Resolution3d::Native, (600, 800), [600, 120]),
+            (Resolution3d::Canvas, (600, 800), [200, 40]),
+        ] {
+            frame.scene3d.resolution = resolution;
+            scene.presentation = window;
+            scene.prepare(&gpu, &frame);
+            scene.render_offscreen(&gpu);
+            let view = &scene.loaded_world3d().unwrap().view;
+            assert_eq!(view.render_size(), geometry, "{resolution:?} in {window:?}");
+            let screenshot = scene.capture(&gpu).unwrap();
+            assert_eq!((screenshot.width, screenshot.height), (200, 40));
+            assert_eq!(screenshot.pixel(182, 30), Some([0, 255, 0, 255]));
+            let [r, g, b, _] = screenshot.pixel(100, 20).unwrap();
+            assert!(
+                r > 30 && g < r / 2 && b < r / 2,
+                "missing box at {resolution:?}"
+            );
+        }
     }
 }

@@ -3,7 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mycelium_client::{Camera3d, Ctx, Frame, Mat4, Mesh3d, MeshInstance3d, Quat, Sun3d, Vec3};
+use mycelium_client::{
+    Camera3d, Ctx, Frame, Mat4, Mesh3d, MeshInstance3d, Quat, Resolution3d, SmaaQuality, Sun3d,
+    Vec3,
+};
 use mycelium_core::{ContentSource, Diagnostic, EntityId, World};
 
 use super::{Drawing, number, text};
@@ -72,6 +75,36 @@ impl Drawing {
         let Some(camera) = world.active_camera3d() else {
             return;
         };
+        if let Some(id) = world.entities_with(&["graphics3d"]).next() {
+            let graphics = world.component(id, "graphics3d").expect("settings entity");
+            frame.scene3d.resolution = match text(&graphics, "resolution") {
+                "canvas" => Resolution3d::Canvas,
+                "720p" => Resolution3d::Hd,
+                "1080p" => Resolution3d::FullHd,
+                "native" => Resolution3d::Native,
+                unknown => {
+                    self.once(reports, &format!("graphics3d.resolution={unknown}"), || {
+                        format!(
+                            "entity {id}: unknown graphics3d.resolution `{unknown}`; using canvas"
+                        )
+                    });
+                    Resolution3d::Canvas
+                }
+            };
+            frame.scene3d.smaa = match text(&graphics, "smaa") {
+                "off" => None,
+                "low" => Some(SmaaQuality::Low),
+                "medium" => Some(SmaaQuality::Medium),
+                "high" => Some(SmaaQuality::High),
+                "ultra" => Some(SmaaQuality::Ultra),
+                unknown => {
+                    self.once(reports, &format!("graphics3d.smaa={unknown}"), || {
+                        format!("entity {id}: unknown graphics3d.smaa `{unknown}`; using off")
+                    });
+                    None
+                }
+            };
+        }
         let mut placed = HashMap::new();
         let component = world.component(camera, "camera3d").expect("active camera");
         let mut fov = number(&component, "fov_y").to_radians();

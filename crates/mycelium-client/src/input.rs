@@ -4,6 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sgl_2d::canvas::fit_fractional;
+use sgl_core::math::Vec2;
 use sgl_input::{Axis, Button};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
@@ -198,9 +200,30 @@ pub struct Action {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActionState {
     actions: BTreeMap<String, Action>,
+    pointer: Option<Vec2>,
+    pointer_press: Option<Vec2>,
+    unfocused: bool,
 }
 
 impl ActionState {
+    /// Effective focus for this step. An editor driving injected input while
+    /// real input is blocked owns focus independently of the physical window.
+    pub fn focused(&self) -> bool {
+        !self.unfocused
+    }
+
+    /// Cursor in logical canvas pixels (origin at the top left) for this step.
+    /// Absent outside the canvas or while real input is unavailable.
+    pub fn pointer(&self) -> Option<Vec2> {
+        self.pointer
+    }
+
+    /// Logical canvas position of the first real left-button press this step.
+    /// Absent for an outside press or a step with no physical press.
+    pub fn pointer_press(&self) -> Option<Vec2> {
+        self.pointer_press
+    }
+
     pub fn get(&self, action: &str) -> Action {
         self.actions.get(action).copied().unwrap_or_default()
     }
@@ -240,6 +263,10 @@ enum Digital {
 #[derive(Debug, Default)]
 pub struct Input {
     bindings: Bindings,
+    /// Desktop logical pixels preserve a stationary cursor across DPI changes.
+    window_cursor: Option<Vec2>,
+    pointer: Option<Vec2>,
+    pointer_press: Option<Vec2>,
     held: HashSet<Digital>,
     /// Digital inputs pressed since the last step, so taps between steps
     /// still register.
@@ -251,6 +278,10 @@ pub struct Input {
     injected_taps: BTreeSet<String>,
     /// Real input is ignored; injected input still works.
     real_blocked: bool,
+    window_unfocused: bool,
+    /// A release caused by blur must travel with the blur, even when the
+    /// next step runs only after the window regains focus.
+    lost_focus_since_step: bool,
     state: ActionState,
 }
 
@@ -301,6 +332,19 @@ impl Input {
         self.real_blocked
     }
 
+    /// Apply a platform focus change, releasing held physical inputs on blur.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.window_unfocused = !focused;
+        if !focused {
+            self.lost_focus_since_step = true;
+            self.release_all();
+        }
+    }
+
+    fn accepts_real(&self) -> bool {
+        !self.real_blocked && !self.window_unfocused
+    }
+
     /// The state the most recent step saw.
     pub fn actions(&self) -> &ActionState {
         &self.state
@@ -311,7 +355,52 @@ impl Input {
         self.digital(Digital::Key(key), down);
     }
 
-    pub(crate) fn mouse(&mut self, button: MouseButton, down: bool) {
+    /// Move the cursor in physical window pixels. Both sizes are in pixels,
+    /// using the window surface and the game's logical canvas respectively.
+    pub fn cursor_moved(
+        &mut self,
+        position: Vec2,
+        window: (u32, u32),
+        canvas: (u32, u32),
+        scale_factor: f32,
+    ) {
+        if self.accepts_real() {
+            self.window_cursor = Some(position / scale_factor);
+            self.resize_pointer(window, canvas, scale_factor);
+        }
+    }
+
+    pub(crate) fn resize_pointer(
+        &mut self,
+        window: (u32, u32),
+        canvas: (u32, u32),
+        scale_factor: f32,
+    ) {
+        self.pointer = self.window_cursor.and_then(|cursor| {
+            if window.0 == 0 || window.1 == 0 || canvas.0 == 0 || canvas.1 == 0 {
+                return None;
+            }
+            let rect = fit_fractional(window.0, window.1, canvas.0, canvas.1);
+            let position = cursor * scale_factor;
+            let x = position.x - rect.x;
+            let y = position.y - rect.y;
+            ((0.0..rect.width).contains(&x) && (0.0..rect.height).contains(&y)).then(|| {
+                Vec2::new(
+                    x / (rect.width / canvas.0 as f32),
+                    y / (rect.height / canvas.1 as f32),
+                )
+            })
+        });
+    }
+
+    /// The cursor left the window. A new motion event supplies its next position.
+    pub fn cursor_left(&mut self) {
+        self.window_cursor = None;
+        self.pointer = None;
+    }
+
+    /// A mouse button going down or up, as the platform reports it.
+    pub fn mouse(&mut self, button: MouseButton, down: bool) {
         self.digital(Digital::Mouse(button), down);
     }
 
@@ -320,7 +409,7 @@ impl Input {
     }
 
     pub(crate) fn pad_axis(&mut self, pad: u32, axis: Axis, value: f32) {
-        if !self.real_blocked {
+        if self.accepts_real() {
             self.axes.insert((pad, axis), value);
         }
     }
@@ -334,18 +423,25 @@ impl Input {
 
     /// Release every real input (the window lost focus and will not report
     /// the releases). Injected presses are kept.
-    pub(crate) fn release_all(&mut self) {
+    fn release_all(&mut self) {
+        self.cursor_left();
+        self.pointer_press = None;
+        self.pressed_since
+            .remove(&Digital::Mouse(MouseButton::Left));
         self.held.clear();
         self.axes.clear();
     }
 
     fn digital(&mut self, input: Digital, down: bool) {
-        if self.real_blocked {
+        if !self.accepts_real() {
             return;
         }
         if down {
             if self.held.insert(input) {
-                self.pressed_since.insert(input);
+                let first_press = self.pressed_since.insert(input);
+                if input == Digital::Mouse(MouseButton::Left) && first_press {
+                    self.pointer_press = self.pointer;
+                }
             }
         } else {
             self.held.remove(&input);
@@ -404,7 +500,13 @@ impl Input {
         self.pressed_since.clear();
         self.injected_since.clear();
         self.injected_taps.clear();
-        self.state = ActionState { actions };
+        self.state = ActionState {
+            actions,
+            pointer: self.pointer,
+            pointer_press: self.pointer_press.take(),
+            unfocused: !self.real_blocked && (self.window_unfocused || self.lost_focus_since_step),
+        };
+        self.lost_focus_since_step = false;
         &self.state
     }
 
@@ -442,6 +544,66 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_follows_the_canvas_when_the_window_resizes_and_clears_on_input_loss() {
+        let mut input = Input::default();
+        let canvas = (320, 240);
+        let cursor = Vec2::new(160., 75.);
+        // A 2x image centred between 80-pixel bars on the left and right.
+        input.cursor_moved(cursor, (800, 480), canvas, 1.);
+        assert_eq!(input.step().pointer(), Some(Vec2::new(40., 37.5)));
+        // Same physical position, now in the 80-pixel top bar.
+        input.resize_pointer((640, 640), canvas, 1.);
+        assert_eq!(input.step().pointer(), None);
+        input.resize_pointer((640, 480), canvas, 1.);
+        assert_eq!(input.step().pointer(), Some(Vec2::new(80., 37.5)));
+        input.release_all();
+        assert_eq!(input.step().pointer(), None);
+
+        input.block_real(true);
+        input.cursor_moved(cursor, (640, 480), canvas, 1.);
+        input.block_real(false);
+        assert_eq!(input.step().pointer(), None);
+        input.cursor_moved(Vec2::new(0., 80.), (640, 640), canvas, 1.);
+        assert_eq!(input.step().pointer(), Some(Vec2::ZERO));
+        input.cursor_left();
+        assert_eq!(input.step().pointer(), None);
+        input.cursor_moved(Vec2::new(640., 80.), (640, 640), canvas, 1.);
+        assert_eq!(input.step().pointer(), None, "right edge is outside");
+    }
+
+    #[test]
+    fn pointer_preserves_desktop_position_across_a_display_scale_change() {
+        let mut input = Input::default();
+        let canvas = (400, 300);
+        input.cursor_moved(Vec2::new(200., 75.), (400, 300), canvas, 1.);
+        // The OS keeps the window the same size in desktop points and
+        // doubles its backing pixels. No CursorMoved event is delivered.
+        input.resize_pointer((800, 600), canvas, 2.);
+        assert_eq!(input.step().pointer(), Some(Vec2::new(200., 75.)));
+    }
+
+    #[test]
+    fn pointer_press_ignores_later_motion_and_expires_after_one_step() {
+        let mut input = Input::default();
+        let canvas = (100, 100);
+        input.cursor_moved(Vec2::new(20., 30.), canvas, canvas, 1.);
+        input.mouse(MouseButton::Left, true);
+        input.mouse(MouseButton::Left, false);
+        input.cursor_moved(Vec2::new(40., 50.), canvas, canvas, 1.);
+        let state = input.step();
+        assert_eq!(state.pointer(), Some(Vec2::new(40., 50.)));
+        assert_eq!(state.pointer_press(), Some(Vec2::new(20., 30.)));
+        assert_eq!(input.step().pointer_press(), None);
+
+        input.mouse(MouseButton::Left, true);
+        input.block_real(true);
+        input.inject_tap("choose");
+        let state = input.step();
+        assert!(state.pressed("choose"));
+        assert_eq!(state.pointer_press(), None);
+    }
 
     fn jump_on_space() -> Input {
         let mut input = Input::default();
@@ -644,9 +806,15 @@ mod tests {
         input.key(KeyCode::Space, true);
         input.inject_press("pause");
         input.step();
-        input.release_all();
+        input.set_window_focused(false);
+        input.set_window_focused(true);
         let state = input.step();
         assert!(state.released("jump"));
         assert!(state.held("pause"));
+        assert!(
+            !state.focused(),
+            "the blur release and focus sample must travel together"
+        );
+        assert!(input.step().focused());
     }
 }

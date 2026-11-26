@@ -54,8 +54,20 @@ test(
     await page.mouse.move(400, 300);
     await page.mouse.down();
     await held(page, "mouse");
+    // A real canvas blur releases the held button before the browser sends
+    // a mouse-up. The release handler must see the focus loss on that step.
+    await page.locator("canvas").blur();
+    await held(page, "");
+    const releaseFocus = () => page.evaluate(() =>
+      (window as unknown as { probeReleaseFocused?: boolean }).probeReleaseFocused);
+    expect(await releaseFocus()).toBe(false);
+    await page.mouse.up();
+    await page.locator("canvas").focus();
+    await page.mouse.down();
+    await held(page, "mouse");
     await page.mouse.up();
     await held(page, "");
+    expect(await releaseFocus()).toBe(true);
     expect(errors).toEqual([]);
     await page.close();
   },

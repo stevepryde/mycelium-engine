@@ -1,5 +1,5 @@
-//! Window presentation for clients that negotiate an SGL3D device. The game
-//! renders and captures at logical resolution; the surface is only a display.
+//! Window presentation for clients that negotiate an SGL3D device. The surface
+//! displays the composed image at the authored canvas aspect ratio.
 use std::{ops::Deref, sync::Arc};
 
 use sgl_2d::canvas::{Gpu, fit_fractional};
@@ -47,7 +47,7 @@ pub(crate) struct Context {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
-    canvas_binding: Option<wgpu::BindGroup>,
+    canvas_binding: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl Deref for Context {
@@ -135,9 +135,16 @@ impl Context {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Present the final logical canvas. Capture always reads this same canvas,
-    /// including when the window is occluded and no surface frame is available.
-    pub(crate) fn present(&mut self, canvas: &wgpu::TextureView, window: &Window) {
+    pub(crate) fn surface_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    pub(crate) fn present(
+        &mut self,
+        canvas: &wgpu::TextureView,
+        logical: (u32, u32),
+        window: &Window,
+    ) {
         use wgpu::CurrentSurfaceTexture as Current;
         let frame = match self.surface.get_current_texture() {
             Current::Success(frame) | Current::Suboptimal(frame) => frame,
@@ -151,8 +158,13 @@ impl Context {
             format: Some(self.config.format.remove_srgb_suffix()),
             ..Default::default()
         });
-        let binding = self.canvas_binding.get_or_insert_with(|| {
-            self.gpu
+        if self
+            .canvas_binding
+            .as_ref()
+            .is_none_or(|(view, _)| view != canvas)
+        {
+            let binding = self
+                .gpu
                 .device
                 .create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("logical canvas"),
@@ -161,16 +173,12 @@ impl Context {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(canvas),
                     }],
-                })
-        });
+                });
+            self.canvas_binding = Some((canvas.clone(), binding));
+        }
+        let (_, binding) = self.canvas_binding.as_ref().expect("canvas just bound");
         let mut commands = self.gpu.device.create_command_encoder(&Default::default());
-        let target = canvas.texture();
-        let rect = fit_fractional(
-            self.config.width,
-            self.config.height,
-            target.width(),
-            target.height(),
-        );
+        let rect = fit_fractional(self.config.width, self.config.height, logical.0, logical.1);
         {
             let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("letterbox composed image"),
@@ -187,7 +195,7 @@ impl Context {
             });
             pass.set_viewport(rect.x, rect.y, rect.width, rect.height, 0., 1.);
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &*binding, &[]);
+            pass.set_bind_group(0, binding, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(commands.finish()));

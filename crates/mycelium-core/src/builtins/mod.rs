@@ -6,13 +6,28 @@ mod motion;
 mod shapes;
 mod timer;
 
-use crate::World;
+use crate::{FieldType, RecordDef, Value, World};
 
 /// Declares the built-in components and events and adds the built-in
 /// systems. Called once by [`World::new`]. Systems run in this order:
 /// movement and collision, then timers.
 pub(crate) fn install(world: &mut World) {
     drawing::declare(world);
+    world
+        .declare_component(RecordDef::builtin(
+            "pointer",
+            "Local cursor in logical canvas pixels, and its world ray through the drawn 3D camera.",
+            vec![
+                ("position", FieldType::Vec2, Value::Vec2(0., 0.)),
+                ("inside", FieldType::Bool, Value::Bool(false)),
+                ("focused", FieldType::Bool, Value::Bool(true)),
+                ("press_position", FieldType::Vec2, Value::Vec2(0., 0.)),
+                ("press_inside", FieldType::Bool, Value::Bool(false)),
+                ("ray_origin", FieldType::Vec3, Value::Vec3(0., 0., 0.)),
+                ("ray_direction", FieldType::Vec3, Value::Vec3(0., 0., 0.)),
+            ],
+        ))
+        .expect("built-in pointer is valid and declared once");
     motion::install(world);
     timer::install(world);
 }

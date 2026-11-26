@@ -51,6 +51,87 @@ pub fn on_tick(me, event) {
 "#;
 
 #[test]
+fn pointer_click_reaches_the_original_position_after_leaving_before_the_step() {
+    use mycelium_client::{MouseButton, Vec2};
+
+    let mut game = game(&[
+        (
+            "game.ron",
+            r#"(start_scene: "scene", actions: (choose: ["MouseLeft"]))"#,
+        ),
+        ("scene.prefab.ron", r#"(behaviours: ["choose"])"#),
+        (
+            "choose.behaviour.nybl",
+            r#"components("pointer", "transform")
+pub fn on_action_pressed(me, event) {
+    if event.action == "choose" && me.pointer.press_inside {
+        me.transform.position = me.pointer.press_position
+    }
+    return me
+}
+"#,
+        ),
+    ]);
+    let mut client = Headless::without_gpu(&game.config);
+    client
+        .input()
+        .cursor_moved(Vec2::new(1080., 540.), (1920, 1080), game.config.canvas, 2.);
+    client.input().mouse(MouseButton::Left, true);
+    client.input().mouse(MouseButton::Left, false);
+    client.input().cursor_left();
+    client.advance(&mut game, client.tick());
+    let world = &game.process.world;
+    let selected = world.transform(world.scene().unwrap()).unwrap().position;
+    assert_eq!(selected, Vec2::new(540., 270.));
+}
+
+#[test]
+fn pointer_focus_distinguishes_a_blur_release_from_an_injected_release() {
+    use mycelium_client::{MouseButton, Vec2};
+    let mut game = game(&[
+        (
+            "game.ron",
+            r#"(start_scene: "scene", actions: (fire: ["MouseLeft"]))"#,
+        ),
+        ("scene.prefab.ron", r#"(behaviours: ["cast"])"#),
+        (
+            "cast.behaviour.nybl",
+            r#"components("pointer", "transform")
+pub fn on_action_released(me, event) {
+    let count = me.transform.position
+    count.y += 1.0
+    if me.pointer.focused {
+        count.x += 1.0
+    }
+    me.transform.position = count
+    return me
+}
+"#,
+        ),
+    ]);
+    let mut client = Headless::without_gpu(&game.config);
+    let scene = game.process.world.scene().unwrap();
+    client.input().mouse(MouseButton::Left, true);
+    client.advance(&mut game, client.tick());
+    client.input().set_window_focused(false);
+    client.advance(&mut game, client.tick());
+    let counts = game.process.world.transform(scene).unwrap().position;
+    assert_eq!(counts, Vec2::new(0., 1.), "the blur release must not cast");
+
+    client.input().block_real(true);
+    client.input().inject_press("fire");
+    client.advance(&mut game, client.tick());
+    client.input().inject_release("fire");
+    client.advance(&mut game, client.tick());
+    let counts = game.process.world.transform(scene).unwrap().position;
+    assert_eq!(
+        counts,
+        Vec2::new(1., 2.),
+        "the editor drives the background window"
+    );
+}
+
+#[test]
 fn standalone_observer_sees_script_changes_and_writes_back_between_steps() {
     use mycelium_client::{ActionState, App};
     use mycelium_core::Value;
