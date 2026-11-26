@@ -46,6 +46,7 @@ struct Runner<A> {
     occluded: bool,
     capture_requested: bool,
     pointer_captured: bool,
+    capture_retry_at: Option<Instant>,
     /// A window size that arrived while the renderer was away: still
     /// starting, or lent to a capture.
     resize: Option<(u32, u32)>,
@@ -83,6 +84,7 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
         occluded: false,
         capture_requested: false,
         pointer_captured: false,
+        capture_retry_at: None,
         resize: None,
         #[cfg(not(target_arch = "wasm32"))]
         error: None,
@@ -159,11 +161,31 @@ pub(crate) async fn capture(ready: ReadyGraphics) -> Result<crate::Capture, Erro
 
 impl<A: App> Runner<A> {
     fn update_pointer_capture(&mut self, requested: bool) {
-        if requested == self.capture_requested {
+        if requested != self.capture_requested {
+            self.capture_requested = requested;
+            self.capture_retry_at = None;
+        }
+        if requested == self.pointer_captured {
             return;
         }
-        self.capture_requested = requested;
+        let now = Instant::now();
+        if self.capture_retry_at.is_some_and(|retry| now < retry) {
+            return;
+        }
         let Some(window) = &self.window else { return };
+        let result = if requested {
+            window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+        } else {
+            window.set_cursor_grab(CursorGrabMode::None)
+        };
+        if result.is_err() {
+            self.capture_retry_at = Some(now + Duration::from_millis(250));
+            return;
+        }
+        self.capture_retry_at = None;
+        self.pointer_captured = requested;
         if requested {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -171,13 +193,6 @@ impl<A: App> Runner<A> {
                 let center = PhysicalPosition::new(size.width as f64 / 2., size.height as f64 / 2.);
                 let _ = window.set_cursor_position(center);
             }
-            self.pointer_captured = window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
-                .is_ok();
-        } else if self.pointer_captured {
-            let _ = window.set_cursor_grab(CursorGrabMode::None);
-            self.pointer_captured = false;
         }
         window.set_cursor_visible(!self.pointer_captured);
         self.driver
@@ -439,6 +454,7 @@ impl<A: App> ApplicationHandler for Runner<A> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.capture_retry_at = None;
         self.update_pointer_capture(false);
         self.app.exit();
     }

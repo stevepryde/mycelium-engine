@@ -545,7 +545,7 @@ impl Input {
             pointer: self.pointer,
             pointer_press: self.pointer_press.take(),
             pointer_motion: std::mem::take(&mut self.pointer_motion),
-            pointer_captured: self.pointer_captured && self.wants_pointer_capture(),
+            pointer_captured: self.pointer_captured,
             unfocused: !self.real_blocked && (self.window_unfocused || self.lost_focus_since_step),
         };
         self.lost_focus_since_step = false;
@@ -599,7 +599,7 @@ mod tests {
         input.set_window_focused(false);
         assert!(!input.wants_pointer_capture());
         assert_eq!(input.step().pointer_motion(), Vec2::ZERO);
-        assert!(!input.actions().pointer_captured());
+        assert!(!input.actions().focused());
     }
 
     #[test]
