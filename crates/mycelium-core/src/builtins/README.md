@@ -7,7 +7,7 @@ redeclare any of them, and scripts cannot send `collision` or `timer`. Use
 them in prefabs and in a behaviour's `components(..)` like any other
 component.
 
-The drawing components, `transform` and `transform3d` are replicated: a server sends them
+The drawing and animation components, `transform` and `transform3d` are replicated: a server sends them
 to its clients. The `graphics3d` settings apply locally. `motion`, `collider` and `timer` are not, and their systems
 run only where the world has authority: standalone and on a server.
 
@@ -55,6 +55,33 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 
 The [3D guide](../../../../docs/guide/3d.md#light-a-scene) describes the
 replicated `light3d` and `environment3d` components.
+
+### Skeletal animation
+
+`animation3d`, `bone3d` and `bone_rotation3d` are replicated children of a
+`mesh3d` entity. The engine advances clip time and fades weights where the
+world has authority. The client samples and blends the clips. The
+[3D guide](../../../../docs/guide/3d.md#animate-a-model) shows them together.
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `animation3d` | `clip` | `Str` | `""` | Animation name in the parent's model. |
+| | `time` | `Float` | `0.0` | Seconds, or clip lengths with `normalized`. Advances by `speed`. |
+| | `speed` | `Float` | `1.0` | Time per second. |
+| | `normalized` | `Bool` | `false` | Count `time` in clip lengths. |
+| | `loop` | `Bool` | `true` | Wrap at the end. Otherwise hold the last pose; a normalized time stops at 1. |
+| | `weight` | `Float` | `1.0` | Target weight. |
+| | `fade` | `Float` | `0.0` | Seconds `blend` takes per unit of change towards `weight`. Zero is immediate. |
+| | `blend` | `Float` | `0.0` | Kept by the engine: the weight shown. |
+| | `layer` | `Int` | `0` | Layers apply in ascending order and override those below by their total weight. Clips in one layer mix by weight. |
+| | `mask` | `List(Str)` | `[]` | Bones whose subtrees the clip poses. Empty poses all of them. |
+| | `exclude` | `List(Str)` | `[]` | Bones whose subtrees it leaves alone. |
+| | `additive` | `Bool` | `false` | Add the clip's change from its first frame. |
+| `bone3d` | `bone` | `Str` | `""` | Place this entity in that bone's space of the parent's model. |
+| `bone_rotation3d` | `bone` | `Str` | `""` | Bone of the parent's model to turn after its clips. |
+| | `rotation` | `Vec3` | `(0.0, 0.0, 0.0)` | Intrinsic XYZ radians in the model's axes, about the bone's joint. |
+| | `weight` | `Float` | `1.0` | Fraction of the rotation to apply. |
+| | `absolute` | `Bool` | `false` | Turn from the rest orientation, replacing what the clips do to this bone. |
 
 ## Movement and collision
 

@@ -27,13 +27,16 @@ pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};
 #[cfg(feature = "render-3d")]
 pub use scene3d::{
-    Camera3d, Environment3d, Light, LightShape, Mesh3d, MeshInstance3d, Resolution3d, SceneFrame3d,
-    SmaaQuality, Sun3d,
+    Camera3d, Deformation3d, Environment3d, Light, LightShape, Mesh3d, MeshInstance3d,
+    Resolution3d, SceneFrame3d, SmaaQuality, Sun3d,
 };
 #[cfg(feature = "render-3d")]
 pub use sgl_2d::canvas::srgb_to_linear;
 #[cfg(feature = "render-3d")]
-pub use sgl_3d::glam::{Mat4, Quat, Vec3};
+pub use sgl_3d::glam::{EulerRot, Mat4, Quat, Vec3};
+/// Rigs, clips and their CPU sampling and blending, for posing deforming models.
+#[cfg(feature = "render-3d")]
+pub use sgl_3d::{animation, asset, deformation};
 #[cfg(target_arch = "wasm32")]
 pub use web::show_failure;
 pub use window::run;

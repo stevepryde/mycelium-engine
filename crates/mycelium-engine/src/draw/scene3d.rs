@@ -2,6 +2,7 @@
 //! in the client and never enter a snapshot or a replicated component.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use mycelium_client::{
     Camera3d, Ctx, Environment3d, Frame, Light, LightShape, Mat4, Mesh3d, MeshInstance3d, Quat,
@@ -9,6 +10,7 @@ use mycelium_client::{
 };
 use mycelium_core::{Component, ContentSource, Diagnostic, EntityId, Value, World};
 
+use super::pose3d::{Posed, RigInfo};
 use super::{Drawing, number, text};
 
 #[derive(Clone, Copy)]
@@ -38,13 +40,11 @@ impl Drawing {
 
     /// Compose each interpolated local pose once, even when several meshes,
     /// the camera and a light ride on the same moving parent.
-    fn placed3d(
-        &self,
-        world: &World,
-        id: EntityId,
-        alpha: f32,
-        placed: &mut HashMap<EntityId, Mat4>,
-    ) -> Mat4 {
+    fn placed3d(&self, world: &World, id: EntityId, alpha: f32, placed: &mut Placed3d) -> Mat4 {
+        let Placed3d {
+            matrices: placed,
+            posed,
+        } = placed;
         let mut chain = Vec::new();
         let mut next = Some(id);
         let mut matrix = Mat4::IDENTITY;
@@ -57,6 +57,15 @@ impl Drawing {
             next = world.parent(ancestor);
         }
         for ancestor in chain.into_iter().rev() {
+            // A bone attachment's offset is in its bone's space.
+            if let Some(bone) = world
+                .field(ancestor, "bone3d", "bone")
+                .and_then(Value::as_str)
+                && let Some(posed) = world.parent(ancestor).and_then(|parent| posed.get(&parent))
+                && let Some(node) = posed.info.node(bone)
+            {
+                matrix *= posed.globals[node];
+            }
             if let Some(t) = self.local3d(world, ancestor, alpha) {
                 matrix *= Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.position);
             }
@@ -105,7 +114,12 @@ impl Drawing {
                 }
             };
         }
-        let mut placed = HashMap::new();
+        let (posed, mut deformations) = self.pose_models(world, alpha, reports);
+        self.report_unplaced_bones(world, &posed, reports);
+        let mut placed = Placed3d {
+            matrices: HashMap::new(),
+            posed,
+        };
         let component = world.component(camera, "camera3d").expect("active camera");
         let mut fov = number(&component, "fov_y").to_radians();
         if !(fov > 0.0 && fov < std::f32::consts::PI) {
@@ -145,6 +159,7 @@ impl Drawing {
                 entity: id.0,
                 world: self.placed3d(world, id, alpha, &mut placed),
                 mesh,
+                deformation: deformations.remove(&id),
             });
         }
         self.draw_lighting(world, frame, alpha, &mut placed, reports);
@@ -155,7 +170,7 @@ impl Drawing {
         world: &World,
         frame: &mut Frame,
         alpha: f32,
-        placed: &mut HashMap<EntityId, Mat4>,
+        placed: &mut Placed3d,
         reports: &mut Vec<Diagnostic>,
     ) {
         if let Some(id) = world.entities_with(&["environment3d"]).next() {
@@ -232,6 +247,36 @@ impl Drawing {
     }
 }
 
+/// Composed placements for one frame, and the posed models bones attach to.
+pub(super) struct Placed3d {
+    matrices: HashMap<EntityId, Mat4>,
+    posed: HashMap<EntityId, Posed>,
+}
+
+impl Drawing {
+    fn report_unplaced_bones(
+        &mut self,
+        world: &World,
+        posed: &HashMap<EntityId, Posed>,
+        reports: &mut Vec<Diagnostic>,
+    ) {
+        for id in world.entities_with(&["bone3d"]) {
+            let bone = world
+                .field(id, "bone3d", "bone")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let Some(posed) = world.parent(id).and_then(|parent| posed.get(&parent)) else {
+                continue;
+            };
+            if posed.info.node(bone).is_none() {
+                self.once(reports, &format!("bone3d {id} {bone}"), || {
+                    format!("entity {id}: bone3d.bone `{bone}` is not a bone of the parent's model")
+                });
+            }
+        }
+    }
+}
+
 fn local_light(
     component: &Component,
     matrix: Mat4,
@@ -294,6 +339,8 @@ fn local_light(
 #[derive(Default)]
 pub(crate) struct Models {
     paths: HashMap<String, Load>,
+    /// The rigs of loaded models that deform.
+    rigs: HashMap<String, Arc<RigInfo>>,
 }
 
 enum Load {
@@ -304,6 +351,10 @@ enum Load {
 }
 
 impl Models {
+    pub(super) fn rig(&self, path: &str) -> Option<Arc<RigInfo>> {
+        self.rigs.get(path).cloned()
+    }
+
     #[cfg(feature = "editor")]
     pub(crate) fn invalidate(&mut self, path: &str) {
         if let Some(state) = self.paths.get_mut(path) {
@@ -333,6 +384,8 @@ impl Models {
             .filter_map(|id| world.field(id, "mesh3d", "model")?.as_str())
             .filter(|path| !path.is_empty())
             .collect();
+        self.rigs
+            .retain(|path, _| referenced.contains(path.as_str()));
         self.paths.retain(|path, _| {
             let keep = referenced.contains(path.as_str());
             if !keep {
@@ -373,6 +426,13 @@ impl Models {
         for (path, result) in ctx.model_updates() {
             if let Some(state @ Load::Pending) = self.paths.get_mut(&path) {
                 *state = Load::Finished;
+                // A failed replacement keeps the last good model and its rig.
+                if result.is_ok() {
+                    match ctx.model_rig(&path).and_then(RigInfo::new) {
+                        Some(info) => self.rigs.insert(path.clone(), Arc::new(info)),
+                        None => self.rigs.remove(&path),
+                    };
+                }
                 updates.push((path, result));
             }
         }

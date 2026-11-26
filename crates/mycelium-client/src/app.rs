@@ -142,6 +142,14 @@ impl Ctx<'_> {
             .unwrap_or_default()
     }
 
+    /// The rig of the model loaded at `path`: its nodes, joints and clips.
+    /// Empty for a model that does not deform.
+    #[cfg(feature = "render-3d")]
+    pub fn model_rig(&mut self, path: &str) -> Option<std::sync::Arc<sgl_3d::deformation::Rig>> {
+        let (_, scene) = self.graphics().ok()?;
+        scene.loaded_world3d()?.models.rig(path)
+    }
+
     /// Stop an outstanding model decode. Its last successful upload stays available.
     #[cfg(feature = "render-3d")]
     pub fn cancel_model_load(&mut self, path: &str) {

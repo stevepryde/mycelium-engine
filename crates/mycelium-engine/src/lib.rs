@@ -35,6 +35,8 @@ mod web;
 pub use client::run;
 #[cfg(feature = "client")]
 pub use client::run_with_observer;
+#[cfg(all(feature = "client", feature = "render-3d"))]
+pub use draw::ModelRig;
 #[cfg(feature = "client")]
 pub use mycelium_core::{EntityId, Value, World};
 #[cfg(feature = "server")]

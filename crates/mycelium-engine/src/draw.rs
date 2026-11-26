@@ -8,6 +8,10 @@ use mycelium_core::{
 };
 
 #[cfg(feature = "render-3d")]
+mod pose3d;
+#[cfg(feature = "render-3d")]
+pub use pose3d::ModelRig;
+#[cfg(feature = "render-3d")]
 mod scene3d;
 
 /// The components that put something on screen.

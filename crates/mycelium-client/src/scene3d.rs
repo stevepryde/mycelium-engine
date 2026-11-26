@@ -85,6 +85,15 @@ pub struct MeshInstance3d {
     pub entity: u64,
     pub mesh: Mesh3d,
     pub world: Mat4,
+    /// A deforming model's pose. None shows it as bound.
+    pub deformation: Option<Deformation3d>,
+}
+
+/// A rig's joint matrices (`Rig::joint_matrices`) and morph weights.
+#[derive(Clone, Debug, Default)]
+pub struct Deformation3d {
+    pub joints: Vec<Mat4>,
+    pub morph_weights: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +219,10 @@ pub(crate) struct World3d {
 
 struct Placed {
     id: InstanceId,
+    /// Instances of the model's instanced meshes, in transform order.
+    extras: Vec<InstanceId>,
+    /// The model's point and spot lights, in its order.
+    lights: Vec<LightId>,
     visible_this_frame: bool,
 }
 
@@ -312,12 +325,24 @@ impl World3d {
                     .into(),
             );
         }
+        let mut suns = Vec::new();
         for item in &frame.meshes {
-            if let Err(error) = self.place(gpu, item) {
+            if let Err(error) = self.place(gpu, item, &mut suns) {
                 self.faults.insert(
                     Some(item.entity),
                     format!("entity {} mesh3d: {error}", item.entity),
                 );
+            }
+        }
+        // A model's directional lights take the slots the scene left free.
+        if let Some(input) = &mut self.input {
+            let free = input
+                .directional_lights
+                .iter_mut()
+                .skip(frame.lights.len())
+                .filter(|slot| slot.is_none());
+            for (slot, sun) in free.zip(suns) {
+                *slot = Some(sun);
             }
         }
         self.sync_lights(gpu, &frame.local_lights);
@@ -330,9 +355,12 @@ impl World3d {
             if std::mem::take(&mut placed.visible_this_frame) {
                 return true;
             }
-            self.scene
-                .remove_instance(placed.id)
-                .expect("live instance");
+            for id in std::iter::once(placed.id).chain(placed.extras.drain(..)) {
+                self.scene.remove_instance(id).expect("live instance");
+            }
+            for light in placed.lights.drain(..) {
+                self.scene.remove_light(light).expect("live model light");
+            }
             false
         });
         self.models.release_unused(&mut self.scene);
@@ -382,12 +410,21 @@ impl World3d {
         }
     }
 
-    fn place(&mut self, gpu: &Gpu, item: &MeshInstance3d) -> Result<(), sgl_3d::SceneError> {
+    fn place(
+        &mut self,
+        gpu: &Gpu,
+        item: &MeshInstance3d,
+        suns: &mut Vec<sgl_3d::DirectionalLight>,
+    ) -> Result<(), sgl_3d::SceneError> {
+        let mut parts = None;
+        let mut deforms = false;
         let model = match &item.mesh {
             Mesh3d::Model(path) => {
                 let Some(model) = self.models.get(path) else {
                     return Ok(());
                 };
+                parts = self.models.parts(path);
+                deforms = self.models.deforms(path);
                 model
             }
             Mesh3d::Box(color) => self.primitive(gpu, primitive::Shape::Box, *color)?,
@@ -397,13 +434,14 @@ impl World3d {
             pose: item.world,
             ..InstanceState::new(model)
         };
-        match self.instances.entry(item.entity) {
+        let id = match self.instances.entry(item.entity) {
             Entry::Occupied(mut entry) => {
                 let placed = entry.get_mut();
                 if self.scene.instance(placed.id)? != &state {
                     self.scene.set_instance(&gpu.queue, placed.id, state)?;
                 }
                 placed.visible_this_frame = true;
+                placed.id
             }
             Entry::Vacant(entry) => {
                 let id =
@@ -411,9 +449,72 @@ impl World3d {
                         .add_instance(&gpu.device, &gpu.queue, state, Mobility::Moving)?;
                 entry.insert(Placed {
                     id,
+                    extras: Vec::new(),
+                    lights: Vec::new(),
                     visible_this_frame: true,
                 });
+                id
             }
+        };
+        let placed = self.instances.get_mut(&item.entity).expect("just placed");
+        let parts = parts.unwrap_or_default();
+        let wanted = parts.instanced.iter().flat_map(|(model, transforms)| {
+            transforms.iter().map(|transform| InstanceState {
+                pose: item.world * *transform,
+                ..InstanceState::new(*model)
+            })
+        });
+        let mut kept = 0;
+        for state in wanted {
+            match placed.extras.get(kept) {
+                Some(&extra) => {
+                    if self.scene.instance(extra)? != &state {
+                        self.scene.set_instance(&gpu.queue, extra, state)?;
+                    }
+                }
+                None => placed.extras.push(self.scene.add_instance(
+                    &gpu.device,
+                    &gpu.queue,
+                    state,
+                    Mobility::Moving,
+                )?),
+            }
+            kept += 1;
+        }
+        for extra in placed.extras.drain(kept..) {
+            self.scene.remove_instance(extra)?;
+        }
+        let mut lit = 0;
+        for (light, transform) in &parts.lights {
+            match light.place(item.world * *transform) {
+                sgl_3d::asset::PlacedLight::Directional(sun) => suns.push(sun),
+                sgl_3d::asset::PlacedLight::Local(light) => {
+                    match placed.lights.get(lit) {
+                        Some(&id) => {
+                            if self.scene.light(id)? != &light {
+                                self.scene.set_light(&gpu.queue, id, light)?;
+                            }
+                        }
+                        None => placed.lights.push(self.scene.add_light(
+                            &gpu.device,
+                            &gpu.queue,
+                            light,
+                        )?),
+                    }
+                    lit += 1;
+                }
+            }
+        }
+        for light in placed.lights.drain(lit..) {
+            self.scene.remove_light(light)?;
+        }
+        if let Some(deformation) = item.deformation.as_ref().filter(|_| deforms) {
+            self.scene.set_instance_deformation(
+                &gpu.queue,
+                id,
+                &deformation.joints,
+                &deformation.morph_weights,
+            )?;
         }
         Ok(())
     }
@@ -609,6 +710,7 @@ mod tests {
             entity: 1,
             mesh: Mesh3d::Box([1., 0., 0., 1.]),
             world: Mat4::from_translation(Vec3::new(0., 0., -3.)),
+            deformation: None,
         });
         frame.push_screen(
             0.,

@@ -1,17 +1,36 @@
 //! Self-contained GLBs shared by all entities that draw the same content path.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::{cell::Cell, rc::Rc};
 
+use sgl_3d::asset::{Asset, CpuMesh, LightPlacement, PunctualLight};
+use sgl_3d::glam::Mat4;
 use sgl_3d::{
-    MaterialId, ModelId, ModelMesh, PreparedModel, PreparedModelOptions, Scene, asset::Asset,
+    MaterialId, ModelId, ModelMesh, PreparedModel, PreparedModelOptions, Scene, deformation::Rig,
 };
 use wgpu::{Device, Queue};
 
 struct Loaded {
     id: ModelId,
     materials: Vec<MaterialId>,
+    /// Empty for a model that does not deform.
+    rig: Arc<Rig>,
+    parts: Arc<Parts>,
+    /// Whether a mesh is skinned or morphed, so instances take a pose.
+    deforms: bool,
+}
+
+/// What an entity drawing a model places besides the model itself.
+#[derive(Default)]
+pub(crate) struct Parts {
+    /// Each `EXT_mesh_gpu_instancing` mesh, with its transforms in the
+    /// model's space.
+    pub(crate) instanced: Vec<(ModelId, Vec<Mat4>)>,
+    /// Its `KHR_lights_punctual` lights, each with its transform in the
+    /// model's space.
+    pub(crate) lights: Vec<(PunctualLight, Mat4)>,
 }
 
 type Update = (String, Result<(), String>);
@@ -26,6 +45,8 @@ pub(crate) struct Models3d {
     // Instances from the last submitted frame can still use these until
     // World3d has reconciled the next frame's entity placements.
     retired: Vec<Loaded>,
+    /// Instanced meshes a replacement superseded.
+    retired_models: Vec<ModelId>,
     // Replacing a slot detaches the previous decode. A late completion can
     // never install older bytes, even after a newer request failed.
     #[cfg(target_arch = "wasm32")]
@@ -35,6 +56,19 @@ pub(crate) struct Models3d {
 impl Models3d {
     pub(crate) fn get(&self, path: &str) -> Option<ModelId> {
         self.loaded.get(path).map(|model| model.id)
+    }
+
+    pub(crate) fn deforms(&self, path: &str) -> bool {
+        self.loaded.get(path).is_some_and(|model| model.deforms)
+    }
+
+    pub(crate) fn parts(&self, path: &str) -> Option<Arc<Parts>> {
+        self.loaded.get(path).map(|model| Arc::clone(&model.parts))
+    }
+
+    /// The nodes, joints and clips that pose the model at `path`.
+    pub(crate) fn rig(&self, path: &str) -> Option<Arc<Rig>> {
+        self.loaded.get(path).map(|model| Arc::clone(&model.rig))
     }
 
     /// A newer source read failed or the path is no longer referenced.
@@ -53,8 +87,18 @@ impl Models3d {
 
     /// Called after old instances have been removed or pointed at new models.
     pub(crate) fn release_unused(&mut self, scene: &mut Scene) {
+        for model in self.retired_models.drain(..) {
+            scene
+                .remove_model(model)
+                .expect("unreferenced instanced model");
+        }
         for retired in self.retired.drain(..) {
             scene.remove_model(retired.id).expect("unreferenced model");
+            for &(model, _) in &retired.parts.instanced {
+                scene
+                    .remove_model(model)
+                    .expect("unreferenced instanced model");
+            }
             for material in retired.materials {
                 scene
                     .remove_material(material)
@@ -74,7 +118,17 @@ impl Models3d {
     ) {
         let result = check_glb(&bytes)
             .and_then(|()| sgl_3d::asset::load_slice(&bytes))
-            .and_then(|asset| install(&mut self.loaded, scene, device, queue, path, asset));
+            .and_then(|asset| {
+                install(
+                    &mut self.loaded,
+                    &mut self.retired_models,
+                    scene,
+                    device,
+                    queue,
+                    path,
+                    asset,
+                )
+            });
         self.updates
             .push((path.to_owned(), result.map_err(|e| e.to_string())));
     }
@@ -112,8 +166,17 @@ impl Models3d {
             let Some(result) = finished.take() else {
                 return true;
             };
-            let result = result
-                .and_then(|asset| install(&mut self.loaded, scene, device, queue, path, asset));
+            let result = result.and_then(|asset| {
+                install(
+                    &mut self.loaded,
+                    &mut self.retired_models,
+                    scene,
+                    device,
+                    queue,
+                    path,
+                    asset,
+                )
+            });
             self.updates
                 .push((path.clone(), result.map_err(|e| e.to_string())));
             false
@@ -132,49 +195,99 @@ fn check_glb(bytes: &[u8]) -> sgl_3d::asset::Result<()> {
 
 fn install(
     loaded: &mut HashMap<String, Loaded>,
+    retired_models: &mut Vec<ModelId>,
     scene: &mut Scene,
     device: &Device,
     queue: &Queue,
     path: &str,
     asset: Asset,
 ) -> sgl_3d::asset::Result<()> {
-    if !asset.instanced.is_empty() {
-        return Err("export ordinary mesh nodes instead of EXT_mesh_gpu_instancing".into());
-    }
-    if asset.meshes.iter().any(|m| !m.deformation.is_rigid()) {
-        return Err("export static geometry without skinning or morph targets".into());
-    }
-
     let materials = scene.add_materials(device, queue, &asset.materials, &asset.images)?;
-    let meshes = asset
-        .meshes
-        .into_iter()
-        .map(|mesh| ModelMesh {
-            vertices: mesh.vertices,
-            indices: mesh.indices,
-            material: materials[mesh.material],
-            deformation: mesh.deformation,
-        })
-        .collect();
     let options = PreparedModelOptions {
         ray_data: scene.ray_data(),
     };
-    let installed = PreparedModel::with_options(meshes, options).and_then(|model| {
-        if let Some(previous) = loaded.get(path) {
-            // SGL replaces in place only after the new geometry fits. All
-            // live instances keep their identity, placement, and ModelId.
-            scene.set_model(device, queue, previous.id, model)?;
-            Ok(previous.id)
-        } else {
-            scene.add_model(device, queue, model)
+    let prepare = |meshes: Vec<CpuMesh>| {
+        let meshes = meshes
+            .into_iter()
+            .map(|mesh| ModelMesh {
+                vertices: mesh.vertices,
+                indices: mesh.indices,
+                material: materials[mesh.material],
+                deformation: mesh.deformation,
+            })
+            .collect();
+        PreparedModel::with_options(meshes, options)
+    };
+    let deforms = asset.meshes.iter().any(|mesh| !mesh.deformation.is_rigid());
+    let mut instanced = Vec::new();
+    let mut failed = None;
+    for mesh in asset.instanced {
+        let transforms = mesh
+            .nodes
+            .into_iter()
+            .flat_map(|node| node.transforms)
+            .collect();
+        match prepare(mesh.meshes).and_then(|model| scene.add_model(device, queue, model)) {
+            Ok(model) => instanced.push((model, transforms)),
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
         }
-    });
+    }
+    let installed = match failed {
+        Some(error) => Err(error),
+        None => prepare(asset.meshes).and_then(|model| {
+            if let Some(previous) = loaded.get(path) {
+                // SGL replaces in place only after the new geometry fits. All
+                // live instances keep their identity, placement, and ModelId.
+                scene.set_model(device, queue, previous.id, model)?;
+                Ok(previous.id)
+            } else {
+                scene.add_model(device, queue, model)
+            }
+        }),
+    };
     let unused = match installed {
-        Ok(id) => loaded
-            .insert(path.to_owned(), Loaded { id, materials })
-            .map(|previous| previous.materials)
-            .unwrap_or_default(),
-        Err(_) => materials,
+        Ok(id) => {
+            let lights = asset
+                .lights
+                .placements
+                .iter()
+                .map(
+                    |LightPlacement {
+                         light, transform, ..
+                     }| {
+                        (asset.lights.definitions[*light].clone(), *transform)
+                    },
+                )
+                .collect();
+            let parts = Arc::new(Parts { instanced, lights });
+            let rig = Arc::new(asset.rig);
+            let previous = loaded.insert(
+                path.to_owned(),
+                Loaded {
+                    id,
+                    materials,
+                    rig,
+                    parts,
+                    deforms,
+                },
+            );
+            previous.map_or_else(Vec::new, |previous| {
+                // Placements move to the new instanced models before these go.
+                retired_models.extend(previous.parts.instanced.iter().map(|&(model, _)| model));
+                previous.materials
+            })
+        }
+        Err(_) => {
+            for (model, _) in instanced {
+                scene
+                    .remove_model(model)
+                    .expect("a model just added has no instances");
+            }
+            materials
+        }
     };
     // No mesh references these materials. Their last use also releases
     // their image textures in SGL.

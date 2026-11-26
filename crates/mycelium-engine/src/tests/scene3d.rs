@@ -326,3 +326,310 @@ fn reloading_a_light_prefab_adds_updates_and_removes_its_light_in_the_frame() {
 
     assert_eq!(reload(EMPTY), unlit, "removed light still draws");
 }
+
+/// A two-bone column, one metre per bone, rising from the origin. `bend`
+/// turns the upper bone a quarter turn towards +X over one second.
+fn bending_column() -> Vec<u8> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut joints: Vec<[u16; 4]> = Vec::new();
+    let mut indices: Vec<u16> = Vec::new();
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        ([-1., 0., 0.], [0., 0., 1.], [0., 1., 0.]),
+        ([0., 1., 0.], [0., 0., 1.], [1., 0., 0.]),
+        ([0., -1., 0.], [1., 0., 0.], [0., 0., 1.]),
+        ([0., 0., 1.], [1., 0., 0.], [0., 1., 0.]),
+        ([0., 0., -1.], [0., 1., 0.], [1., 0., 0.]),
+    ];
+    for (joint, base) in [(0u16, 0f32), (1, 1.)] {
+        for (normal, u, v) in faces {
+            let first = positions.len() as u16;
+            for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+                let p: [f32; 3] = std::array::from_fn(|i| 0.25 * (normal[i] + a * u[i] + b * v[i]));
+                positions.push([p[0], base + 0.5 + 2. * p[1], p[2]]);
+                normals.push(normal);
+                joints.push([joint, 0, 0, 0]);
+            }
+            indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        }
+    }
+    let weights = vec![[1f32, 0., 0., 0.]; positions.len()];
+    let identity = [
+        1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    let mut tip = identity;
+    tip[13] = -1.;
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut view = |bytes: &[u8]| {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+        bin.extend_from_slice(bytes);
+        views.len() - 1
+    };
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let flat = |rows: &[[f32; 3]]| floats(&rows.concat());
+    let position = view(&flat(&positions));
+    let normal = view(&flat(&normals));
+    let joint = view(
+        &joints
+            .concat()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let weight = view(&floats(&weights.concat()));
+    let index = view(
+        &indices
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let bind = view(&floats(&[identity, tip].concat()));
+    let times = view(&floats(&[0., 1.]));
+    let turns = view(&floats(&[0., 0., 0., 1., 0., 0., -half, half]));
+    let count = positions.len();
+    let document = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "Root", "children": [2]},
+            {"name": "Column", "mesh": 0, "skin": 0},
+            {"name": "Tip", "translation": [0., 1., 0.]},
+        ],
+        "skins": [{"joints": [0, 2], "inverseBindMatrices": 5}],
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0, "NORMAL": 1, "JOINTS_0": 2, "WEIGHTS_0": 3},
+            "indices": 4,
+            "material": 0,
+        }]}],
+        "materials": [{"pbrMetallicRoughness": {
+            "baseColorFactor": [1., 1., 1., 1.], "metallicFactor": 0., "roughnessFactor": 1.,
+        }}],
+        "animations": [{
+            "name": "bend",
+            "channels": [{"sampler": 0, "target": {"node": 2, "path": "rotation"}}],
+            "samplers": [{"input": 6, "output": 7, "interpolation": "LINEAR"}],
+        }],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": views,
+        "accessors": [
+            {"bufferView": position, "componentType": 5126, "count": count, "type": "VEC3",
+             "min": [-0.25, 0., -0.25], "max": [0.25, 2., 0.25]},
+            {"bufferView": normal, "componentType": 5126, "count": count, "type": "VEC3"},
+            {"bufferView": joint, "componentType": 5123, "count": count, "type": "VEC4"},
+            {"bufferView": weight, "componentType": 5126, "count": count, "type": "VEC4"},
+            {"bufferView": index, "componentType": 5123, "count": indices.len(), "type": "SCALAR"},
+            {"bufferView": bind, "componentType": 5126, "count": 2, "type": "MAT4"},
+            {"bufferView": times, "componentType": 5126, "count": 2, "type": "SCALAR",
+             "min": [0.], "max": [1.]},
+            {"bufferView": turns, "componentType": 5126, "count": 2, "type": "VEC4"},
+        ],
+    });
+    container(&document, bin)
+}
+
+/// A GLB holding `document` and its binary buffer.
+fn container(document: &Json, mut bin: Vec<u8>) -> Vec<u8> {
+    let mut text = serde_json::to_vec(document).unwrap();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let mut glb = Vec::new();
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&((12 + 8 + text.len() + 8 + bin.len()) as u32).to_le_bytes());
+    glb.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&text);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"BIN\0");
+    glb.extend_from_slice(&bin);
+    glb
+}
+
+#[test]
+fn a_clip_bends_a_skinned_model_and_carries_a_bone_attachment() {
+    // Camera one metre up, five back: 27.7 pixels per metre at the column.
+    let files = MemorySource::new()
+        .with(
+            "game.ron",
+            r##"(start_scene:"room", canvas:(160,160), background:"#000000")"##,
+        )
+        .with(
+            "room.prefab.ron",
+            r##"(children:[
+            (components:(camera3d:(), transform3d:(position:(0,1,5)))),
+            (components:(directional_light3d:(illuminance:6.0))),
+            (components:(mesh3d:(model:"art/column.glb"), transform3d:()), children:[
+                (components:(animation3d:(clip:"bend", normalized:true, loop:false, speed:0.0))),
+                (components:(bone3d:(bone:"Tip"), mesh3d:(shape:"sphere", color:"#00ff00"),
+                    transform3d:(position:(0,1.3,0), scale:(0.3,0.3,0.3)))),
+            ]),
+        ])"##,
+        )
+        .with("art/column.glb", bending_column());
+    let mut game = Game::new(Arc::new(files), "game/".into(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    let lit = |image: &Capture, x, y| {
+        let [r, g, b, _] = image.pixel(x, y).unwrap();
+        u32::from(r) + u32::from(g) + u32::from(b) > 60
+    };
+    let green = |image: &Capture, x, y| {
+        let [r, g, b, _] = image.pixel(x, y).unwrap();
+        g > 60 && r < g / 2 && b < g / 2
+    };
+
+    client.advance(&mut game, Duration::ZERO);
+    let upright = client.capture().unwrap();
+    assert!(lit(&upright, 80, 66), "the upper bone stands at rest");
+    assert!(!lit(&upright, 96, 80), "nothing beside the joint at rest");
+    assert!(green(&upright, 80, 44), "the sphere rides above the tip");
+
+    let clip = game
+        .process
+        .world
+        .entities_with(&["animation3d"])
+        .next()
+        .unwrap();
+    let world = &mut game.process.world;
+    world
+        .set_field(clip, "animation3d", "time", Value::Float(1.0))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let bent = client.capture().unwrap();
+    assert!(!lit(&bent, 80, 66), "the upper bone left its rest place");
+    assert!(lit(&bent, 96, 80), "the upper bone lies along +X");
+    assert!(green(&bent, 116, 80), "the sphere followed the tip bone");
+
+    let world = &mut game.process.world;
+    world
+        .set_field(
+            clip,
+            "animation3d",
+            "exclude",
+            Value::List(vec![Value::Str("Tip".into())]),
+        )
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let excluded = client.capture().unwrap();
+    assert!(
+        lit(&excluded, 80, 66),
+        "an excluded bone keeps its rest pose"
+    );
+    assert!(!lit(&excluded, 96, 80), "an excluded bone does not bend");
+    let reports = game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}
+
+/// A half-metre white quad facing +Z, instanced at x = -1 and x = +1, and a
+/// red point light a metre in front of the origin: the model's only light.
+fn instanced_quads_with_a_light() -> Vec<u8> {
+    let floats = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    for bytes in [
+        floats(&[
+            -0.25, -0.25, 0., 0.25, -0.25, 0., 0.25, 0.25, 0., -0.25, 0.25, 0.,
+        ]),
+        floats(&[0., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0., 1.]),
+        [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+        floats(&[-1., 0., 0., 1., 0., 0.]),
+    ] {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+        bin.extend_from_slice(&bytes);
+    }
+    let document = json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": ["EXT_mesh_gpu_instancing", "KHR_lights_punctual"],
+        "extensions": {"KHR_lights_punctual": {"lights": [
+            {"type": "point", "color": [1., 0., 0.], "intensity": 3., "range": 6.},
+        ]}},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"mesh": 0, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 3}}}},
+            {"translation": [0., 0., 1.], "extensions": {"KHR_lights_punctual": {"light": 0}}},
+        ],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {
+            "baseColorFactor": [1., 1., 1., 1.], "metallicFactor": 0., "roughnessFactor": 1.,
+        }}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": views,
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+             "min": [-0.25, -0.25, 0.], "max": [0.25, 0.25, 0.]},
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "VEC3"},
+        ],
+    });
+    container(&document, bin)
+}
+
+#[test]
+fn a_model_places_its_instanced_meshes_and_lights_with_its_entity() {
+    // 27.7 pixels per metre at the quads; the entity sits half a metre up.
+    let files = MemorySource::new()
+        .with(
+            "game.ron",
+            r##"(start_scene:"room", canvas:(160,160), background:"#000000")"##,
+        )
+        .with(
+            "room.prefab.ron",
+            r##"(children:[
+            (components:(camera3d:(), transform3d:(position:(0,0,5)))),
+            (components:(environment3d:(ambient:0.0))),
+            (components:(mesh3d:(model:"art/pair.glb"), transform3d:(position:(0,0.5,0)))),
+        ])"##,
+        )
+        .with("art/pair.glb", instanced_quads_with_a_light());
+    let mut game = Game::new(Arc::new(files), "game/".into(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    client.advance(&mut game, Duration::ZERO);
+    let image = client.capture().unwrap();
+    for (x, y) in [(52, 66), (108, 66)] {
+        let [r, g, b, _] = image.pixel(x, y).unwrap();
+        assert!(
+            r > 40 && g < r / 3 && b < r / 3,
+            "no red-lit instance at ({x},{y}): {r},{g},{b}"
+        );
+    }
+    assert_eq!(
+        image.pixel(80, 66),
+        image.pixel(4, 4),
+        "nothing between the instances"
+    );
+    let reports = game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}

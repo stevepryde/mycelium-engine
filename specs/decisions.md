@@ -202,3 +202,14 @@ a new one instead of rewriting it.
   the one ordered channel keep an edit ahead of the tool call that follows
   it, where a fetch could arrive behind it. A WebSocket on loopback is open
   to every site a browser visits unless its origin is checked.
+- **D-44** Skeletal animation is data. A model's clips play through
+  replicated `animation3d` children: the engine advances their time and
+  weight where the world has authority, and the client samples, layers and
+  masks them with SGL each frame. Bones place entities (`bone3d`) and take
+  turns (`bone_rotation3d`) only in presentation. The simulation never
+  evaluates a pose. A model loads as SGL loads it: skins, morph targets,
+  clips, GPU instancing and lights.
+  *Why:* SGL leaves transitions, masks and layer order to the game, and a
+  server build compiles no SGL3D. Gameplay that needs a hand or blade uses
+  its own data, as a sampled hit window does. `ModelRig` poses an entity
+  without a GPU for tests and checks.

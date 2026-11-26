@@ -180,6 +180,7 @@ fn depth_and_screen_hud_survive_capture_and_instance_removal() {
                     world: Mat4::from_translation(Vec3::new(x, 0., z))
                         * Mat4::from_scale(Vec3::splat(scale)),
                     mesh,
+                    deformation: None,
                 });
             }
             frame.push_screen(0., Drawable::text("HUD", Vec2::new(10., 4.), 16., WHITE));
