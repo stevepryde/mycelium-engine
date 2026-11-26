@@ -163,6 +163,7 @@ fn depth_and_screen_hud_survive_capture_and_instance_removal() {
             frame.scene3d.lights.push(Sun3d {
                 direction: Vec3::NEG_Z,
                 illuminance: self.illuminance,
+                shadow_distance: 0.,
                 color: [1.; 3],
             });
             for (entity, x, z, mesh) in [

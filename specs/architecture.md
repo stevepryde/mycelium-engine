@@ -47,6 +47,13 @@ issues, not in these files.
   `sgl-3d` through `render-3d` ([D-5](decisions.md)). Both use the same
   world and authoring tools. A client using a 3D camera must still draw
   screen-space 2D items.
+- **ARCH-11** Mycelium must work toward exposing the full SGL feature set
+  through authored content, Nybl and engine tools. Once the engine supports
+  a feature, using it in a game must require no game-specific Rust.
+  Features that SGL can change at runtime must support adding, changing and
+  removing their authored configuration while the development client runs.
+  For settings that require backend initialization, document when they apply
+  and what needs to restart.
 
 ## Stack
 

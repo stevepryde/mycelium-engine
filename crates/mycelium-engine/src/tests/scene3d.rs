@@ -275,3 +275,54 @@ fn live_graphics_settings_smooth_an_existing_mesh_silhouette() {
         "removing settings should restore the original silhouette"
     );
 }
+
+#[test]
+fn reloading_a_light_prefab_adds_updates_and_removes_its_light_in_the_frame() {
+    const PATH: &str = "lights.prefab.ron";
+    const EMPTY: &str = "()";
+    const RED: &str = r##"(children:[(components:(
+        transform3d:(position:(0,0,2)),
+        light3d:(color:"#ff0000", intensity:40, range:5),
+    ))])"##;
+
+    let mut game = game(&[
+        ("game.ron", r#"(start_scene:"room", canvas:(160,100))"#),
+        (
+            "room.prefab.ron",
+            r#"(children:[
+                (components:(camera3d:(), transform3d:(position:(0,0,5)))),
+                (components:(environment3d:(ambient:0))),
+                (components:(mesh3d:())),
+                (prefab:"lights"),
+            ])"#,
+        ),
+        (PATH, EMPTY),
+    ]);
+    let mut client = Headless::new(&game.config).expect("3D lighting needs a headless GPU");
+    client.advance(&mut game, Duration::ZERO);
+    let pixel = |client: &mut Headless| client.capture().unwrap().pixel(80, 50).unwrap();
+    let unlit = pixel(&mut client);
+
+    let mut reload = |content: &str| {
+        game.process.source = Arc::new(MemorySource::new().with(PATH, content.as_bytes()));
+        game.process
+            .tools
+            .inbox
+            .push_back(Event::FilesChanged(vec![format!("game/{PATH}")]));
+        client.advance(&mut game, Duration::ZERO);
+        pixel(&mut client)
+    };
+    let [r, g, b, _] = reload(RED);
+    assert!(
+        r > 100 && r.saturating_sub(g) > 60 && r.saturating_sub(b) > 60,
+        "no red illumination: {r},{g},{b}"
+    );
+
+    let [r, g, b, _] = reload(&RED.replace("#ff0000", "#0000ff"));
+    assert!(
+        b > 100 && b.saturating_sub(r) > 60 && b.saturating_sub(g) > 60,
+        "no blue illumination: {r},{g},{b}"
+    );
+
+    assert_eq!(reload(EMPTY), unlit, "removed light still draws");
+}

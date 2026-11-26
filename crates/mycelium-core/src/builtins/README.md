@@ -49,8 +49,12 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | `camera3d` | `fov_y` | `Float` | `60.0` | Perspective vertical field of view in degrees. The lowest camera entity id is active. |
 | `directional_light3d` | `color` | `Str` | `"#ffffff"` | Light colour. |
 | | `illuminance` | `Float` | π | Strength of the directional light. |
+| | `shadow_distance` | `Float` | `0.0` | Directional shadow depth in metres. Zero disables shadows. |
 | `graphics3d` | `resolution` | `Str` | `"canvas"` | Authored resolution (`"canvas"`) or physical presentation pixels (`"native"`, or capped at `"720p"` or `"1080p"`). The lowest settings entity ID wins. |
 | | `smaa` | `Str` | `"off"` | 3D edge smoothing. Select `"low"`, `"medium"`, `"high"` or `"ultra"` to enable it. |
+
+The [3D guide](../../../../docs/guide/3d.md#light-a-scene) describes the
+replicated `light3d` and `environment3d` components.
 
 ## Movement and collision
 

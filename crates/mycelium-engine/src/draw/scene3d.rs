@@ -4,10 +4,10 @@
 use std::collections::{HashMap, HashSet};
 
 use mycelium_client::{
-    Camera3d, Ctx, Frame, Mat4, Mesh3d, MeshInstance3d, Quat, Resolution3d, SmaaQuality, Sun3d,
-    Vec3,
+    Camera3d, Ctx, Environment3d, Frame, Light, LightShape, Mat4, Mesh3d, MeshInstance3d, Quat,
+    Resolution3d, SmaaQuality, Sun3d, Vec3, srgb_to_linear,
 };
-use mycelium_core::{ContentSource, Diagnostic, EntityId, World};
+use mycelium_core::{Component, ContentSource, Diagnostic, EntityId, Value, World};
 
 use super::{Drawing, number, text};
 
@@ -147,6 +147,30 @@ impl Drawing {
                 mesh,
             });
         }
+        self.draw_lighting(world, frame, alpha, &mut placed, reports);
+    }
+
+    fn draw_lighting(
+        &mut self,
+        world: &World,
+        frame: &mut Frame,
+        alpha: f32,
+        placed: &mut HashMap<EntityId, Mat4>,
+        reports: &mut Vec<Diagnostic>,
+    ) {
+        if let Some(id) = world.entities_with(&["environment3d"]).next() {
+            let env = world
+                .component(id, "environment3d")
+                .expect("environment entity");
+            frame.scene3d.environment = Some(Environment3d {
+                sky_color: self.environment_color(id, &env, "sky_color", reports),
+                ground_color: self.environment_color(id, &env, "ground_color", reports),
+                fog_color: self.environment_color(id, &env, "fog_color", reports),
+                ambient: number(&env, "ambient").max(0.),
+                fog_density: number(&env, "fog_density").max(0.),
+                bloom: number(&env, "bloom").clamp(0., 1.),
+            });
+        }
         for id in world.entities_with(&["directional_light3d"]) {
             let component = world
                 .component(id, "directional_light3d")
@@ -162,7 +186,7 @@ impl Drawing {
                 });
                 continue;
             }
-            let matrix = self.placed3d(world, id, alpha, &mut placed);
+            let matrix = self.placed3d(world, id, alpha, placed);
             let Some(direction) = matrix.transform_vector3(Vec3::NEG_Z).try_normalize() else {
                 continue;
             };
@@ -170,9 +194,101 @@ impl Drawing {
                 direction,
                 color: [r, g, b],
                 illuminance,
+                shadow_distance: number(&component, "shadow_distance").max(0.),
             });
         }
+        for id in world.entities_with(&["light3d"]) {
+            let component = world.component(id, "light3d").expect("light entity");
+            if number(&component, "intensity") == 0. {
+                continue;
+            }
+            let Some([r, g, b, _]) = self.color(id, "light3d", &component, reports) else {
+                continue;
+            };
+            let matrix = self.placed3d(world, id, alpha, placed);
+            match local_light(&component, matrix, [r, g, b].map(srgb_to_linear)) {
+                Ok(light) => frame.scene3d.local_lights.push((id.0, light)),
+                Err(problem) => self.once(reports, &format!("light3d {id} {problem}"), || {
+                    format!("entity {id} light3d: {problem}")
+                }),
+            }
+        }
     }
+
+    fn environment_color(
+        &mut self,
+        id: EntityId,
+        component: &Component,
+        field: &str,
+        reports: &mut Vec<Diagnostic>,
+    ) -> [f32; 3] {
+        if let Some([r, g, b, _]) = super::parse_color(text(component, field)) {
+            return [r, g, b];
+        }
+        self.once(reports, &format!("environment3d.{field}"), || {
+            format!("entity {id}: environment3d.{field} must be a hex color")
+        });
+        [1.; 3]
+    }
+}
+
+fn local_light(
+    component: &Component,
+    matrix: Mat4,
+    color: [f32; 3],
+) -> Result<Light, &'static str> {
+    let intensity = number(component, "intensity");
+    let range = number(component, "range");
+    let radius = number(component, "radius");
+    let fog_energy = number(component, "fog_energy");
+    let position = matrix.transform_point3(Vec3::ZERO);
+    if !position.is_finite()
+        || ![intensity, range, radius, fog_energy]
+            .into_iter()
+            .all(f32::is_finite)
+        || intensity < 0.
+        || range <= 0.
+        || radius < 0.
+        || fog_energy < 0.
+    {
+        return Err(
+            "expected a finite position, positive range, and nonnegative intensity, radius and fog energy",
+        );
+    }
+    let shape = match text(component, "shape") {
+        "point" => LightShape::Point { radius },
+        "spot" => {
+            let inner_angle = number(component, "inner_angle").to_radians();
+            let outer_angle = number(component, "outer_angle").to_radians();
+            let direction = matrix
+                .transform_vector3(Vec3::NEG_Z)
+                .try_normalize()
+                .ok_or("spotlight needs a nonzero direction")?;
+            if !(0. <= inner_angle
+                && inner_angle <= outer_angle
+                && outer_angle < std::f32::consts::FRAC_PI_2)
+            {
+                return Err("spotlight needs 0 <= inner_angle <= outer_angle < 90 degrees");
+            }
+            LightShape::Spot {
+                direction,
+                inner_angle,
+                outer_angle,
+                radius,
+            }
+        }
+        _ => return Err("shape must be point or spot"),
+    };
+    Ok(Light {
+        position,
+        color,
+        intensity,
+        range,
+        shape,
+        fog_energy,
+        casts_shadow: component.get("casts_shadow").and_then(Value::as_bool) == Some(true),
+        ..Default::default()
+    })
 }
 
 #[derive(Default)]

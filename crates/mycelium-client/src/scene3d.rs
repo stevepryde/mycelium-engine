@@ -8,8 +8,13 @@ use sgl_2d::canvas::blit::SCENE_FORMAT;
 use sgl_2d::canvas::sprite::SpritePass;
 use sgl_2d::canvas::{Camera, DrawList, Gpu, LightingSpace, fit_fractional, srgb_to_linear};
 use sgl_3d::glam::{Mat4, Vec3};
-use sgl_3d::settings::{Antialiasing, RenderPreset, SceneResolution, Settings};
-use sgl_3d::{FrameInput, InstanceId, InstanceState, MaterialId, Mobility, ModelId, ViewOutput};
+use sgl_3d::settings::{Antialiasing, Bloom, RenderPreset, SceneResolution, Settings};
+use sgl_3d::{
+    DirectionalShadow, Fog, FrameInput, HemisphereLight, InstanceId, InstanceState, LightId,
+    MaterialId, Mobility, ModelId, ViewOutput,
+};
+
+pub use sgl_3d::{Light, LightShape};
 
 pub use sgl_3d::settings::SmaaQuality;
 
@@ -88,6 +93,19 @@ pub struct Sun3d {
     pub direction: Vec3,
     pub color: [f32; 3],
     pub illuminance: f32,
+    /// Maximum shadow depth in metres. Zero disables shadows.
+    pub shadow_distance: f32,
+}
+
+/// Environment colors are sRGB. The renderer converts them to linear light.
+#[derive(Clone, Copy, Debug)]
+pub struct Environment3d {
+    pub sky_color: [f32; 3],
+    pub ground_color: [f32; 3],
+    pub ambient: f32,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
+    pub bloom: f32,
 }
 
 /// Canvas uses authored pixels. Other modes fit the canvas aspect ratio to
@@ -111,6 +129,9 @@ pub struct SceneFrame3d {
     pub meshes: Vec<MeshInstance3d>,
     /// SGL draws the first two directional lights.
     pub lights: Vec<Sun3d>,
+    /// Local SGL lights keyed by Mycelium entity id, with linear RGB colors.
+    pub local_lights: Vec<(u64, Light)>,
+    pub environment: Option<Environment3d>,
     pub background: [f32; 3],
 }
 
@@ -121,17 +142,34 @@ impl SceneFrame3d {
         self.camera = None;
         self.meshes.clear();
         self.lights.clear();
+        self.local_lights.clear();
+        self.environment = None;
         self.background = [0.; 3];
     }
 
     fn view_input(&self, canvas: (u32, u32)) -> Option<FrameInput> {
         let mut input = FrameInput::new(self.camera?.render_camera(canvas)?);
         input.backdrop = sgl_3d::Backdrop::Color(self.background.map(srgb_to_linear));
-        input.hemisphere_light = sgl_3d::HemisphereLight {
+        input.hemisphere_light = HemisphereLight {
             sky_color: [1., 1., 1.],
             ground_color: [0.45, 0.45, 0.45],
             intensity: 0.45,
         };
+        if let Some(environment) = self.environment {
+            input.hemisphere_light = HemisphereLight {
+                sky_color: environment.sky_color.map(srgb_to_linear),
+                ground_color: environment.ground_color.map(srgb_to_linear),
+                intensity: environment.ambient,
+            };
+            input.atmosphere = environment.fog_density > 0.;
+            input.fog = Fog {
+                albedo: environment.fog_color.map(srgb_to_linear),
+                density: environment.fog_density,
+                ambient: 0.3,
+                ..Default::default()
+            };
+            input.bloom.intensity = environment.bloom;
+        }
         for (slot, sun) in input.directional_lights.iter_mut().zip(&self.lights) {
             *slot = sun
                 .direction
@@ -140,6 +178,10 @@ impl SceneFrame3d {
                     direction,
                     color: sun.color.map(srgb_to_linear),
                     illuminance: sun.illuminance,
+                    shadow: (sun.shadow_distance > 0.).then_some(DirectionalShadow {
+                        distance: sun.shadow_distance,
+                        cascades: 2,
+                    }),
                     ..Default::default()
                 });
         }
@@ -152,6 +194,7 @@ pub(crate) struct World3d {
     pub(crate) models: Models3d,
     pub(crate) reports: Vec<String>,
     faults: HashMap<Option<u64>, String>,
+    lights: HashMap<u64, LightId>,
     renderer: sgl_3d::Renderer,
     view: sgl_3d::View,
     settings: Settings,
@@ -206,6 +249,7 @@ impl World3d {
             models: Models3d::default(),
             reports: Vec::new(),
             faults: HashMap::new(),
+            lights: HashMap::new(),
             renderer,
             view,
             settings,
@@ -250,6 +294,14 @@ impl World3d {
             }
             None => Antialiasing::Off,
         };
+        self.settings.bloom = if frame
+            .environment
+            .is_some_and(|environment| environment.bloom > 0.)
+        {
+            Bloom::On
+        } else {
+            Bloom::Off
+        };
         self.input = frame.view_input(canvas);
         let previous_faults = std::mem::take(&mut self.faults);
         if frame.camera.is_some() && self.input.is_none() {
@@ -268,6 +320,7 @@ impl World3d {
                 );
             }
         }
+        self.sync_lights(gpu, &frame.local_lights);
         for (source, error) in &self.faults {
             if previous_faults.get(source) != Some(error) {
                 self.reports.push(error.clone());
@@ -295,6 +348,38 @@ impl World3d {
                 .expect("unused primitive material");
             false
         });
+    }
+
+    fn sync_lights(&mut self, gpu: &Gpu, lights: &[(u64, Light)]) {
+        self.lights.retain(|entity, id| {
+            if lights.iter().any(|(current, _)| current == entity) {
+                return true;
+            }
+            self.scene.remove_light(*id).expect("live light");
+            false
+        });
+        for &(entity, light) in lights {
+            let result = match self.lights.entry(entity) {
+                Entry::Occupied(entry) => {
+                    let id = *entry.get();
+                    if self.scene.light(id).is_ok_and(|current| *current == light) {
+                        continue;
+                    }
+                    self.scene.set_light(&gpu.queue, id, light)
+                }
+                Entry::Vacant(entry) => {
+                    self.scene
+                        .add_light(&gpu.device, &gpu.queue, light)
+                        .map(|id| {
+                            entry.insert(id);
+                        })
+                }
+            };
+            if let Err(error) = result {
+                self.faults
+                    .insert(Some(entity), format!("entity {entity} light3d: {error}"));
+            }
+        }
     }
 
     fn place(&mut self, gpu: &Gpu, item: &MeshInstance3d) -> Result<(), sgl_3d::SceneError> {
