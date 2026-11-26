@@ -202,6 +202,8 @@ pub struct ActionState {
     actions: BTreeMap<String, Action>,
     pointer: Option<Vec2>,
     pointer_press: Option<Vec2>,
+    pointer_motion: Vec2,
+    pointer_captured: bool,
     unfocused: bool,
 }
 
@@ -222,6 +224,15 @@ impl ActionState {
     /// Absent for an outside press or a step with no physical press.
     pub fn pointer_press(&self) -> Option<Vec2> {
         self.pointer_press
+    }
+
+    /// Relative device motion accumulated since the last fixed step.
+    pub fn pointer_motion(&self) -> Vec2 {
+        self.pointer_motion
+    }
+
+    pub fn pointer_captured(&self) -> bool {
+        self.pointer_captured
     }
 
     pub fn get(&self, action: &str) -> Action {
@@ -267,6 +278,9 @@ pub struct Input {
     window_cursor: Option<Vec2>,
     pointer: Option<Vec2>,
     pointer_press: Option<Vec2>,
+    capture_pointer: bool,
+    pointer_captured: bool,
+    pointer_motion: Vec2,
     held: HashSet<Digital>,
     /// Digital inputs pressed since the last step, so taps between steps
     /// still register.
@@ -332,6 +346,31 @@ impl Input {
         self.real_blocked
     }
 
+    /// Request a hidden, grabbed cursor while the window can take real input.
+    pub fn capture_pointer(&mut self, capture: bool) {
+        if !capture {
+            self.pointer_motion = Vec2::ZERO;
+        }
+        self.capture_pointer = capture;
+    }
+
+    pub(crate) fn wants_pointer_capture(&self) -> bool {
+        self.capture_pointer && self.accepts_real()
+    }
+
+    pub(crate) fn set_pointer_captured(&mut self, captured: bool) {
+        self.pointer_captured = captured;
+        self.pointer_motion = Vec2::ZERO;
+        self.pointer_press = None;
+        self.cursor_left();
+    }
+
+    pub(crate) fn relative_pointer(&mut self, delta: Vec2) {
+        if self.pointer_captured && self.wants_pointer_capture() {
+            self.pointer_motion += delta;
+        }
+    }
+
     /// Apply a platform focus change, releasing held physical inputs on blur.
     pub fn set_window_focused(&mut self, focused: bool) {
         self.window_unfocused = !focused;
@@ -364,7 +403,7 @@ impl Input {
         canvas: (u32, u32),
         scale_factor: f32,
     ) {
-        if self.accepts_real() {
+        if self.accepts_real() && !self.pointer_captured {
             self.window_cursor = Some(position / scale_factor);
             self.resize_pointer(window, canvas, scale_factor);
         }
@@ -426,6 +465,7 @@ impl Input {
     fn release_all(&mut self) {
         self.cursor_left();
         self.pointer_press = None;
+        self.pointer_motion = Vec2::ZERO;
         self.pressed_since
             .remove(&Digital::Mouse(MouseButton::Left));
         self.held.clear();
@@ -504,6 +544,8 @@ impl Input {
             actions,
             pointer: self.pointer,
             pointer_press: self.pointer_press.take(),
+            pointer_motion: std::mem::take(&mut self.pointer_motion),
+            pointer_captured: self.pointer_captured && self.wants_pointer_capture(),
             unfocused: !self.real_blocked && (self.window_unfocused || self.lost_focus_since_step),
         };
         self.lost_focus_since_step = false;
@@ -543,6 +585,39 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relative_mouse_motion_is_consumed_once_and_blur_drops_pending_motion() {
+        let mut input = Input::default();
+        input.relative_pointer(Vec2::new(80., 0.));
+        input.capture_pointer(true);
+        input.set_pointer_captured(true);
+        input.relative_pointer(Vec2::new(4., -1.));
+        input.relative_pointer(Vec2::new(3., 2.));
+        assert_eq!(input.step().pointer_motion(), Vec2::new(7., 1.));
+        assert_eq!(input.step().pointer_motion(), Vec2::ZERO);
+        input.relative_pointer(Vec2::new(20., 3.));
+        input.set_window_focused(false);
+        assert!(!input.wants_pointer_capture());
+        assert_eq!(input.step().pointer_motion(), Vec2::ZERO);
+        assert!(!input.actions().pointer_captured());
+    }
+
+    #[test]
+    fn releasing_capture_restores_absolute_pointer_input() {
+        let mut input = Input::default();
+        input.capture_pointer(true);
+        input.set_pointer_captured(true);
+        input.cursor_moved(Vec2::new(12., 24.), (100, 100), (100, 100), 1.);
+        assert_eq!(input.step().pointer(), None);
+        input.relative_pointer(Vec2::new(70., 50.));
+        input.capture_pointer(false);
+        assert!(!input.wants_pointer_capture());
+        input.set_pointer_captured(false);
+        input.cursor_moved(Vec2::new(67., 23.), (100, 100), (100, 100), 1.);
+        assert_eq!(input.step().pointer(), Some(Vec2::new(67., 23.)));
+        assert_eq!(input.actions().pointer_motion(), Vec2::ZERO);
+    }
+
     use super::*;
 
     #[test]

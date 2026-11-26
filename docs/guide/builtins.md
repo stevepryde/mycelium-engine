@@ -221,6 +221,9 @@ handlers run. Bind a named action to `MouseLeft` for clicks.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `focused` | Bool | Effective local input focus. Defaults to true. |
+| `capture` | Bool | Set while gameplay wants a hidden, grabbed cursor. Defaults to false. |
+| `captured` | Bool | The native window is grabbing the cursor during this step. |
+| `motion` | Vec2 | Relative mouse movement accumulated for this step while captured, with +x right and +y down. |
 | `inside` | Bool | True when the local cursor has a position inside the logical canvas. |
 | `position` | Vec2 | Canvas pixels from the top left, +x right and +y down. |
 | `press_inside` | Bool | True for one step when the first physical left-button press since the previous step occurred inside the canvas. |
@@ -232,6 +235,11 @@ Before the first cursor motion, in a letterbox bar, after the cursor
 leaves or the window loses focus, and while real input is blocked,
 `inside` is false and the live position and ray are zero. A 2D client and a 3D client
 that has yet to draw a camera both supply canvas coordinates with a zero ray.
+
+Use `motion` for mouse look while captured. Absolute cursor coordinates are
+unavailable during capture. Clear `capture` when opening a menu. The native
+window also releases the cursor on focus loss or while the editor blocks real
+input, and drops any pending relative movement.
 
 For click hit testing, read `press_position` when `press_inside` is true in
 the named action's press handler. Moving the cursor, releasing the button,

@@ -15,11 +15,11 @@ use sgl_input::{EventType, GamepadId, Gamepads};
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 #[cfg(not(target_arch = "wasm32"))]
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::Error;
 use crate::app::{App, ClientConfig, Driver};
@@ -44,6 +44,8 @@ struct Runner<A> {
     next_pad: u32,
     last_frame: Option<Instant>,
     occluded: bool,
+    capture_requested: bool,
+    pointer_captured: bool,
     /// A window size that arrived while the renderer was away: still
     /// starting, or lent to a capture.
     resize: Option<(u32, u32)>,
@@ -79,6 +81,8 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
         next_pad: 0,
         last_frame: None,
         occluded: false,
+        capture_requested: false,
+        pointer_captured: false,
         resize: None,
         #[cfg(not(target_arch = "wasm32"))]
         error: None,
@@ -154,6 +158,33 @@ pub(crate) async fn capture(ready: ReadyGraphics) -> Result<crate::Capture, Erro
 }
 
 impl<A: App> Runner<A> {
+    fn update_pointer_capture(&mut self, requested: bool) {
+        if requested == self.capture_requested {
+            return;
+        }
+        self.capture_requested = requested;
+        let Some(window) = &self.window else { return };
+        if requested {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let size = window.inner_size();
+                let center = PhysicalPosition::new(size.width as f64 / 2., size.height as f64 / 2.);
+                let _ = window.set_cursor_position(center);
+            }
+            self.pointer_captured = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                .is_ok();
+        } else if self.pointer_captured {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            self.pointer_captured = false;
+        }
+        window.set_cursor_visible(!self.pointer_captured);
+        self.driver
+            .input
+            .set_pointer_captured(self.pointer_captured);
+    }
+
     /// The app cannot go on: natively `run` returns the error, in a browser
     /// the page shows it.
     fn fail(&mut self, error: Error) {
@@ -233,6 +264,12 @@ impl<A: App> Runner<A> {
             &mut self.app,
             Some((&graphics.context, &mut graphics.scene)),
             elapsed,
+        );
+        self.update_pointer_capture(
+            cfg!(not(target_arch = "wasm32"))
+                && self.config.visible
+                && !self.occluded
+                && self.driver.input.wants_pointer_capture(),
         );
         if let (Some(title), Some(window)) = (self.driver.title.take(), &self.window) {
             window.set_title(&title);
@@ -368,8 +405,18 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 }
             }
             WindowEvent::CursorLeft { .. } => input.cursor_left(),
-            WindowEvent::Occluded(occluded) => self.occluded = occluded,
-            WindowEvent::Focused(focused) => input.set_window_focused(focused),
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if occluded {
+                    self.update_pointer_capture(false);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                input.set_window_focused(focused);
+                if !focused {
+                    self.update_pointer_capture(false);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if !event.repeat => {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     input.key(key, event.state == ElementState::Pressed);
@@ -383,7 +430,16 @@ impl<A: App> ApplicationHandler for Runner<A> {
         }
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
+            self.driver
+                .input
+                .relative_pointer(crate::Vec2::new(x as f32, y as f32));
+        }
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.update_pointer_capture(false);
         self.app.exit();
     }
 

@@ -160,8 +160,11 @@ impl Game {
         let (origin, direction) = ray.unwrap_or((Value::Vec3(0., 0., 0.), Value::Vec3(0., 0., 0.)));
         let point = position.unwrap_or_default();
         let press = actions.pointer_press().unwrap_or_default();
+        let motion = actions.pointer_motion();
         let fields = [
             ("focused", Value::Bool(actions.focused())),
+            ("captured", Value::Bool(actions.pointer_captured())),
+            ("motion", Value::Vec2(motion.x.into(), motion.y.into())),
             ("inside", Value::Bool(position.is_some())),
             ("position", Value::Vec2(point.x.into(), point.y.into())),
             (
@@ -262,6 +265,15 @@ impl App for Game {
         let stepping = self.editor_frame(ctx);
         #[cfg(not(feature = "editor"))]
         let stepping = Stepping::Run;
+        let world = &self.process.world;
+        let capture = !matches!(stepping, Stepping::Pause)
+            && world.entities_with(&["pointer"]).any(|id| {
+                matches!(
+                    world.field(id, "pointer", "capture"),
+                    Some(Value::Bool(true))
+                )
+            });
+        ctx.input().capture_pointer(capture);
         self.drawing.load_textures(
             &self.process.world,
             self.process.source.as_ref(),
