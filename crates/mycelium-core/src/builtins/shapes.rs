@@ -430,6 +430,13 @@ struct ObbSat {
     normal: V,
 }
 
+#[inline]
+fn obb_combined_radius(a: Obb, a0: V, a1: V, b: Obb, b0: V, b1: V, u: V) -> f64 {
+    let ra = a.half.x * a0.dot(u).abs() + a.half.y * a1.dot(u).abs();
+    let rb = b.half.x * b0.dot(u).abs() + b.half.y * b1.dot(u).abs();
+    ra + rb
+}
+
 /// Evaluate the 4 SAT face-normal axes for two OBBs with centre offset
 /// `d = a.center - b.center`.
 fn obb_sat(d: V, a: Obb, b: Obb) -> ObbSat {
@@ -444,9 +451,8 @@ fn obb_sat(d: V, a: Obb, b: Obb) -> ObbSat {
 
     for (k, &u) in axes.iter().enumerate() {
         let s = d.dot(u);
-        let ra = a.half.x * a0.dot(u).abs() + a.half.y * a1.dot(u).abs();
-        let rb = b.half.x * b0.dot(u).abs() + b.half.y * b1.dot(u).abs();
-        let g = s.abs() - (ra + rb);
+        let r = obb_combined_radius(a, a0, a1, b, b0, b1, u);
+        let g = s.abs() - r;
         gaps[k] = g;
         if g > max_gap {
             max_gap = g;
@@ -529,7 +535,7 @@ fn obb_resting_contact(d: V, a: Obb, b: Obb, touch: f64) -> Option<V> {
     if sat.max_gap > touch {
         return None;
     }
-    if sat.max_gap <= 0.0 {
+    if sat.max_gap < 0.0 {
         return Some(sat.normal);
     }
     let (dist, _) = obb_closest_separated(d, a, b);
@@ -629,10 +635,7 @@ fn sweep_obb(p: V, delta: V, a: Obb, b: Obb) -> Option<(f64, V)> {
     for u in axes {
         let s0 = p.dot(u);
         let v = delta.dot(u);
-        let r = a.half.x * a0.dot(u).abs()
-            + a.half.y * a1.dot(u).abs()
-            + b.half.x * b0.dot(u).abs()
-            + b.half.y * b1.dot(u).abs();
+        let r = obb_combined_radius(a, a0, a1, b, b0, b1, u);
 
         if v.abs() <= eps {
             if s0.abs() >= r {
@@ -842,5 +845,32 @@ mod tests {
             FRAC_PI_4,
         );
         assert!(gap(&sep_a, &b).abs() < 1e-9);
+    }
+
+    #[test]
+    fn obb_resting_contact_rejects_diagonal_corner_touch_at_zero_and_small_gap() {
+        // Two 45°-rotated 20x20 squares placed diagonally corner-to-corner along
+        // their rotated axes (local offset (20, 20) -> world offset (0, 20*sqrt(2))).
+        let a = box_body(0.0, 0.0, 10.0, 10.0, FRAC_PI_4);
+        let diag_zero = V::new(20.0, 20.0).rotated(FRAC_PI_4);
+        let b_zero = box_body(diag_zero.x, diag_zero.y, 10.0, 10.0, FRAC_PI_4);
+        assert!(
+            resting_contact(&a, &b_zero, 0.02).is_none(),
+            "exact 0.0 diagonal corner touch must not report resting contact"
+        );
+
+        let diag_small = V::new(20.005, 20.005).rotated(FRAC_PI_4);
+        let b_small = box_body(diag_small.x, diag_small.y, 10.0, 10.0, FRAC_PI_4);
+        assert!(
+            resting_contact(&a, &b_small, 0.02).is_none(),
+            "small-gap diagonal corner neighbour must not report resting contact"
+        );
+
+        // Edge-to-edge touch at exact 0.0 gap along local +X must still report contact.
+        let face_offset = V::new(20.0, 0.0).rotated(FRAC_PI_4);
+        let b_face = box_body(face_offset.x, face_offset.y, 10.0, 10.0, FRAC_PI_4);
+        let rn = resting_contact(&a, &b_face, 0.02).expect("exact face touch reports contact");
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        assert!((rn.x + s).abs() < 1e-9 && (rn.y + s).abs() < 1e-9, "rn={rn:?}");
     }
 }

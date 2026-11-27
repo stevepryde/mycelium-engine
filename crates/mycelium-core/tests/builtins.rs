@@ -1672,3 +1672,74 @@ fn broadphase_steps_hundreds_of_colliders_deterministically_within_budget() {
         "release step time {avg_ms:.3} ms exceeded 60 Hz frame budget (16.6 ms)"
     );
 }
+
+/// Parent and child solid colliders do not separate away from each other or
+/// self-block/detach when the parent moves.
+#[test]
+fn parent_and_child_solid_colliders_move_together_without_self_blocking_or_runaway() {
+    let mut world = common::load_clean(&[
+        (
+            "rig.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (0.0, 0.0)),
+                    motion: (velocity: (0.0, 0.0)),
+                    collider: (size: (24.0, 24.0)),
+                ),
+                children: [
+                    (
+                        name: "shield_overlap",
+                        components: (
+                            transform: (position: (6.0, 0.0)),
+                            collider: (size: (16.0, 16.0)),
+                        ),
+                    ),
+                    (
+                        name: "nose_ahead",
+                        components: (
+                            transform: (position: (24.0, 0.0)),
+                            motion: (velocity: (0.0, 0.0)),
+                            collider: (size: (12.0, 12.0)),
+                        ),
+                    ),
+                ],
+            )"#,
+        ),
+        (
+            "wall.prefab.ron",
+            r#"(components: (transform: (position: (200.0, 0.0)), collider: (size: (16.0, 100.0))))"#,
+        ),
+    ]);
+
+    let parent = world.spawn("rig", None).unwrap();
+    let shield = world.child_named(parent, "shield_overlap").unwrap();
+    let nose = world.child_named(parent, "nose_ahead").unwrap();
+    let _wall = world.spawn("wall", None).unwrap();
+
+    // 1. At velocity (0, 0), overlapping parent + child solid colliders must not
+    //    separate or rocket away across steps.
+    for _ in 0..10 {
+        step(&mut world);
+    }
+    assert_eq!(position(&world, parent), (0.0, 0.0));
+    assert_eq!(position(&world, shield), (6.0, 0.0));
+    assert_eq!(position(&world, nose), (24.0, 0.0));
+
+    // 2. When the parent moves right at 300 units/s (5 units/step) for 10 steps,
+    //    neither the overlapping child nor the ahead child with `motion` blocks
+    //    or detaches from the parent; local offsets stay intact.
+    world
+        .set_field(parent, "motion", "velocity", Value::Vec2(300.0, 0.0))
+        .unwrap();
+    for _ in 0..10 {
+        step(&mut world);
+    }
+    assert_close(position(&world, parent), (50.0, 0.0), 1e-6, "parent moved freely");
+    assert_close(position(&world, shield), (6.0, 0.0), 1e-6, "shield local offset unchanged");
+    assert_close(position(&world, nose), (24.0, 0.0), 1e-6, "nose local offset unchanged");
+    let nose_world = world.world_transform(nose).position;
+    assert!(
+        (f64::from(nose_world.x) - 74.0).abs() < 1e-4 && nose_world.y.abs() < 1e-4,
+        "nose world position should track parent: {nose_world:?}"
+    );
+}

@@ -314,6 +314,11 @@ impl Broadphase {
                 self.large[pos] = item;
             }
             SapLoc::Regular(mut pos) => {
+                let span = (aabb.max_x - aabb.min_x).max(0.0);
+                let bound = span * (1.0 + 1e-9) + 1e-9;
+                if bound > self.max_regular_span {
+                    self.max_regular_span = bound;
+                }
                 self.regular[pos] = item;
                 while pos > 0 && cmp_sap(&self.regular[pos], &self.regular[pos - 1]).is_lt() {
                     self.regular.swap(pos, pos - 1);
@@ -675,6 +680,12 @@ impl System for Movement {
     }
 }
 
+/// Whether `a` is an ancestor or descendant of `b` in the entity hierarchy.
+#[inline]
+fn is_ancestor_or_descendant(entries: &[Entry], a: usize, b: usize) -> bool {
+    entries[a].descendants.contains(&b) || entries[b].descendants.contains(&a)
+}
+
 /// Resolve starting solid-solid overlaps before movement sweeps.
 fn separate_starting_overlaps(
     entries: &mut [Entry],
@@ -687,6 +698,9 @@ fn separate_starting_overlaps(
         let mut separated_any = false;
         for &(i, j) in pairs.iter() {
             if entries[i].trigger || entries[j].trigger {
+                continue;
+            }
+            if is_ancestor_or_descendant(entries, i, j) {
                 continue;
             }
             let mot_i = entries[i].has_motion;
@@ -756,7 +770,8 @@ fn move_entry(
         let mut block: Option<(f64, V, usize, bool)> = None;
         if !me_trigger {
             for &other_idx in candidates.iter() {
-                if entries[other_idx].trigger {
+                if entries[other_idx].trigger || is_ancestor_or_descendant(entries, idx, other_idx)
+                {
                     continue;
                 }
                 let other_body = &entries[other_idx].body;
@@ -895,7 +910,7 @@ fn push_entry(
         let body = entries[idx].body;
         let mut block: Option<(f64, V, usize, bool)> = None;
         for &other_idx in &local_candidates {
-            if entries[other_idx].trigger {
+            if entries[other_idx].trigger || is_ancestor_or_descendant(entries, idx, other_idx) {
                 continue;
             }
             let other_body = &entries[other_idx].body;
