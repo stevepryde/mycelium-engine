@@ -8,13 +8,14 @@
 //! world until the handler has returned normally.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use nybl::error_messages::STEP_LIMIT_MESSAGE;
 use nybl::parser::StmtKind;
 use nybl::{
-    NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt, Value as Nv,
+    NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt, StructShape,
+    Value as Nv,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -1025,7 +1026,7 @@ fn handler_arguments(
     let me = me_value(defs, state, behaviour, entity)?;
     let payload = match defs.events.get(&event.name) {
         Some(def) => record_to_script(def, &event.payload)?,
-        None => Nv::try_new_struct(ENGINE_MODULE.to_string(), event.name.clone(), Vec::new(), 0)?,
+        None => engine_struct(&event.name, &[] as &[&str], Vec::new(), 0)?,
     };
     Ok([me, payload])
 }
@@ -1038,7 +1039,8 @@ fn me_value(
     behaviour: &BehaviourDef,
     entity: EntityId,
 ) -> Result<Nv, NyblError> {
-    let mut me = vec![("id".to_string(), Nv::Int(entity.0 as i64))];
+    let mut names = vec!["id"];
+    let mut values = vec![Nv::Int(entity.0 as i64)];
     let components = state.entities.get(&entity).map(|entity| &entity.components);
     for name in &behaviour.components {
         let Some(def) = defs.components.get(name) else {
@@ -1048,9 +1050,10 @@ fn me_value(
             Some(values) => record_to_script(def, values)?,
             None => record_to_script(def, &def.defaults())?,
         };
-        me.push((name.clone(), record));
+        names.push(name);
+        values.push(record);
     }
-    Nv::try_new_struct(ENGINE_MODULE.to_string(), "me".to_string(), me, 0)
+    engine_struct("me", &names, values, 0)
 }
 
 /// Read the components a handler returned, checking every value against
@@ -1106,30 +1109,62 @@ pub(crate) fn members(value: &Nv) -> Option<Vec<(&str, &Nv)>> {
 }
 
 fn record_to_script(def: &RecordDef, values: &[Value]) -> Result<Nv, NyblError> {
-    let fields = def
+    let (names, values): (Vec<&str>, Vec<_>) = def
         .fields
         .iter()
         .zip(values)
-        .map(|(field, value)| Ok((field.name.clone(), to_script(value)?)))
-        .collect::<Result<Vec<_>, NyblError>>()?;
-    Nv::try_new_struct(ENGINE_MODULE.to_string(), def.name.clone(), fields, 0)
+        .map(|(field, value)| Ok((field.name.as_str(), to_script(value)?)))
+        .collect::<Result<Vec<_>, NyblError>>()?
+        .into_iter()
+        .unzip();
+    engine_struct(&def.name, &names, values, 0)
 }
 
 fn vec2_to_script(x: f64, y: f64) -> Result<Nv, NyblError> {
-    let fields = vec![
-        ("x".to_string(), Nv::Number(x)),
-        ("y".to_string(), Nv::Number(y)),
-    ];
-    Nv::try_new_struct(ENGINE_MODULE.to_string(), "vec2".to_string(), fields, 0)
+    engine_struct("vec2", &["x", "y"], vec![Nv::Number(x), Nv::Number(y)], 0)
 }
 
 fn vec3_to_script(x: f64, y: f64, z: f64) -> Result<Nv, NyblError> {
-    let fields = vec![
-        ("x".to_string(), Nv::Number(x)),
-        ("y".to_string(), Nv::Number(y)),
-        ("z".to_string(), Nv::Number(z)),
-    ];
-    Nv::try_new_struct(ENGINE_MODULE.to_string(), "vec3".to_string(), fields, 0)
+    let values = vec![Nv::Number(x), Nv::Number(y), Nv::Number(z)];
+    engine_struct("vec3", &["x", "y", "z"], values, 0)
+}
+
+thread_local! {
+    /// The shape last used for each engine struct type, so a handler call
+    /// does not build its type and field names again for every value.
+    static SHAPES: RefCell<HashMap<String, StructShape>> = RefCell::new(HashMap::new());
+}
+
+/// A struct of the engine module with `names` as its fields, in order.
+/// The shape is reused while a type keeps the same fields; a definition
+/// that changes shape replaces it.
+fn engine_struct(
+    type_name: &str,
+    names: &[impl AsRef<str>],
+    values: Vec<Nv>,
+    line: u32,
+) -> Result<Nv, NyblError> {
+    let same = |shape: &StructShape| {
+        shape.field_names().len() == names.len()
+            && shape
+                .field_names()
+                .iter()
+                .zip(names)
+                .all(|(have, want)| have == want.as_ref())
+    };
+    let shape = SHAPES.with_borrow_mut(|shapes| match shapes.get(type_name) {
+        Some(shape) if same(shape) => shape.clone(),
+        _ => {
+            let shape = StructShape::new(
+                ENGINE_MODULE,
+                type_name,
+                names.iter().map(|name| name.as_ref()),
+            );
+            shapes.insert(type_name.to_string(), shape.clone());
+            shape
+        }
+    });
+    Nv::try_new_struct_from_shape(&shape, values, line)
 }
 
 fn to_script(value: &Value) -> Result<Nv, NyblError> {
@@ -1260,8 +1295,6 @@ struct Host<'a> {
     reports: Vec<Report>,
     /// What the top-level call has used, with the answers inside it.
     budget: Budget,
-    /// The line of the last host function the top-level script called.
-    line: u32,
     /// The caller is an eval snippet or a game test, not a handler. Nothing
     /// else runs between its request and the request being carried out, so
     /// a request naming an entity that is not there is a mistake, not a
@@ -1398,7 +1431,6 @@ impl<'a> Host<'a> {
             running: behaviour.into_iter().collect(),
             reports: Vec::new(),
             budget: Budget::new(&defs.settings, 0),
-            line: 0,
             outside: false,
         }
     }
@@ -1846,15 +1878,15 @@ impl<'a> Host<'a> {
                     .map_err(|error| error.message)?;
                 let normal = vec3_to_script(hit.normal.0, hit.normal.1, hit.normal.2)
                     .map_err(|error| error.message)?;
-                Nv::try_new_struct(
-                    ENGINE_MODULE.to_string(),
-                    "raycast3d_hit".to_string(),
+                engine_struct(
+                    "raycast3d_hit",
+                    &["hit", "entity", "point", "normal", "distance"],
                     vec![
-                        ("hit".to_string(), Nv::Bool(hit.hit)),
-                        ("entity".to_string(), hit.entity.map_or(Nv::None, id)),
-                        ("point".to_string(), point),
-                        ("normal".to_string(), normal),
-                        ("distance".to_string(), Nv::Number(hit.distance)),
+                        Nv::Bool(hit.hit),
+                        hit.entity.map_or(Nv::None, id),
+                        point,
+                        normal,
+                        Nv::Number(hit.distance),
                     ],
                     line,
                 )
@@ -1872,16 +1904,23 @@ impl<'a> Host<'a> {
                     .ground_height(state, x, y, z, radius, max_step_up);
                 let normal = vec3_to_script(ground.normal.0, ground.normal.1, ground.normal.2)
                     .map_err(|error| error.message)?;
-                Nv::try_new_struct(
-                    ENGINE_MODULE.to_string(),
-                    "ground_hit".to_string(),
+                engine_struct(
+                    "ground_hit",
+                    &[
+                        "supported",
+                        "y",
+                        "normal",
+                        "material",
+                        "entity",
+                        "ceiling_y",
+                    ],
                     vec![
-                        ("supported".to_string(), Nv::Bool(ground.supported)),
-                        ("y".to_string(), Nv::Number(ground.y)),
-                        ("normal".to_string(), normal),
-                        ("material".to_string(), Nv::from(ground.material.as_str())),
-                        ("entity".to_string(), ground.entity.map_or(Nv::None, id)),
-                        ("ceiling_y".to_string(), Nv::Number(ground.ceiling_y)),
+                        Nv::Bool(ground.supported),
+                        Nv::Number(ground.y),
+                        normal,
+                        Nv::from(ground.material.as_str()),
+                        ground.entity.map_or(Nv::None, id),
+                        Nv::Number(ground.ceiling_y),
                     ],
                     line,
                 )
@@ -1904,14 +1943,14 @@ impl<'a> Host<'a> {
                     .move_capsule(state, pos, delta, radius, height, mask);
                 let position = vec3_to_script(moved.position.0, moved.position.1, moved.position.2)
                     .map_err(|error| error.message)?;
-                Nv::try_new_struct(
-                    ENGINE_MODULE.to_string(),
-                    "move_capsule_result".to_string(),
+                engine_struct(
+                    "move_capsule_result",
+                    &["position", "hit_wall", "hit_ceiling", "blocker"],
                     vec![
-                        ("position".to_string(), position),
-                        ("hit_wall".to_string(), Nv::Bool(moved.hit_wall)),
-                        ("hit_ceiling".to_string(), Nv::Bool(moved.hit_ceiling)),
-                        ("blocker".to_string(), moved.blocker.map_or(Nv::None, id)),
+                        position,
+                        Nv::Bool(moved.hit_wall),
+                        Nv::Bool(moved.hit_ceiling),
+                        moved.blocker.map_or(Nv::None, id),
                     ],
                     line,
                 )
@@ -2250,10 +2289,7 @@ fn read_vec_arg(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Result<V
         {
             let x = record.field("x").and_then(num).ok_or_else(usage)?;
             let y = record.field("y").and_then(num).ok_or_else(usage)?;
-            Ok(VecArg::V2(
-                check_finite(x, name)?,
-                check_finite(y, name)?,
-            ))
+            Ok(VecArg::V2(check_finite(x, name)?, check_finite(y, name)?))
         }
         Nv::Struct(record)
             if record.module_path() == ENGINE_MODULE && record.type_name() == "vec3" =>
@@ -2287,10 +2323,7 @@ fn read_vec_arg(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Result<V
                     check_finite(z, name)?,
                 ))
             } else {
-                Ok(VecArg::V2(
-                    check_finite(x, name)?,
-                    check_finite(y, name)?,
-                ))
+                Ok(VecArg::V2(check_finite(x, name)?, check_finite(y, name)?))
             }
         }
     }
@@ -2494,9 +2527,6 @@ impl NyblHost for Host<'_> {
         if let Some(why) = self.budget.exceeded() {
             return Some(Err(NyblError::fatal(why, line)));
         }
-        if self.running.len() <= 1 {
-            self.line = line;
-        }
         let result = self.dispatch(name, args, line);
         if let Some(why) = self.budget.exceeded() {
             return Some(Err(NyblError::fatal(result.err().unwrap_or(why), line)));
@@ -2526,10 +2556,9 @@ impl NyblHost for Host<'_> {
         if self.running.len() > 1 {
             return Ok(());
         }
-        // Nybl gives no line here. The last host function the top-level
-        // script called is the nearest known place.
+        // Line 0: Nybl reports it where its own step limit would be.
         match self.budget.exceeded() {
-            Some(why) => Err(NyblError::fatal(why, self.line)),
+            Some(why) => Err(NyblError::fatal(why, 0)),
             None => Ok(()),
         }
     }

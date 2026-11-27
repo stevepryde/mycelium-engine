@@ -251,7 +251,6 @@ impl TestFile<'_> {
                 file: self.path,
                 compared: None,
                 budget,
-                line: 0,
             };
             let result = instance.call(&function, &[], &mut host);
             let compared = host.compared.take();
@@ -300,8 +299,6 @@ struct TestHost<'a> {
     /// What the test function has used, with the answers to its asks. The
     /// handlers that run inside `step` are calls of their own.
     budget: Budget,
-    /// The line of the last host function the test called.
-    line: u32,
 }
 
 impl TestHost<'_> {
@@ -530,7 +527,6 @@ fn difference(actual: &Nv, expected: &Nv, tolerance: Option<f64>) -> Option<Diff
 
 impl NyblHost for TestHost<'_> {
     fn call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
-        self.line = line;
         if let Some(result) = self.test_call(name, args, line) {
             return Some(result);
         }
@@ -578,10 +574,9 @@ impl NyblHost for TestHost<'_> {
 
     fn on_tick(&mut self) -> Result<(), NyblError> {
         self.budget.tick();
-        // Nybl gives no line here. The last host function the test called
-        // is the nearest known place.
+        // Line 0: Nybl reports it where its own step limit would be.
         match self.budget.exceeded() {
-            Some(why) => Err(NyblError::fatal(why, self.line)),
+            Some(why) => Err(NyblError::fatal(why, 0)),
             None => Ok(()),
         }
     }

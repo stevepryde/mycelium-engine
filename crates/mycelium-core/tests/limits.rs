@@ -145,6 +145,45 @@ fn an_answer_that_never_ends_fails_the_handler_that_asked() {
     assert_eq!(int(&world, asker, "link", "n"), 0);
 }
 
+/// A call whose answers spent most of the budget, and which then loops
+/// without calling the engine, fails where it loops, not at its last `ask`.
+#[test]
+fn a_call_that_runs_out_between_engine_calls_fails_where_it_loops() {
+    let worker = (
+        "worker.behaviour.nybl",
+        "pub fn answer_cost(me, params) {\n    let n = 0\n    for i in range(500) {\n        n += 1\n    }\n    return 1\n}\n",
+    );
+    let files = [
+        GAME,
+        LINK,
+        POKE,
+        COST,
+        (
+            "asker.behaviour.nybl",
+            "components(\"link\")\n\npub fn on_poke(me, event) {\n    me.link.n = ask(me.link.to, \"cost\")\n    while true {\n    }\n    return me\n}\n",
+        ),
+        ASKER_PREFAB,
+        worker,
+        WORKER_PREFAB,
+        (
+            "loop.test.nybl",
+            "pub fn test_asks_then_loops() {\n    ask(spawn(\"worker\"), \"cost\")\n    while true {\n    }\n}\n",
+        ),
+    ];
+    let mut world = load_clean(&files);
+    let asker = asker_and(&mut world, "worker");
+    world.send("poke", Target::Entity(asker), &[]).unwrap();
+    world.step();
+    let diagnostics = world.drain_diagnostics();
+    assert_eq!(failures(&diagnostics), [("asker.behaviour.nybl", Some(5))]);
+
+    let report = run_tests(&source(&files), None);
+    let [test] = report.tests.as_slice() else {
+        panic!("expected one test, got {report:?}");
+    };
+    assert_eq!(test.failure.as_ref().unwrap().line, Some(3));
+}
+
 /// The budget is one for the whole nest: an answer that asks in a loop
 /// spends its asker's steps too.
 #[test]
