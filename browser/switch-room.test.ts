@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, Page } from "playwright";
 import {
@@ -40,10 +41,30 @@ const COMPOSITION: Box = [0, 0, WIDTH, HEIGHT - 30];
 
 let server: ReturnType<typeof Bun.spawn> | undefined;
 let serverLog: Lines;
+let exportedNative: string;
+let isolatedNativeDir: string | undefined;
+let nativeRelease: ReturnType<typeof Bun.spawn> | undefined;
 let web: ReturnType<typeof serve> | undefined;
 let devHost: ReturnType<typeof Bun.spawn> | undefined;
 let mcp: Mcp;
 let browser: Browser | undefined;
+
+function cleanEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("MYCELIUM_")));
+}
+
+async function terminate(child: ReturnType<typeof Bun.spawn> | undefined) {
+  if (!child) return;
+  child.kill("SIGTERM");
+  const stopped = await Promise.race([
+    child.exited.then(() => true),
+    Bun.sleep(5_000).then(() => false),
+  ]);
+  if (!stopped) {
+    child.kill("SIGKILL");
+    await child.exited;
+  }
+}
 
 beforeAll(async () => {
   rmSync(WORK, { recursive: true, force: true });
@@ -54,6 +75,7 @@ beforeAll(async () => {
   const manifest = join(WORK, "Cargo.toml");
   writeFileSync(manifest, readFileSync(manifest, "utf8").replaceAll("../../crates/", `${join(REPO, "crates")}/`));
   const exportedServer = exportGame(COPY, "server");
+  exportedNative = exportGame(COPY, "native");
   web = serve(exportGame(COPY, "web"));
   run(["cargo", "build", "-p", "dev"], WORK);
   run(["cargo", "build", "-p", "client", "--features", "editor"], WORK);
@@ -61,10 +83,9 @@ beforeAll(async () => {
   ({ child: devHost, mcp } = await startDevHost(WORK));
   browser = await launch();
 
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("MYCELIUM_")));
   server = Bun.spawn([join(exportedServer, "switch-room-server"), "--port", String(PORT)], {
     cwd: exportedServer,
-    env,
+    env: cleanEnv(),
     stdout: "pipe",
     stderr: "inherit",
   });
@@ -77,6 +98,12 @@ afterAll(async () => {
     await browser?.close();
   } finally {
     web?.stop();
+    await terminate(nativeRelease);
+    nativeRelease = undefined;
+    if (isolatedNativeDir) {
+      rmSync(isolatedNativeDir, { recursive: true, force: true });
+      isolatedNativeDir = undefined;
+    }
     server?.kill();
     devHost?.kill("SIGINT");
   }
@@ -243,6 +270,76 @@ test("The browser export plays the room, then joins a dedicated server with the 
   expect(late.errors).toEqual([]);
   await late.page.close();
   await mcp.tool("stop_process", { process: native });
+}, RUN);
+
+test("The exported native executable runs from its shipped bundle standalone and joins the dedicated server", async () => {
+  const binaryName = process.platform === "win32" ? "switch-room.exe" : "switch-room";
+  isolatedNativeDir = mkdtempSync(join(tmpdir(), "mycelium-switch-room-native-"));
+  try {
+    const binary = join(isolatedNativeDir, binaryName);
+    const bundle = join(isolatedNativeDir, "game.bundle");
+    cpSync(join(exportedNative, binaryName), binary);
+    cpSync(join(exportedNative, "game.bundle"), bundle);
+    expect(existsSync(join(isolatedNativeDir, "game"))).toBe(false);
+
+    // Standalone: run strictly from the shipped game.bundle with no game/ directory.
+    const standalone = Bun.spawn([binary], {
+      cwd: isolatedNativeDir,
+      env: cleanEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    nativeRelease = standalone;
+    const standaloneErr = new Lines(standalone.stderr as ReadableStream<Uint8Array>);
+    try {
+      const earlyExit = await Promise.race([
+        standalone.exited.then((code) => code),
+        Bun.sleep(3_000).then(() => undefined),
+      ]);
+      expect(earlyExit).toBeUndefined();
+      expect(standaloneErr.all).toEqual([]);
+    } finally {
+      await terminate(standalone);
+      nativeRelease = undefined;
+    }
+
+    // Multiplayer: connect to the exported dedicated server from the isolated bundle directory.
+    const from = serverLog.all.length;
+    const connected = Bun.spawn([binary, "--connect", ADDRESS], {
+      cwd: isolatedNativeDir,
+      env: cleanEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    nativeRelease = connected;
+    const connectedErr = new Lines(connected.stderr as ReadableStream<Uint8Array>);
+    try {
+      const joined = await serverLog.wait(
+        /connection \d+ joined as player (\d+)/,
+        "the exported native client joining the exported server",
+        20_000,
+        from,
+      );
+      const player = joined[1];
+      await connectedErr.wait(
+        new RegExp(`^Log: Joined ${ADDRESS.replaceAll(".", "\\.")} as player ${player}$`),
+        "the exported native client confirming join",
+        10_000,
+      );
+      const earlyExit = await Promise.race([
+        connected.exited.then((code) => code),
+        Bun.sleep(1_000).then(() => undefined),
+      ]);
+      expect(earlyExit).toBeUndefined();
+      expect(connectedErr.all.filter((line) => !line.startsWith("Log:"))).toEqual([]);
+    } finally {
+      await terminate(connected);
+      nativeRelease = undefined;
+    }
+  } finally {
+    rmSync(isolatedNativeDir, { recursive: true, force: true });
+    isolatedNativeDir = undefined;
+  }
 }, RUN);
 
 function expectSamePicture(page: Page, name: string, expected: Image, errors: string[]) {
