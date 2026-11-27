@@ -153,7 +153,9 @@ pub fn on_hit(me, event) {
   UI clicks) without touching replicated components.
 - **Headless and tests.** Servers and `run_tests` run with a headless audio
   engine and need no audio hardware.
-- **Browser status.** In browser roles (`web`, `web-client` and `export web`),
-  audio components and one-shot cues still run and replicate cleanly, but
-  browser audio playback is currently silent until `sgl-audio` adds WebAssembly
-  output support.
+- **Browser playback.** Browser roles (`web`, `web-client` and `export web`)
+  play live spatialized audio through the browser's Web Audio API (`AudioContext`,
+  `decodeAudioData`, `StereoPannerNode`, `GainNode`). Browsers decode WAV, MP3
+  and other browser-supported formats asynchronously (same-tick `play_sound` /
+  `audio_source3d` calls queue until decoding finishes) and automatically unlock
+  suspended contexts on the first user interaction.

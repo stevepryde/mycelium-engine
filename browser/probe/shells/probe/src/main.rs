@@ -36,6 +36,10 @@ fn main() {
                         "stick",
                         Binding::PadAxis(PadAxis::LeftStickX, AxisDir::Negative),
                     )
+                    .bind(
+                        "trigger",
+                        Binding::PadAxis(PadAxis::LeftTrigger, AxisDir::Positive),
+                    )
                     .bind("capture", Binding::Key(KeyCode::KeyC)),
             );
         }
@@ -55,11 +59,12 @@ fn main() {
         }
 
         fn step(&mut self, actions: &ActionState, _dt: f32) {
-            let held: Vec<&str> = ["mouse", "pad", "stick"]
+            let held: Vec<&str> = ["mouse", "pad", "stick", "trigger"]
                 .into_iter()
                 .filter(|name| actions.get(name).held)
                 .collect();
             report("probeHeld", &held.join(",").into());
+            report("probeTriggerValue", &actions.value("trigger").into());
             if actions.released("mouse") {
                 report("probeReleaseFocused", &actions.focused().into());
             }

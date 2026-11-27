@@ -12,7 +12,9 @@ use winit::keyboard::KeyCode;
 
 /// A stick half-axis below this magnitude reads as zero.
 const AXIS_DEADZONE: f32 = 0.2;
-/// A stick half-axis at or past this magnitude holds its action.
+/// An analog trigger below this pull reads as zero.
+const TRIGGER_DEADZONE: f32 = 0.05;
+/// A stick half-axis or analog trigger at or past this magnitude holds its action.
 const AXIS_HOLD: f32 = 0.5;
 
 /// Which half of a stick axis a binding reads. Stick Y is positive up.
@@ -87,6 +89,7 @@ impl Binding {
     ///   `PadStart`, `PadMode`.
     /// - Stick directions: `LeftStickUp`, `LeftStickDown`, `LeftStickLeft`,
     ///   `LeftStickRight`, and the same for `RightStick`.
+    /// - Analog triggers (`0..=1`): `LeftTrigger`, `RightTrigger`.
     pub fn from_name(name: &str) -> Option<Self> {
         if let Some(key) = key_from_name(name) {
             return Some(Self::Key(key));
@@ -122,6 +125,8 @@ impl Binding {
             "RightStickDown" => Self::PadAxis(Axis::RightStickY, AxisDir::Negative),
             "RightStickLeft" => Self::PadAxis(Axis::RightStickX, AxisDir::Negative),
             "RightStickRight" => Self::PadAxis(Axis::RightStickX, AxisDir::Positive),
+            "LeftTrigger" => Self::PadAxis(Axis::LeftTrigger, AxisDir::Positive),
+            "RightTrigger" => Self::PadAxis(Axis::RightTrigger, AxisDir::Positive),
             _ => return None,
         };
         Some(binding)
@@ -576,7 +581,11 @@ impl Input {
                     })
                     .fold(0.0_f32, f32::max)
                     .min(1.0);
-                let value = if value < AXIS_DEADZONE { 0.0 } else { value };
+                let deadzone = match axis {
+                    Axis::LeftTrigger | Axis::RightTrigger => TRIGGER_DEADZONE,
+                    _ => AXIS_DEADZONE,
+                };
+                let value = if value < deadzone { 0.0 } else { value };
                 (value, value >= AXIS_HOLD, false)
             }
         }
@@ -891,5 +900,40 @@ mod tests {
             "the blur release and focus sample must travel together"
         );
         assert!(input.step().focused());
+    }
+
+    #[test]
+    fn analog_triggers_report_smooth_values_and_hold_above_threshold() {
+        let names: BTreeMap<String, Vec<String>> = [
+            ("brake", vec!["LeftTrigger"]),
+            ("throttle", vec!["RightTrigger"]),
+        ]
+        .into_iter()
+        .map(|(a, n)| (a.to_owned(), n.into_iter().map(str::to_owned).collect()))
+        .collect();
+        let (bindings, unknown) = Bindings::from_names(&names);
+        assert!(unknown.is_empty(), "{unknown:?}");
+        let mut input = Input::default();
+        input.set_bindings(bindings);
+
+        // Below trigger deadzone reads zero.
+        input.pad_axis(0, Axis::LeftTrigger, 0.02);
+        assert_eq!(input.step().value("brake"), 0.0);
+
+        // Light pull above trigger deadzone reports analog value without holding.
+        input.pad_axis(0, Axis::LeftTrigger, 0.15);
+        let a = input.step().get("brake");
+        assert!((a.value - 0.15).abs() < 1e-6 && !a.held && !a.pressed);
+
+        // Past hold threshold presses and holds while reporting exact pull.
+        input.pad_axis(0, Axis::RightTrigger, 0.75);
+        let a = input.step().get("throttle");
+        assert!((a.value - 0.75).abs() < 1e-6 && a.pressed && a.held);
+
+        // Disconnect clears trigger state cleanly.
+        input.pad_disconnected(0);
+        let state = input.step();
+        assert_eq!(state.value("brake"), 0.0);
+        assert!(state.released("throttle"));
     }
 }

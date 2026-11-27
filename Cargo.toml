@@ -17,11 +17,11 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
 nybl-lang = "0.6.0"
-sgl-core = "0.13.0"
-sgl-2d = "0.13.0"
-sgl-3d = "0.13.0"
-sgl-audio = "0.13.0"
-sgl-input = "0.13.0"
-sgl-net = "0.13.0"
-sgl-physics = "0.13.0"
-sgl-webgpu = "0.13.0"
+sgl-core = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-2d = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-3d = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-audio = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-input = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-net = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-physics = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }
+sgl-webgpu = { git = "https://github.com/stevepryde/sgl", rev = "0c9762462fa51c6507568c795cfa4581709727f4" }

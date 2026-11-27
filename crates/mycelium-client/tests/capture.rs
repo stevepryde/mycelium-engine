@@ -154,6 +154,132 @@ fn the_camera_moves_world_items_but_not_screen_items() {
     assert!(text_ink > 40, "screen text stays put");
 }
 
+#[test]
+fn rotated_camera_and_rotated_text_render_at_rotated_positions() {
+    use std::f32::consts::FRAC_PI_2;
+    use mycelium_client::Align;
+
+    struct RotatedScene;
+    impl App for RotatedScene {
+        fn step(&mut self, _: &ActionState, _: f32) {}
+        fn draw(&mut self, frame: &mut Frame, _: f32) {
+            // Camera centred at (100, 100), rotated +90 deg clockwise:
+            // world (100, 140) (40 below center) moves to screen right (140, 100).
+            frame.camera.center = Vec2::new(100.0, 100.0);
+            frame.camera.rotation = FRAC_PI_2;
+            frame.push(
+                0.0,
+                Drawable::rect(Vec2::new(100.0, 140.0), Vec2::splat(20.0), RED),
+            );
+            // Screen text anchored at (40, 30) rotated +90 deg clockwise runs
+            // vertically downward along x ~ 20..40, y ~ 30..110 instead of
+            // horizontally along x ~ 40..120, y ~ 30..50.
+            frame.push_screen(
+                1.0,
+                Drawable::Text {
+                    text: "HELLO".to_owned(),
+                    position: Vec2::new(40.0, 30.0),
+                    size: 20.0,
+                    rotation: FRAC_PI_2,
+                    color: WHITE,
+                    align: Align::Left,
+                },
+            );
+        }
+    }
+
+    let config = ClientConfig {
+        canvas: (200, 200),
+        ..ClientConfig::default()
+    };
+    let Ok(mut client) = Headless::new(&config) else {
+        return;
+    };
+    client.advance(&mut RotatedScene, Duration::ZERO);
+    let c = client.capture().unwrap();
+
+    // Rotated camera moved the red rect from (100, 140) to (140, 100).
+    assert_near(&c, 140, 100, [255, 0, 0, 255]);
+    assert_near(&c, 100, 140, BLACK);
+
+    // Rotated text has ink vertically below (40, 30), not horizontally to its right.
+    let count_white = |x0: u32, x1: u32, y0: u32, y1: u32| {
+        (x0..x1)
+            .flat_map(|x| (y0..y1).map(move |y| (x, y)))
+            .filter(|&(x, y)| c.pixel(x, y).unwrap()[0] > 180 && c.pixel(x, y).unwrap()[2] > 180)
+            .count()
+    };
+    assert!(
+        count_white(15, 45, 55, 115) > 40,
+        "expected rotated text ink along vertical downward span"
+    );
+    assert_eq!(
+        count_white(65, 130, 25, 55),
+        0,
+        "unrotated horizontal span must stay blank"
+    );
+}
+
+#[test]
+fn zoomed_world_text_rasterizes_sharply_at_camera_zoom() {
+    struct ZoomText {
+        zoom: f32,
+        text_size: f32,
+    }
+    impl App for ZoomText {
+        fn step(&mut self, _: &ActionState, _: f32) {}
+        fn draw(&mut self, frame: &mut Frame, _: f32) {
+            frame.camera.center = Vec2::new(100.0, 50.0);
+            frame.camera.zoom = self.zoom;
+            // Anchor so the letter 'O' lands centered on the canvas in both cases.
+            frame.push(
+                0.0,
+                Drawable::text(
+                    "O",
+                    Vec2::new(100.0 - self.text_size * 0.35, 50.0 - self.text_size * 0.6),
+                    self.text_size,
+                    WHITE,
+                ),
+            );
+        }
+    }
+
+    let config = ClientConfig {
+        canvas: (200, 100),
+        ..ClientConfig::default()
+    };
+    let Ok(mut client) = Headless::new(&config) else {
+        return;
+    };
+    // 10px world text at 4x zoom occupies ~40px on screen, rasterized at 40px.
+    client.advance(
+        &mut ZoomText {
+            zoom: 4.0,
+            text_size: 10.0,
+        },
+        Duration::ZERO,
+    );
+    let zoomed = client.capture().unwrap();
+
+    // Count distinct non-black, non-full-white antialiased edge gray levels:
+    // a glyph rasterized natively at 40px has smooth per-pixel antialiased curves,
+    // whereas upscaling a 10px bitmap by 4x repeats 4x4 identical blocks.
+    let mut transitions = 0usize;
+    for y in 10..90 {
+        for x in 60..140 {
+            let a = zoomed.pixel(x, y).unwrap()[0];
+            let b = zoomed.pixel(x + 1, y).unwrap()[0];
+            if a != b && (a > 0 && a < 255 || b > 0 && b < 255) {
+                transitions += 1;
+            }
+        }
+    }
+    assert!(
+        transitions > 80,
+        "expected crisp per-pixel antialiased edges on 4x zoomed world text, saw {transitions} transitions"
+    );
+}
+
 /// The nearer blue sphere hides the red box. Removing it uncovers the box.
 /// Its second blue instance stays visible. The white HUD sits above both.
 #[test]

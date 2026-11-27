@@ -107,6 +107,30 @@ test(
       pad.axes[0] = -1;
     });
     await held(page, "stick");
+    await page.evaluate(() => {
+      const pad = (window as unknown as { testPad: { axes: number[]; buttons: { pressed: boolean; touched: boolean; value: number }[] } })
+        .testPad;
+      pad.axes[0] = 0;
+      // Standard Gamepad API button 6 is LeftTrigger (LT / L2) with analog value in 0..=1.
+      pad.buttons[6] = { pressed: false, touched: true, value: 0.35 };
+    });
+    await held(page, "");
+    // `gilrs` applies its default 0.1 deadzone remap on web trigger values:
+    // (0.35 - 0.1) / (1.0 - 0.1) ≈ 0.278 — analog and below the 0.5 hold threshold.
+    await page.waitForFunction(
+      () => {
+        const v = (window as unknown as { probeTriggerValue?: number }).probeTriggerValue ?? 0;
+        return v > 0.2 && v < 0.45;
+      },
+      undefined,
+      { timeout: 20_000 },
+    );
+    await page.evaluate(() => {
+      const pad = (window as unknown as { testPad: { buttons: { pressed: boolean; touched: boolean; value: number }[] } })
+        .testPad;
+      pad.buttons[6] = { pressed: true, touched: true, value: 0.85 };
+    });
+    await held(page, "trigger");
     expect(errors).toEqual([]);
     await page.close();
   },

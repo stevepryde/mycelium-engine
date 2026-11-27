@@ -41,6 +41,12 @@ impl AudioPlayer {
         }
     }
 
+    /// Unlock a suspended browser Web Audio context after user interaction.
+    /// No-op on native targets and headless mode.
+    pub(crate) fn resume(&mut self) {
+        self.engine.resume();
+    }
+
     /// Synchronize listener pose, active `audio_source3d` emitters, and queued
     /// one-shot sound cues from `world`, then update spatial gains.
     pub(crate) fn sync(&mut self, world: &mut World, source: &dyn ContentSource) {

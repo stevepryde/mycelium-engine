@@ -35,7 +35,7 @@ coordinates, unaffected by the camera.
 | `text` | `text` | `Str` | `""` | One line of text. |
 | | `size` | `Float` | `16.0` | Height in canvas units. |
 | | `align` | `Str` | `"center"` | `left`, `center` or `right` of the entity's position. |
-| `camera` | `zoom` | `Float` | `1.0` | Above 0. The view is centred on this entity and shows `canvas / zoom` units. With several cameras the lowest entity id is used; with none, world (0, 0) is the canvas's top-left corner. |
+| `camera` | `zoom` | `Float` | `1.0` | Above 0. The view is centred on and rotated by this entity's transform, showing `canvas / zoom` units. With several cameras the lowest entity id is used; with none, world (0, 0) is the canvas's top-left corner. |
 
 `rect`, `circle`, `sprite`, `tile_strip` and `text` also have `color: Str` (default
 `"#ffffff"`), `z: Float` (default `0.0`), `screen: Bool` (default `false`) and

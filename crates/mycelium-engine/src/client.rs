@@ -362,6 +362,13 @@ impl App for Game {
         if let Some(observer) = &mut self.observer {
             observer(&mut self.process.world);
         }
+        let real_gesture = actions.pointer_press().is_some()
+            || actions
+                .iter()
+                .any(|(_, a)| !a.injected && (a.pressed || a.held));
+        if real_gesture {
+            self.audio.resume();
+        }
         self.audio
             .sync(&mut self.process.world, self.process.source.as_ref());
     }
@@ -380,7 +387,15 @@ impl App for Game {
         // as the clear colour so that a reloaded `game.ron` shows at once.
         let view = frame.canvas_size() / frame.camera.zoom;
         let center = frame.camera.center;
-        frame.push(f32::MIN, Drawable::rect(center, view, self.background));
+        frame.push(
+            f32::MIN,
+            Drawable::Rect {
+                center,
+                size: view,
+                rotation: frame.camera.rotation,
+                color: self.background,
+            },
+        );
         if let Some(message) = self.remote.as_ref().and_then(Remote::message) {
             draw::message(frame, &message);
         }

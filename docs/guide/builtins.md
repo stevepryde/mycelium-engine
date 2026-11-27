@@ -49,10 +49,12 @@ All five also have `color: Str` (default `"#ffffff"`), `z: Float` (default
   `screen: true` item.
 - `screen: true` places the item in canvas coordinates, (0, 0) at the
   top-left of the window, unaffected by the camera: use it for a HUD.
-- A rect, sprite and tile strip rotate with the transform. A rect's size, a
-  sprite's size, a tile strip's size and a text's height scale with it; a
+- A rect, sprite, tile strip and text rotate with the transform. A rect's size,
+  a sprite's size, a tile strip's size and a text's height scale with it; a
   circle's radius scales by the larger axis.
-- Text is centred vertically on the entity.
+- Text is centred vertically on the entity and rotates around the entity's
+  position. World text re-rasterizes sharply when the camera zooms or the
+  window scales up.
 - A sprite's or tile strip's textures load on first use and again when their
   files change. One that cannot load is reported once and not drawn.
 - In a `tile_strip`, end caps keep their art unstretched at the outer edges,
@@ -67,11 +69,11 @@ All five also have `color: Str` (default `"#ffffff"`), `z: Float` (default
 | --- | --- | --- | --- | --- |
 | `camera` | `zoom` | `Float` | `1.0` | Above 0. The view shows `canvas / zoom` units. |
 
-The view is centred on the world position of the camera entity with the
-lowest id. With no camera, world (0, 0) is the top-left corner of the
-canvas and the view shows (0, 0) to (canvas width, canvas height). To
-follow something, make the camera a child of it, or move the camera
-entity.
+The view is centred on the world position and rotated by the world rotation
+(clockwise in radians) of the camera entity with the lowest id. With no camera,
+world (0, 0) is the top-left corner of the canvas and the view shows (0, 0) to
+(canvas width, canvas height). To follow something, make the camera a child of
+it, or move the camera entity.
 
 ## Movement and collision
 
@@ -333,5 +335,6 @@ Binding names:
 | Mouse buttons | `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`, `MouseForward` |
 | Controller buttons | `PadSouth`, `PadEast`, `PadWest`, `PadNorth`, `PadDPadUp`, `PadDPadDown`, `PadDPadLeft`, `PadDPadRight`, `PadLeftTrigger`, `PadRightTrigger` (the bumpers), `PadLeftTrigger2`, `PadRightTrigger2`, `PadLeftThumb`, `PadRightThumb`, `PadSelect`, `PadStart`, `PadMode` |
 | Stick directions | `LeftStickUp`, `LeftStickDown`, `LeftStickLeft`, `LeftStickRight`, `RightStickUp`, `RightStickDown`, `RightStickLeft`, `RightStickRight` |
+| Analog triggers (`0..=1`) | `LeftTrigger`, `RightTrigger` |
 
 Controller bindings match every connected controller.

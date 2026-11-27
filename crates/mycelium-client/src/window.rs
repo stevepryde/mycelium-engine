@@ -281,6 +281,10 @@ impl<A: App> Runner<A> {
                 graphics.scene.device_scale = window.scale_factor() as f32;
             }
         }
+        #[cfg(not(feature = "render-3d"))]
+        {
+            graphics.scene.presentation = graphics.context.size();
+        }
         let now = Instant::now();
         let elapsed = self.last_frame.map_or(Duration::ZERO, |last| now - last);
         self.last_frame = Some(now);

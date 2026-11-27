@@ -349,6 +349,7 @@ impl Drawing {
                 if zoom > 0.0 {
                     frame.camera.center = t.position;
                     frame.camera.zoom = zoom;
+                    frame.camera.rotation = t.rotation;
                 } else {
                     self.once(reports, &format!("camera.zoom={zoom}"), || {
                         format!("entity {id}: camera.zoom must be above 0, not {zoom}")
@@ -487,13 +488,19 @@ impl Drawing {
                             }
                         };
                         // Centred vertically on the entity; the client places
-                        // text by its top edge.
+                        // text by its top edge and rotates around that anchor.
+                        let top_offset = if t.rotation == 0.0 {
+                            Vec2::new(0.0, -size * 0.5)
+                        } else {
+                            Vec2::from_angle(t.rotation).rotate(Vec2::new(0.0, -size * 0.5))
+                        };
                         push(
                             frame,
                             Drawable::Text {
                                 text: text(&c, "text").to_string(),
-                                position: t.position - Vec2::new(0.0, size / 2.0),
+                                position: t.position + top_offset,
                                 size,
+                                rotation: t.rotation,
                                 color,
                                 align,
                             },
@@ -581,6 +588,7 @@ pub(crate) fn message(frame: &mut Frame, message: &str) {
                 text,
                 position: Vec2::new(center.x, top + row as f32 * LINE),
                 size: SIZE,
+                rotation: 0.0,
                 color: [1.0, 1.0, 1.0, 1.0],
                 align: Align::Center,
             },

@@ -12,12 +12,15 @@ use crate::scene::TextureId;
 /// Straight-alpha sRGB colour, each channel in `0..=1`.
 pub type Color = [f32; 4];
 
-/// The world camera: the world point at the centre of the canvas, and a
-/// magnification. The canvas shows `canvas_size / zoom` world units.
+/// The world camera: the world point at the centre of the canvas, a
+/// magnification, and clockwise rotation in radians. The canvas shows
+/// `canvas_size / zoom` world units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera2d {
     pub center: Vec2,
     pub zoom: f32,
+    /// Clockwise rotation of the camera in radians (`0.0` is upright).
+    pub rotation: f32,
 }
 
 /// Which coordinate space an item is drawn in. Every world item draws
@@ -95,11 +98,13 @@ pub enum Drawable {
         width: f32,
         color: Color,
     },
-    /// One line of text; `size` is the em size in units.
+    /// One line of text; `size` is the em size in units, rotated clockwise in
+    /// radians around `position`.
     Text {
         text: String,
         position: Vec2,
         size: f32,
+        rotation: f32,
         color: Color,
         align: Align,
     },
@@ -151,6 +156,7 @@ impl Drawable {
             text: text.into(),
             position,
             size,
+            rotation: 0.0,
             color,
             align: Align::Left,
         }
@@ -184,6 +190,7 @@ impl Frame {
             camera: Camera2d {
                 center: canvas * 0.5,
                 zoom: 1.0,
+                rotation: 0.0,
             },
             #[cfg(feature = "render-3d")]
             scene3d: Default::default(),
@@ -199,6 +206,7 @@ impl Frame {
         self.camera = Camera2d {
             center: self.canvas * 0.5,
             zoom: 1.0,
+            rotation: 0.0,
         };
     }
 
