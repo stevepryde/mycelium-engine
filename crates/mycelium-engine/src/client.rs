@@ -237,10 +237,15 @@ impl Game {
         let world = &mut self.process.world;
         // Where things are drawn now is where they move on from.
         let shown = self.drawing.shown(world, remote.blend());
-        match remote.receive(world) {
+        let arrived = remote.receive(world);
+        match arrived {
             Arrived::Nothing => {}
             Arrived::Step => self.drawing.start_from(shown),
             Arrived::Jump => self.drawing.start_from(Default::default()),
+        }
+        if !matches!(arrived, Arrived::Nothing) || self.process.world.has_sound_cues() {
+            self.audio
+                .sync(&mut self.process.world, self.process.source.as_ref());
         }
         if let Some(line) = remote.changed() {
             #[cfg(feature = "editor")]

@@ -409,3 +409,39 @@ async fn named_processes_get_isolated_durable_data_dirs_and_reject_invalid_or_du
         "(job: \"mechanic\")"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_guide_lists_and_returns_audio_guide() {
+    let project = fixture();
+    let host = mycelium_dev::start(project.path()).await.unwrap();
+    let client = connect(&host).await;
+
+    let tools = client.list_all_tools().await.unwrap();
+    let read_guide = tools
+        .iter()
+        .find(|tool| tool.name == "read_guide")
+        .expect("read_guide tool listed");
+    let topics = read_guide.input_schema["properties"]["topic"]["enum"]
+        .as_array()
+        .expect("topic enum");
+    assert!(
+        topics.iter().any(|t| t == "audio"),
+        "expected `audio` in read_guide topics: {topics:?}"
+    );
+
+    let overview = call(&client, "read_guide", json!({ "topic": "overview" })).await;
+    assert!(!is_error(&overview), "{}", text(&overview));
+    assert!(
+        text(&overview).contains("| `audio` |"),
+        "overview should index the audio guide"
+    );
+
+    let audio = call(&client, "read_guide", json!({ "topic": "audio" })).await;
+    assert!(!is_error(&audio), "{}", text(&audio));
+    let body = text(&audio);
+    assert!(body.starts_with("# Audio"), "{body}");
+    assert!(body.contains("audio_listener"), "{body}");
+    assert!(body.contains("audio_source3d"), "{body}");
+    assert!(body.contains("play_sound("), "{body}");
+    assert!(body.contains("play_sound_at("), "{body}");
+}

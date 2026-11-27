@@ -79,8 +79,10 @@ A server sends its clients:
 
 - every entity: that it exists, its parent and its behaviours;
 - the values of replicated components: the engine's `transform`, `rect`,
-  `circle`, `sprite`, `text` and `camera`, and a game's own components
-  declared `replicated: true`;
+  `circle`, `sprite`, `text`, `camera`, `audio_listener`, `audio_source3d`
+  and 3D components, and a game's own components declared `replicated: true`;
+- one-shot sound cues queued during the step with `play_sound` and
+  `play_sound_at` (topic `audio`), sent to joined clients only;
 - the root, the scene and its prefab's name, and the tick.
 
 Nothing else crosses: not other components, not events, not the random

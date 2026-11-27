@@ -686,6 +686,10 @@ fn is_3d_entity(state: &State, id: EntityId) -> bool {
     false
 }
 
+/// Maximum number of one-shot sound cues kept in a world or carried in one
+/// replication update.
+pub const MAX_SOUND_CUES: usize = 64;
+
 /// An ephemeral one-shot sound request queued during a step for the client
 /// audio driver to play. Never serialized in snapshots.
 #[derive(Clone, Debug, PartialEq)]
@@ -722,6 +726,9 @@ pub struct World {
     pub(crate) diagnostics: Diagnostics,
     /// Ephemeral one-shot sound cues queued for the client audio driver.
     pub(crate) sound_cues: Vec<SoundCue>,
+    /// Leading cues in `sound_cues` that already survived a `step()` without
+    /// being drained, cleared at the start of the next `step()`.
+    pub(crate) sound_cues_stale: usize,
     /// The events of the step in progress, for reporting chains.
     pub(crate) chain: Vec<Link>,
     /// Events delivered so far in the step in progress.
@@ -801,6 +808,7 @@ impl World {
             systems: Vec::new(),
             diagnostics: Diagnostics::default(),
             sound_cues: Vec::new(),
+            sound_cues_stale: 0,
             chain: Vec::new(),
             delivered: 0,
             stale: BTreeMap::new(),
@@ -1258,13 +1266,34 @@ impl World {
     }
 
     /// Queue an ephemeral one-shot sound cue for the client audio driver.
+    /// Cues beyond [`MAX_SOUND_CUES`] are dropped (evicting stale undrained
+    /// cues from earlier steps first if present).
     pub fn push_sound_cue(&mut self, cue: SoundCue) {
+        if self.sound_cues.len() >= MAX_SOUND_CUES {
+            if self.sound_cues_stale > 0 {
+                self.sound_cues.remove(0);
+                self.sound_cues_stale -= 1;
+            } else {
+                return;
+            }
+        }
         self.sound_cues.push(cue);
+    }
+
+    /// Whether any one-shot sound cues are waiting to be drained.
+    pub fn has_sound_cues(&self) -> bool {
+        !self.sound_cues.is_empty()
     }
 
     /// Take every queued one-shot sound cue since the last call.
     pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
+        self.sound_cues_stale = 0;
         std::mem::take(&mut self.sound_cues)
+    }
+
+    pub(crate) fn clear_sound_cues(&mut self) {
+        self.sound_cues.clear();
+        self.sound_cues_stale = 0;
     }
 
     /// The lowest live entity id with a `camera3d` component.
@@ -1395,7 +1424,7 @@ impl World {
         if let Some(old) = self.state.scene.take() {
             self.remove_tree(old, None);
         }
-        self.sound_cues.clear();
+        self.clear_sound_cues();
         let id = self.state.allocate();
         self.state.scene = Some(id);
         self.state.scene_name = Some(prefab.to_string());

@@ -12,6 +12,8 @@ pub(crate) struct AudioPlayer {
     /// Clip paths whose last read from `ContentSource` failed, so we do not
     /// re-read missing files every tick until hot-reload reports a change.
     missing_clips: HashSet<String>,
+    #[cfg(test)]
+    played_cues: Vec<mycelium_core::SoundCue>,
 }
 
 impl AudioPlayer {
@@ -23,6 +25,8 @@ impl AudioPlayer {
         Self {
             engine,
             missing_clips: HashSet::new(),
+            #[cfg(test)]
+            played_cues: Vec::new(),
         }
     }
 
@@ -32,6 +36,8 @@ impl AudioPlayer {
         Self {
             engine: AudioEngine::headless(),
             missing_clips: HashSet::new(),
+            #[cfg(test)]
+            played_cues: Vec::new(),
         }
     }
 
@@ -68,6 +74,11 @@ impl AudioPlayer {
     #[cfg(test)]
     pub(crate) fn engine(&self) -> &AudioEngine {
         &self.engine
+    }
+
+    #[cfg(test)]
+    pub(crate) fn played_cues(&self) -> &[mycelium_core::SoundCue] {
+        &self.played_cues
     }
 
     fn sync_listener(&mut self, world: &World) {
@@ -175,8 +186,13 @@ impl AudioPlayer {
             let spatial = cue.position.and_then(|(x, y, z)| {
                 (cue.range > 0.0).then(|| ([x as f32, y as f32, z as f32].into(), cue.range as f32))
             });
-            self.engine
-                .play_oneshot(&cue.clip, cue.volume as f32, spatial);
+            if self
+                .engine
+                .play_oneshot(&cue.clip, cue.volume as f32, spatial)
+            {
+                #[cfg(test)]
+                self.played_cues.push(cue);
+            }
         }
     }
 

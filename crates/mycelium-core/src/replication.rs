@@ -26,7 +26,7 @@ use crate::defs::{Definitions, RecordDef, Role, SCENE_LOADED, SPAWNED};
 use crate::diagnostics::DiagnosticKind;
 use crate::step::Target;
 use crate::value::{EntityId, FieldType, MAX_TYPE_DEPTH, Value};
-use crate::world::{Entity, State, World};
+use crate::world::{Entity, MAX_SOUND_CUES, SoundCue, State, World};
 
 /// Why a client that has had no snapshot waits for one.
 pub(crate) const NO_SNAPSHOT: &str = "no snapshot has arrived from the server yet";
@@ -164,6 +164,8 @@ struct Change {
     scene_name: Option<String>,
     removed: Vec<EntityId>,
     entities: Vec<Incoming>,
+    /// One-shot sound cues queued during the replicated step.
+    sound_cues: Vec<SoundCue>,
 }
 
 /// One entity of a [`Change`]: all of it, or what changed.
@@ -448,6 +450,80 @@ fn encode_behaviours(behaviours: &[String], out: &mut Writer) {
     }
 }
 
+fn encode_sound_cues(cues: &[SoundCue], out: &mut Writer) {
+    let valid: Vec<&SoundCue> = cues
+        .iter()
+        .filter(|cue| {
+            cue.volume.is_finite()
+                && cue.volume >= 0.0
+                && cue
+                    .position
+                    .is_none_or(|(x, y, z)| x.is_finite() && y.is_finite() && z.is_finite())
+        })
+        .take(MAX_SOUND_CUES)
+        .collect();
+    out.varint(valid.len() as u64);
+    for cue in valid {
+        out.str(&cue.clip);
+        out.f64(cue.volume);
+        match cue
+            .position
+            .filter(|_| cue.range.is_finite() && cue.range > 0.0)
+        {
+            Some((x, y, z)) => {
+                out.u8(1);
+                out.f64(x);
+                out.f64(y);
+                out.f64(z);
+                out.f64(cue.range);
+            }
+            None => out.u8(0),
+        }
+    }
+}
+
+fn decode_sound_cues(reader: &mut Reader<'_>) -> Result<Vec<SoundCue>, String> {
+    let count = reader.count()?;
+    if count > MAX_SOUND_CUES {
+        return Err(format!(
+            "the update carries {count} sound cues, more than the limit of {MAX_SOUND_CUES}"
+        ));
+    }
+    let mut cues = Vec::with_capacity(count);
+    for _ in 0..count {
+        let clip = reader.str()?.to_string();
+        let volume = reader.f64()?;
+        if !volume.is_finite() || volume < 0.0 {
+            return Err("a sound cue volume must be a finite number >= 0".to_string());
+        }
+        let (position, range) = match reader.bool()? {
+            true => {
+                let x = reader.f64()?;
+                let y = reader.f64()?;
+                let z = reader.f64()?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("a sound cue position must be finite".to_string());
+                }
+                let range = reader.f64()?;
+                if !range.is_finite() || range <= 0.0 {
+                    return Err(
+                        "a positional sound cue range must be a finite number > 0".to_string()
+                    );
+                }
+                (Some((x, y, z)), range)
+            }
+            false => (None, 0.0),
+        };
+        cues.push(SoundCue {
+            clip,
+            position,
+            range,
+            volume,
+        });
+    }
+    Ok(cues)
+}
+
 /// The tick, root and scene, which every snapshot and delta carries.
 fn encode_frame(
     out: &mut Writer,
@@ -490,8 +566,9 @@ impl Baseline {
         }
     }
 
-    /// This state in full, as state number `sequence`.
-    fn snapshot(&self, sequence: u64) -> Vec<u8> {
+    /// This state in full, as state number `sequence`, with `sound_cues`
+    /// queued during the replicated step (empty for late-join snapshots).
+    fn snapshot(&self, sequence: u64, sound_cues: &[SoundCue]) -> Vec<u8> {
         let mut out = Writer::default();
         out.u8(SNAPSHOT);
         self.layout.encode(&mut out);
@@ -527,12 +604,19 @@ impl Baseline {
         }
         out.varint(listed);
         out.raw(&records.0);
+        encode_sound_cues(sound_cues, &mut out);
         out.0
     }
 
     /// Bring this copy to `state`, and return what changed as state number
     /// `sequence`. The layout must still be that of `defs`.
-    fn advance(&mut self, defs: &Definitions, state: &State, sequence: u64) -> Vec<u8> {
+    fn advance(
+        &mut self,
+        defs: &Definitions,
+        state: &State,
+        sequence: u64,
+        sound_cues: &[SoundCue],
+    ) -> Vec<u8> {
         let mut records = Writer::default();
         let mut changed = 0u64;
         for (id, entity) in state.entities.iter().filter(|(_, e)| !e.removing) {
@@ -663,6 +747,7 @@ impl Baseline {
         }
         out.varint(changed);
         out.raw(&records.0);
+        encode_sound_cues(sound_cues, &mut out);
         out.0
     }
 }
@@ -746,6 +831,7 @@ fn decode_snapshot(
             components,
         });
     }
+    let sound_cues = decode_sound_cues(&mut reader)?;
     reader.end()?;
     let change = Change {
         whole: true,
@@ -756,6 +842,7 @@ fn decode_snapshot(
         scene_name,
         removed: Vec::new(),
         entities,
+        sound_cues,
     };
     Ok((layout, places, change))
 }
@@ -883,6 +970,7 @@ impl Replica {
                 components,
             });
         }
+        let sound_cues = decode_sound_cues(&mut reader)?;
         reader.end()?;
         Ok(Change {
             whole: false,
@@ -893,6 +981,7 @@ impl Replica {
             scene_name,
             removed,
             entities,
+            sound_cues,
         })
     }
 }
@@ -902,18 +991,22 @@ impl World {
     /// the last call, or the whole of it. Call it once after each step, on
     /// a world that has authority.
     ///
+    /// Drains any one-shot sound cues queued since the last call and encodes
+    /// them into the emitted update so currently-joined clients hear them.
+    ///
     /// Send [`Update::Delta`] to every client that has been sent a
     /// snapshot, and [`Update::Snapshot`] to every client.
     pub fn replicate(&mut self) -> Update {
         self.sequence += 1;
+        let sound_cues = self.drain_sound_cues();
         match &mut self.baseline {
-            Some(baseline) if !self.resync && baseline.layout.is_of(&self.defs) => {
-                Update::Delta(baseline.advance(&self.defs, &self.state, self.sequence))
-            }
+            Some(baseline) if !self.resync && baseline.layout.is_of(&self.defs) => Update::Delta(
+                baseline.advance(&self.defs, &self.state, self.sequence, &sound_cues),
+            ),
             _ => {
                 self.resync = false;
                 let baseline = Baseline::capture(&self.defs, &self.state);
-                let bytes = baseline.snapshot(self.sequence);
+                let bytes = baseline.snapshot(self.sequence, &sound_cues);
                 self.baseline = Some(baseline);
                 Update::Snapshot(bytes)
             }
@@ -925,6 +1018,9 @@ impl World {
     /// that follow. Before the first `replicate`, the state as it is now.
     /// It is the state last sent even after [`World::restore`] or a reload
     /// has changed the world: the update that follows is then a snapshot.
+    ///
+    /// Never includes historical one-shot sound cues so late-joining clients
+    /// only receive persistent `audio_source3d` state.
     pub fn replication_snapshot(&mut self) -> Vec<u8> {
         if self.baseline.is_none() {
             self.sequence += 1;
@@ -932,7 +1028,7 @@ impl World {
         let (defs, state) = (&self.defs, &self.state);
         self.baseline
             .get_or_insert_with(|| Baseline::capture(defs, state))
-            .snapshot(self.sequence)
+            .snapshot(self.sequence, &[])
     }
 
     /// On a client: why it cannot apply a delta and waits for a snapshot.
@@ -1024,6 +1120,7 @@ impl World {
         self.state.scene_name = None;
         self.replica = None;
         self.awaiting = Some(NO_SNAPSHOT.to_string());
+        self.clear_sound_cues();
         self.invalidate_caches();
     }
 
@@ -1323,6 +1420,9 @@ impl World {
                 vec![Value::Str(name)],
                 None,
             );
+        }
+        for cue in change.sound_cues {
+            self.push_sound_cue(cue);
         }
     }
 }

@@ -101,7 +101,7 @@ Reference:
 | --- | --- | --- |
 | `reload_status` | | What the last reload loaded, the settings that need a restart, and every file that fails to load now. **Call it after every save.** |
 | `describe_game` | | Read what the loaded content declares, with each behaviour's wiring, and the host and test APIs. |
-| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `3d`, `workflow`, `multiplayer`. |
+| `read_guide` | `topic` (default `overview`) | Read these guides: `overview`, `world`, `builtins`, `3d`, `audio`, `workflow`, `multiplayer`. |
 
 ### Stepping
 

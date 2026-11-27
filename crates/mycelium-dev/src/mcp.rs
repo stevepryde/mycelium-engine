@@ -18,11 +18,12 @@ const INSTRUCTIONS: &str = "Mycelium dev host for one game project. Call `read_g
 topic `overview` first: it explains how to build, run and check the game with these tools.";
 
 /// The engine's guides for agents, by topic, from `docs/guide/` at the repository root.
-const GUIDES: [(&str, &str); 6] = [
+const GUIDES: [(&str, &str); 7] = [
     ("overview", include_str!("../../../docs/guide/overview.md")),
     ("world", include_str!("../../../docs/guide/world.md")),
     ("builtins", include_str!("../../../docs/guide/builtins.md")),
     ("3d", include_str!("../../../docs/guide/3d.md")),
+    ("audio", include_str!("../../../docs/guide/audio.md")),
     ("workflow", include_str!("../../../docs/guide/workflow.md")),
     (
         "multiplayer",
@@ -97,7 +98,7 @@ fn host_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "read_guide",
-            "Read one of the engine's guides: overview (start here), world (content files, scripts, the step), builtins (engine components and events), 3d (setup, scene and model authoring), workflow (building and checking a game with these tools), multiplayer (a server and clients: sides, replicated components, players).",
+            "Read one of the engine's guides: overview (start here), world (content files, scripts, the step), builtins (engine components and events), 3d (setup, scene and model authoring), audio (listener, 3D/ambient emitters, one-shot cues, hot reload, multiplayer), workflow (building and checking a game with these tools), multiplayer (a server and clients: sides, replicated components, players).",
             schema(json!({
                 "type": "object",
                 "properties": {

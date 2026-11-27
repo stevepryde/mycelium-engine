@@ -744,3 +744,135 @@ if step == 0 {{
     );
     assert_eq!(server.finish(), vec![(number, 2, -20.0)]);
 }
+
+/// Issue #60: server-side `play_sound` and `play_sound_at` replicate over
+/// `ServerSession`/`ClientSession` and play through the joined client's
+/// `AudioPlayer::sync`, while a late-joining client does not replay them.
+#[test]
+fn server_sound_cues_replicate_and_play_on_joined_clients_but_not_late_joiners() {
+    use mycelium_core::SoundCue;
+
+    const AUDIO_GAME: &[(&str, &str)] = &[
+        (
+            "game.ron",
+            r##"(start_scene: "stage", tick_rate: 60, actions: (ring: ["Space"]))"##,
+        ),
+        (
+            "bell.component.ron",
+            "(replicated: true, fields: (rings: (type: Int)))",
+        ),
+        (
+            "stage.prefab.ron",
+            r#"(
+                children: [
+                    (
+                        name: "ear",
+                        components: (
+                            transform3d: (position: (0.0, 0.0, 0.0)),
+                            audio_listener: (active: true, volume: 1.0),
+                        ),
+                    ),
+                    (
+                        name: "bell",
+                        components: (
+                            transform3d: (position: (3.0, 0.0, -4.0)),
+                            bell: (),
+                        ),
+                        behaviours: ["bell"],
+                    ),
+                ],
+            )"#,
+        ),
+        (
+            "bell.behaviour.nybl",
+            r#"components("bell", "transform3d")
+
+pub fn on_action_pressed(me, event) {
+    if event.action == "ring" {
+        me.bell.rings += 1
+        play_sound("audio/chime.wav", 0.65)
+        play_sound_at("audio/boom.wav", me.transform3d.position, 15.0, 0.85)
+    }
+    return me
+}
+"#,
+        ),
+        ("audio/chime.wav", "fake-chime-bytes"),
+        ("audio/boom.wav", "fake-boom-bytes"),
+    ];
+
+    let (port_known, known) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let server_thread = std::thread::spawn(move || {
+        let listener = mycelium_net::listen(0).expect("free port");
+        port_known.send(listener.port()).unwrap();
+        let mut server = Server::new(memory(AUDIO_GAME), "game/".to_string(), 7, listener);
+        server.process.collected = Some(Vec::new());
+        let (_tx, received) = mpsc::channel();
+        let mut hosted = Hosted {
+            server,
+            requests: received,
+            stop: stopped,
+        };
+        mycelium_server::run(60.0, &mut hosted);
+        let reports = hosted.server.process.collected.as_ref().unwrap();
+        assert!(reports.is_empty(), "{reports:?}");
+    });
+    let port = known.recv().expect("server started");
+    let address = format!("127.0.0.1:{port}");
+
+    let mut joined = [Player::connect(AUDIO_GAME, &address, without_gpu)];
+    until(&mut joined, "first client to join", |all| {
+        all[0].message().is_none() && all[0].world().singleton("bell").is_some()
+    });
+
+    // Trigger both play_sound and play_sound_at on the server via client input.
+    joined[0].client.input().inject_tap("ring");
+    until(
+        &mut joined,
+        "client AudioPlayer to play both replicated sound cues",
+        |all| all[0].game.audio.played_cues().len() >= 2,
+    );
+
+    let expected = vec![
+        SoundCue {
+            clip: "audio/chime.wav".to_string(),
+            position: None,
+            range: 0.0,
+            volume: 0.65,
+        },
+        SoundCue {
+            clip: "audio/boom.wav".to_string(),
+            position: Some((3.0, 0.0, -4.0)),
+            range: 15.0,
+            volume: 0.85,
+        },
+    ];
+    assert_eq!(joined[0].game.audio.played_cues(), expected.as_slice());
+    assert!(joined[0].game.audio.engine().has_clip("audio/chime.wav"));
+    assert!(joined[0].game.audio.engine().has_clip("audio/boom.wav"));
+
+    // A client joining after the sound fired receives the updated bell.rings
+    // state but does NOT replay the historical one-shot sound cues.
+    let mut late = [Player::connect(AUDIO_GAME, &address, without_gpu)];
+    until(&mut late, "late client to join", |all| {
+        all[0].message().is_none()
+            && all[0]
+                .world()
+                .singleton("bell")
+                .and_then(|id| all[0].world().field(id, "bell", "rings"))
+                == Some(&Value::Int(1))
+    });
+    run_for(&mut late, Duration::from_millis(80));
+    assert!(
+        late[0].game.audio.played_cues().is_empty(),
+        "late joiner must not replay old one-shot cues: {:?}",
+        late[0].game.audio.played_cues()
+    );
+    assert!(!late[0].game.audio.engine().has_clip("audio/chime.wav"));
+    assert!(!late[0].game.audio.engine().has_clip("audio/boom.wav"));
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread.join().expect("server stopped cleanly");
+}

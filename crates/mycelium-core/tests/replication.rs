@@ -5,7 +5,8 @@ mod common;
 
 use common::{fixture, int, only, replicated, source, world_in};
 use mycelium_core::{
-    DiagnosticKind, EntityId, MemorySource, PlayerId, Role, Target, Update, Value, World,
+    DiagnosticKind, EntityId, MAX_SOUND_CUES, MemorySource, PlayerId, Role, SoundCue, Target,
+    Update, Value, World,
 };
 
 /// A server and its clients, with this test standing in for the session:
@@ -1021,4 +1022,292 @@ fn a_client_reloads_its_own_scripts() {
     game.step();
     assert_eq!(int(&game.clients[me].1, thing, "note", "n"), 23);
     assert_eq!(game.clients[me].1.drain_diagnostics(), []);
+}
+
+/// Issue #60: one-shot `play_sound` and `play_sound_at` cues triggered on the
+/// server replicate to currently-joined clients, while late-joining clients
+/// receiving `replication_snapshot` get persistent audio components without
+/// stale historical one-shot cues.
+#[test]
+fn server_sound_cues_replicate_to_joined_clients_and_skip_late_joiners() {
+    let content = source(&[
+        ("game.ron", r#"(start_scene: "stage")"#),
+        (
+            "stage.prefab.ron",
+            r#"(
+                children: [
+                    (
+                        name: "torch",
+                        components: (
+                            transform3d: (position: (4.0, 1.0, -2.0)),
+                            audio_source3d: (clip: "audio/torch.wav", range: 12.0, volume: 0.8),
+                        ),
+                    ),
+                    (name: "sfx", behaviours: ["sfx"]),
+                ],
+            )"#,
+        ),
+        (
+            "sfx.behaviour.nybl",
+            r#"
+pub fn on_tick(me, event) {
+    play_sound("audio/ui.wav", 0.75)
+    play_sound_at("audio/boom.wav", vec3(1.5, 2.0, -3.5), 14.0, 0.9)
+    return me
+}
+"#,
+        ),
+    ]);
+
+    let expected = vec![
+        SoundCue {
+            clip: "audio/ui.wav".to_string(),
+            position: None,
+            range: 0.0,
+            volume: 0.75,
+        },
+        SoundCue {
+            clip: "audio/boom.wav".to_string(),
+            position: Some((1.5, 2.0, -3.5)),
+            range: 14.0,
+            volume: 0.9,
+        },
+    ];
+
+    let mut server = world_in(Role::Server, &content);
+    let mut joined = world_in(Role::Client, &content);
+    let p1 = server.join_player().unwrap();
+    joined.begin_session(p1).unwrap();
+    joined.apply_snapshot(&server.replication_snapshot()).unwrap();
+    assert!(joined.drain_sound_cues().is_empty());
+
+    // Step 1: server queues two cues; joined client gets them via delta.
+    server.step();
+    let Update::Delta(delta1) = server.replicate() else {
+        panic!("expected delta after initial snapshot");
+    };
+    // Server drained its cues into the delta.
+    assert!(server.drain_sound_cues().is_empty());
+
+    joined.apply_delta(&delta1).unwrap();
+    assert_eq!(joined.drain_sound_cues(), expected);
+    assert!(joined.drain_sound_cues().is_empty());
+
+    // Step 2: replicated cues also survive a client step() before draining.
+    server.step();
+    let Update::Delta(delta2) = server.replicate() else {
+        panic!("expected second delta");
+    };
+    joined.apply_delta(&delta2).unwrap();
+    joined.step();
+    assert_eq!(joined.drain_sound_cues(), expected);
+
+    // Late-joining client receives replication_snapshot: persistent audio
+    // components arrive, but historical one-shot cues do NOT replay.
+    let mut late = world_in(Role::Client, &content);
+    let p2 = server.join_player().unwrap();
+    late.begin_session(p2).unwrap();
+    late.apply_snapshot(&server.replication_snapshot()).unwrap();
+    assert!(
+        late.drain_sound_cues().is_empty(),
+        "late joiner must not receive stale one-shot cues"
+    );
+    let torch = late.singleton("torch").unwrap();
+    assert_eq!(
+        late.field(torch, "audio_source3d", "clip"),
+        Some(&Value::Str("audio/torch.wav".to_string()))
+    );
+
+    // A subsequent server step reaches both the original and late-joined client.
+    server.step();
+    let Update::Delta(delta3) = server.replicate() else {
+        panic!("expected third delta");
+    };
+    joined.apply_delta(&delta3).unwrap();
+    late.apply_delta(&delta3).unwrap();
+    assert_eq!(joined.drain_sound_cues(), expected);
+    assert_eq!(late.drain_sound_cues(), expected);
+
+    // After restore, replicate() emits Update::Snapshot and carries that step's cues,
+    // while replication_snapshot() still omits one-shot cues.
+    let saved = server.snapshot();
+    server.restore(&saved).unwrap();
+    server.step();
+    let Update::Snapshot(resync) = server.replicate() else {
+        panic!("expected resync snapshot after restore");
+    };
+    joined.apply_snapshot(&resync).unwrap();
+    assert_eq!(joined.drain_sound_cues(), expected);
+
+    let mut late2 = world_in(Role::Client, &content);
+    late2
+        .apply_snapshot(&server.replication_snapshot())
+        .unwrap();
+    assert!(late2.drain_sound_cues().is_empty());
+}
+
+/// Issue #60: malformed or oversized sound cue payloads in replication bytes
+/// are refused atomically, leaving client world state and queued cues intact.
+#[test]
+fn malformed_or_oversized_sound_cues_are_rejected_atomically() {
+    let content = source(&[
+        ("game.ron", r#"(start_scene: "room")"#),
+        (
+            "counter.component.ron",
+            "(replicated: true, fields: (n: (type: Int)))",
+        ),
+        (
+            "room.prefab.ron",
+            r#"(children: [(name: "c", components: (counter: ()), behaviours: ["tick"])])"#,
+        ),
+        (
+            "tick.behaviour.nybl",
+            "components(\"counter\")\npub fn on_tick(me, event) {\n    me.counter.n += 1\n    return me\n}\n",
+        ),
+    ]);
+
+    let mut server = world_in(Role::Server, &content);
+    let mut client = world_in(Role::Client, &content);
+    let snapshot = server.replication_snapshot();
+    client.apply_snapshot(&snapshot).unwrap();
+
+    // Produce a valid delta that mutates counter.n from 0 to 1 and has 0 cues
+    // (final byte is 0x00, the varint cue count).
+    server.step();
+    let Update::Delta(valid_delta) = server.replicate() else {
+        panic!("expected delta");
+    };
+    assert_eq!(valid_delta.last(), Some(&0), "delta ends with cue count 0");
+    let delta_prefix = &valid_delta[..valid_delta.len() - 1];
+
+    fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn push_str(out: &mut Vec<u8>, text: &str) {
+        push_varint(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
+    fn push_f64(out: &mut Vec<u8>, value: f64) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    let make_delta = |tail: Vec<u8>| {
+        let mut bytes = delta_prefix.to_vec();
+        bytes.extend(tail);
+        bytes
+    };
+
+    // 1. Oversized cue count (> MAX_SOUND_CUES) with valid minimal cues so it
+    //    passes reader.count() length check and specifically hits MAX_SOUND_CUES.
+    let mut oversized = Vec::new();
+    push_varint(&mut oversized, (MAX_SOUND_CUES + 1) as u64);
+    for _ in 0..=MAX_SOUND_CUES {
+        push_str(&mut oversized, "a");
+        push_f64(&mut oversized, 1.0);
+        oversized.push(0);
+    }
+
+    // 2. Negative volume.
+    let mut neg_volume = Vec::new();
+    push_varint(&mut neg_volume, 1);
+    push_str(&mut neg_volume, "a.wav");
+    push_f64(&mut neg_volume, -0.1);
+    neg_volume.push(0);
+
+    // 3. NaN volume.
+    let mut nan_volume = Vec::new();
+    push_varint(&mut nan_volume, 1);
+    push_str(&mut nan_volume, "a.wav");
+    push_f64(&mut nan_volume, f64::NAN);
+    nan_volume.push(0);
+
+    // 4. Non-finite position coordinate.
+    let mut inf_pos = Vec::new();
+    push_varint(&mut inf_pos, 1);
+    push_str(&mut inf_pos, "a.wav");
+    push_f64(&mut inf_pos, 1.0);
+    inf_pos.push(1);
+    push_f64(&mut inf_pos, f64::INFINITY);
+    push_f64(&mut inf_pos, 0.0);
+    push_f64(&mut inf_pos, 0.0);
+    push_f64(&mut inf_pos, 10.0);
+
+    // 5. Non-positive range on positional cue.
+    let mut zero_range = Vec::new();
+    push_varint(&mut zero_range, 1);
+    push_str(&mut zero_range, "a.wav");
+    push_f64(&mut zero_range, 1.0);
+    zero_range.push(1);
+    push_f64(&mut zero_range, 1.0);
+    push_f64(&mut zero_range, 2.0);
+    push_f64(&mut zero_range, 3.0);
+    push_f64(&mut zero_range, 0.0);
+
+    // 6. Invalid positional flag byte (neither 0 nor 1).
+    let mut bad_flag = Vec::new();
+    push_varint(&mut bad_flag, 1);
+    push_str(&mut bad_flag, "a.wav");
+    push_f64(&mut bad_flag, 1.0);
+    bad_flag.push(2);
+
+    // 7. Valid first cue followed by a malformed second cue (must not partially apply).
+    let mut second_bad = Vec::new();
+    push_varint(&mut second_bad, 2);
+    push_str(&mut second_bad, "good.wav");
+    push_f64(&mut second_bad, 0.5);
+    second_bad.push(0);
+    push_str(&mut second_bad, "bad.wav");
+    push_f64(&mut second_bad, f64::NEG_INFINITY);
+    second_bad.push(0);
+
+    let cases = [
+        ("oversized", oversized),
+        ("neg_volume", neg_volume),
+        ("nan_volume", nan_volume),
+        ("inf_pos", inf_pos),
+        ("zero_range", zero_range),
+        ("bad_flag", bad_flag),
+        ("second_bad", second_bad),
+    ];
+
+    let existing_cue = SoundCue {
+        clip: "audio/existing.wav".to_string(),
+        position: None,
+        range: 0.0,
+        volume: 0.5,
+    };
+
+    for (label, tail) in cases {
+        // Re-sync client to clean baseline before each bad delta.
+        client.apply_snapshot(&snapshot).unwrap();
+        let _ = client.drain_sound_cues();
+        client.push_sound_cue(existing_cue.clone());
+        let before = client.snapshot();
+
+        let bad = make_delta(tail);
+        let err = client
+            .apply_delta(&bad)
+            .expect_err(&format!("{label} delta should be rejected"));
+        assert!(!err.is_empty(), "{label}");
+        assert_eq!(
+            client.snapshot(),
+            before,
+            "{label}: world state must be unchanged"
+        );
+        assert_eq!(
+            client.drain_sound_cues(),
+            vec![existing_cue.clone()],
+            "{label}: sound cues must be unchanged on rejection"
+        );
+    }
+
+    // Confirm the original valid delta still applies cleanly after re-sync.
+    client.apply_snapshot(&snapshot).unwrap();
+    client.apply_delta(&valid_delta).unwrap();
+    let counter = client.singleton("c").unwrap();
+    assert_eq!(client.field(counter, "counter", "n"), Some(&Value::Int(1)));
 }

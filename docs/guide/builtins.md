@@ -11,7 +11,8 @@ client draws a game correctly without any mark. `motion`, `collider` and
 standalone and on a server (topic `multiplayer`).
 
 The replicated components `transform3d`, `mesh3d`, `camera3d` and
-`directional_light3d` are covered in topic `3d`.
+`directional_light3d` are covered in topic `3d`; `audio_listener` and
+`audio_source3d` are covered in topic `audio`.
 
 In 2D, positions and sizes are canvas units (one unit is one canvas pixel
 at camera zoom 1), +x right and **+y down**. Rotations are radians,

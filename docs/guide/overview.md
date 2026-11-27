@@ -13,12 +13,13 @@ need the engine's source. Read them with the `read_guide` tool:
 | `world` | Every file kind and its format, behaviours and the script host API, asks, modules, wiring, the step order. |
 | `builtins` | The components and events the engine provides: drawing, camera, movement, collision, timers, input actions and binding names. |
 | `3d` | Enable 3D rendering, author a scene and use models and a 2D HUD. |
+| `audio` | Listener, 3D spatial and 2D ambient emitters, one-shot sound cues, hot reload and multiplayer audio. |
 | `workflow` | The MCP tools and when to use each, hot reload, game tests, snapshots, eval, the trace, debugging. |
 | `multiplayer` | The standalone, server and client roles, behaviour sides, replicated state, players, running and testing a networked game. |
 
 Read `world` and `builtins` before writing game content, `workflow`
-before your first check, `3d` before making a 3D game, and `multiplayer`
-before making a game networked.
+before your first check, `3d` before making a 3D game, `audio` before
+adding sound, and `multiplayer` before making a game networked.
 
 ## The repository
 

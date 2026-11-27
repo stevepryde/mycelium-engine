@@ -103,7 +103,9 @@ impl World {
     /// state applied since the last step, the local player's action events
     /// and `tick`. It advances nothing: the tick is the server's.
     pub fn step(&mut self) {
-        self.sound_cues.clear();
+        let stale = self.sound_cues_stale.min(self.sound_cues.len());
+        self.sound_cues.drain(..stale);
+        self.sound_cues_stale = 0;
         let authority = self.role.is_authority();
         if authority {
             self.state.tick += 1;
@@ -135,6 +137,7 @@ impl World {
         self.chain.clear();
         self.delivered = 0;
         self.finish_taps();
+        self.sound_cues_stale = self.sound_cues.len();
     }
 
     /// Queue an event. With a `cause` it joins that event's chain, and is

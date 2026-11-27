@@ -456,7 +456,7 @@ impl World {
         };
         self.chain.clear();
         self.delivered = 0;
-        self.sound_cues.clear();
+        self.clear_sound_cues();
         self.invalidate_caches();
         for (player, action, held) in changed {
             let event = match held {
