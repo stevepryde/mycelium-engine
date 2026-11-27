@@ -247,7 +247,7 @@ fn edited(path: &str, content: &str) -> MemorySource {
     source(GAME).with(path, content)
 }
 
-/// A snapshot that no longer fits the loaded definitions is refused with
+/// A snapshot that names definitions that are no longer loaded is refused with
 /// the reason, and the world it was offered to carries on as if it never
 /// had been.
 #[test]
@@ -259,49 +259,77 @@ fn a_snapshot_that_no_longer_fits_is_refused_and_changes_nothing() {
         .unwrap();
     let snapshot = original.snapshot();
 
-    let drifter = |fields: &str| {
-        format!(
-            "(fields: ({fields}, pressed: (type: Int), held: (type: Bool), colour: (type: Str), friend: (type: Entity), path: (type: List(Vec2))))"
-        )
+    original.set_action("fire", true, 1.0);
+    let with_action = original.snapshot();
+
+    let mut leaving = game(7, &source(GAME));
+    let first_leaving = drifters(&leaving)[0];
+    leaving
+        .send("leave", Target::Entity(first_leaving), &[])
+        .unwrap();
+    leaving.step();
+    let with_pending_scene = leaving.snapshot();
+
+    let mut with_unknown_export: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    with_unknown_export["exports"] = serde_json::json!({ "ghost": { "n": 1 } });
+    let with_unknown_export = with_unknown_export.to_string();
+
+    let without = |drop: &[&str]| {
+        let mut files = source(GAME);
+        for path in drop {
+            files.remove(path);
+        }
+        files
     };
-    let cases: [(MemorySource, &[&str]); 5] = [
-        // A field's type changed under the values the snapshot holds.
+    let cases: [(MemorySource, &str, &[&str]); 6] = [
+        // A component an entity carries is no longer declared.
         (
-            edited("drifter.component.ron", &drifter("nudges: (type: Str)")),
-            &["drifter.nudges", "Str"],
+            without(&["drifter.component.ron"])
+                .with("drifter.prefab.ron", "()")
+                .with("drifter.behaviour.nybl", ""),
+            &snapshot,
+            &["component", "drifter"],
         ),
-        // A field was renamed: the snapshot has one the component lacks.
+        // A queued event is no longer declared.
         (
-            edited("drifter.component.ron", &drifter("bumps: (type: Int)")),
-            &["drifter", "nudges"],
-        ),
-        // A queued event's payload changed.
-        (
-            edited(
-                "nudge.event.ron",
-                "(payload: (amount: (type: Float), by: (type: Entity)))",
+            without(&["nudge.event.ron"]).with(
+                "drifter.behaviour.nybl",
+                "components(\"transform\", \"drifter\")\n",
             ),
-            &["nudge", "by"],
+            &snapshot,
+            &["queued event", "nudge"],
         ),
-        // An action the snapshot may hold is gone, with the handler of its
+        // An action the snapshot holds is gone, with the handler of its
         // event left in place.
         (
             edited("game.ron", r#"(root: "session", start_scene: "pond")"#).with(
                 "drifter.behaviour.nybl",
                 "components(\"transform\", \"drifter\")\n",
             ),
+            &with_action,
             &["fire"],
         ),
         // A behaviour the entities carry is not loaded.
         (
             edited("drifter.prefab.ron", "()").with("drifter.behaviour.nybl", "let broken ="),
+            &snapshot,
             &["behaviour", "drifter"],
         ),
+        // A pending scene is not a loaded prefab.
+        (
+            without(&["shore.prefab.ron"]),
+            &with_pending_scene,
+            &["pending scene", "shore"],
+        ),
+        // An exported variable names a behaviour that is not loaded.
+        (
+            source(GAME),
+            &with_unknown_export,
+            &["unknown behaviour", "ghost"],
+        ),
     ];
-    original.set_action("fire", true, 1.0);
-    let with_action = original.snapshot();
 
-    for (index, (files, reason)) in cases.into_iter().enumerate() {
+    for (index, (files, snap, reason)) in cases.into_iter().enumerate() {
         let load = || {
             let mut world = World::new(5);
             world.load_project(&files);
@@ -313,9 +341,8 @@ fn a_snapshot_that_no_longer_fits_is_refused_and_changes_nothing() {
         };
         // Two worlds alike in every way; one is offered the snapshot.
         let (mut offered, mut twin) = (load(), load());
-        let snapshot = if index == 3 { &with_action } else { &snapshot };
 
-        let refusal = offered.restore(snapshot).unwrap_err();
+        let refusal = offered.restore(snap).unwrap_err();
 
         for word in reason {
             assert!(
@@ -330,6 +357,330 @@ fn a_snapshot_that_no_longer_fits_is_refused_and_changes_nothing() {
         assert_eq!(describe(&offered), describe(&twin), "case {index}");
         assert_eq!(offered.random(), twin.random(), "case {index}");
     }
+}
+
+/// Issue #42 (D-29): restoring a snapshot after fields are added to a
+/// component keeps existing values and fills added fields from the entity's
+/// current prefab-authored values (including parent prefab child overrides) or
+/// the declared defaults.
+#[test]
+fn restoring_after_a_component_field_is_added_applies_reload_policy() {
+    let files = source(GAME);
+    let mut original = game(7, &files);
+    let [first, second, third] = drifters(&original)[..] else {
+        panic!("the pond holds three drifters");
+    };
+    original
+        .set_field(first, "drifter", "nudges", Value::Int(11))
+        .unwrap();
+    original
+        .set_field(second, "drifter", "colour", Value::Str("painted".into()))
+        .unwrap();
+    // An entity spawned in code (no prefab) that still carries `drifter`.
+    let orphan = original.create_entity(None).unwrap();
+    original.insert_component(orphan, "drifter").unwrap();
+    original
+        .set_field(orphan, "drifter", "nudges", Value::Int(99))
+        .unwrap();
+    let snapshot = original.snapshot();
+
+    // Add `speed` (authored on the prefab and overridden on pond child 0) and
+    // `tag` (left to the declared default).
+    let updated = files
+        .with(
+            "drifter.component.ron",
+            r#"(fields: (
+                nudges: (type: Int),
+                pressed: (type: Int),
+                held: (type: Bool),
+                colour: (type: Str, default: "grey"),
+                friend: (type: Entity),
+                path: (type: List(Vec2)),
+                speed: (type: Float, default: 1.5),
+                tag: (type: Str, default: "plain"),
+            ))"#,
+        )
+        .with(
+            "drifter.prefab.ron",
+            r#"(components: (drifter: (colour: "blue", speed: 4.5)), behaviours: ["drifter"])"#,
+        )
+        .with(
+            "pond.prefab.ron",
+            r#"(children: [
+                (prefab: "drifter", components: (drifter: (speed: 9.0))),
+                (prefab: "drifter"),
+                (prefab: "drifter"),
+            ])"#,
+        );
+
+    let mut restored = game(1, &updated);
+    restored.restore(&snapshot).unwrap();
+
+    // Existing saved values survive, even where the prefab changed `colour`.
+    assert_eq!(int(&restored, first, "drifter", "nudges"), 11);
+    assert_eq!(
+        restored.field(first, "drifter", "colour"),
+        Some(&Value::Str("green".into()))
+    );
+    assert_eq!(
+        restored.field(second, "drifter", "colour"),
+        Some(&Value::Str("painted".into()))
+    );
+    assert_eq!(int(&restored, orphan, "drifter", "nudges"), 99);
+
+    // Added `speed` picks up pond's child-0 override for `first`,
+    // `drifter.prefab.ron`'s authored value for `second` and `third`, and the
+    // declared default for `orphan`.
+    assert_eq!(
+        restored.field(first, "drifter", "speed"),
+        Some(&Value::Float(9.0))
+    );
+    assert_eq!(
+        restored.field(second, "drifter", "speed"),
+        Some(&Value::Float(4.5))
+    );
+    assert_eq!(
+        restored.field(third, "drifter", "speed"),
+        Some(&Value::Float(4.5))
+    );
+    assert_eq!(
+        restored.field(orphan, "drifter", "speed"),
+        Some(&Value::Float(1.5))
+    );
+
+    // Added `tag` (not set in any prefab) takes the declared default.
+    for id in [first, second, third, orphan] {
+        assert_eq!(
+            restored.field(id, "drifter", "tag"),
+            Some(&Value::Str("plain".into()))
+        );
+    }
+}
+
+/// Issue #42 (D-29): restoring a snapshot after component fields are removed,
+/// renamed or change type drops removed fields, keeps compatible values, and
+/// resets incompatible fields to their fresh authored value or default.
+#[test]
+fn restoring_after_component_fields_are_removed_renamed_or_retyped() {
+    let files = source(GAME);
+    let mut original = game(7, &files);
+    let [first, second, _] = drifters(&original)[..] else {
+        panic!("the pond holds three drifters");
+    };
+    original
+        .set_field(first, "drifter", "nudges", Value::Int(12))
+        .unwrap();
+    original
+        .set_field(first, "drifter", "pressed", Value::Int(3))
+        .unwrap();
+    original
+        .set_field(first, "drifter", "colour", Value::Str("crimson".into()))
+        .unwrap();
+    original
+        .set_field(second, "drifter", "nudges", Value::Int(5))
+        .unwrap();
+    let snapshot = original.snapshot();
+
+    // Remove `held` and `path`, rename `colour` -> `tint`, retype `nudges`
+    // from `Int` to `Str` (incompatible), and widen `pressed` from `Int` to
+    // `Float` (compatible).
+    let updated = files
+        .with(
+            "drifter.component.ron",
+            r#"(fields: (
+                nudges: (type: Str, default: "zero"),
+                pressed: (type: Float, default: 0.0),
+                tint: (type: Str, default: "silver"),
+                friend: (type: Entity),
+            ))"#,
+        )
+        .with(
+            "drifter.prefab.ron",
+            r#"(components: (drifter: (nudges: "authored", tint: "emerald")), behaviours: ["drifter"])"#,
+        )
+        .with(
+            "drifter.behaviour.nybl",
+            "components(\"transform\", \"drifter\")\n",
+        );
+
+    let mut restored = game(1, &updated);
+    restored.restore(&snapshot).unwrap();
+
+    // Removed fields are gone.
+    assert_eq!(restored.field(first, "drifter", "held"), None);
+    assert_eq!(restored.field(first, "drifter", "path"), None);
+    assert_eq!(restored.field(first, "drifter", "colour"), None);
+
+    // Compatible widened field (`Int` -> `Float`) preserves its saved value.
+    assert_eq!(
+        restored.field(first, "drifter", "pressed"),
+        Some(&Value::Float(3.0))
+    );
+
+    // Renamed field (`tint`) and incompatible retyped field (`nudges`) take
+    // their fresh prefab-authored values.
+    assert_eq!(
+        restored.field(first, "drifter", "nudges"),
+        Some(&Value::Str("authored".into()))
+    );
+    assert_eq!(
+        restored.field(first, "drifter", "tint"),
+        Some(&Value::Str("emerald".into()))
+    );
+    assert_eq!(
+        restored.field(second, "drifter", "nudges"),
+        Some(&Value::Str("authored".into()))
+    );
+
+    // Without prefab overrides, a retyped field falls back to the declared default.
+    let updated_no_override = updated.with(
+        "drifter.prefab.ron",
+        r#"(components: (drifter: ()), behaviours: ["drifter"])"#,
+    );
+    let mut restored_defaults = game(1, &updated_no_override);
+    restored_defaults.restore(&snapshot).unwrap();
+    assert_eq!(
+        restored_defaults.field(first, "drifter", "nudges"),
+        Some(&Value::Str("zero".into()))
+    );
+    assert_eq!(
+        restored_defaults.field(first, "drifter", "tint"),
+        Some(&Value::Str("silver".into()))
+    );
+}
+
+/// Issue #42 (D-29): a queued event in a snapshot whose payload definition
+/// added, removed or retyped fields restores and delivers with the merged
+/// payload.
+#[test]
+fn restoring_a_queued_event_after_its_payload_changed_shape() {
+    let base = source(&[
+        (
+            "counter.component.ron",
+            "(fields: (n: (type: Int), label: (type: Str)))",
+        ),
+        (
+            "ping.event.ron",
+            "(payload: (keep: (type: Int), drop_me: (type: Str), retype: (type: Int)))",
+        ),
+        (
+            "receiver.behaviour.nybl",
+            r#"components("counter")
+pub fn on_ping(me, event) {
+    me.counter.n = event.keep
+    return me
+}
+"#,
+        ),
+        ("receiver.prefab.ron", "(behaviours: [\"receiver\"])"),
+    ]);
+    let mut original = game(1, &base);
+    let target = original.spawn("receiver", None).unwrap();
+    original
+        .send(
+            "ping",
+            Target::Entity(target),
+            &[
+                ("keep", Value::Int(10)),
+                ("drop_me", Value::Str("gone".into())),
+                ("retype", Value::Int(42)),
+            ],
+        )
+        .unwrap();
+    let snapshot = original.snapshot();
+
+    // `drop_me` removed, `bonus` added with default 5, `retype` changed from
+    // `Int` to `Str` with default "fresh".
+    let updated = base
+        .with(
+            "ping.event.ron",
+            r#"(payload: (
+                keep: (type: Int, default: 1),
+                bonus: (type: Int, default: 5),
+                retype: (type: Str, default: "fresh"),
+            ))"#,
+        )
+        .with(
+            "receiver.behaviour.nybl",
+            r#"components("counter")
+pub fn on_ping(me, event) {
+    me.counter.n = event.keep + event.bonus
+    me.counter.label = event.retype
+    return me
+}
+"#,
+        );
+
+    let mut restored = game(1, &updated);
+    restored.restore(&snapshot).unwrap();
+    restored.step();
+    assert_eq!(restored.drain_diagnostics(), []);
+    assert_eq!(int(&restored, target, "counter", "n"), 15);
+    assert_eq!(
+        restored.field(target, "counter", "label"),
+        Some(&Value::Str("fresh".into()))
+    );
+}
+
+/// Issue #42 (D-29): restoring a snapshot after a behaviour adds, removes or
+/// retypes exported variables keeps compatible saved exports, drops removed
+/// ones, and defaults added or retyped ones.
+#[test]
+fn restoring_behaviour_exports_after_declaration_changed_shape() {
+    let base = source(&[
+        COUNTER,
+        POKE,
+        ADDER_PREFAB,
+        (
+            "adder.behaviour.nybl",
+            r#"
+export_var("keep", "Int", 1)
+export_var("removed", "Str", "old")
+export_var("retyped", "Int", 2)
+components("counter")
+pub fn on_poke(me, event) {
+    set_var("keep", get_var("keep") + 10)
+    set_var("removed", "changed")
+    set_var("retyped", 99)
+    return me
+}
+"#,
+        ),
+    ]);
+    let mut original = game(1, &base);
+    original.spawn("adder", None).unwrap();
+    poke(&mut original);
+    assert_eq!(original.exports()["adder"]["keep"], Value::Int(11));
+    assert_eq!(
+        original.exports()["adder"]["removed"],
+        Value::Str("changed".into())
+    );
+    assert_eq!(original.exports()["adder"]["retyped"], Value::Int(99));
+    let snapshot = original.snapshot();
+
+    // `keep` stays `Int`, `removed` is gone, `retyped` becomes `Str` with
+    // default `"reset"`, and `added` is new with default `7`.
+    let updated = base.with(
+        "adder.behaviour.nybl",
+        r#"
+export_var("keep", "Int", 100)
+export_var("retyped", "Str", "reset")
+export_var("added", "Int", 7)
+components("counter")
+pub fn on_poke(me, event) {
+    return me
+}
+"#,
+    );
+
+    let mut restored = game(1, &updated);
+    restored.restore(&snapshot).unwrap();
+
+    let exports = &restored.exports()["adder"];
+    assert_eq!(exports.get("keep"), Some(&Value::Int(11)));
+    assert_eq!(exports.get("removed"), None);
+    assert_eq!(exports.get("retyped"), Some(&Value::Str("reset".into())));
+    assert_eq!(exports.get("added"), Some(&Value::Int(7)));
 }
 
 /// Text that is not a snapshot is refused like any other that does not

@@ -163,7 +163,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "restore_world",
-            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. Refused, leaving the world unchanged, when the snapshot no longer fits the loaded definitions. A server keeps its players and what they hold through a restore, and refuses a snapshot taken with other players than are joined now. A client refuses it: call it on the server.",
+            "Put the world back to a snapshot from snapshot_world. Content stays as now loaded, so restoring after a script edit replays the situation with the new script. When a declared component, event or behaviour export has changed shape since the snapshot, compatible saved fields are kept, removed ones are dropped, and added or type-changed ones take the current prefab-authored value or declared default. Refused, leaving the world unchanged, when the snapshot names a component, event, behaviour, input action or pending scene that is not loaded. A server keeps its players and what they hold through a restore, and refuses a snapshot taken with other players than are joined now. A client refuses it: call it on the server.",
             json!({ "snapshot": { "type": "string", "description": "Snapshot name; default the latest." } }),
             &[],
         ),

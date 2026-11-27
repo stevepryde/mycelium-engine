@@ -1033,7 +1033,7 @@ pub fn on_poke(me, event) {
             .failed
             .is_empty()
     );
-    assert!(game.world.restore(&snapshot).is_err());
+    game.world.restore(&snapshot).unwrap();
     assert_eq!(game.world.exports()["adder"]["total"].as_str(), Some("new"));
     assert!(game.save(path, "").failed.is_empty());
     assert!(!game.world.exports().contains_key("adder"));

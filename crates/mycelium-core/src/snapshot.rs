@@ -9,8 +9,12 @@
 //! snapshot is restored into a world that has the same content loaded.
 //!
 //! Values are written by field name and read back against the loaded
-//! declarations, which is also how a snapshot that no longer fits them is
-//! found out.
+//! declarations. When a declared component, event or behaviour export has
+//! changed shape since the snapshot was taken, restore applies the reload
+//! compatibility policy: matching values that still fit their declared type
+//! are kept, removed fields or exports are dropped, and added or incompatible
+//! ones take the entity's current prefab-authored value or the declared
+//! default. Undeclared definitions and broken hierarchies are still refused.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -21,7 +25,9 @@ use crate::builtins::motion::Contact2d;
 use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, RecordDef, Role};
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, PlayerId, Value};
-use crate::world::{Action, Entity, Origin, OriginStep, Player, State, World};
+use crate::world::{
+    Action, Authored, Entity, Origin, OriginStep, Player, State, World, child_steps, expand,
+};
 
 /// The snapshot format this build writes and reads. Format 1 held one set
 /// of input actions, for a world without players.
@@ -189,11 +195,17 @@ impl World {
     /// Replace the world's state with a snapshot's. Call it between steps,
     /// on a world that has the content loaded the snapshot was taken under.
     ///
-    /// A snapshot that does not fit what is loaded is refused with the
-    /// reason, and the world is left exactly as it was: a component, event,
-    /// behaviour, input action or pending scene that is not declared, or a
-    /// value that is missing, unknown or of the wrong type for its field.
-    /// So is one whose entities do not hold together as a hierarchy.
+    /// When a declared component, event or behaviour export has changed shape
+    /// since the snapshot was taken, restore applies the reload compatibility
+    /// policy: matching saved fields and exports whose values still fit their
+    /// declared type are kept, removed ones are dropped, and added or
+    /// type-changed ones take the entity's current prefab-authored value (for
+    /// components) or the declared default.
+    ///
+    /// A snapshot that names definitions that are not loaded is refused with
+    /// the reason, and the world is left exactly as it was: an undeclared
+    /// component, event, behaviour, input action or pending scene. So is one
+    /// whose entities do not hold together as a hierarchy.
     ///
     /// A client refuses every snapshot: its state is the server's. A world
     /// that replicates sends a full snapshot next, not a delta.
@@ -221,15 +233,9 @@ impl World {
         let defs = &self.defs;
 
         let mut exports = BTreeMap::new();
-        for (behaviour, values) in &snapshot.exports {
-            let def = defs
-                .behaviours
-                .get(behaviour)
-                .ok_or_else(|| format!("snapshot names unknown behaviour `{behaviour}`"))?;
-            for name in values.keys() {
-                if !def.exports.contains_key(name) {
-                    return Err(format!("behaviour `{behaviour}` has no export `{name}`"));
-                }
+        for behaviour in snapshot.exports.keys() {
+            if !defs.behaviours.contains_key(behaviour) {
+                return Err(format!("snapshot names unknown behaviour `{behaviour}`"));
             }
         }
         for (behaviour, def) in &defs.behaviours {
@@ -238,20 +244,35 @@ impl World {
             }
             let mut values = BTreeMap::new();
             for (key, export) in &def.exports {
-                let value = match snapshot
+                let value = snapshot
                     .exports
                     .get(behaviour)
                     .and_then(|vars| vars.get(key))
-                {
-                    Some(json) => export
-                        .ty
-                        .value_from_json(json)
-                        .map_err(|err| format!("{behaviour}.{key}: {err}"))?,
-                    None => export.default.clone(),
-                };
+                    .and_then(|json| export.ty.value_from_json(json).ok())
+                    .unwrap_or_else(|| export.default.clone());
                 values.insert(key.clone(), value);
             }
             exports.insert(behaviour.clone(), values);
+        }
+
+        // Expand each prefab referenced by the snapshot once so added or
+        // type-changed component fields can fall back to the entity's current
+        // prefab-authored values before falling back to declared defaults.
+        let mut roots: BTreeMap<EntityId, String> = BTreeMap::new();
+        let mut expansions: BTreeMap<String, Option<Authored>> = BTreeMap::new();
+        for saved in &snapshot.entities {
+            if let Some(prefab) = &saved.prefab {
+                if saved
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.path.is_empty())
+                {
+                    roots.insert(saved.id, prefab.clone());
+                }
+                expansions
+                    .entry(prefab.clone())
+                    .or_insert_with(|| expand(defs, prefab).map(|(authored, _)| authored));
+            }
         }
 
         let mut entities = BTreeMap::new();
@@ -270,14 +291,17 @@ impl World {
                     ));
                 }
             }
+            let authored = authored_for(&saved, &roots, &expansions);
             let mut components = BTreeMap::new();
             for (name, fields) in &saved.components {
                 let def = defs
                     .components
                     .get(name)
                     .ok_or_else(|| format!("entity {id}: component `{name}` is not declared"))?;
-                let values =
-                    record_from_json(def, fields).map_err(|why| format!("entity {id}: {why}"))?;
+                let authored_values = authored
+                    .and_then(|node| node.components.get(name))
+                    .map(Vec::as_slice);
+                let values = merge_from_json(def, fields, authored_values);
                 components.insert(name.clone(), values);
             }
             if let Some(ref origin) = saved.origin
@@ -314,8 +338,7 @@ impl World {
                 .events
                 .get(name)
                 .ok_or_else(|| format!("queued event `{name}` is not declared"))?;
-            let payload = record_from_json(def, &saved.payload)
-                .map_err(|why| format!("queued event: {why}"))?;
+            let payload = merge_from_json(def, &saved.payload, None);
             queue.push_back(Queued {
                 name: saved.name,
                 target: saved.target.map_or(Target::Broadcast, Target::Entity),
@@ -529,25 +552,61 @@ fn record_to_json(def: &RecordDef, values: &[Value]) -> Map<String, Json> {
         .collect()
 }
 
-/// Read a record written by field name: every declared field, and no other.
-fn record_from_json(def: &RecordDef, fields: &Map<String, Json>) -> Result<Vec<Value>, String> {
-    let name = &def.name;
-    if let Some(unknown) = fields.keys().find(|field| def.field_index(field).is_none()) {
-        return Err(format!(
-            "`{name}` has no field `{unknown}`; its fields are: {}",
-            def.field_names()
-        ));
+/// Find the current prefab-authored description for a saved entity, following
+/// its `origin` within its prefab build when it still matches and falling back
+/// to its own `prefab` otherwise.
+fn authored_for<'a>(
+    saved: &SavedEntity,
+    roots: &BTreeMap<EntityId, String>,
+    expansions: &'a BTreeMap<String, Option<Authored>>,
+) -> Option<&'a Authored> {
+    if let Some(origin) = &saved.origin
+        && let Some(root_prefab) = roots.get(&origin.root)
+        && let Some(Some(root_authored)) = expansions.get(root_prefab)
+    {
+        let mut node = root_authored;
+        let mut ok = true;
+        for step in &origin.path {
+            let Some((_, child)) = child_steps(&node.children)
+                .into_iter()
+                .find(|(candidate, _)| candidate == step)
+            else {
+                ok = false;
+                break;
+            };
+            node = child;
+        }
+        if ok && node.prefab == saved.prefab {
+            return Some(node);
+        }
     }
+    let prefab = saved.prefab.as_deref()?;
+    expansions.get(prefab).and_then(Option::as_ref)
+}
+
+/// Read a record written by field name against its current declaration,
+/// applying the reload compatibility policy (D-29): keep saved values whose
+/// field still exists and matches its declared type, drop removed fields, and
+/// take the current prefab-authored value (if any) or declared default for
+/// added or type-changed fields.
+fn merge_from_json(
+    def: &RecordDef,
+    fields: &Map<String, Json>,
+    authored: Option<&[Value]>,
+) -> Vec<Value> {
     def.fields
         .iter()
-        .map(|field| {
-            let json = fields
+        .enumerate()
+        .map(|(index, field)| {
+            fields
                 .get(&field.name)
-                .ok_or_else(|| format!("`{name}` is missing its field `{}`", field.name))?;
-            field
-                .ty
-                .value_from_json(json)
-                .map_err(|why| format!("{name}.{}: {why}", field.name))
+                .and_then(|json| field.ty.value_from_json(json).ok())
+                .unwrap_or_else(|| {
+                    authored
+                        .and_then(|values| values.get(index))
+                        .unwrap_or(&field.default)
+                        .clone()
+                })
         })
         .collect()
 }

@@ -537,15 +537,19 @@ after step.
 A snapshot holds world state only: entities, components, exported variables, the queued events,
 input action state, the tick and the random stream's position. Definitions
 and scripts come from files, so a snapshot can be restored after you edit a
-behaviour, and the restored world runs the new code. A restore is refused,
-and the world left as it was, when the snapshot no longer fits what is
-loaded: a component or field no longer declared, or a value no longer of its
-field's type; a queued event not declared or not fitting; a behaviour not
-loaded; an input action no longer declared; a pending scene that is not a
-loaded prefab. The error result names what does not fit:
+behaviour, and the restored world runs the new code. When a declared component,
+event or behaviour export has changed shape since the snapshot was taken,
+restore applies the same compatibility policy as hot reload: matching saved
+fields and exports whose values still fit their declared type are kept,
+removed ones are dropped, and added or type-changed ones take the entity's
+current prefab-authored value (for components) or the declared default. A
+restore is refused, and the world left as it was, when the snapshot names
+something that is not loaded: a component or queued event no longer declared;
+a behaviour not loaded; an input action no longer declared; a pending scene
+that is not a loaded prefab. The error result names what does not fit:
 
 ```text
-snapshot `before` was not restored, and the world is unchanged: entity 12: score.hits: expected Str, found 3
+snapshot `before` was not restored, and the world is unchanged: entity 12: component `score` is not declared
 ```
 
 On a server the players are its connections: a restore keeps them joined
