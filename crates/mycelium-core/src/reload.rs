@@ -284,6 +284,7 @@ impl World {
                 self.enqueue(SPAWNED, Target::Entity(id), Vec::new(), None);
             }
         }
+        self.invalidate_caches();
         self.adopt_replica();
     }
 }
@@ -381,6 +382,19 @@ impl Patch<'_> {
         // entity's.
         entity.behaviours = now.behaviours.clone();
         entity.prefab = now.prefab.clone();
+        // Follow authored scene-graph metadata when untouched at runtime.
+        if entity.name == was.name {
+            entity.name = now.name.clone();
+        }
+        if entity.visible == was.visible {
+            entity.visible = now.visible;
+        }
+        if entity.enabled == was.enabled {
+            entity.enabled = now.enabled;
+        }
+        if entity.persistent == was.persistent {
+            entity.persistent = now.persistent;
+        }
 
         // Children are matched by position. One the game has removed stays
         // removed.
@@ -394,7 +408,7 @@ impl Patch<'_> {
                     self.state.insert(child, Some(id));
                     self.created.push(child);
                     self.state
-                        .instantiate(child, now, &place, &mut self.created);
+                        .instantiate(child, now, &place, &mut self.created, None);
                 }
                 (Some(_), None, Some(child)) => self.lost.push(child),
                 _ => {}

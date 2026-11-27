@@ -995,6 +995,7 @@ pub(crate) fn put_files(
 fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
     let component = args.get("component").and_then(Json::as_str);
     let prefab = args.get("prefab").and_then(Json::as_str);
+    let name = args.get("name").and_then(Json::as_str);
     let limit = args.get("limit").and_then(Json::as_u64).unwrap_or(100) as usize;
     let matches: Vec<Json> = world
         .entities()
@@ -1003,9 +1004,16 @@ fn query_entities(world: &World, args: &Json) -> Result<Vec<Content>, String> {
         .filter(|info| {
             prefab.is_none_or(|p| info.prefab.as_deref().is_some_and(|name| name.contains(p)))
         })
+        .filter(|info| {
+            name.is_none_or(|n| info.name.as_deref().is_some_and(|en| en.contains(n)))
+        })
         .map(|info| {
             json!({
                 "id": info.id,
+                "name": info.name,
+                "visible": info.visible,
+                "enabled": info.enabled,
+                "persistent": info.persistent,
                 "prefab": info.prefab,
                 "parent": info.parent,
                 "components": info.components.keys().collect::<Vec<_>>(),

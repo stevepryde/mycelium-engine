@@ -66,10 +66,26 @@ struct SavedEvent {
     payload: Map<String, Json>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedEntity {
     id: EntityId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    visible: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    persistent: bool,
     parent: Option<EntityId>,
     children: Vec<EntityId>,
     prefab: Option<String>,
@@ -95,6 +111,10 @@ impl World {
             .iter()
             .map(|(id, entity)| SavedEntity {
                 id: *id,
+                name: entity.name.clone(),
+                visible: entity.visible,
+                enabled: entity.enabled,
+                persistent: entity.persistent,
                 parent: entity.parent,
                 children: entity.children.clone(),
                 prefab: entity.prefab.clone(),
@@ -259,6 +279,10 @@ impl World {
             let entity = Entity {
                 parent: saved.parent,
                 children: saved.children,
+                name: saved.name.filter(|name| !name.is_empty()),
+                visible: saved.visible,
+                enabled: saved.enabled,
+                persistent: saved.persistent,
                 prefab: saved.prefab,
                 origin: saved.origin,
                 behaviours: saved.behaviours,
@@ -374,6 +398,7 @@ impl World {
         };
         self.chain.clear();
         self.delivered = 0;
+        self.invalidate_caches();
         for (player, action, held) in changed {
             let event = match held {
                 true => ACTION_PRESSED,

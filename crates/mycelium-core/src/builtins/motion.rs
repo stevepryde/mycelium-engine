@@ -87,7 +87,10 @@ fn record(contacts: &mut Contacts, me: EntityId, other: EntityId, normal: V) {
 impl System for Movement {
     fn run(&mut self, world: &mut World) {
         let dt = world.dt();
-        let movers: Vec<EntityId> = world.entities_with(&[MOTION, "transform"]).collect();
+        let movers: Vec<EntityId> = world
+            .entities_with(&[MOTION, "transform"])
+            .filter(|id| world.effective_enabled(*id))
+            .collect();
         let mut contacts = Contacts::new();
         for id in movers {
             move_entity(world, id, dt, &mut contacts);
@@ -106,7 +109,7 @@ fn move_entity(world: &mut World, id: EntityId, dt: f64, contacts: &mut Contacts
     };
     let others: Vec<(EntityId, Collider)> = world
         .entities_with(&[COLLIDER, "transform"])
-        .filter(|other| *other != id)
+        .filter(|other| *other != id && world.effective_enabled(*other))
         .filter_map(|other| Some((other, collider(world, other)?)))
         .collect();
 
@@ -184,6 +187,7 @@ fn move_entity(world: &mut World, id: EntityId, dt: f64, contacts: &mut Contacts
 fn update_touching(world: &mut World, contacts: &Contacts) {
     let mut touching: BTreeMap<EntityId, Vec<Value>> = world
         .entities_with(&[COLLIDER])
+        .filter(|id| world.effective_enabled(*id))
         .map(|id| (id, Vec::new()))
         .collect();
     for &(low, high) in contacts.keys() {

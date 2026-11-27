@@ -643,6 +643,52 @@ mod editor {
             json!(["lamp"]),
             "{found}"
         );
+        assert_eq!(found["entities"][0]["visible"], json!(true), "{found}");
+        assert_eq!(found["entities"][0]["enabled"], json!(true), "{found}");
+        assert_eq!(found["entities"][0]["persistent"], json!(false), "{found}");
+    }
+
+    #[test]
+    fn query_entities_filters_by_name_and_reports_scene_graph_fields() {
+        let mut files = LAMP_GAME.to_vec();
+        files[2] = (
+            "room.prefab.ron",
+            r#"(
+                name: "main_room",
+                children: [
+                    (name: "desk_lamp", visible: false, enabled: true, behaviours: ["lamp"]),
+                    (name: "campaign_state", persistent: true),
+                ],
+            )"#,
+        );
+        let (mut app, mut client) = driven(game(&files));
+        call(
+            &mut app,
+            &mut client,
+            "query_entities",
+            json!({ "name": "desk" }),
+        );
+        let found = answer_json(&app);
+        assert_eq!(found["total"], json!(1), "{found}");
+        assert_eq!(found["entities"][0]["name"], json!("desk_lamp"), "{found}");
+        assert_eq!(found["entities"][0]["visible"], json!(false), "{found}");
+        assert_eq!(found["entities"][0]["enabled"], json!(true), "{found}");
+        assert_eq!(found["entities"][0]["persistent"], json!(false), "{found}");
+
+        call(
+            &mut app,
+            &mut client,
+            "query_entities",
+            json!({ "name": "campaign" }),
+        );
+        let found = answer_json(&app);
+        assert_eq!(found["total"], json!(1), "{found}");
+        assert_eq!(
+            found["entities"][0]["name"],
+            json!("campaign_state"),
+            "{found}"
+        );
+        assert_eq!(found["entities"][0]["persistent"], json!(true), "{found}");
     }
 
     #[test]
@@ -875,4 +921,61 @@ fn a_release_without_its_game_names_the_bundle_and_the_directory() {
     };
     assert!(problem.contains(mycelium_core::BUNDLE_FILE), "{problem}");
     assert!(problem.contains("no/such/content"), "{problem}");
+}
+
+#[test]
+fn hiding_a_parent_skips_descendant_2d_drawables() {
+    let mut game = game(&[
+        (
+            "game.ron",
+            r##"(start_scene: "room", canvas: (200, 120), background: "#101418")"##,
+        ),
+        (
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (
+                        name: "group",
+                        components: (transform: (position: (60.0, 60.0))),
+                        children: [
+                            (name: "box", components: (transform: (), rect: (size: (30.0, 30.0), color: "#ff0000"))),
+                        ],
+                    ),
+                    (name: "solo", components: (transform: (position: (140.0, 60.0)), circle: (radius: 15.0, color: "#00ff00"))),
+                ],
+            )"##,
+        ),
+    ]);
+    let mut client = match Headless::new(&game.config) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("skipped, no GPU: {e}");
+            return;
+        }
+    };
+    const BG: [u8; 3] = [0x10, 0x14, 0x18];
+    let group = game.process.world.singleton("group").unwrap();
+
+    client.advance(&mut game, Duration::ZERO);
+    let initial = client.capture().unwrap();
+    assert_near(&initial, (60, 60), [255, 0, 0], "child red rect drawn initially");
+    assert_near(&initial, (140, 60), [0, 255, 0], "solo green circle drawn initially");
+
+    game.process.world.set_visible(group, false).unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let hidden = client.capture().unwrap();
+    assert_near(&hidden, (60, 60), BG, "hiding parent hides descendant rect");
+    assert_near(&hidden, (140, 60), [0, 255, 0], "solo circle stays visible");
+
+    game.process.world.set_visible(group, true).unwrap();
+    game.process.world.set_enabled(group, false).unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let disabled = client.capture().unwrap();
+    assert_near(&disabled, (60, 60), BG, "disabling parent hides descendant rect");
+    assert_near(&disabled, (140, 60), [0, 255, 0], "solo circle stays visible");
+
+    game.process.world.set_enabled(group, true).unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let restored = client.capture().unwrap();
+    assert_near(&restored, (60, 60), [255, 0, 0], "re-enabling parent restores child rect");
 }

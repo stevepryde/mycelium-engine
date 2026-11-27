@@ -33,7 +33,10 @@ struct Timers;
 impl System for Timers {
     fn run(&mut self, world: &mut World) {
         let dt = world.dt();
-        let timers: Vec<EntityId> = world.entities_with(&[TIMER]).collect();
+        let timers: Vec<EntityId> = world
+            .entities_with(&[TIMER])
+            .filter(|id| world.effective_enabled(*id))
+            .collect();
         for id in timers {
             let field = |name| world.field(id, TIMER, name).cloned();
             let (

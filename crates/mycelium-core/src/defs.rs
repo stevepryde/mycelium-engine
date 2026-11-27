@@ -497,6 +497,14 @@ pub struct PrefabNode {
     pub line: u32,
     /// The prefab this entity starts as.
     pub prefab: Option<String>,
+    /// Optional non-empty name for hierarchy lookup.
+    pub name: Option<String>,
+    /// Optional local visibility override (`None` inherits from `prefab` or defaults to `true`).
+    pub visible: Option<bool>,
+    /// Optional local enabled override (`None` inherits from `prefab` or defaults to `true`).
+    pub enabled: Option<bool>,
+    /// Optional persistence override (`None` inherits from `prefab` or defaults to `false`).
+    pub persistent: Option<bool>,
     /// The component fields given here. Fields not given keep the value
     /// from `prefab`, else the default.
     pub components: Overrides,
@@ -514,6 +522,10 @@ impl PrefabDef {
         let top = node.as_struct(&[
             "description",
             "prefab",
+            "name",
+            "visible",
+            "enabled",
+            "persistent",
             "components",
             "behaviours",
             "children",
@@ -536,12 +548,31 @@ impl PrefabNode {
         let mut out = PrefabNode {
             line: node.line,
             prefab: None,
+            name: None,
+            visible: None,
+            enabled: None,
+            persistent: None,
             components: Vec::new(),
             behaviours: Vec::new(),
             children: Vec::new(),
         };
         if let Some(prefab) = fields.get("prefab") {
             out.prefab = Some(prefab.as_str()?.to_string());
+        }
+        if let Some(name) = fields.get("name") {
+            let text = name.as_str()?;
+            if !text.is_empty() {
+                out.name = Some(text.to_string());
+            }
+        }
+        if let Some(visible) = fields.get("visible") {
+            out.visible = Some(visible.as_bool()?);
+        }
+        if let Some(enabled) = fields.get("enabled") {
+            out.enabled = Some(enabled.as_bool()?);
+        }
+        if let Some(persistent) = fields.get("persistent") {
+            out.persistent = Some(persistent.as_bool()?);
         }
         if let Some(given) = fields.get("components") {
             for component in given.as_fields()? {
@@ -568,8 +599,16 @@ impl PrefabNode {
         }
         if let Some(children) = fields.get("children") {
             for child in children.as_list()? {
-                let fields =
-                    child.as_struct(&["prefab", "components", "behaviours", "children"])?;
+                let fields = child.as_struct(&[
+                    "prefab",
+                    "name",
+                    "visible",
+                    "enabled",
+                    "persistent",
+                    "components",
+                    "behaviours",
+                    "children",
+                ])?;
                 out.children
                     .push(Self::from_ron(child, &fields, components)?);
             }

@@ -147,6 +147,9 @@ impl Drawing {
                     });
                 }
             }
+            if !world.effective_visible(id) {
+                continue;
+            }
             for kind in DRAWABLES {
                 let Some(c) = world.component(id, kind) else {
                     continue;

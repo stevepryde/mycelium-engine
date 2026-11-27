@@ -23,7 +23,7 @@
 
 use serde::Serialize;
 
-use crate::defs::{REMOVED, Side, TICK};
+use crate::defs::{REMOVED, Side, TICK, TRANSFORM, TRANSFORM3D};
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
 use crate::script::{Effect, Failure, Requests};
 use crate::trace::TraceCause;
@@ -263,13 +263,20 @@ impl World {
             return;
         }
         // An entity being removed hears `removed` and nothing else.
-        let hears = |removing: bool| removing == (event.name == REMOVED);
+        // Disabled entities (or those under a disabled ancestor) are skipped
+        // for every event except `removed`.
+        let is_removed = event.name == REMOVED;
         let mut recipients = Vec::new();
         let mut collect = |id: EntityId| {
             let Some(entity) = self.state.entities.get(&id) else {
                 return;
             };
-            if !hears(entity.removing) {
+            let hears = if is_removed {
+                entity.removing
+            } else {
+                !entity.removing && self.effective_enabled(id)
+            };
+            if !hears {
                 return;
             }
             for behaviour in &entity.behaviours {
@@ -285,15 +292,23 @@ impl World {
         };
         match event.target {
             Target::Entity(id) => collect(id),
-            Target::Broadcast => self.state.entities.keys().copied().for_each(collect),
+            Target::Broadcast => {
+                let ids: Vec<EntityId> = self.state.entities.keys().copied().collect();
+                for id in ids {
+                    collect(id);
+                }
+            }
         }
         for (id, behaviour) in recipients {
-            // An earlier handler of this same event may have removed it.
-            let still_hears = self
-                .state
-                .entities
-                .get(&id)
-                .is_some_and(|entity| hears(entity.removing));
+            // An earlier handler of this same event may have removed or disabled it.
+            let still_hears = if is_removed {
+                self.state
+                    .entities
+                    .get(&id)
+                    .is_some_and(|entity| entity.removing)
+            } else {
+                self.effective_enabled(id)
+            };
             if still_hears {
                 self.run_handler(id, &behaviour, event, link);
             }
@@ -310,6 +325,7 @@ impl World {
         let mut outcome = script.borrow_mut().call(
             &self.defs,
             &self.state,
+            &self.caches,
             &self.scripts,
             self.role,
             def,
@@ -384,6 +400,9 @@ impl World {
                 }
                 self.state.rng = returned.rng;
                 self.state.next_id = returned.next_id;
+                let mut dirty_2d = false;
+                let mut dirty_3d = false;
+                let mut added_component = false;
                 if let Some(entity) = self.state.entities.get_mut(&id) {
                     if let Some(trace) = &mut self.trace {
                         for (name, values) in &returned.components {
@@ -405,7 +424,28 @@ impl World {
                             }
                         }
                     }
-                    entity.components.extend(returned.components);
+                    for (name, values) in returned.components {
+                        if name == TRANSFORM {
+                            dirty_2d = true;
+                        } else if name == TRANSFORM3D {
+                            dirty_3d = true;
+                        }
+                        if entity.components.insert(name, values).is_none() {
+                            added_component = true;
+                        }
+                    }
+                }
+                if dirty_2d || dirty_3d || added_component {
+                    let mut caches = self.caches.borrow_mut();
+                    if dirty_2d {
+                        caches.mark_transform_2d_dirty(&self.state, id);
+                    }
+                    if dirty_3d {
+                        caches.mark_transform_3d_dirty(&self.state, id);
+                    }
+                    if added_component {
+                        caches.mark_names_dirty();
+                    }
                 }
                 for (effect, line) in returned.effects {
                     let cause = Cause {
@@ -521,6 +561,25 @@ impl World {
                     trace.changed(entity, &component, &def.fields[field].name, slot, &value);
                 }
                 *slot = value;
+                if component == TRANSFORM {
+                    self.caches
+                        .borrow_mut()
+                        .mark_transform_2d_dirty(&self.state, entity);
+                } else if component == TRANSFORM3D {
+                    self.caches
+                        .borrow_mut()
+                        .mark_transform_3d_dirty(&self.state, entity);
+                }
+            }
+            Effect::SetVisible { entity, visible } => {
+                if self.contains(entity) {
+                    let _ = self.set_visible(entity, visible);
+                }
+            }
+            Effect::SetEnabled { entity, enabled } => {
+                if self.contains(entity) {
+                    let _ = self.set_enabled(entity, enabled);
+                }
             }
             // A handler's scene change waits for the step to end. Between
             // steps there is nothing to wait for.

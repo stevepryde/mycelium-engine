@@ -42,10 +42,11 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "query_entities",
-            "List entities in the live world (id, prefab, parent, component names, behaviours), optionally only those with a component or built from a prefab.",
+            "List entities in the live world (id, name, visible, enabled, persistent, prefab, parent, component names, behaviours), optionally filtered by component, prefab, or name.",
             json!({
                 "component": { "type": "string", "description": "Only entities with this component." },
                 "prefab": { "type": "string", "description": "Only entities built from a prefab whose name contains this text." },
+                "name": { "type": "string", "description": "Only entities whose authored name contains this text." },
                 "limit": { "type": "integer", "minimum": 1, "description": "Maximum entities to return (default 100)." }
             }),
             &[],

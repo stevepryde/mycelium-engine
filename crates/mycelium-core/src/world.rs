@@ -1,6 +1,7 @@
 //! The world: entities, their components and the hierarchy.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,14 @@ const MAX_PREFAB_DEPTH: u32 = 64;
 pub(crate) struct Entity {
     pub parent: Option<EntityId>,
     pub children: Vec<EntityId>,
+    /// Optional non-empty name for hierarchy lookups.
+    pub name: Option<String>,
+    /// Local visibility flag (effective visibility also requires ancestors visible & enabled).
+    pub visible: bool,
+    /// Local enabled flag (effective enabled also requires ancestors enabled).
+    pub enabled: bool,
+    /// Whether this entity survives `load_scene` by attaching under `state.root`.
+    pub persistent: bool,
     /// The prefab this entity was built from.
     pub prefab: Option<String>,
     /// Where it sits in what was built with it, so that an edit to the
@@ -177,12 +186,405 @@ impl<'a> Component<'a> {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EntityInfo {
     pub id: EntityId,
+    pub name: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    pub persistent: bool,
     pub parent: Option<EntityId>,
     pub children: Vec<EntityId>,
     pub prefab: Option<String>,
     pub behaviours: Vec<String>,
     /// Component name to field name to value.
     pub components: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// Derived scene-graph caches on [`World`]. Never serialized; invalidated on
+/// mutations and rebuilt lazily on demand.
+pub(crate) struct WorldCaches {
+    names_dirty: bool,
+    /// Direct live child lookup: `parent -> (name -> first matching child id)`.
+    children_by_name: HashMap<EntityId, HashMap<String, EntityId>>,
+    /// Named singleton lookup: `name -> EntityId` (preferring persistent, then lowest id).
+    named_singletons: HashMap<String, EntityId>,
+    /// Fallback singleton lookup: `component_name -> lowest live EntityId carrying it`.
+    component_singletons: HashMap<String, EntityId>,
+    transforms: TransformCache,
+    /// Cached `(effective_visible, effective_enabled)` for live entities.
+    /// Invariant: if a child is cached, its parent is cached too.
+    effective_flags: HashMap<EntityId, (bool, bool)>,
+}
+
+/// Dirty-flagged hierarchical 2D/3D world transform cache.
+/// Invariant: an entity is present in a map iff it and all its ancestors are clean.
+#[derive(Default)]
+pub(crate) struct TransformCache {
+    world_2d: HashMap<EntityId, Transform>,
+    world_3d: HashMap<EntityId, (Mat4, Quat)>,
+}
+
+impl Default for WorldCaches {
+    fn default() -> Self {
+        Self {
+            names_dirty: true,
+            children_by_name: HashMap::new(),
+            named_singletons: HashMap::new(),
+            component_singletons: HashMap::new(),
+            transforms: TransformCache::default(),
+            effective_flags: HashMap::new(),
+        }
+    }
+}
+
+impl TransformCache {
+    pub(crate) fn clear(&mut self) {
+        self.world_2d.clear();
+        self.world_3d.clear();
+    }
+
+    pub(crate) fn mark_2d_dirty(&mut self, state: &State, id: EntityId) {
+        let mut stack = vec![id];
+        while let Some(curr) = stack.pop() {
+            if self.world_2d.remove(&curr).is_some()
+                && let Some(entity) = state.entities.get(&curr)
+            {
+                stack.extend(entity.children.iter().copied());
+            }
+        }
+    }
+
+    pub(crate) fn mark_3d_dirty(&mut self, state: &State, id: EntityId) {
+        let mut stack = vec![id];
+        while let Some(curr) = stack.pop() {
+            if self.world_3d.remove(&curr).is_some()
+                && let Some(entity) = state.entities.get(&curr)
+            {
+                stack.extend(entity.children.iter().copied());
+            }
+        }
+    }
+
+    pub(crate) fn evict(&mut self, id: EntityId) {
+        self.world_2d.remove(&id);
+        self.world_3d.remove(&id);
+    }
+
+    pub(crate) fn world_2d(&mut self, state: &State, id: EntityId) -> Transform {
+        if let Some(&cached) = self.world_2d.get(&id) {
+            return cached;
+        }
+        let Some(start) = state.entities.get(&id) else {
+            return Transform::IDENTITY;
+        };
+        if start.removing {
+            let mut chain = Vec::new();
+            let mut next = Some(id);
+            while let Some(entity) = next.and_then(|eid| state.entities.get(&eid)) {
+                chain.extend(local_transform(entity));
+                next = entity.parent;
+            }
+            return chain
+                .iter()
+                .rev()
+                .fold(Transform::IDENTITY, |world, local| world.then(local));
+        }
+        let mut chain = Vec::new();
+        let mut base = Transform::IDENTITY;
+        let mut next = Some(id);
+        while let Some(curr) = next {
+            if let Some(&cached) = self.world_2d.get(&curr) {
+                base = cached;
+                break;
+            }
+            let Some(entity) = state.entities.get(&curr) else {
+                break;
+            };
+            chain.push(curr);
+            next = entity.parent;
+        }
+        for curr in chain.into_iter().rev() {
+            if let Some(entity) = state.entities.get(&curr)
+                && let Some(local) = local_transform(entity)
+            {
+                base = base.then(&local);
+            }
+            self.world_2d.insert(curr, base);
+        }
+        base
+    }
+
+    pub(crate) fn world_3d(&mut self, state: &State, id: EntityId) -> (Mat4, Quat) {
+        if let Some(&cached) = self.world_3d.get(&id) {
+            return cached;
+        }
+        let Some(start) = state.entities.get(&id) else {
+            return (Mat4::IDENTITY, Quat::IDENTITY);
+        };
+        if start.removing {
+            let mut mat = Mat4::IDENTITY;
+            let mut rot = Quat::IDENTITY;
+            let mut next = Some(id);
+            while let Some(entity) = next.and_then(|eid| state.entities.get(&eid)) {
+                if let Some(local) = local_transform3d(entity) {
+                    mat = local.matrix() * mat;
+                    rot = (local.orientation() * rot).normalize();
+                }
+                next = entity.parent;
+            }
+            return (mat, rot);
+        }
+        let mut chain = Vec::new();
+        let mut base_mat = Mat4::IDENTITY;
+        let mut base_rot = Quat::IDENTITY;
+        let mut next = Some(id);
+        while let Some(curr) = next {
+            if let Some(&cached) = self.world_3d.get(&curr) {
+                base_mat = cached.0;
+                base_rot = cached.1;
+                break;
+            }
+            let Some(entity) = state.entities.get(&curr) else {
+                break;
+            };
+            chain.push(curr);
+            next = entity.parent;
+        }
+        for curr in chain.into_iter().rev() {
+            if let Some(entity) = state.entities.get(&curr)
+                && let Some(local) = local_transform3d(entity)
+            {
+                base_mat *= local.matrix();
+                base_rot = (base_rot * local.orientation()).normalize();
+            }
+            self.world_3d.insert(curr, (base_mat, base_rot));
+        }
+        (base_mat, base_rot)
+    }
+}
+
+impl WorldCaches {
+    pub(crate) fn invalidate_all(&mut self) {
+        self.names_dirty = true;
+        self.children_by_name.clear();
+        self.named_singletons.clear();
+        self.component_singletons.clear();
+        self.transforms.clear();
+        self.effective_flags.clear();
+    }
+
+    pub(crate) fn mark_names_dirty(&mut self) {
+        self.names_dirty = true;
+    }
+
+    pub(crate) fn mark_transform_2d_dirty(&mut self, state: &State, id: EntityId) {
+        self.transforms.mark_2d_dirty(state, id);
+    }
+
+    pub(crate) fn mark_transform_3d_dirty(&mut self, state: &State, id: EntityId) {
+        self.transforms.mark_3d_dirty(state, id);
+    }
+
+    pub(crate) fn mark_flags_dirty(&mut self, state: &State, id: EntityId) {
+        let mut stack = vec![id];
+        while let Some(curr) = stack.pop() {
+            if self.effective_flags.remove(&curr).is_some()
+                && let Some(entity) = state.entities.get(&curr)
+            {
+                stack.extend(entity.children.iter().copied());
+            }
+        }
+    }
+
+    pub(crate) fn evict_entity(&mut self, id: EntityId) {
+        self.transforms.evict(id);
+        self.effective_flags.remove(&id);
+    }
+
+    fn ensure_names(&mut self, state: &State) {
+        if !self.names_dirty {
+            return;
+        }
+        self.children_by_name.clear();
+        self.named_singletons.clear();
+        self.component_singletons.clear();
+        for (&id, entity) in &state.entities {
+            if entity.removing {
+                continue;
+            }
+            if !entity.children.is_empty() {
+                let mut by_name = HashMap::new();
+                for &child_id in &entity.children {
+                    if let Some(child) = state.alive(child_id)
+                        && let Some(ref child_name) = child.name
+                    {
+                        by_name.entry(child_name.clone()).or_insert(child_id);
+                    }
+                }
+                if !by_name.is_empty() {
+                    self.children_by_name.insert(id, by_name);
+                }
+            }
+            if let Some(ref name) = entity.name {
+                self.named_singletons
+                    .entry(name.clone())
+                    .and_modify(|existing| {
+                        let existing_persistent = state
+                            .entities
+                            .get(existing)
+                            .is_some_and(|e| e.persistent);
+                        if entity.persistent && !existing_persistent {
+                            *existing = id;
+                        }
+                    })
+                    .or_insert(id);
+            }
+            for comp_name in entity.components.keys() {
+                self.component_singletons
+                    .entry(comp_name.clone())
+                    .or_insert(id);
+            }
+        }
+        self.names_dirty = false;
+    }
+
+    pub(crate) fn child_named(
+        &mut self,
+        state: &State,
+        parent: EntityId,
+        name: &str,
+    ) -> Option<EntityId> {
+        if name.is_empty() {
+            return None;
+        }
+        state.alive(parent)?;
+        self.ensure_names(state);
+        self.children_by_name
+            .get(&parent)
+            .and_then(|children| children.get(name))
+            .copied()
+    }
+
+    pub(crate) fn singleton(&mut self, state: &State, name: &str) -> Option<EntityId> {
+        if name.is_empty() {
+            return None;
+        }
+        self.ensure_names(state);
+        self.named_singletons
+            .get(name)
+            .copied()
+            .or_else(|| self.component_singletons.get(name).copied())
+    }
+
+    pub(crate) fn world_transform(&mut self, state: &State, id: EntityId) -> Transform {
+        self.transforms.world_2d(state, id)
+    }
+
+    pub(crate) fn world_transform3d(&mut self, state: &State, id: EntityId) -> Mat4 {
+        self.transforms.world_3d(state, id).0
+    }
+
+    pub(crate) fn world_position(&mut self, state: &State, id: EntityId) -> (f64, f64, f64) {
+        let finite = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        if is_3d_entity(state, id) {
+            let (mat, _) = self.transforms.world_3d(state, id);
+            let p = mat.w_axis;
+            (finite(p.x), finite(p.y), finite(p.z))
+        } else {
+            let t = self.transforms.world_2d(state, id);
+            (finite(t.position.x), finite(t.position.y), 0.0)
+        }
+    }
+
+    pub(crate) fn world_rotation(&mut self, state: &State, id: EntityId) -> (f64, f64, f64) {
+        let finite = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+        if is_3d_entity(state, id) {
+            let (_, rot) = self.transforms.world_3d(state, id);
+            let (x, y, z) = rot.to_euler(EulerRot::XYZ);
+            (finite(x), finite(y), finite(z))
+        } else {
+            let t = self.transforms.world_2d(state, id);
+            (0.0, 0.0, finite(t.rotation))
+        }
+    }
+
+    fn effective(&mut self, state: &State, id: EntityId) -> (bool, bool) {
+        if let Some(&cached) = self.effective_flags.get(&id) {
+            return cached;
+        }
+        if state.alive(id).is_none() {
+            return (false, false);
+        }
+        let mut chain = Vec::new();
+        let mut base_vis = true;
+        let mut base_en = true;
+        let mut next = Some(id);
+        while let Some(curr) = next {
+            if let Some(&cached) = self.effective_flags.get(&curr) {
+                base_vis = cached.0;
+                base_en = cached.1;
+                break;
+            }
+            let Some(entity) = state.alive(curr) else {
+                base_vis = false;
+                base_en = false;
+                break;
+            };
+            chain.push(curr);
+            next = entity.parent;
+        }
+        for curr in chain.into_iter().rev() {
+            let Some(entity) = state.alive(curr) else {
+                base_vis = false;
+                base_en = false;
+                continue;
+            };
+            base_en = base_en && entity.enabled;
+            base_vis = base_vis && entity.visible && entity.enabled;
+            self.effective_flags.insert(curr, (base_vis, base_en));
+        }
+        (base_vis, base_en)
+    }
+
+    pub(crate) fn effective_visible(&mut self, state: &State, id: EntityId) -> bool {
+        self.effective(state, id).0
+    }
+
+    pub(crate) fn effective_enabled(&mut self, state: &State, id: EntityId) -> bool {
+        self.effective(state, id).1
+    }
+}
+
+/// Deterministic BFS search for a live descendant of `root` matching `name`,
+/// excluding `root` itself and removing entities.
+pub(crate) fn find_descendant_in(state: &State, root: EntityId, name: &str) -> Option<EntityId> {
+    if name.is_empty() {
+        return None;
+    }
+    let start = state.alive(root)?;
+    let mut queue: VecDeque<EntityId> = start.children.iter().copied().collect();
+    while let Some(id) = queue.pop_front() {
+        let Some(entity) = state.alive(id) else {
+            continue;
+        };
+        if entity.name.as_deref() == Some(name) {
+            return Some(id);
+        }
+        queue.extend(entity.children.iter().copied());
+    }
+    None
+}
+
+fn is_3d_entity(state: &State, id: EntityId) -> bool {
+    let mut next = Some(id);
+    while let Some(curr) = next {
+        let Some(entity) = state.entities.get(&curr) else {
+            break;
+        };
+        if entity.components.contains_key(TRANSFORM3D) {
+            return true;
+        }
+        next = entity.parent;
+    }
+    false
 }
 
 /// Per-step work done in Rust. Systems run in the order they were added,
@@ -198,6 +600,7 @@ pub struct World {
     pub(crate) defs: Definitions,
     pub(crate) scripts: Scripts,
     pub(crate) state: State,
+    pub(crate) caches: RefCell<WorldCaches>,
     pub(crate) role: Role,
     /// The player this process's own input belongs to: player 1 standalone,
     /// the number a server gave on a client, none on a server.
@@ -267,6 +670,7 @@ impl World {
             defs: Definitions::engine(),
             scripts: BTreeMap::new(),
             state,
+            caches: RefCell::new(WorldCaches::default()),
             role,
             local,
             systems: Vec::new(),
@@ -445,6 +849,88 @@ impl World {
         self.state.alive(id).is_some()
     }
 
+    /// An entity's authored name, or `""` if unnamed or absent.
+    pub fn entity_name(&self, id: EntityId) -> &str {
+        self.state
+            .alive(id)
+            .and_then(|entity| entity.name.as_deref())
+            .unwrap_or("")
+    }
+
+    /// The first direct live child of `parent` whose name is `name`.
+    pub fn child_named(&self, parent: EntityId, name: &str) -> Option<EntityId> {
+        self.caches.borrow_mut().child_named(&self.state, parent, name)
+    }
+
+    /// Deterministic breadth-first search for a live descendant of `root`
+    /// named `name` (excluding `root` itself).
+    pub fn find_descendant(&self, root: EntityId, name: &str) -> Option<EntityId> {
+        find_descendant_in(&self.state, root, name)
+    }
+
+    /// Cached lookup for a singleton entity by `name`: first live entity with
+    /// `entity.name == Some(name)` (preferring persistent, then lowest id),
+    /// falling back to the lowest live entity carrying component `name`.
+    pub fn singleton(&self, name: &str) -> Option<EntityId> {
+        self.caches.borrow_mut().singleton(&self.state, name)
+    }
+
+    /// An entity's own local visibility flag (`false` if absent/removing).
+    pub fn is_visible(&self, id: EntityId) -> bool {
+        self.state.alive(id).is_some_and(|entity| entity.visible)
+    }
+
+    /// True iff `id` and all its ancestors are `visible && enabled` and live.
+    pub fn effective_visible(&self, id: EntityId) -> bool {
+        self.caches.borrow_mut().effective_visible(&self.state, id)
+    }
+
+    /// An entity's own local enabled flag (`false` if absent/removing).
+    pub fn is_enabled(&self, id: EntityId) -> bool {
+        self.state.alive(id).is_some_and(|entity| entity.enabled)
+    }
+
+    /// True iff `id` and all its ancestors are `enabled` and live.
+    pub fn effective_enabled(&self, id: EntityId) -> bool {
+        self.caches.borrow_mut().effective_enabled(&self.state, id)
+    }
+
+    /// Set an entity's local visibility flag. Refused on a client.
+    pub fn set_visible(&mut self, id: EntityId, visible: bool) -> Result<(), String> {
+        self.authority("change visibility")?;
+        let entity = self
+            .state
+            .entities
+            .get_mut(&id)
+            .filter(|entity| !entity.removing)
+            .ok_or_else(|| format!("no entity {id}"))?;
+        if entity.visible != visible {
+            entity.visible = visible;
+            self.caches.borrow_mut().mark_flags_dirty(&self.state, id);
+        }
+        Ok(())
+    }
+
+    /// Set an entity's local enabled flag. Refused on a client.
+    pub fn set_enabled(&mut self, id: EntityId, enabled: bool) -> Result<(), String> {
+        self.authority("change enabled state")?;
+        let entity = self
+            .state
+            .entities
+            .get_mut(&id)
+            .filter(|entity| !entity.removing)
+            .ok_or_else(|| format!("no entity {id}"))?;
+        if entity.enabled != enabled {
+            entity.enabled = enabled;
+            self.caches.borrow_mut().mark_flags_dirty(&self.state, id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_caches(&self) {
+        self.caches.borrow_mut().invalidate_all();
+    }
+
     pub fn parent(&self, id: EntityId) -> Option<EntityId> {
         self.state.alive(id)?.parent
     }
@@ -506,6 +992,15 @@ impl World {
             .get_mut(component)
             .ok_or_else(|| format!("entity {id} has no `{component}`"))?;
         values[index] = value;
+        if component == TRANSFORM {
+            self.caches
+                .borrow_mut()
+                .mark_transform_2d_dirty(&self.state, id);
+        } else if component == TRANSFORM3D {
+            self.caches
+                .borrow_mut()
+                .mark_transform_3d_dirty(&self.state, id);
+        }
         Ok(())
     }
 
@@ -518,45 +1013,30 @@ impl World {
     /// An entity's transform in world space: its own and every ancestor's,
     /// composed. An entity without a `transform` contributes nothing.
     pub fn world_transform(&self, id: EntityId) -> Transform {
-        let mut chain = Vec::new();
-        let mut next = Some(id);
-        while let Some(entity) = next.and_then(|id| self.state.entities.get(&id)) {
-            chain.extend(local_transform(entity));
-            next = entity.parent;
-        }
-        chain
-            .iter()
-            .rev()
-            .fold(Transform::IDENTITY, |world, local| world.then(local))
+        self.caches.borrow_mut().world_transform(&self.state, id)
     }
 
     /// The entity's local 3D transform, or `None` if it has none.
     pub fn transform3d(&self, id: EntityId) -> Option<Transform3d> {
-        let values = self.state.alive(id)?.components.get(TRANSFORM3D)?;
-        let vector = |index| {
-            let value: &Value = values.get(index)?;
-            let (x, y, z) = value.as_vec3()?;
-            Some(Vec3::new(x as f32, y as f32, z as f32))
-        };
-        Some(Transform3d {
-            position: vector(0)?,
-            rotation: vector(1)?,
-            scale: vector(2)?,
-        })
+        local_transform3d(self.state.alive(id)?)
     }
 
     /// Local-to-world matrix, including the entity and all ancestors with
     /// a `transform3d`. A matrix preserves shear from non-uniform scales.
     pub fn world_transform3d(&self, id: EntityId) -> Mat4 {
-        let mut world = Mat4::IDENTITY;
-        let mut next = Some(id);
-        while let Some(id) = next {
-            if let Some(local) = self.transform3d(id) {
-                world = local.matrix() * world;
-            }
-            next = self.parent(id);
-        }
-        world
+        self.caches.borrow_mut().world_transform3d(&self.state, id)
+    }
+
+    /// World position as `(x, y, z)`: extracted from the cached 3D world matrix
+    /// for 3D entities, or `(pos.x, pos.y, 0.0)` for 2D entities.
+    pub fn world_position(&self, id: EntityId) -> (f64, f64, f64) {
+        self.caches.borrow_mut().world_position(&self.state, id)
+    }
+
+    /// World rotation as intrinsic XYZ Euler radians: extracted from cached 3D
+    /// world orientation for 3D entities, or `(0.0, 0.0, rot)` for 2D entities.
+    pub fn world_rotation(&self, id: EntityId) -> (f64, f64, f64) {
+        self.caches.borrow_mut().world_rotation(&self.state, id)
     }
 
     /// The lowest live entity id with a `camera3d` component.
@@ -583,6 +1063,10 @@ impl World {
             .collect();
         Some(EntityInfo {
             id,
+            name: entity.name.clone(),
+            visible: entity.visible,
+            enabled: entity.enabled,
+            persistent: entity.persistent,
             parent: entity.parent,
             children: entity.children.clone(),
             prefab: entity.prefab.clone(),
@@ -598,6 +1082,7 @@ impl World {
         self.check_parent(parent)?;
         let id = self.state.allocate();
         self.state.insert(id, parent);
+        self.caches.borrow_mut().mark_names_dirty();
         Ok(id)
     }
 
@@ -617,10 +1102,20 @@ impl World {
             .get_mut(&id)
             .filter(|entity| !entity.removing)
             .ok_or_else(|| format!("no entity {id}"))?;
+        let inserted = !entity.components.contains_key(component);
         entity
             .components
             .entry(component.to_string())
             .or_insert_with(|| def.defaults());
+        if inserted {
+            let mut caches = self.caches.borrow_mut();
+            caches.mark_names_dirty();
+            if component == TRANSFORM {
+                caches.mark_transform_2d_dirty(&self.state, id);
+            } else if component == TRANSFORM3D {
+                caches.mark_transform_3d_dirty(&self.state, id);
+            }
+        }
         Ok(())
     }
 
@@ -662,7 +1157,10 @@ impl World {
         let id = self.state.allocate();
         self.state.scene = Some(id);
         self.state.scene_name = Some(prefab.to_string());
-        self.build(id, Some(self.state.root), prefab, &Vec::new(), None);
+        let root = self.state.root;
+        self.state.insert(id, Some(root));
+        self.build_onto_inner(id, prefab, &Vec::new(), None, Some(root));
+        self.invalidate_caches();
         let payload = vec![Value::Str(prefab.to_string())];
         self.enqueue(crate::defs::SCENE_LOADED, Target::Broadcast, payload, None);
         Ok(())
@@ -719,6 +1217,17 @@ impl World {
         overrides: &Overrides,
         cause: Option<Cause<'_>>,
     ) {
+        self.build_onto_inner(id, prefab, overrides, cause, None);
+    }
+
+    fn build_onto_inner(
+        &mut self,
+        id: EntityId,
+        prefab: &str,
+        overrides: &Overrides,
+        cause: Option<Cause<'_>>,
+        hoist_persistent_to: Option<EntityId>,
+    ) {
         let Some((authored, too_deep)) = expand(&self.defs, prefab) else {
             return;
         };
@@ -727,9 +1236,17 @@ impl World {
             root: id,
             path: Vec::new(),
         };
-        self.state.instantiate(id, &authored, &origin, &mut created);
+        self.state
+            .instantiate(id, &authored, &origin, &mut created, hoist_persistent_to);
         if let Some(entity) = self.state.entities.get_mut(&id) {
             apply_components(&self.defs, &mut entity.components, overrides);
+        }
+        {
+            let mut caches = self.caches.borrow_mut();
+            caches.mark_names_dirty();
+            caches.mark_transform_2d_dirty(&self.state, id);
+            caches.mark_transform_3d_dirty(&self.state, id);
+            caches.mark_flags_dirty(&self.state, id);
         }
         if too_deep {
             let file = self
@@ -758,6 +1275,13 @@ impl World {
     pub(crate) fn remove_tree(&mut self, id: EntityId, cause: Option<Cause<'_>>) {
         let mut order = Vec::new();
         self.state.mark_removing(id, &mut order);
+        {
+            let mut caches = self.caches.borrow_mut();
+            caches.mark_names_dirty();
+            for &removed_id in &order {
+                caches.evict_entity(removed_id);
+            }
+        }
         for id in order {
             if self.handles(id, REMOVED) {
                 self.enqueue(REMOVED, Target::Entity(id), Vec::new(), cause);
@@ -801,6 +1325,13 @@ impl World {
                 self.state.scene_name = None;
             }
         }
+        if !removed.is_empty() {
+            let mut caches = self.caches.borrow_mut();
+            caches.mark_names_dirty();
+            for id in removed {
+                caches.evict_entity(id);
+            }
+        }
     }
 }
 
@@ -819,6 +1350,10 @@ impl Entity {
         Self {
             parent,
             children: Vec::new(),
+            name: None,
+            visible: true,
+            enabled: true,
+            persistent: false,
             prefab: None,
             origin: None,
             behaviours: Vec::new(),
@@ -842,18 +1377,31 @@ impl State {
         self.entities.insert(id, Entity::new(parent));
     }
 
+    fn has_live_persistent(&self, name: &str) -> bool {
+        self.entities.values().any(|entity| {
+            !entity.removing && entity.persistent && entity.name.as_deref() == Some(name)
+        })
+    }
+
     /// Make `id` the entity `authored` describes, creating its children
     /// below it. Every entity created is added to `created`, parent before
-    /// child.
+    /// child. When `hoist_persistent_to` is `Some(root)`, `persistent: true`
+    /// children are attached directly under `root` and deduplicated by `name`
+    /// against already-living persistent entities.
     pub(crate) fn instantiate(
         &mut self,
         id: EntityId,
         authored: &Authored,
         origin: &Origin,
         created: &mut Vec<EntityId>,
+        hoist_persistent_to: Option<EntityId>,
     ) {
         if let Some(entity) = self.entities.get_mut(&id) {
             entity.prefab = authored.prefab.clone();
+            entity.name = authored.name.clone();
+            entity.visible = authored.visible;
+            entity.enabled = authored.enabled;
+            entity.persistent = authored.persistent;
             entity.origin = Some(origin.clone());
             entity.components.extend(authored.components.clone());
             for behaviour in &authored.behaviours {
@@ -863,10 +1411,38 @@ impl State {
             }
         }
         for (index, child) in authored.children.iter().enumerate() {
-            let child_id = self.allocate();
-            self.insert(child_id, Some(id));
-            created.push(child_id);
-            self.instantiate(child_id, child, &origin.child(index), created);
+            if child.persistent
+                && let Some(persist_parent) = hoist_persistent_to
+            {
+                if let Some(ref name) = child.name
+                    && self.has_live_persistent(name)
+                {
+                    continue;
+                }
+                let child_id = self.allocate();
+                self.insert(child_id, Some(persist_parent));
+                created.push(child_id);
+                let child_origin = if child.prefab.is_some() {
+                    Origin {
+                        root: child_id,
+                        path: Vec::new(),
+                    }
+                } else {
+                    origin.child(index)
+                };
+                self.instantiate(child_id, child, &child_origin, created, None);
+            } else {
+                let child_id = self.allocate();
+                self.insert(child_id, Some(id));
+                created.push(child_id);
+                self.instantiate(
+                    child_id,
+                    child,
+                    &origin.child(index),
+                    created,
+                    hoist_persistent_to,
+                );
+            }
         }
     }
 
@@ -909,6 +1485,20 @@ fn local_transform(entity: &Entity) -> Option<Transform> {
     })
 }
 
+fn local_transform3d(entity: &Entity) -> Option<Transform3d> {
+    let values = entity.components.get(TRANSFORM3D)?;
+    let vector = |index| {
+        let value: &Value = values.get(index)?;
+        let (x, y, z) = value.as_vec3()?;
+        Some(Vec3::new(x as f32, y as f32, z as f32))
+    };
+    Some(Transform3d {
+        position: vector(0)?,
+        rotation: vector(1)?,
+        scale: vector(2)?,
+    })
+}
+
 impl Origin {
     /// The place of this entity's child at `index`.
     pub(crate) fn child(&self, index: usize) -> Origin {
@@ -923,15 +1513,34 @@ impl Origin {
 
 /// The entity a prefab describes once every prefab it names has been
 /// applied: what its files say it is, before the game changes anything.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Authored {
     /// The outermost prefab applied to this entity.
     pub prefab: Option<String>,
+    pub name: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    pub persistent: bool,
     /// Component name to field values, in the declaration's field order.
     pub components: BTreeMap<String, Vec<Value>>,
     /// Behaviours, in attachment order.
     pub behaviours: Vec<String>,
     pub children: Vec<Authored>,
+}
+
+impl Default for Authored {
+    fn default() -> Self {
+        Self {
+            prefab: None,
+            name: None,
+            visible: true,
+            enabled: true,
+            persistent: false,
+            components: BTreeMap::new(),
+            behaviours: Vec::new(),
+            children: Vec::new(),
+        }
+    }
 }
 
 /// Work out the entity `prefab` describes, and whether it nests entities
@@ -1000,6 +1609,18 @@ impl<'a> Expander<'a> {
         }
         if let Some(prefab) = &node.prefab {
             self.apply_prefab(out, prefab, depth + 1);
+        }
+        if let Some(name) = &node.name {
+            out.name = Some(name.clone());
+        }
+        if let Some(visible) = node.visible {
+            out.visible = visible;
+        }
+        if let Some(enabled) = node.enabled {
+            out.enabled = enabled;
+        }
+        if let Some(persistent) = node.persistent {
+            out.persistent = persistent;
         }
         apply_components(self.defs, &mut out.components, &node.components);
         for behaviour in &node.behaviours {

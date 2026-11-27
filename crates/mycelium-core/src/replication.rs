@@ -39,6 +39,54 @@ const DELTA: u8 = 2;
 const NEW: u8 = 1;
 const PARENT: u8 = 2;
 const BEHAVIOURS: u8 = 4;
+const NAME: u8 = 8;
+const FLAGS: u8 = 16;
+
+/// Packed entity scene-graph flags (`visible`, `enabled`, `persistent`).
+const FLAG_VISIBLE: u8 = 1;
+const FLAG_ENABLED: u8 = 2;
+const FLAG_PERSISTENT: u8 = 4;
+const FLAG_ALL: u8 = FLAG_VISIBLE | FLAG_ENABLED | FLAG_PERSISTENT;
+
+fn pack_flags(visible: bool, enabled: bool, persistent: bool) -> u8 {
+    (u8::from(visible) * FLAG_VISIBLE)
+        | (u8::from(enabled) * FLAG_ENABLED)
+        | (u8::from(persistent) * FLAG_PERSISTENT)
+}
+
+fn unpack_flags(bits: u8) -> Result<(bool, bool, bool), String> {
+    if bits & !FLAG_ALL != 0 {
+        return Err(format!("{bits} is not a valid entity state flag mask"));
+    }
+    Ok((
+        bits & FLAG_VISIBLE != 0,
+        bits & FLAG_ENABLED != 0,
+        bits & FLAG_PERSISTENT != 0,
+    ))
+}
+
+fn encode_opt_str(name: &Option<String>, out: &mut Writer) {
+    match name {
+        Some(name) => {
+            out.u8(1);
+            out.str(name);
+        }
+        None => out.u8(0),
+    }
+}
+
+fn decode_opt_str(reader: &mut Reader<'_>) -> Result<Option<String>, String> {
+    match reader.bool()? {
+        true => {
+            let text = reader.str()?;
+            if text.is_empty() {
+                return Err("an entity name cannot be empty".to_string());
+            }
+            Ok(Some(text.to_string()))
+        }
+        false => Ok(None),
+    }
+}
 
 /// What an authoritative world has for its clients after a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +124,10 @@ struct Sent {
     parent: Option<EntityId>,
     /// Kept for the order a snapshot lists entities in.
     children: Vec<EntityId>,
+    name: Option<String>,
+    visible: bool,
+    enabled: bool,
+    persistent: bool,
     behaviours: Vec<String>,
     /// Its replicated components.
     components: BTreeMap<String, Vec<Value>>,
@@ -120,6 +172,8 @@ struct Incoming {
     new: bool,
     parent: Option<Option<EntityId>>,
     behaviours: Option<Vec<String>>,
+    name: Option<Option<String>>,
+    flags: Option<(bool, bool, bool)>,
     /// Components it no longer has, by their place in the layout.
     dropped: Vec<usize>,
     /// Component values, by place in the layout: each field given, as its
@@ -460,6 +514,8 @@ impl Baseline {
             records.varint(id.0);
             encode_id(sent.parent, &mut records);
             encode_behaviours(&sent.behaviours, &mut records);
+            encode_opt_str(&sent.name, &mut records);
+            records.u8(pack_flags(sent.visible, sent.enabled, sent.persistent));
             records.varint(sent.components.len() as u64);
             for (name, values) in &sent.components {
                 records.varint(self.layout.index(name).unwrap_or(usize::MAX) as u64);
@@ -483,9 +539,11 @@ impl Baseline {
             let Some(sent) = self.entities.get_mut(id) else {
                 let sent = Sent::of(defs, entity);
                 records.varint(id.0);
-                records.u8(NEW | PARENT | BEHAVIOURS);
+                records.u8(NEW | PARENT | BEHAVIOURS | NAME | FLAGS);
                 encode_id(sent.parent, &mut records);
                 encode_behaviours(&sent.behaviours, &mut records);
+                encode_opt_str(&sent.name, &mut records);
+                records.u8(pack_flags(sent.visible, sent.enabled, sent.persistent));
                 records.varint(0);
                 records.varint(sent.components.len() as u64);
                 for (name, values) in &sent.components {
@@ -509,6 +567,14 @@ impl Baseline {
             }
             if sent.behaviours != entity.behaviours {
                 flags |= BEHAVIOURS;
+            }
+            if sent.name != entity.name {
+                flags |= NAME;
+            }
+            if (sent.visible, sent.enabled, sent.persistent)
+                != (entity.visible, entity.enabled, entity.persistent)
+            {
+                flags |= FLAGS;
             }
             // What was sent is replicated still: the layout has not changed.
             let dropped: Vec<String> = sent
@@ -536,6 +602,16 @@ impl Baseline {
             if flags & BEHAVIOURS != 0 {
                 encode_behaviours(&entity.behaviours, &mut records);
                 sent.behaviours.clone_from(&entity.behaviours);
+            }
+            if flags & NAME != 0 {
+                encode_opt_str(&entity.name, &mut records);
+                sent.name.clone_from(&entity.name);
+            }
+            if flags & FLAGS != 0 {
+                records.u8(pack_flags(entity.visible, entity.enabled, entity.persistent));
+                sent.visible = entity.visible;
+                sent.enabled = entity.enabled;
+                sent.persistent = entity.persistent;
             }
             records.varint(dropped.len() as u64);
             for name in &dropped {
@@ -596,6 +672,10 @@ impl Sent {
         Self {
             parent: entity.parent,
             children: entity.children.clone(),
+            name: entity.name.clone(),
+            visible: entity.visible,
+            enabled: entity.enabled,
+            persistent: entity.persistent,
             behaviours: entity.behaviours.clone(),
             components: replicated(defs, entity)
                 .map(|(name, values)| (name.clone(), values.clone()))
@@ -636,6 +716,8 @@ fn decode_snapshot(
         let id = decode_entity(&mut reader)?;
         let parent = decode_id(&mut reader)?;
         let behaviours = decode_behaviours(&mut reader)?;
+        let name = decode_opt_str(&mut reader)?;
+        let flags = unpack_flags(reader.u8()?)?;
         let mut components: Vec<(usize, Vec<(usize, Value)>)> = Vec::new();
         for _ in 0..reader.count()? {
             let (index, place, fields) = decode_component(&mut reader, &layout, &places)?;
@@ -658,6 +740,8 @@ fn decode_snapshot(
             new: false,
             parent: Some(parent),
             behaviours: Some(behaviours),
+            name: Some(name),
+            flags: Some(flags),
             dropped: Vec::new(),
             components,
         });
@@ -728,9 +812,8 @@ impl Replica {
             }
             let flags = reader.u8()?;
             let new = flags & NEW != 0;
-            if flags & !(NEW | PARENT | BEHAVIOURS) != 0
-                || (new && flags != NEW | PARENT | BEHAVIOURS)
-            {
+            let all_record_flags = NEW | PARENT | BEHAVIOURS | NAME | FLAGS;
+            if flags & !all_record_flags != 0 || (new && flags != all_record_flags) {
                 return Err(format!(
                     "entity {id}: {flags} does not say what its record holds"
                 ));
@@ -741,6 +824,14 @@ impl Replica {
             };
             let behaviours = match flags & BEHAVIOURS != 0 {
                 true => Some(decode_behaviours(&mut reader)?),
+                false => None,
+            };
+            let name = match flags & NAME != 0 {
+                true => Some(decode_opt_str(&mut reader)?),
+                false => None,
+            };
+            let state_flags = match flags & FLAGS != 0 {
+                true => Some(unpack_flags(reader.u8()?)?),
                 false => None,
             };
             // Components and fields come in the layout's order, so each
@@ -786,6 +877,8 @@ impl Replica {
                 new,
                 parent,
                 behaviours,
+                name,
+                flags: state_flags,
                 dropped,
                 components,
             });
@@ -931,6 +1024,7 @@ impl World {
         self.state.scene_name = None;
         self.replica = None;
         self.awaiting = Some(NO_SNAPSHOT.to_string());
+        self.invalidate_caches();
     }
 
     /// After a reload on a client: keep to what the definitions now say of
@@ -1146,6 +1240,14 @@ impl World {
             if let Some(parent) = incoming.parent {
                 entity.parent = parent;
             }
+            if let Some(name) = incoming.name {
+                entity.name = name;
+            }
+            if let Some((visible, enabled, persistent)) = incoming.flags {
+                entity.visible = visible;
+                entity.enabled = enabled;
+                entity.persistent = persistent;
+            }
             if change.whole {
                 // What the snapshot does not list of the server's, the
                 // entity no longer has.
@@ -1207,6 +1309,7 @@ impl World {
         self.state.root = change.root;
         self.state.scene = change.scene;
         self.state.scene_name = change.scene_name;
+        self.invalidate_caches();
         for id in created {
             if self.handles(id, SPAWNED) {
                 self.enqueue(SPAWNED, Target::Entity(id), Vec::new(), None);

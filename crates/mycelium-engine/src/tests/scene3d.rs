@@ -648,3 +648,63 @@ fn a_model_places_its_instanced_meshes_and_lights_with_its_entity() {
     let reports = game.process.collected.take().unwrap_or_default();
     assert!(reports.is_empty(), "unexpected reports: {reports:?}");
 }
+
+#[test]
+fn hiding_a_parent_hides_descendant_3d_meshes_and_lights() {
+    let mut game = game(&[
+        ("game.ron", r##"(start_scene: "room", canvas: (160, 100), background: "#000000")"##),
+        (
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (components: (camera3d: (), transform3d: (position: (0, 0, 5)))),
+                    (components: (environment3d: (ambient: 0))),
+                    (
+                        name: "mesh_group",
+                        components: (transform3d: ()),
+                        children: [
+                            (name: "cube", components: (mesh3d: (color: "#ffffff"), transform3d: ())),
+                        ],
+                    ),
+                    (
+                        name: "light_group",
+                        components: (transform3d: ()),
+                        children: [
+                            (name: "lamp", components: (light3d: (color: "#ff0000", intensity: 40, range: 5), transform3d: (position: (0, 0, 2)))),
+                        ],
+                    ),
+                ],
+            )"##,
+        ),
+    ]);
+    let mut client = Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    let mesh_group = game.process.world.singleton("mesh_group").unwrap();
+    let light_group = game.process.world.singleton("light_group").unwrap();
+
+    client.advance(&mut game, Duration::ZERO);
+    let lit = client.capture().unwrap();
+    let [r, g, b, _] = lit.pixel(80, 50).unwrap();
+    assert!(
+        r > 100 && r.saturating_sub(g) > 60 && r.saturating_sub(b) > 60,
+        "visible mesh + light should be bright red: {r},{g},{b}"
+    );
+    let bg = lit.pixel(4, 4).unwrap();
+
+    // Hiding the light parent turns off descendant light3d.
+    game.process.world.set_visible(light_group, false).unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let dark = client.capture().unwrap();
+    let [r, _, _, _] = dark.pixel(80, 50).unwrap();
+    assert!(r < 20, "hidden light parent must turn off child light: {r}");
+
+    // Restoring light and hiding mesh parent removes the descendant mesh3d.
+    game.process.world.set_visible(light_group, true).unwrap();
+    game.process.world.set_visible(mesh_group, false).unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let no_mesh = client.capture().unwrap();
+    assert_eq!(
+        no_mesh.pixel(80, 50).unwrap(),
+        bg,
+        "hidden mesh parent must hide descendant mesh"
+    );
+}

@@ -539,6 +539,7 @@ impl NyblHost for TestHost<'_> {
         let (result, requests) = script::call_outside(
             &world.defs,
             &world.state,
+            &world.caches,
             &world.scripts,
             world.role,
             name,

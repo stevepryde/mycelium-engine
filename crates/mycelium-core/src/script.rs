@@ -29,7 +29,7 @@ use crate::project::Files;
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, FieldType, PlayerId, Value};
 use crate::wiring::{self, FileWiring, Program};
-use crate::world::State;
+use crate::world::{State, WorldCaches, find_descendant_in};
 
 /// The loaded behaviour scripts, by behaviour name. Each sits in a cell so
 /// that a running script can put an ask that another script answers.
@@ -75,7 +75,7 @@ const OUTSIDE: &str = "";
 /// The host functions that would change the world, which a script may not
 /// call while it answers an ask. The random stream's position is part of
 /// the world.
-const CHANGES_THE_WORLD: [&str; 11] = [
+const CHANGES_THE_WORLD: [&str; 13] = [
     "random",
     "random_range",
     "random_int",
@@ -85,6 +85,8 @@ const CHANGES_THE_WORLD: [&str; 11] = [
     "send",
     "send_to",
     "set",
+    "set_visible",
+    "set_enabled",
     "load_scene",
     "set_var",
 ];
@@ -250,6 +252,111 @@ pub const HOST_API: &[HostFunction] = &[
         signature: "players() -> [Int]",
         description: "The numbers of the players, ascending: the local player (1) in a standalone game, every connected player on a server, and on a client only its own.",
     },
+    HostFunction {
+        name: "child_named",
+        signature: "child_named(id, name) -> Int or none",
+        description: "The id of the first direct live child of `id` whose authored name is `name`, or none.",
+    },
+    HostFunction {
+        name: "find_descendant",
+        signature: "find_descendant(id, name) -> Int or none",
+        description: "The id of the first live descendant of `id` (breadth-first, excluding `id`) whose authored name is `name`, or none.",
+    },
+    HostFunction {
+        name: "entity_name",
+        signature: "entity_name(id) -> Str",
+        description: "The authored name of entity `id`, or \"\" if unnamed or gone.",
+    },
+    HostFunction {
+        name: "singleton",
+        signature: "singleton(name) -> Int or none",
+        description: "The id of the live entity named `name` (preferring persistent, then lowest id), falling back to the lowest live entity carrying component `name`, or none.",
+    },
+    HostFunction {
+        name: "world_position",
+        signature: "world_position(id) -> Vec3",
+        description: "World-space position of `id` as a Vec3 (with z = 0 for 2D entities).",
+    },
+    HostFunction {
+        name: "world_rotation",
+        signature: "world_rotation(id) -> Vec3",
+        description: "World-space intrinsic XYZ Euler rotation of `id` in radians (or (0, 0, rot) for 2D entities).",
+    },
+    HostFunction {
+        name: "is_visible",
+        signature: "is_visible(id) -> Bool",
+        description: "Effective visibility of `id`: true iff `id` and all its ancestors are visible, enabled and live.",
+    },
+    HostFunction {
+        name: "is_enabled",
+        signature: "is_enabled(id) -> Bool",
+        description: "Effective enabled state of `id`: true iff `id` and all its ancestors are enabled and live.",
+    },
+    HostFunction {
+        name: "set_visible",
+        signature: "set_visible(id, visible)",
+        description: "Ask for entity `id`'s local visibility flag to change once this handler returns.",
+    },
+    HostFunction {
+        name: "set_enabled",
+        signature: "set_enabled(id, enabled)",
+        description: "Ask for entity `id`'s local enabled flag to change once this handler returns.",
+    },
+    HostFunction {
+        name: "atan2",
+        signature: "atan2(y, x) -> Float",
+        description: "Four-quadrant arctangent of `y / x` in radians.",
+    },
+    HostFunction {
+        name: "asin",
+        signature: "asin(x) -> Float",
+        description: "Arcsine of `x` in radians, for `x` in [-1, 1].",
+    },
+    HostFunction {
+        name: "acos",
+        signature: "acos(x) -> Float",
+        description: "Arccosine of `x` in radians, for `x` in [-1, 1].",
+    },
+    HostFunction {
+        name: "atan",
+        signature: "atan(x) -> Float",
+        description: "Arctangent of `x` in radians.",
+    },
+    HostFunction {
+        name: "dot",
+        signature: "dot(a, b) -> Float",
+        description: "Dot product of two Vec2 or two Vec3 values.",
+    },
+    HostFunction {
+        name: "cross",
+        signature: "cross(a, b) -> Vec3",
+        description: "Cross product of two Vec3 values.",
+    },
+    HostFunction {
+        name: "length",
+        signature: "length(v) -> Float",
+        description: "Euclidean length of a Vec2 or Vec3.",
+    },
+    HostFunction {
+        name: "length_sq",
+        signature: "length_sq(v) -> Float",
+        description: "Squared Euclidean length of a Vec2 or Vec3.",
+    },
+    HostFunction {
+        name: "normalize",
+        signature: "normalize(v) -> Vec2 | Vec3",
+        description: "Unit vector in the direction of `v`, or the zero vector of the same dimension if length is 0.",
+    },
+    HostFunction {
+        name: "distance",
+        signature: "distance(a, b) -> Float",
+        description: "Euclidean distance between two Vec2 or two Vec3 points.",
+    },
+    HostFunction {
+        name: "lerp",
+        signature: "lerp(a, b, t) -> Float | Vec2 | Vec3",
+        description: "Linear interpolation `a + (b - a) * t` for two Float, Vec2, or Vec3 values.",
+    },
 ];
 
 /// What one top-level script call may use, with everything it runs: a
@@ -373,6 +480,14 @@ pub(crate) enum Effect {
         field: usize,
         value: Value,
     },
+    SetVisible {
+        entity: EntityId,
+        visible: bool,
+    },
+    SetEnabled {
+        entity: EntityId,
+        enabled: bool,
+    },
     LoadScene(String),
 }
 
@@ -390,7 +505,7 @@ impl Effect {
                     };
                     prefab.len() + overrides.iter().map(fields).sum::<usize>()
                 }
-                Effect::Remove(_) => 0,
+                Effect::Remove(_) | Effect::SetVisible { .. } | Effect::SetEnabled { .. } => 0,
                 Effect::Send { event, payload, .. } => event.len() + values(payload),
                 Effect::Set {
                     component, value, ..
@@ -666,13 +781,19 @@ impl Script {
         &mut self,
         defs: &'a Definitions,
         state: &'a State,
+        caches: &'a RefCell<WorldCaches>,
         scripts: &'a Scripts,
         role: Role,
         behaviour: &'a BehaviourDef,
         entity: EntityId,
         event: &Queued,
     ) -> Outcome {
-        let mut host = Host::new(defs, Some((state, scripts)), Some(&behaviour.name), role);
+        let mut host = Host::new(
+            defs,
+            Some((state, caches, scripts)),
+            Some(&behaviour.name),
+            role,
+        );
         let result = match self.handlers.get(&event.name) {
             None => Err(Failure {
                 module: String::new(),
@@ -1071,9 +1192,9 @@ fn partial_record(def: &RecordDef, value: &Nv) -> Result<Vec<(usize, Value)>, St
 /// and a list of requests to fill.
 struct Host<'a> {
     defs: &'a Definitions,
-    /// The world as it is now and its scripts; `None` while the script is
-    /// loading.
-    world: Option<(&'a State, &'a Scripts)>,
+    /// The world as it is now, its derived caches, and its scripts; `None`
+    /// while the script is loading.
+    world: Option<(&'a State, &'a RefCell<WorldCaches>, &'a Scripts)>,
     /// The role of the world the script runs in.
     role: Role,
     /// Where the call is made, if that is somewhere replicated state may
@@ -1139,11 +1260,12 @@ pub(crate) struct Requests {
 pub(crate) fn evaluate(
     defs: &Definitions,
     state: &State,
+    caches: &RefCell<WorldCaches>,
     scripts: &Scripts,
     role: Role,
     source: &str,
 ) -> (Result<Json, Failure>, Requests) {
-    let mut host = Host::outside(defs, state, scripts, role, 0);
+    let mut host = Host::outside(defs, state, caches, scripts, role, 0);
     let result = ReplSession::new()
         .eval(source, &mut host, &limits(&defs.settings))
         .map(|value| value.as_ref().map_or(Json::Null, to_json))
@@ -1158,6 +1280,7 @@ pub(crate) fn evaluate(
 pub(crate) fn call_outside(
     defs: &Definitions,
     state: &State,
+    caches: &RefCell<WorldCaches>,
     scripts: &Scripts,
     role: Role,
     name: &str,
@@ -1165,7 +1288,7 @@ pub(crate) fn call_outside(
     line: u32,
     steps: u64,
 ) -> (Option<Result<Nv, NyblError>>, Requests) {
-    let mut host = Host::outside(defs, state, scripts, role, steps);
+    let mut host = Host::outside(defs, state, caches, scripts, role, steps);
     let result = host.call(name, args, line);
     (result, host.into_requests())
 }
@@ -1212,7 +1335,7 @@ pub(crate) fn to_json(value: &Nv) -> Json {
 impl<'a> Host<'a> {
     fn new(
         defs: &'a Definitions,
-        world: Option<(&'a State, &'a Scripts)>,
+        world: Option<(&'a State, &'a RefCell<WorldCaches>, &'a Scripts)>,
         behaviour: Option<&'a str>,
         role: Role,
     ) -> Self {
@@ -1225,8 +1348,8 @@ impl<'a> Host<'a> {
             sides: Vec::new(),
             exports: BTreeMap::new(),
             writes: BTreeMap::new(),
-            rng: world.map_or(0, |(state, _)| state.rng),
-            next_id: world.map_or(0, |(state, _)| state.next_id),
+            rng: world.map_or(0, |(state, _, _)| state.rng),
+            next_id: world.map_or(0, |(state, _, _)| state.next_id),
             effects: Vec::new(),
             prints: Vec::new(),
             running: behaviour.into_iter().collect(),
@@ -1242,11 +1365,12 @@ impl<'a> Host<'a> {
     fn outside(
         defs: &'a Definitions,
         state: &'a State,
+        caches: &'a RefCell<WorldCaches>,
         scripts: &'a Scripts,
         role: Role,
         steps: u64,
     ) -> Self {
-        let mut host = Self::new(defs, Some((state, scripts)), Some(OUTSIDE), role);
+        let mut host = Self::new(defs, Some((state, caches, scripts)), Some(OUTSIDE), role);
         host.outside = true;
         host.budget.set_steps(steps);
         host
@@ -1286,7 +1410,7 @@ impl<'a> Host<'a> {
     ) -> Result<Nv, String> {
         let name = &ask.params.name;
         let answer = |value: &Value| to_script(value).map_err(|error| error.message);
-        let Some((state, scripts)) = self.world else {
+        let Some((state, _, scripts)) = self.world else {
             return answer(&ask.default);
         };
         let defs = self.defs;
@@ -1415,15 +1539,13 @@ impl<'a> Host<'a> {
         };
         let outside = self.outside;
 
-        // A constructor has no world state, so exported defaults can use it too.
-        if name == "vec3" {
-            count(3, 3)?;
-            return vec3_to_script(number(0)?, number(1)?, number(2)?)
-                .map(Some)
-                .map_err(|error| error.message);
+        // Pure vector constructors and math intrinsics need no world state,
+        // so exported defaults and constants can use them too.
+        if let Some(pure) = dispatch_pure_math(name, args, &usage)? {
+            return Ok(Some(pure));
         }
 
-        let Some((state, _)) = self.world else {
+        let Some((state, caches, _)) = self.world else {
             if !HOST_API.iter().any(|function| function.name == name) {
                 return Ok(None);
             }
@@ -1597,10 +1719,6 @@ impl<'a> Host<'a> {
                 let span = high.wrapping_sub(low) as u64;
                 Nv::Int(low.wrapping_add((random_word(&mut self.rng) % span) as i64))
             }
-            "vec2" => {
-                count(2, 2)?;
-                vec2_to_script(number(0)?, number(1)?).map_err(|error| error.message)?
-            }
             "root" => id(state.root),
             "scene" => state.scene.map_or(Nv::None, id),
             "parent" => {
@@ -1616,6 +1734,95 @@ impl<'a> Host<'a> {
                     .alive(entity(0)?)
                     .map(|entity| entity.children.clone())
                     .unwrap_or_default())?
+            }
+            "child_named" => {
+                count(2, 2)?;
+                let parent = entity(0)?;
+                let target_name = text(1)?;
+                caches
+                    .borrow_mut()
+                    .child_named(state, parent, target_name)
+                    .map_or(Nv::None, id)
+            }
+            "find_descendant" => {
+                count(2, 2)?;
+                let root = entity(0)?;
+                let target_name = text(1)?;
+                find_descendant_in(state, root, target_name).map_or(Nv::None, id)
+            }
+            "entity_name" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                Nv::from(
+                    state
+                        .alive(target)
+                        .and_then(|entity| entity.name.as_deref())
+                        .unwrap_or(""),
+                )
+            }
+            "singleton" => {
+                count(1, 1)?;
+                let target_name = text(0)?;
+                caches
+                    .borrow_mut()
+                    .singleton(state, target_name)
+                    .map_or(Nv::None, id)
+            }
+            "world_position" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                let (x, y, z) = caches.borrow_mut().world_position(state, target);
+                vec3_to_script(x, y, z).map_err(|error| error.message)?
+            }
+            "world_rotation" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                let (x, y, z) = caches.borrow_mut().world_rotation(state, target);
+                vec3_to_script(x, y, z).map_err(|error| error.message)?
+            }
+            "is_visible" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                Nv::Bool(caches.borrow_mut().effective_visible(state, target))
+            }
+            "is_enabled" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                Nv::Bool(caches.borrow_mut().effective_enabled(state, target))
+            }
+            "set_visible" => {
+                authority_only("visibility")?;
+                count(2, 2)?;
+                let target = present(0)?;
+                let visible = match args.get(1) {
+                    Some(Nv::Bool(v)) => *v,
+                    _ => return Err(usage()),
+                };
+                self.request(
+                    Effect::SetVisible {
+                        entity: target,
+                        visible,
+                    },
+                    line,
+                );
+                Nv::None
+            }
+            "set_enabled" => {
+                authority_only("enabled state")?;
+                count(2, 2)?;
+                let target = present(0)?;
+                let enabled = match args.get(1) {
+                    Some(Nv::Bool(v)) => *v,
+                    _ => return Err(usage()),
+                };
+                self.request(
+                    Effect::SetEnabled {
+                        entity: target,
+                        enabled,
+                    },
+                    line,
+                );
+                Nv::None
             }
             "get" => {
                 count(2, 2)?;
@@ -1803,6 +2010,277 @@ impl<'a> Host<'a> {
         };
         Ok(Some(result))
     }
+}
+
+enum VecArg {
+    V2(f64, f64),
+    V3(f64, f64, f64),
+}
+
+fn check_finite(value: f64, name: &str) -> Result<f64, String> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(format!("{name}: expected a finite Float"))
+    }
+}
+
+fn vec3_length(x: f64, y: f64, z: f64) -> f64 {
+    let m = x.abs().max(y.abs()).max(z.abs());
+    if m == 0.0 {
+        0.0
+    } else {
+        let (nx, ny, nz) = (x / m, y / m, z / m);
+        m * (nx * nx + ny * ny + nz * nz).sqrt()
+    }
+}
+
+fn read_finite_number(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Result<f64, String> {
+    let raw = match value {
+        Nv::Number(v) => *v,
+        Nv::Int(v) => *v as f64,
+        _ => return Err(usage()),
+    };
+    check_finite(raw, name)
+}
+
+fn read_vec_arg(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Result<VecArg, String> {
+    let num = |v: &Nv| match v {
+        Nv::Number(n) => Some(*n),
+        Nv::Int(n) => Some(*n as f64),
+        _ => None,
+    };
+    match value {
+        Nv::Struct(record)
+            if record.module_path() == ENGINE_MODULE && record.type_name() == "vec2" =>
+        {
+            let x = record.field("x").and_then(num).ok_or_else(usage)?;
+            let y = record.field("y").and_then(num).ok_or_else(usage)?;
+            Ok(VecArg::V2(
+                check_finite(x, name)?,
+                check_finite(y, name)?,
+            ))
+        }
+        Nv::Struct(record)
+            if record.module_path() == ENGINE_MODULE && record.type_name() == "vec3" =>
+        {
+            let x = record.field("x").and_then(num).ok_or_else(usage)?;
+            let y = record.field("y").and_then(num).ok_or_else(usage)?;
+            let z = record.field("z").and_then(num).ok_or_else(usage)?;
+            Ok(VecArg::V3(
+                check_finite(x, name)?,
+                check_finite(y, name)?,
+                check_finite(z, name)?,
+            ))
+        }
+        Nv::Array(items) if items.len() == 2 => Ok(VecArg::V2(
+            read_finite_number(&items[0], name, usage)?,
+            read_finite_number(&items[1], name, usage)?,
+        )),
+        Nv::Array(items) if items.len() == 3 => Ok(VecArg::V3(
+            read_finite_number(&items[0], name, usage)?,
+            read_finite_number(&items[1], name, usage)?,
+            read_finite_number(&items[2], name, usage)?,
+        )),
+        _ => {
+            let x = member(value, "x").and_then(num).ok_or_else(usage)?;
+            let y = member(value, "y").and_then(num).ok_or_else(usage)?;
+            if let Some(z_val) = member(value, "z") {
+                let z = num(z_val).ok_or_else(usage)?;
+                Ok(VecArg::V3(
+                    check_finite(x, name)?,
+                    check_finite(y, name)?,
+                    check_finite(z, name)?,
+                ))
+            } else {
+                Ok(VecArg::V2(
+                    check_finite(x, name)?,
+                    check_finite(y, name)?,
+                ))
+            }
+        }
+    }
+}
+
+/// Pure vector constructors and native Rust math intrinsics.
+fn dispatch_pure_math(
+    name: &str,
+    args: &[Nv],
+    usage: &impl Fn() -> String,
+) -> Result<Option<Nv>, String> {
+    let arity = |n: usize| {
+        if args.len() == n {
+            Ok(())
+        } else {
+            Err(usage())
+        }
+    };
+    let finite = |index: usize| read_finite_number(&args[index], name, usage);
+    let vec_arg = |index: usize| read_vec_arg(&args[index], name, usage);
+    let result = match name {
+        "vec2" => {
+            arity(2)?;
+            let raw = |i: usize| match args.get(i) {
+                Some(Nv::Number(v)) => Ok(*v),
+                Some(Nv::Int(v)) => Ok(*v as f64),
+                _ => Err(usage()),
+            };
+            vec2_to_script(raw(0)?, raw(1)?).map_err(|error| error.message)?
+        }
+        "vec3" => {
+            arity(3)?;
+            let raw = |i: usize| match args.get(i) {
+                Some(Nv::Number(v)) => Ok(*v),
+                Some(Nv::Int(v)) => Ok(*v as f64),
+                _ => Err(usage()),
+            };
+            vec3_to_script(raw(0)?, raw(1)?, raw(2)?).map_err(|error| error.message)?
+        }
+        "atan2" => {
+            arity(2)?;
+            Nv::Number(check_finite(finite(0)?.atan2(finite(1)?), name)?)
+        }
+        "asin" => {
+            arity(1)?;
+            let x = finite(0)?;
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(format!("asin: input {x} is outside [-1, 1]"));
+            }
+            Nv::Number(check_finite(x.asin(), name)?)
+        }
+        "acos" => {
+            arity(1)?;
+            let x = finite(0)?;
+            if !(-1.0..=1.0).contains(&x) {
+                return Err(format!("acos: input {x} is outside [-1, 1]"));
+            }
+            Nv::Number(check_finite(x.acos(), name)?)
+        }
+        "atan" => {
+            arity(1)?;
+            Nv::Number(check_finite(finite(0)?.atan(), name)?)
+        }
+        "dot" => {
+            arity(2)?;
+            match (vec_arg(0)?, vec_arg(1)?) {
+                (VecArg::V2(ax, ay), VecArg::V2(bx, by)) => {
+                    Nv::Number(check_finite(ax * bx + ay * by, name)?)
+                }
+                (VecArg::V3(ax, ay, az), VecArg::V3(bx, by, bz)) => {
+                    Nv::Number(check_finite(ax * bx + ay * by + az * bz, name)?)
+                }
+                _ => {
+                    return Err(
+                        "dot(a, b): both arguments must be the same vector type (Vec2 or Vec3)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "cross" => {
+            arity(2)?;
+            match (vec_arg(0)?, vec_arg(1)?) {
+                (VecArg::V3(ax, ay, az), VecArg::V3(bx, by, bz)) => {
+                    let cx = check_finite(ay * bz - az * by, name)?;
+                    let cy = check_finite(az * bx - ax * bz, name)?;
+                    let cz = check_finite(ax * by - ay * bx, name)?;
+                    vec3_to_script(cx, cy, cz).map_err(|error| error.message)?
+                }
+                _ => return Err("cross(a, b): expected two Vec3 arguments".to_string()),
+            }
+        }
+        "length" => {
+            arity(1)?;
+            match vec_arg(0)? {
+                VecArg::V2(x, y) => Nv::Number(check_finite(x.hypot(y), name)?),
+                VecArg::V3(x, y, z) => Nv::Number(check_finite(vec3_length(x, y, z), name)?),
+            }
+        }
+        "length_sq" => {
+            arity(1)?;
+            match vec_arg(0)? {
+                VecArg::V2(x, y) => Nv::Number(check_finite(x * x + y * y, name)?),
+                VecArg::V3(x, y, z) => Nv::Number(check_finite(x * x + y * y + z * z, name)?),
+            }
+        }
+        "normalize" => {
+            arity(1)?;
+            match vec_arg(0)? {
+                VecArg::V2(x, y) => {
+                    let len = x.hypot(y);
+                    if len == 0.0 {
+                        vec2_to_script(0.0, 0.0).map_err(|error| error.message)?
+                    } else {
+                        vec2_to_script(check_finite(x / len, name)?, check_finite(y / len, name)?)
+                            .map_err(|error| error.message)?
+                    }
+                }
+                VecArg::V3(x, y, z) => {
+                    let m = x.abs().max(y.abs()).max(z.abs());
+                    if m == 0.0 {
+                        vec3_to_script(0.0, 0.0, 0.0).map_err(|error| error.message)?
+                    } else {
+                        let (nx, ny, nz) = (x / m, y / m, z / m);
+                        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                        vec3_to_script(
+                            check_finite(nx / len, name)?,
+                            check_finite(ny / len, name)?,
+                            check_finite(nz / len, name)?,
+                        )
+                        .map_err(|error| error.message)?
+                    }
+                }
+            }
+        }
+        "distance" => {
+            arity(2)?;
+            match (vec_arg(0)?, vec_arg(1)?) {
+                (VecArg::V2(ax, ay), VecArg::V2(bx, by)) => {
+                    Nv::Number(check_finite((ax - bx).hypot(ay - by), name)?)
+                }
+                (VecArg::V3(ax, ay, az), VecArg::V3(bx, by, bz)) => {
+                    Nv::Number(check_finite(vec3_length(ax - bx, ay - by, az - bz), name)?)
+                }
+                _ => {
+                    return Err(
+                        "distance(a, b): both arguments must be the same vector type (Vec2 or Vec3)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "lerp" => {
+            arity(3)?;
+            let t = finite(2)?;
+            let is_num = |v: &Nv| matches!(v, Nv::Number(_) | Nv::Int(_));
+            if is_num(&args[0]) && is_num(&args[1]) {
+                let (a, b) = (finite(0)?, finite(1)?);
+                Nv::Number(check_finite(a + (b - a) * t, name)?)
+            } else {
+                match (vec_arg(0)?, vec_arg(1)?) {
+                    (VecArg::V2(ax, ay), VecArg::V2(bx, by)) => vec2_to_script(
+                        check_finite(ax + (bx - ax) * t, name)?,
+                        check_finite(ay + (by - ay) * t, name)?,
+                    )
+                    .map_err(|error| error.message)?,
+                    (VecArg::V3(ax, ay, az), VecArg::V3(bx, by, bz)) => vec3_to_script(
+                        check_finite(ax + (bx - ax) * t, name)?,
+                        check_finite(ay + (by - ay) * t, name)?,
+                        check_finite(az + (bz - az) * t, name)?,
+                    )
+                    .map_err(|error| error.message)?,
+                    _ => {
+                        return Err(
+                            "lerp(a, b, t): `a` and `b` must both be Float, Vec2, or Vec3"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
 }
 
 impl NyblHost for Host<'_> {

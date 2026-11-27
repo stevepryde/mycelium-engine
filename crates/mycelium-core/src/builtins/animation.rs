@@ -60,7 +60,10 @@ struct Clocks;
 impl System for Clocks {
     fn run(&mut self, world: &mut World) {
         let dt = world.dt();
-        let clips: Vec<EntityId> = world.entities_with(&[ANIMATION]).collect();
+        let clips: Vec<EntityId> = world
+            .entities_with(&[ANIMATION])
+            .filter(|id| world.effective_enabled(*id))
+            .collect();
         for id in clips {
             let number = |name| world.field(id, ANIMATION, name).and_then(Value::as_f64);
             let flag = |name| world.field(id, ANIMATION, name).and_then(Value::as_bool);

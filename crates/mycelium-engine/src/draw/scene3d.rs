@@ -136,6 +136,9 @@ impl Drawing {
             near: 0.1,
         });
         for id in world.entities_with(&["mesh3d"]) {
+            if !world.effective_visible(id) {
+                continue;
+            }
             let component = world.component(id, "mesh3d").expect("mesh entity");
             let path = text(&component, "model");
             let mesh = if path.is_empty() {
@@ -187,6 +190,9 @@ impl Drawing {
             });
         }
         for id in world.entities_with(&["directional_light3d"]) {
+            if !world.effective_visible(id) {
+                continue;
+            }
             let component = world
                 .component(id, "directional_light3d")
                 .expect("light entity");
@@ -213,6 +219,9 @@ impl Drawing {
             });
         }
         for id in world.entities_with(&["light3d"]) {
+            if !world.effective_visible(id) {
+                continue;
+            }
             let component = world.component(id, "light3d").expect("light entity");
             if number(&component, "intensity") == 0. {
                 continue;
