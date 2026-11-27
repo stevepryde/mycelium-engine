@@ -43,7 +43,7 @@ const MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// Bytes of printed text, requests and reports one top-level call may
 /// queue. The host holds these as copies, outside Nybl's memory account.
-const MAX_QUEUED: usize = MAX_MEMORY;
+pub(crate) const MAX_QUEUED: usize = MAX_MEMORY;
 
 /// Nybl's budget for nested code in one script. Each active function call
 /// charges the nesting depth of its body, so this is what bounds how deep
@@ -93,6 +93,11 @@ const CHANGES_THE_WORLD: [&str; 15] = [
     "play_sound",
     "play_sound_at",
 ];
+
+/// Whether `name` is a host function that would change the world.
+pub(crate) fn changes_the_world(name: &str) -> bool {
+    CHANGES_THE_WORLD.contains(&name)
+}
 
 /// One function a script can call.
 #[derive(Clone, Copy, Debug, Serialize)]

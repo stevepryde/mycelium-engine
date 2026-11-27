@@ -404,6 +404,52 @@ fn a_server_reloads_a_changed_file_between_steps_and_keeps_the_world() {
 }
 
 #[test]
+fn a_server_runs_play_script_and_leaves_the_world_paused() {
+    let mut source = (*memory(SCORE_GAME)).clone();
+    source.insert(
+        "game.ron",
+        r#"(start_scene: "room", tick_rate: 10, actions: (boost: ["Space"]))"#,
+    );
+    let (mut app, mut driver) = driven(Server::new(
+        Arc::new(source),
+        "game/".to_string(),
+        7,
+        mycelium_net::listen(0).expect("a free port"),
+    ));
+    let player = app.server.process.world.join_player().unwrap();
+    let result = json_of(
+        &mut app,
+        &mut driver,
+        "play_script",
+        json!({
+            "code": format!(
+                "let id = find(\"score\")[0]\nif get(id, \"score\").points >= 15 {{\n    stop(get(id, \"score\").points)\n}}\nset_action(\"boost\", true, 1.0, {})\n",
+                player.0
+            ),
+            "ticks": 100,
+        }),
+    );
+    assert_eq!(result["from_tick"], json!(0), "{result}");
+    assert_eq!(result["to_tick"], json!(15), "{result}");
+    assert_eq!(result["ticks_run"], json!(15), "{result}");
+    assert_eq!(result["stopped"], json!(true), "{result}");
+    assert_eq!(result["result"], json!(15), "{result}");
+    assert_eq!(
+        app.server
+            .process
+            .world
+            .eval(r#"action_held("boost")"#)
+            .unwrap()
+            .value,
+        json!(false)
+    );
+    for _ in 0..3 {
+        driver.advance(&mut app, Duration::from_secs(1));
+    }
+    assert_eq!(app.server.process.world.tick(), 15, "left paused");
+}
+
+#[test]
 fn the_port_comes_from_the_arguments() {
     let port = |args: &[&str]| crate::server::port(args.iter().map(|arg| arg.to_string()));
     assert_eq!(port(&[]), Ok(7777));

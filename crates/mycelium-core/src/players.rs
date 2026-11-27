@@ -161,6 +161,25 @@ impl World {
         Ok(())
     }
 
+    /// Release an input action set by a controller script, immediately clearing
+    /// it even if no step has run since it was pressed. No-op if the player or
+    /// action is absent or already released.
+    pub(crate) fn release_script_action(&mut self, player: PlayerId, action: &str) {
+        let Some(state) = self.state.players.get_mut(&player) else {
+            return;
+        };
+        let Some(entry) = state.actions.get_mut(action) else {
+            return;
+        };
+        if !entry.held {
+            entry.release = None;
+            return;
+        }
+        entry.fresh = false;
+        entry.release = None;
+        let _ = self.set_player_action(player, action, false, 0.0);
+    }
+
     /// End the step for input: every action held during it has now been
     /// seen held, and one that was released before the step is released.
     pub(crate) fn finish_taps(&mut self) {

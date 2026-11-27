@@ -117,6 +117,23 @@ pub fn game_tools() -> Vec<ToolDef> {
             &[],
         ),
         tool(
+            "play_script",
+            "Pause the simulation if running, then run up to `ticks` fixed steps while executing a Nybl controller script before each step to read the live world and choose input actions (`set_action`), spread over frames so the window keeps drawing. Supports calling `stop(value?)` to end early. Leaves the game paused when done. Refused on a client (call on standalone or server).",
+            json!({
+                "code": {
+                    "type": "string",
+                    "description": "Nybl code run before each tick. Has the read-only behaviour host API (plus `print`), `set_action(action, held, value?, player?)`, and `stop(value?)`, with `step` (0-based integer index of the tick within this run) in scope."
+                },
+                "ticks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10000,
+                    "description": "Maximum ticks to run."
+                }
+            }),
+            &["code", "ticks"],
+        ),
+        tool(
             "inject_input",
             "Drive a declared input action as if a player did. `press` holds it until `release`; `tap` holds it for the next tick only, even while paused. On a client it is that client's player on the server. A server has no input devices: call it on a client.",
             json!({
@@ -176,7 +193,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         // Reference
         tool(
             "describe_game",
-            "Read what the running game declares: settings, input actions, components (fields, types, defaults, and `replicated` on one a server sends to its clients), events, asks, prefabs, behaviours with their side (authority, presentation or any) and wiring (handled events, what each handler sends, asks answered and put), modules, event cycles, and the script host API and test API.",
+            "Read what the running game declares: settings, input actions, components (fields, types, defaults, and `replicated` on one a server sends to its clients), events, asks, prefabs, behaviours with their side (authority, presentation or any) and wiring (handled events, what each handler sends, asks answered and put), modules, event cycles, and the script host API, test API, and play_script API.",
             json!({}),
             &[],
         ),

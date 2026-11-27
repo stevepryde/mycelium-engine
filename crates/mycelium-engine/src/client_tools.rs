@@ -62,6 +62,23 @@ impl Game {
                 Event::Content(files) => self.process.take_content(files),
             }
         }
+        if self.process.tools.playing.is_some() {
+            let drawing = &mut self.drawing;
+            let observer = &mut self.observer;
+            let audio = &mut self.audio;
+            let source = self.process.source.clone();
+            self.process.run_play_batch(
+                STEP_BUDGET,
+                |world| drawing.remember(world),
+                |world| {
+                    if let Some(observer) = observer.as_mut() {
+                        observer(world);
+                    }
+                    audio.sync(world, source.as_ref());
+                },
+            );
+            return Stepping::Pause;
+        }
         match self.process.pace() {
             Pace::Steps(left) => Stepping::StepsWithin {
                 steps: u32::try_from(left).unwrap_or(u32::MAX),
@@ -76,7 +93,7 @@ impl Game {
     /// devices, otherwise on the world.
     fn answer(&mut self, request: Request, ctx: &mut Ctx<'_>) {
         match request.tool.as_str() {
-            tool @ ("pause" | "resume" | "step" | "load_scene" | "spawn_prefab"
+            tool @ ("pause" | "resume" | "step" | "play_script" | "load_scene" | "spawn_prefab"
             | "restore_world")
                 if self.remote.is_some() =>
             {
@@ -210,6 +227,11 @@ impl Game {
             status.push(format!(
                 "Agent fast-forwarding: step {done} of {}",
                 done + run.left
+            ));
+        } else if let Some(run) = &tools.playing {
+            status.push(format!(
+                "Agent playing script: step {} of {}",
+                run.ticks_run, run.max_ticks
             ));
         } else if tools.paused {
             status.push("Paused by the agent".to_string());

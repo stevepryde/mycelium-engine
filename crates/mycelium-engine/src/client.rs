@@ -90,7 +90,7 @@ pub(crate) struct Game {
     /// The session with the server, when this process is a client.
     pub(crate) remote: Option<Remote>,
     /// Installed by the game shell only for standalone play.
-    observer: Option<Observer>,
+    pub(crate) observer: Option<Observer>,
     #[cfg(feature = "editor")]
     pub(crate) tools: crate::client_tools::ClientTools,
 }

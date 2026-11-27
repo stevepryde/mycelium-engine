@@ -162,6 +162,21 @@ impl Server {
                 },
             }
         }
+        if self.process.tools.playing.is_some() {
+            let session = &mut self.session;
+            let started = self.started;
+            let sent_ms = &mut self.sent_ms;
+            self.process.run_play_batch(
+                mycelium_server::WAKE,
+                |_| {},
+                |world| {
+                    let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    log(session.send(world, now_ms));
+                    *sent_ms = now_ms;
+                },
+            );
+            return Stepping::Steps(0);
+        }
         match self.process.pace() {
             Pace::Steps(left) => Stepping::Steps(u32::try_from(left).unwrap_or(u32::MAX)),
             Pace::Pause => Stepping::Pause,

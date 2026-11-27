@@ -274,7 +274,7 @@ A standalone game answers them all.
   `block_real_input`, which need a window or input devices: it refuses
   those with an error that says to call them on a client.
 - A client answers all but those that change the server's world: `pause`,
-  `resume`, `step`, `load_scene`, `spawn_prefab` and `restore_world` are
+  `resume`, `step`, `play_script`, `load_scene`, `spawn_prefab` and `restore_world` are
   refused with an error that says to call them on the server process. Its
   `inject_input` is its own player's input on the server, `eval` reads its
   copy of the world and may change only what is not replicated, and
@@ -286,6 +286,7 @@ A standalone game answers them all.
 | `screenshot` | PNG of the first frame drawn after the request, at canvas size |
 | `pause`, `resume` | Stop and restart the fixed step; drawing and tools go on. `resume` also gives real input back |
 | `step` | Pause, then run `ticks` steps (1 to 10000, default 1) |
+| `play_script` | Pause, then run up to `ticks` steps (1 to 10000) executing Nybl `code` before each step (`set_action`, `stop`, read-only host API, `step` index); leaves the game paused |
 | `inject_input` | `press`, `release` or `tap` a declared action; a tap is held for the next step, even when that comes later from `step` |
 | `block_real_input` | Ignore the real keyboard, mouse and controllers until called with `blocked: false` or `resume` (on a client, `blocked: false`) |
 | `performance` | Tick, paused, entity count, and mean and max step times over the last 120; with a window also fps and frame times |
@@ -298,7 +299,7 @@ A standalone game answers them all.
 | `read_trace` | The trace (on in editor builds), filtered by `entity`, `event`, `exclude` (event names to leave out) and `changed` (`component` or `component.field`); the last `limit` events (default 20) |
 | `snapshot_world`, `restore_world` | Up to 16 named snapshots held in the process (`name`, default `s1`, `s2`, ...); restore takes `snapshot` (default the latest) and refuses, unchanged, one that no longer fits. A server keeps its players and their input through a restore, and refuses a snapshot taken with other players than are joined |
 | `run_tests` | `mycelium_core::run_tests` on the content, optional `filter`, on a thread with a 64 MiB stack; answered when done, while the game runs on. A page has no threads: it runs them in the frame, and the game waits |
-| `describe_game` | Settings, actions, components (`replicated: true` on those a server sends to its clients), events, asks, prefabs, behaviours with their `side` and wiring, modules, event cycles, `HOST_API` and `TEST_API`, as compact JSON |
+| `describe_game` | Settings, actions, components (`replicated: true` on those a server sends to its clients), events, asks, prefabs, behaviours with their `side` and wiring, modules, event cycles, `HOST_API`, `TEST_API` and `PLAY_SCRIPT_API`, as compact JSON |
 | `reload_status` | The last reload (files changed, definitions reloaded, settings applied or needing a restart), every content file failing to load with file and line, and the last 20 reports other than prints |
 
 ## Example

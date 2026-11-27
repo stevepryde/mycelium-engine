@@ -27,6 +27,7 @@ mod codec;
 mod defs;
 mod diagnostics;
 mod eval;
+mod play_script;
 mod players;
 mod project;
 mod reload;
@@ -55,6 +56,7 @@ pub use defs::{
 };
 pub use diagnostics::{Diagnostic, DiagnosticKind};
 pub use eval::{EvalError, Evaluated};
+pub use play_script::{PLAY_SCRIPT_API, PlayScript, PlayTick};
 pub use reload::{ReloadReport, Reloaded};
 pub use replication::Update;
 pub use script::{HOST_API, HostFunction};

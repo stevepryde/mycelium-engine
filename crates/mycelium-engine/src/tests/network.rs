@@ -391,6 +391,7 @@ fn a_client_refuses_the_tools_that_change_the_servers_world_and_answers_the_rest
         ("pause", json!({})),
         ("resume", json!({})),
         ("step", json!({})),
+        ("play_script", json!({ "code": "stop()", "ticks": 1 })),
         ("load_scene", json!({ "scene": "court" })),
         ("spawn_prefab", json!({ "prefab": "paddle" })),
         ("restore_world", json!({})),

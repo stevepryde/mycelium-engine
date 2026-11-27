@@ -1096,6 +1096,145 @@ mod editor {
         assert!(!defs.behaviours.contains_key("ephemeral"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn play_script_drives_live_game_across_frames_ignores_real_input_and_leaves_paused() {
+        let mut files = LAMP_GAME.to_vec();
+        files.push(("busy.behaviour.nybl", BUSY));
+        files[2] = (
+            "room.prefab.ron",
+            r#"(children: [(behaviours: ["lamp"]), (components: (lamp: ()), behaviours: ["busy"])])"#,
+        );
+        let (mut app, mut client) = driven(game(&files));
+        // Hold the real Space key (`flip`): `play_script` must not let real input
+        // clobber what the script sets.
+        client.input().key(KeyCode::Space, true);
+        call(&mut app, &mut client, "pause", json!({}));
+        let from = app.game.process.world.tick();
+        let answered = app.answers.len();
+
+        // Toggle `flip` on step 0, release on step 1, then run until tick budget spreads frames.
+        app.calls.push((
+            "play_script",
+            json!({
+                "code": r#"
+if step == 0 {
+    set_action("flip", true)
+} else if step == 1 {
+    set_action("flip", false)
+}
+if step == 2500 {
+    print("reached", step)
+    stop({"lamp": get(find("lamp")[0], "lamp").on, "step": step})
+}
+"#,
+                "ticks": 3000,
+            }),
+        ));
+        app.calls.push(("scene_info", json!({})));
+
+        let mut frames = 0;
+        while app.answers.len() == answered {
+            client.advance(&mut app, Duration::ZERO);
+            frames += 1;
+            assert!(frames < 100_000, "play_script was never answered");
+        }
+        assert!(frames > 2, "drawn {frames} times while playing script");
+        let ToolOutcome::Ok { content } = &app.answers[answered] else {
+            panic!("{:?}", app.answers[answered]);
+        };
+        let Content::Text { text } = &content[0] else {
+            panic!("{content:?}");
+        };
+        let result: Json = serde_json::from_str(text).unwrap();
+        assert_eq!(result["from_tick"], json!(from), "{result}");
+        assert_eq!(result["to_tick"], json!(from + 2500), "{result}");
+        assert_eq!(result["ticks_run"], json!(2500), "{result}");
+        assert_eq!(result["stopped"], json!(true), "{result}");
+        assert_eq!(
+            result["result"],
+            json!({ "lamp": true, "step": 2500 }),
+            "{result}"
+        );
+        assert_eq!(result["output"], json!(["reached 2500"]), "{result}");
+        assert!(result["seconds"].as_f64().is_some(), "{result}");
+
+        // The queued `scene_info` ran right after `play_script` and sees the final tick, paused.
+        client.advance(&mut app, Duration::ZERO);
+        let info = answer_json(&app);
+        assert_eq!(info["tick"], json!(from + 2500), "{info}");
+        assert_eq!(info["paused"], json!(true), "{info}");
+
+        // Game stays paused after `play_script`.
+        for _ in 0..3 {
+            client.advance(&mut app, Duration::from_secs(1));
+        }
+        assert_eq!(app.game.process.world.tick(), from + 2500, "left paused");
+        assert!(lamp_on(&app), "script flipped the lamp once without real input clobbering");
+    }
+
+    #[test]
+    fn play_script_reports_compile_and_runtime_errors_and_releases_actions() {
+        let (mut app, mut client) = lamp_game();
+
+        // Compile error: fails before stepping, leaves paused.
+        let answered = app.answers.len();
+        app.calls.push((
+            "play_script",
+            json!({ "code": "let x = (\n", "ticks": 10 }),
+        ));
+        while app.answers.len() == answered {
+            client.advance(&mut app, Duration::ZERO);
+        }
+        match &app.answers[answered] {
+            ToolOutcome::Error { message } => {
+                assert!(message.contains("compile"), "{message}");
+                assert!(message.contains("tick 0"), "{message}");
+            }
+            other => panic!("expected compile error, got {other:?}"),
+        }
+        assert_eq!(app.game.process.world.tick(), 0);
+        assert!(app.game.process.tools.paused);
+
+        // Runtime error mid-run: includes tick, line, message, and prints; releases held action.
+        let answered = app.answers.len();
+        app.calls.push((
+            "play_script",
+            json!({
+                "code": "print(\"s\", step)\nset_action(\"flip\", true)\nif step == 2 {\n    let x = [1][5]\n}\n",
+                "ticks": 10,
+            }),
+        ));
+        while app.answers.len() == answered {
+            client.advance(&mut app, Duration::ZERO);
+        }
+        match &app.answers[answered] {
+            ToolOutcome::Error { message } => {
+                assert!(message.contains("tick 2"), "{message}");
+                assert!(message.contains("line 4"), "{message}");
+                assert!(message.contains("printed: s 0"), "{message}");
+            }
+            other => panic!("expected runtime error, got {other:?}"),
+        }
+        assert_eq!(app.game.process.world.tick(), 2);
+        assert!(app.game.process.tools.paused);
+        assert_eq!(
+            app.game
+                .process
+                .world
+                .eval(r#"action_held("flip")"#)
+                .unwrap()
+                .value,
+            json!(false)
+        );
+
+        // `describe_game` includes `play_script_api`.
+        call(&mut app, &mut client, "describe_game", json!({}));
+        let described = answer_json(&app);
+        let api = described["play_script_api"].as_array().unwrap();
+        assert!(api.iter().any(|f| f.as_str().unwrap().starts_with("set_action(")));
+        assert!(api.iter().any(|f| f.as_str().unwrap().starts_with("stop(")));
+    }
 }
 
 #[test]

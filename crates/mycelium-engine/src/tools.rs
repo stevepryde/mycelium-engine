@@ -14,8 +14,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use mycelium_core::{
-    ContentSource, Diagnostic, DiagnosticKind, EntityId, FieldDef, HOST_API, HostFunction,
-    RecordDef, ReloadReport, Role, Settings, TEST_API, TestReport, Value, World,
+    ContentSource, Diagnostic, DiagnosticKind, EntityId, EvalError, FieldDef, HOST_API,
+    HostFunction, PLAY_SCRIPT_API, PlayScript, PlayTick, RecordDef, ReloadReport, Role, Settings,
+    TEST_API, TestReport, Value, World,
 };
 use mycelium_editor::{
     Content, EditorLink, Event, LogLevel, RELOAD_LOG, Request, Severity, ToolOutcome,
@@ -55,6 +56,8 @@ pub(crate) struct Tools {
     pub(crate) inbox: VecDeque<Event>,
     /// The `step` call running, over as many frames or wakes as it takes.
     pub(crate) stepping: Option<StepRun>,
+    /// The `play_script` call running, over as many frames or wakes as it takes.
+    pub(crate) playing: Option<PlayRun>,
     /// Recent input action changes: the tick whose step saw them, the
     /// action, whether it was held then, and whether injected input alone
     /// made the change.
@@ -94,6 +97,37 @@ pub(crate) struct StepRun {
     /// Steps still to run.
     pub(crate) left: u64,
     started: Instant,
+}
+
+/// A `play_script` call in progress.
+pub(crate) struct PlayRun {
+    request: Request,
+    script: PlayScript,
+    /// The tick it started at.
+    pub(crate) from: u64,
+    /// Maximum ticks requested.
+    pub(crate) max_ticks: u64,
+    /// Ticks actually stepped so far.
+    pub(crate) ticks_run: u64,
+    started: Instant,
+    /// Set once the run ends (all ticks completed, `stop()`, or runtime error).
+    outcome: Option<PlayDone>,
+}
+
+impl PlayRun {
+    pub(crate) fn is_done(&self) -> bool {
+        self.outcome.is_some()
+    }
+}
+
+enum PlayDone {
+    Completed,
+    Stopped(Json),
+    Error {
+        tick: u64,
+        step: u64,
+        error: EvalError,
+    },
 }
 
 /// Whether the simulation runs, as [`Process::pace`] decides it.
@@ -264,19 +298,67 @@ impl Process {
                 )),
             });
         }
+        // A `play_script` call is likewise answered in the frame after its
+        // final step, once the frame has been drawn.
+        if self.tools.playing.as_ref().is_some_and(PlayRun::is_done)
+            && let Some(mut run) = self.tools.playing.take()
+        {
+            let seconds = run.started.elapsed().as_secs_f64();
+            let to_tick = self.world.tick();
+            let outcome = match run.outcome.take() {
+                Some(PlayDone::Completed) => ToolOutcome::Ok {
+                    content: json_text(&json!({
+                        "from_tick": run.from,
+                        "to_tick": to_tick,
+                        "ticks_run": run.ticks_run,
+                        "stopped": false,
+                        "result": Json::Null,
+                        "output": run.script.take_output(),
+                        "seconds": seconds,
+                    })),
+                },
+                Some(PlayDone::Stopped(result)) => ToolOutcome::Ok {
+                    content: json_text(&json!({
+                        "from_tick": run.from,
+                        "to_tick": to_tick,
+                        "ticks_run": run.ticks_run,
+                        "stopped": true,
+                        "result": result,
+                        "output": run.script.take_output(),
+                        "seconds": seconds,
+                    })),
+                },
+                Some(PlayDone::Error { tick, step, error }) => {
+                    let line = error
+                        .line
+                        .map(|l| format!(" at line {l}"))
+                        .unwrap_or_default();
+                    let mut message = format!(
+                        "play_script failed at tick {tick} (step {step}){line}: {}",
+                        error.message
+                    );
+                    if !error.output.is_empty() {
+                        message += &format!("\nprinted: {}", error.output.join("\n"));
+                    }
+                    ToolOutcome::Error { message }
+                }
+                None => unreachable!("checked PlayRun::is_done"),
+            };
+            run.request.respond(outcome);
+        }
         if let Some(link) = &self.tools.link {
             self.tools.inbox.extend(link.poll());
         }
     }
 
     /// The next thing the dev host sent, in order. Everything that arrives
-    /// while a `step` call runs waits behind it.
+    /// while a `step` or `play_script` call runs waits behind it.
     ///
     /// The dev host sends a change notice before any tool call made after
     /// the change, on the same channel, so a reload is applied before the
     /// tools that follow it are answered.
     pub(crate) fn next_event(&mut self) -> Option<Event> {
-        if self.tools.stepping.is_some() {
+        if self.tools.stepping.is_some() || self.tools.playing.is_some() {
             return None;
         }
         self.tools.inbox.pop_front()
@@ -424,6 +506,7 @@ impl Process {
         let result = match request.tool.as_str() {
             "run_tests" => return self.start_tests(request),
             "step" => return self.start_steps(request),
+            "play_script" => return self.start_play_script(request),
             tool => self.handle(tool, &request.args),
         };
         match result {
@@ -502,6 +585,119 @@ impl Process {
             left: ticks,
             started: Instant::now(),
         });
+    }
+
+    /// Pause, compile the Nybl controller script, and start running up to
+    /// `ticks` scripted steps spread over frames or wakes.
+    fn start_play_script(&mut self, request: Request) {
+        let code = match string_arg(&request.args, "code") {
+            Ok(code) => code.to_string(),
+            Err(message) => return request.respond(ToolOutcome::Error { message }),
+        };
+        let ticks = match request
+            .args
+            .get("ticks")
+            .and_then(Json::as_u64)
+            .filter(|n| (1..=MAX_STEP_TICKS).contains(n))
+        {
+            Some(ticks) => ticks,
+            None => {
+                return request.respond(ToolOutcome::Error {
+                    message: format!(
+                        "`ticks` is required and must be an integer from 1 to {MAX_STEP_TICKS}"
+                    ),
+                });
+            }
+        };
+        self.tools.paused = true;
+        let script = match PlayScript::compile(&self.world, &code) {
+            Ok(script) => script,
+            Err(failed) => {
+                let line = failed
+                    .line
+                    .map(|l| format!(" at line {l}"))
+                    .unwrap_or_default();
+                let mut message = format!(
+                    "play_script failed to compile at tick {}{line}: {}",
+                    self.world.tick(),
+                    failed.message
+                );
+                if !failed.output.is_empty() {
+                    message += &format!("\nprinted: {}", failed.output.join("\n"));
+                }
+                return request.respond(ToolOutcome::Error { message });
+            }
+        };
+        self.tools.playing = Some(PlayRun {
+            request,
+            script,
+            from: self.world.tick(),
+            max_ticks: ticks,
+            ticks_run: 0,
+            started: Instant::now(),
+            outcome: None,
+        });
+    }
+
+    /// Run as many ticks of the active `play_script` as fit within `budget`
+    /// (at least one, unless already finished). Calls `before_step` right
+    /// before each `World::step` and `after_step` right after it.
+    pub(crate) fn run_play_batch(
+        &mut self,
+        budget: Duration,
+        mut before_step: impl FnMut(&World),
+        mut after_step: impl FnMut(&mut World),
+    ) {
+        let started = Instant::now();
+        loop {
+            let Some(mut run) = self.tools.playing.take() else {
+                return;
+            };
+            if run.is_done() {
+                self.tools.playing = Some(run);
+                return;
+            }
+            let step_index = run.ticks_run;
+            match run.script.run_tick(&mut self.world, step_index) {
+                Ok(PlayTick::Continue) => {
+                    before_step(&self.world);
+                    let step_started = Instant::now();
+                    self.world.step();
+                    self.tools.stepped(step_started.elapsed());
+                    self.flush();
+                    after_step(&mut self.world);
+                    run.ticks_run += 1;
+                    if run.ticks_run >= run.max_ticks {
+                        run.script.release_actions(&mut self.world);
+                        run.outcome = Some(PlayDone::Completed);
+                        self.tools.playing = Some(run);
+                        return;
+                    }
+                    self.tools.playing = Some(run);
+                    if started.elapsed() >= budget {
+                        return;
+                    }
+                }
+                Ok(PlayTick::Stop(value)) => {
+                    run.script.release_actions(&mut self.world);
+                    run.outcome = Some(PlayDone::Stopped(value));
+                    self.tools.playing = Some(run);
+                    self.flush();
+                    return;
+                }
+                Err(error) => {
+                    run.script.release_actions(&mut self.world);
+                    run.outcome = Some(PlayDone::Error {
+                        tick: self.world.tick(),
+                        step: step_index,
+                        error,
+                    });
+                    self.tools.playing = Some(run);
+                    self.flush();
+                    return;
+                }
+            }
+        }
     }
 
     fn performance(&self) -> Vec<Content> {
@@ -872,6 +1068,7 @@ impl Process {
             "event_cycles": cycles,
             "host_api": api(HOST_API),
             "test_api": api(TEST_API),
+            "play_script_api": api(PLAY_SCRIPT_API),
         });
         compact(&mut out);
         text(out.to_string())

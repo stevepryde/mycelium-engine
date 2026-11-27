@@ -80,6 +80,7 @@ Control:
 | --- | --- | --- |
 | `pause`, `resume` | | Stop and restart the fixed step. Drawing, tools and reload go on while paused. `resume` also gives real input back. |
 | `step` | `ticks` (1 to 10000, default 1) | Pause, then advance exactly that many steps, and stay paused. It answers once every step has run. |
+| `play_script` | `code`, `ticks` (1 to 10000) | Pause, then run up to `ticks` steps while running a Nybl controller script before each step to read the live world and drive input with `set_action`, stopping early on `stop(value?)`. |
 | `inject_input` | `action`, `state`: `press`, `release` or `tap` (default) | Play, as the process's player: `press` holds an action until `release`; `tap` holds it for exactly one step, the next one, even if that step comes later from `step`. On a client it is that client's player's input on the server. An undeclared action is an error result. |
 | `block_real_input` | `blocked` (default `true`) | Take the controls: the real keyboard, mouse and controllers are ignored, so only `inject_input` drives the game. `blocked: false` or `resume` gives them back; on a client, which refuses `resume`, only `blocked: false`. |
 | `eval` | `code` | Run Nybl against the live world: read anything, try a change. |
@@ -120,6 +121,29 @@ the steps done. How fast it goes depends on the game: `performance` gives
 the time of one step; ask for fewer ticks when a step is slow, as a call
 not answered within 2 minutes is an error result (the steps still run).
 
+### Scripted play
+
+`play_script` drives the live game across many ticks in a single MCP call:
+it pauses the simulation, compiles `code` once, and runs it before each fixed
+step (up to `ticks`, spread over frames at ~12 ms per frame so the window keeps
+drawing). Real keyboard, mouse, and controller input does not overwrite what
+the script sets while it runs, and any actions left held by the script are
+released automatically when it finishes, stops early, or fails.
+
+- **Scope & API**: `step` is the 0-based tick index within the call. The script
+  has the read-only host API (`get`, `find`, `ask`, `world_position`,
+  `raycast3d`, `action_held`, `tick`, `dt`, `print`, and the rest, plus
+  leading `use` imports), `set_action(action, held, value?, player?)`, and
+  `stop(value?)`. Direct world-mutating functions (`set`, `spawn`, `remove`,
+  `send`, `load_scene`, `random`, ...) are refused.
+- **Stopping early**: calling `stop(value?)` ends the run immediately without
+  advancing that step and returns `value` (or `null`) as `result`.
+- **Return value**: JSON with `from_tick`, `to_tick`, `ticks_run`, `stopped`,
+  `result`, `output` (collected `print` lines), and `seconds`, leaving the game
+  paused. On a compile or runtime error, the run stops immediately, releases
+  held actions, stays paused, and returns an error with the tick, line,
+  message, and any prints.
+
 ### Taking the controls
 
 Real input works unless you block it. To test a control without the
@@ -148,7 +172,7 @@ instead:
 | Role | Refuses |
 | --- | --- |
 | `server` | `screenshot`, `inject_input`, `block_real_input`: it has no window or input. |
-| `client` | `pause`, `resume`, `step`, `load_scene`, `spawn_prefab`, `restore_world`: they change the server's world. |
+| `client` | `pause`, `resume`, `step`, `play_script`, `load_scene`, `spawn_prefab`, `restore_world`: they change the server's world. |
 
 A client holds only replicated components, so read game state with
 `inspect_entity` and `eval` on the server, and see what a player sees with
