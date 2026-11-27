@@ -979,3 +979,237 @@ fn hiding_a_parent_skips_descendant_2d_drawables() {
     let restored = client.capture().unwrap();
     assert_near(&restored, (60, 60), [255, 0, 0], "re-enabling parent restores child rect");
 }
+
+#[test]
+fn audio_player_headless_spatialization_panning_attenuation_and_rotation() {
+    use std::f64::consts::FRAC_PI_2;
+
+    use mycelium_core::{SoundCue, Value, World};
+    use sgl_audio::SpatialMix;
+
+    use crate::audio::AudioPlayer;
+
+    let assert_close = |actual: f32, expected: f32, eps: f32, what: &str| {
+        assert!(
+            (actual - expected).abs() <= eps,
+            "{what}: got {actual}, expected {expected} (diff = {})",
+            (actual - expected).abs()
+        );
+    };
+
+    let source = MemorySource::new()
+        .with("game.ron", r#"(start_scene: "stage")"#)
+        .with(
+            "stage.prefab.ron",
+            r#"(
+                children: [
+                    (
+                        name: "camera",
+                        components: (
+                            transform3d: (position: (0.0, 0.0, 0.0)),
+                            camera3d: (),
+                            audio_listener: (active: true, volume: 1.0, muted: false, paused: false),
+                        ),
+                    ),
+                    (
+                        name: "torch",
+                        components: (
+                            transform3d: (position: (5.0, 0.0, 0.0)),
+                            audio_source3d: (clip: "audio/torch.wav", volume: 1.0, range: 10.0, looping: true, playing: true),
+                        ),
+                    ),
+                    (
+                        name: "bed",
+                        components: (
+                            transform3d: (position: (99.0, 0.0, 0.0)),
+                            audio_source3d: (clip: "audio/bed.wav", volume: 0.6, range: 0.0, looping: true, playing: true),
+                        ),
+                    ),
+                ],
+            )"#,
+        )
+        .with("audio/torch.wav", "fake-wav-bytes-v1")
+        .with("audio/bed.wav", "fake-bed-bytes")
+        .with("audio/step.wav", "fake-step-bytes");
+
+    let mut world = World::new(1);
+    assert!(world.load_project(&source));
+    assert_eq!(world.drain_diagnostics(), []);
+
+    let cam = world.singleton("camera").unwrap();
+    let torch = world.singleton("torch").unwrap();
+    let bed = world.singleton("bed").unwrap();
+
+    let mut audio = AudioPlayer::headless();
+    assert!(audio.engine().is_headless());
+
+    // Initial sync: torch at (+5, 0, 0) with range 10 -> d = 5, t = 0.5, gain = 0.25, hard right (+1).
+    audio.sync(&mut world, &source);
+    assert!(audio.engine().has_clip("audio/torch.wav"));
+    assert!(audio.engine().has_clip("audio/bed.wav"));
+
+    let right_mix = audio.emitter_mix(torch).expect("torch tracked");
+    assert_close(right_mix.gain, 0.25, 1e-5, "half-range quadratic attenuation");
+    assert_close(right_mix.pan, 1.0, 1e-5, "hard right pan");
+    assert_close(right_mix.left_gain, 0.0, 1e-5, "hard right left_gain");
+    assert_close(right_mix.right_gain, 0.25, 1e-5, "hard right right_gain");
+
+    // 2D ambient bed (range <= 0) ignores distance and stays centered.
+    let bed_mix = audio.emitter_mix(bed).expect("bed tracked");
+    assert_close(bed_mix.gain, 0.6, 1e-5, "2D ambient gain");
+    assert_close(bed_mix.pan, 0.0, 1e-5, "2D ambient center pan");
+
+    // Move torch to (-5, 0, 0) -> hard left (-1).
+    world
+        .set_field(torch, "transform3d", "position", Value::Vec3(-5.0, 0.0, 0.0))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    let left_mix = audio.emitter_mix(torch).expect("torch tracked");
+    assert_close(left_mix.gain, 0.25, 1e-5, "left half-range attenuation");
+    assert_close(left_mix.pan, -1.0, 1e-5, "hard left pan");
+    assert_close(left_mix.left_gain, 0.25, 1e-5, "hard left left_gain");
+    assert_close(left_mix.right_gain, 0.0, 1e-5, "hard left right_gain");
+
+    // Move torch beyond range -> silent.
+    world
+        .set_field(torch, "transform3d", "position", Value::Vec3(12.0, 0.0, 0.0))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    assert_eq!(audio.emitter_mix(torch), Some(SpatialMix::SILENT));
+
+    // Rotate listener -90 deg around Y (now facing +X, up +Y -> right is +Z).
+    // Place torch at (0, 0, +5) -> hard right; then (0, 0, -5) -> hard left.
+    world
+        .set_field(
+            cam,
+            "transform3d",
+            "rotation",
+            Value::Vec3(0.0, -FRAC_PI_2, 0.0),
+        )
+        .unwrap();
+    world
+        .set_field(torch, "transform3d", "position", Value::Vec3(0.0, 0.0, 5.0))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    let rot_right = audio.emitter_mix(torch).expect("torch tracked");
+    assert_close(rot_right.gain, 0.25, 1e-5, "rotated right gain");
+    assert_close(rot_right.pan, 1.0, 1e-5, "rotated listener pans +Z right");
+
+    world
+        .set_field(torch, "transform3d", "position", Value::Vec3(0.0, 0.0, -5.0))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    let rot_left = audio.emitter_mix(torch).expect("torch tracked");
+    assert_close(rot_left.gain, 0.25, 1e-5, "rotated left gain");
+    assert_close(rot_left.pan, -1.0, 1e-5, "rotated listener pans -Z left");
+
+    // Master volume clamping (0..=2), mute, and pause on audio_listener.
+    world
+        .set_field(cam, "audio_listener", "volume", Value::Float(5.0))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    assert_close(
+        audio.emitter_mix(torch).unwrap().gain,
+        0.5,
+        1e-5,
+        "master volume clamped to 2.0",
+    );
+
+    world
+        .set_field(cam, "audio_listener", "muted", Value::Bool(true))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    assert_eq!(audio.emitter_mix(torch), Some(SpatialMix::SILENT));
+
+    world
+        .set_field(cam, "audio_listener", "muted", Value::Bool(false))
+        .unwrap();
+    world
+        .set_field(cam, "audio_listener", "paused", Value::Bool(true))
+        .unwrap();
+    audio.sync(&mut world, &source);
+    assert_eq!(audio.emitter_mix(torch), Some(SpatialMix::SILENT));
+
+    world
+        .set_field(cam, "audio_listener", "paused", Value::Bool(false))
+        .unwrap();
+    world
+        .set_field(cam, "audio_listener", "volume", Value::Float(1.0))
+        .unwrap();
+
+    // Disabling an emitter entity removes it cleanly via retain_emitters.
+    world.set_enabled(torch, false).unwrap();
+    audio.sync(&mut world, &source);
+    assert_eq!(audio.emitter_mix(torch), None);
+    assert!(audio.emitter_mix(bed).is_some());
+
+    // One-shot cue drains from world and lazily loads its clip.
+    world.push_sound_cue(SoundCue {
+        clip: "audio/step.wav".to_string(),
+        position: Some((0.0, 0.0, 2.0)),
+        range: 8.0,
+        volume: 0.9,
+    });
+    assert!(!audio.engine().has_clip("audio/step.wav"));
+    audio.sync(&mut world, &source);
+    assert!(audio.engine().has_clip("audio/step.wav"));
+    assert!(world.drain_sound_cues().is_empty());
+
+    // Hot-reload updates changed clip bytes and drops deleted clips.
+    let updated = source.with("audio/torch.wav", "fake-wav-bytes-v2");
+    audio.reload_clips(&["audio/torch.wav".to_string()], &updated);
+    assert!(audio.engine().has_clip("audio/torch.wav"));
+
+    let deleted = MemorySource::new();
+    audio.reload_clips(&["audio/torch.wav".to_string()], &deleted);
+    assert!(!audio.engine().has_clip("audio/torch.wav"));
+}
+
+#[test]
+fn game_step_drives_headless_audio_player_without_touching_hardware() {
+    use mycelium_client::{ActionState, App};
+
+    let mut game = game(&[
+        ("game.ron", r#"(start_scene: "stage")"#),
+        (
+            "stage.prefab.ron",
+            r#"(
+                children: [
+                    (name: "cam", components: (transform3d: (), camera3d: ())),
+                    (
+                        name: "emitter",
+                        components: (
+                            transform3d: (position: (4.0, 0.0, 0.0)),
+                            audio_source3d: (clip: "audio/hum.wav", range: 8.0, volume: 1.0),
+                        ),
+                        behaviours: ["ping"],
+                    ),
+                ],
+            )"#,
+        ),
+        (
+            "ping.behaviour.nybl",
+            r#"
+pub fn on_tick(me, event) {
+    play_sound_at("audio/ping.wav", vec3(0.0, 0.0, -2.0), 10.0, 0.8)
+    return me
+}
+"#,
+        ),
+        ("audio/hum.wav", "hum-bytes"),
+        ("audio/ping.wav", "ping-bytes"),
+    ]);
+
+    let emitter = game.process.world.singleton("emitter").unwrap();
+    game.step(&ActionState::default(), 1.0 / 60.0);
+
+    assert!(game.audio.engine().is_headless());
+    assert!(game.audio.engine().has_clip("audio/hum.wav"));
+    assert!(game.audio.engine().has_clip("audio/ping.wav"));
+    assert!(game.process.world.drain_sound_cues().is_empty());
+
+    // Camera3d fallback listener at origin facing -Z; emitter at (+4, 0, 0) with range 8 -> gain 0.25, pan +1.0.
+    let mix = game.audio.emitter_mix(emitter).expect("emitter synced");
+    assert!((mix.gain - 0.25).abs() < 1e-5, "got {}", mix.gain);
+    assert!((mix.pan - 1.0).abs() < 1e-5, "got {}", mix.pan);
+}

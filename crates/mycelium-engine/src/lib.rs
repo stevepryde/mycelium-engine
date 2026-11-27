@@ -13,6 +13,8 @@
 //! crate has the details.
 
 #[cfg(feature = "client")]
+mod audio;
+#[cfg(feature = "client")]
 mod client;
 #[cfg(all(feature = "client", feature = "editor"))]
 mod client_tools;

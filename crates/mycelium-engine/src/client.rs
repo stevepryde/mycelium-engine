@@ -7,6 +7,7 @@ use mycelium_client::{
 };
 use mycelium_core::{Diagnostic, DiagnosticKind, Role, Settings, Value, World};
 
+use crate::audio::AudioPlayer;
 use crate::draw;
 use crate::process::{Process, Source};
 use crate::remote::{Arrived, Remote};
@@ -81,6 +82,7 @@ pub(crate) struct Game {
     /// The canvas background from `game.ron`.
     background: Color,
     pub(crate) drawing: draw::Drawing,
+    pub(crate) audio: AudioPlayer,
     /// The interpolated camera that drew what the player is pointing at.
     #[cfg(feature = "render-3d")]
     drawn_camera: Option<mycelium_client::Camera3d>,
@@ -116,6 +118,7 @@ impl Game {
             bindings: Bindings::default(),
             background: [0.0, 0.0, 0.0, 1.0],
             drawing: draw::Drawing::default(),
+            audio: AudioPlayer::headless(),
             #[cfg(feature = "render-3d")]
             drawn_camera: None,
             remote,
@@ -256,6 +259,10 @@ impl Game {
 impl App for Game {
     fn init(&mut self, ctx: &mut Ctx<'_>) {
         ctx.input().set_bindings(self.bindings.clone());
+        #[cfg(not(test))]
+        {
+            self.audio = AudioPlayer::open();
+        }
         self.process.flush();
     }
 
@@ -349,6 +356,8 @@ impl App for Game {
         if let Some(observer) = &mut self.observer {
             observer(&mut self.process.world);
         }
+        self.audio
+            .sync(&mut self.process.world, self.process.source.as_ref());
     }
 
     fn draw(&mut self, frame: &mut Frame, alpha: f32) {
@@ -378,6 +387,7 @@ impl App for Game {
     /// without dropping the game.
     fn exit(&mut self) {
         self.remote = None;
+        self.audio = AudioPlayer::headless();
     }
 
     /// A page tells its dev host why it cannot run the game, which the page

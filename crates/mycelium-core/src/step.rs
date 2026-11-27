@@ -592,6 +592,7 @@ impl World {
                 }
                 None => return self.load_scene(&prefab).err(),
             },
+            Effect::PlaySound(cue) => self.push_sound_cue(cue),
         }
         None
     }

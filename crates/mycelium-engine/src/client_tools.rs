@@ -138,6 +138,8 @@ impl Game {
             return;
         };
         self.drawing.reloaded(&reload);
+        self.audio
+            .reload_clips(&reload.changed, self.process.source.as_ref());
         let before = &reload.before;
         let after = self.process.world.definitions().settings.clone();
         if before.actions != after.actions || before.background != after.background {

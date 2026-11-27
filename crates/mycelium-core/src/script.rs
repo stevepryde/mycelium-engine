@@ -29,7 +29,7 @@ use crate::project::Files;
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, FieldType, PlayerId, Value};
 use crate::wiring::{self, FileWiring, Program};
-use crate::world::{State, WorldCaches, find_descendant_in};
+use crate::world::{SoundCue, State, WorldCaches, find_descendant_in};
 
 /// The loaded behaviour scripts, by behaviour name. Each sits in a cell so
 /// that a running script can put an ask that another script answers.
@@ -75,7 +75,7 @@ const OUTSIDE: &str = "";
 /// The host functions that would change the world, which a script may not
 /// call while it answers an ask. The random stream's position is part of
 /// the world.
-const CHANGES_THE_WORLD: [&str; 13] = [
+const CHANGES_THE_WORLD: [&str; 15] = [
     "random",
     "random_range",
     "random_int",
@@ -89,6 +89,8 @@ const CHANGES_THE_WORLD: [&str; 13] = [
     "set_enabled",
     "load_scene",
     "set_var",
+    "play_sound",
+    "play_sound_at",
 ];
 
 /// One function a script can call.
@@ -357,6 +359,16 @@ pub const HOST_API: &[HostFunction] = &[
         signature: "lerp(a, b, t) -> Float | Vec2 | Vec3",
         description: "Linear interpolation `a + (b - a) * t` for two Float, Vec2, or Vec3 values.",
     },
+    HostFunction {
+        name: "play_sound",
+        signature: "play_sound(clip, volume)",
+        description: "Queue a non-positional one-shot sound clip at `volume` (>= 0).",
+    },
+    HostFunction {
+        name: "play_sound_at",
+        signature: "play_sound_at(clip, position, range, volume)",
+        description: "Queue a 3D positional one-shot sound clip at `position` (Vec3) with attenuation `range` (> 0) and `volume` (>= 0).",
+    },
 ];
 
 /// What one top-level script call may use, with everything it runs: a
@@ -489,6 +501,7 @@ pub(crate) enum Effect {
         enabled: bool,
     },
     LoadScene(String),
+    PlaySound(SoundCue),
 }
 
 impl Effect {
@@ -511,6 +524,7 @@ impl Effect {
                     component, value, ..
                 } => component.len() + value.bytes(),
                 Effect::LoadScene(prefab) => prefab.len(),
+                Effect::PlaySound(cue) => cue.clip.len(),
             }
     }
 }
@@ -1945,6 +1959,52 @@ impl<'a> Host<'a> {
                 authority_only("the scene")?;
                 count(1, 1)?;
                 self.request(Effect::LoadScene(prefab(0)?), line);
+                Nv::None
+            }
+            "play_sound" => {
+                count(2, 2)?;
+                let clip = text(0)?;
+                let volume = read_finite_number(&args[1], name, &usage)?;
+                if volume < 0.0 {
+                    return Err("play_sound: volume must be >= 0".to_string());
+                }
+                self.request(
+                    Effect::PlaySound(SoundCue {
+                        clip: clip.to_string(),
+                        position: None,
+                        range: 0.0,
+                        volume,
+                    }),
+                    line,
+                );
+                Nv::None
+            }
+            "play_sound_at" => {
+                count(4, 4)?;
+                let clip = text(0)?;
+                let position = match read_vec_arg(&args[1], name, &usage)? {
+                    VecArg::V3(x, y, z) => (x, y, z),
+                    VecArg::V2(..) => {
+                        return Err("play_sound_at: position must be a Vec3".to_string());
+                    }
+                };
+                let range = read_finite_number(&args[2], name, &usage)?;
+                if range <= 0.0 {
+                    return Err("play_sound_at: range must be > 0".to_string());
+                }
+                let volume = read_finite_number(&args[3], name, &usage)?;
+                if volume < 0.0 {
+                    return Err("play_sound_at: volume must be >= 0".to_string());
+                }
+                self.request(
+                    Effect::PlaySound(SoundCue {
+                        clip: clip.to_string(),
+                        position: Some(position),
+                        range,
+                        volume,
+                    }),
+                    line,
+                );
                 Nv::None
             }
             "ask" => {

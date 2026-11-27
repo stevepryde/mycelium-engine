@@ -56,6 +56,22 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 The [3D guide](../../../../docs/guide/3d.md#light-a-scene) describes the
 replicated `light3d` and `environment3d` components.
 
+## Audio
+
+Data only and replicated: the client audio driver reads them, while a server or headless world ignores them.
+
+| Component | Field | Type | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `audio_listener` | `active` | `Bool` | `true` | Lowest live enabled entity with `active: true` wins; otherwise the client falls back to `camera3d`. |
+| | `volume` | `Float` | `1.0` | Master volume multiplier, clamped to `0.0..=2.0`. |
+| | `muted` | `Bool` | `false` | Mute all output without losing emitter state. |
+| | `paused` | `Bool` | `false` | Pause all active playback. |
+| `audio_source3d` | `clip` | `Str` | `""` | Audio clip path relative to the content directory (e.g. `"audio/cave-bed.wav"`). |
+| | `volume` | `Float` | `1.0` | Emitter linear volume multiplier. |
+| | `range` | `Float` | `16.0` | Attenuation radius in metres; `<= 0.0` plays as non-positional 2D ambient audio. |
+| | `looping` | `Bool` | `true` | Loop continuously while playing. |
+| | `playing` | `Bool` | `true` | Whether the emitter is actively playing. |
+
 ### Skeletal animation
 
 `animation3d`, `bone3d` and `bone_rotation3d` are replicated children of a
