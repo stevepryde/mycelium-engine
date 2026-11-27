@@ -1,14 +1,20 @@
 //! Movement and collision: `motion` moves an entity, `collider` gives it a
 //! shape, and one system separates starting overlaps, sweeps each moving
-//! entity through a deterministic 2D broadphase (pushing movable solids in its
-//! path), and reports touching and post-movement contacts for all colliders.
+//! entity through `sgl-physics`'s 2D spatial broadphase (pushing movable
+//! solids in its path), and reports touching and post-movement contacts for
+//! all colliders.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Add, Mul, Neg, Sub};
 
 use serde::{Deserialize, Serialize};
+use sgl_core::math::Vec2;
+use sgl_physics::planar;
+use sgl_physics::{
+    ALL_LAYERS, Collider, ColliderKind, ColliderSet, Convex, MoverConfig, MoverSettings, Shape,
+    Unanswered, World as PhysicsWorld, cast, distance, move_and_collide,
+};
 
-use super::shapes::{self, Aabb, Body, Shape, V};
 use crate::defs::TRANSFORM;
 use crate::{EntityId, FieldType, RecordDef, System, Target, Value, World};
 
@@ -40,6 +46,9 @@ const MAX_CONTACTS: usize = 4;
 const MAX_SEPARATION_PASSES: usize = 4;
 /// Maximum recursive chain depth when one moving solid pushes another.
 const MAX_PUSH_DEPTH: usize = 4;
+/// Direct trigger scan threshold for non-trigger movers before falling back to
+/// a full `ColliderSet` grid query.
+const DIRECT_TRIGGER_SCAN_LIMIT: usize = 16;
 
 pub(crate) fn install(world: &mut World) {
     let defs = [
@@ -84,6 +93,103 @@ pub(crate) fn install(world: &mut World) {
 
 struct Movement;
 
+/// Lightweight 2D `f64` vector for Mycelium's world transforms, velocities,
+/// and reflection math.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct V2 {
+    x: f64,
+    y: f64,
+}
+
+impl V2 {
+    const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    #[inline]
+    fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+
+    #[inline]
+    fn from_vec2(v: Vec2) -> Self {
+        Self {
+            x: f64::from(v.x),
+            y: f64::from(v.y),
+        }
+    }
+
+    #[inline]
+    fn to_vec2(self) -> Vec2 {
+        Vec2::new(self.x as f32, self.y as f32)
+    }
+
+    #[inline]
+    fn dot(self, other: Self) -> f64 {
+        self.x * other.x + self.y * other.y
+    }
+
+    #[inline]
+    fn length(self) -> f64 {
+        self.x.hypot(self.y)
+    }
+
+    #[inline]
+    fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
+    #[inline]
+    fn unit(self) -> Option<Self> {
+        let len = self.length();
+        if len == 0.0 || !len.is_finite() {
+            return None;
+        }
+        let u = Self::new(self.x / len, self.y / len);
+        u.is_finite().then_some(u)
+    }
+
+    /// Rotated by `angle` radians (clockwise on screen with +x right, +y down).
+    #[inline]
+    fn rotated(self, angle: f64) -> Self {
+        if angle == 0.0 {
+            return self;
+        }
+        let (sin, cos) = angle.sin_cos();
+        Self::new(self.x * cos - self.y * sin, self.x * sin + self.y * cos)
+    }
+}
+
+impl Add for V2 {
+    type Output = Self;
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        Self::new(self.x + other.x, self.y + other.y)
+    }
+}
+
+impl Sub for V2 {
+    type Output = Self;
+    #[inline]
+    fn sub(self, other: Self) -> Self {
+        Self::new(self.x - other.x, self.y - other.y)
+    }
+}
+
+impl Mul<f64> for V2 {
+    type Output = Self;
+    #[inline]
+    fn mul(self, factor: f64) -> Self {
+        Self::new(self.x * factor, self.y * factor)
+    }
+}
+
+impl Neg for V2 {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}
+
 /// Built-in component field indices resolved once per step so the collision
 /// inner loops never perform string-keyed field scans.
 #[derive(Clone, Copy)]
@@ -123,17 +229,18 @@ impl FieldIndices {
 /// `EntityId` (so array index order equals `EntityId` order).
 struct Entry {
     id: EntityId,
-    body: Body,
-    aabb: Aabb,
+    center: V2,
+    shape: Shape<Vec2>,
+    half_extents: Vec2,
     trigger: bool,
     bounce: bool,
     has_motion: bool,
-    velocity: V,
+    velocity: V2,
     velocity_dirty: bool,
     /// World-space translation applied directly to this entity during the step.
-    world_delta: V,
+    world_delta: V2,
     parent_rotation: f64,
-    parent_scale: V,
+    parent_scale: V2,
     /// Indices of descendant entries in `entries` (empty for leaf entities).
     descendants: Vec<usize>,
 }
@@ -144,18 +251,18 @@ enum Mover {
     Collider(usize),
     Bodyless {
         id: EntityId,
-        velocity: V,
+        velocity: V2,
         parent_rotation: f64,
-        parent_scale: V,
+        parent_scale: V2,
         descendants: Vec<usize>,
     },
 }
 
 /// Contacts found this step: each pair once, lower id first, with the
 /// normal pointing towards the lower id.
-type Contacts = BTreeMap<(EntityId, EntityId), V>;
+type Contacts = BTreeMap<(EntityId, EntityId), V2>;
 
-fn record(contacts: &mut Contacts, me: EntityId, other: EntityId, normal: V) {
+fn record(contacts: &mut Contacts, me: EntityId, other: EntityId, normal: V2) {
     let (key, normal) = if me < other {
         ((me, other), normal)
     } else {
@@ -164,302 +271,281 @@ fn record(contacts: &mut Contacts, me: EntityId, other: EntityId, normal: V) {
     contacts.entry(key).or_insert(normal);
 }
 
+#[inline]
 fn clean_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
+}
+
+#[inline]
+fn unit_from_f32(v: Vec2, fallback: V2) -> V2 {
+    V2::from_vec2(v).unit().unwrap_or(fallback)
+}
+
+#[inline]
+fn mover_config() -> MoverConfig<Vec2> {
+    MoverConfig::new(MoverSettings {
+        up: Vec2::NEG_Y,
+        skin: SKIN as f32,
+        snap_distance: 0.0,
+        normal_threshold: 0.7,
+        block_epsilon: 1e-4,
+    })
+}
+
+#[inline]
+fn planar_body(entry: &Entry) -> planar::Body {
+    planar::Body {
+        id: entry.id.0,
+        shape: entry.shape,
+        position: entry.center.to_vec2(),
+        // Rotated boxes are already pre-rotated in `Shape::Convex`, so heading stays identity.
+        heading: Vec2::X,
+        velocity: Vec2::ZERO,
+        spin: 0.0,
+        inverse_mass: 0.0,
+        inverse_inertia: 0.0,
+    }
+}
+
+#[inline]
+fn aabb_overlaps(min_a: Vec2, max_a: Vec2, min_b: Vec2, max_b: Vec2) -> bool {
+    min_a.x <= max_b.x && max_a.x >= min_b.x && min_a.y <= max_b.y && max_a.y >= min_b.y
+}
+
+/// Zero-allocation [`sgl_physics::World`] adapter filtering out self,
+/// ancestor/descendant entries, and sensors.
+struct FilteredWorld<'a> {
+    set: &'a ColliderSet<Vec2>,
+    entries: &'a [Entry],
+    exclude: usize,
+}
+
+impl PhysicsWorld<Vec2> for FilteredWorld<'_> {
+    fn colliders_near(
+        &self,
+        min: Vec2,
+        max: Vec2,
+        visit: &mut dyn FnMut(&Collider<Vec2>),
+    ) -> Result<(), Unanswered> {
+        self.set.colliders_near(min, max, &mut |collider| {
+            if collider.kind == ColliderKind::Sensor {
+                return;
+            }
+            let other = collider.id as usize;
+            if other == self.exclude || is_ancestor_or_descendant(self.entries, self.exclude, other)
+            {
+                return;
+            }
+            visit(collider);
+        })
+    }
 }
 
 /// A transform in `f64`.
 #[derive(Clone, Copy)]
 struct Place {
-    position: V,
+    position: V2,
     rotation: f64,
-    scale: V,
+    scale: V2,
 }
 
 impl Place {
     const IDENTITY: Place = Place {
-        position: V::ZERO,
+        position: V2::ZERO,
         rotation: 0.0,
-        scale: V { x: 1.0, y: 1.0 },
+        scale: V2 { x: 1.0, y: 1.0 },
     };
 
     /// `child`, relative to `self`, in the space `self` is in.
     fn then(&self, child: &Place) -> Place {
-        let offset = V::new(
+        let offset = V2::new(
             child.position.x * self.scale.x,
             child.position.y * self.scale.y,
         );
         Place {
             position: self.position + offset.rotated(self.rotation),
             rotation: self.rotation + child.rotation,
-            scale: V::new(self.scale.x * child.scale.x, self.scale.y * child.scale.y),
+            scale: V2::new(self.scale.x * child.scale.x, self.scale.y * child.scale.y),
         }
     }
 }
 
-/// Cached flat item for the 2D X-axis sweep-and-prune broadphase.
-#[derive(Clone, Copy)]
-struct SapItem {
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-    idx: usize,
-}
-
-impl SapItem {
-    #[inline]
-    fn from_aabb(aabb: Aabb, idx: usize) -> Self {
-        Self {
-            min_x: aabb.min_x,
-            max_x: aabb.max_x,
-            min_y: aabb.min_y,
-            max_y: aabb.max_y,
-            idx,
-        }
-    }
-}
-
-#[inline]
-fn cmp_sap(a: &SapItem, b: &SapItem) -> Ordering {
-    a.min_x.total_cmp(&b.min_x).then_with(|| a.idx.cmp(&b.idx))
-}
-
-#[derive(Clone, Copy)]
-enum SapLoc {
-    Regular(usize),
-    Large(usize),
-}
-
-/// Deterministic 2D sweep-and-prune broadphase on the X axis with Y-interval
-/// rejection and a separate bucket for unusually wide obstacles (such as arena
-/// walls) so single-entity queries stay tightly bounded.
-struct Broadphase {
-    /// Regular-span colliders sorted by `(min_x, idx)`.
-    regular: Vec<SapItem>,
-    /// Unusually wide colliders (span > 4x median) checked directly.
-    large: Vec<SapItem>,
-    /// Upper bound on X-span among `regular` items (inflated slightly against
-    /// floating-point rounding) for O(log N + k) range queries.
-    max_regular_span: f64,
-    /// Where each entry index lives in `regular` or `large`.
-    loc: Vec<SapLoc>,
-}
-
-impl Broadphase {
-    fn build(entries: &[Entry]) -> Self {
-        let n = entries.len();
-        if n == 0 {
-            return Self {
-                regular: Vec::new(),
-                large: Vec::new(),
-                max_regular_span: 0.0,
-                loc: Vec::new(),
-            };
-        }
-
-        let mut spans: Vec<f64> = entries
+/// Build an `sgl_physics::ColliderSet<Vec2>` sized from the scene's median
+/// collider extent.
+fn build_collider_set(entries: &[Entry]) -> ColliderSet<Vec2> {
+    let cell_size = if entries.is_empty() {
+        32.0
+    } else {
+        let mut extents: Vec<f32> = entries
             .iter()
-            .map(|e| (e.aabb.max_x - e.aabb.min_x).max(0.0))
+            .map(|e| e.half_extents.x.max(e.half_extents.y))
             .collect();
-        let mid = n / 2;
-        let median = *spans.select_nth_unstable_by(mid, f64::total_cmp).1;
-        let threshold = if median > 0.0 {
-            median * 4.0
+        let mid = extents.len() / 2;
+        let median = *extents.select_nth_unstable_by(mid, f32::total_cmp).1;
+        let size = (median * 4.0).max(32.0);
+        if size.is_finite() && size > 0.0 {
+            size
         } else {
-            f64::INFINITY
+            32.0
+        }
+    };
+    let mut set = ColliderSet::new(cell_size);
+    for (idx, entry) in entries.iter().enumerate() {
+        let kind = if entry.trigger {
+            ColliderKind::Sensor
+        } else {
+            ColliderKind::Solid
         };
-
-        let mut regular = Vec::with_capacity(n);
-        let mut large = Vec::new();
-        let mut max_span = 0.0f64;
-
-        for (idx, entry) in entries.iter().enumerate() {
-            let span = (entry.aabb.max_x - entry.aabb.min_x).max(0.0);
-            let item = SapItem::from_aabb(entry.aabb, idx);
-            if span > threshold {
-                large.push(item);
-            } else {
-                if span > max_span {
-                    max_span = span;
-                }
-                regular.push(item);
-            }
-        }
-
-        regular.sort_unstable_by(cmp_sap);
-        let mut loc = vec![SapLoc::Regular(0); n];
-        for (pos, item) in regular.iter().enumerate() {
-            loc[item.idx] = SapLoc::Regular(pos);
-        }
-        for (pos, item) in large.iter().enumerate() {
-            loc[item.idx] = SapLoc::Large(pos);
-        }
-
-        Self {
-            regular,
-            large,
-            max_regular_span: max_span * (1.0 + 1e-9) + 1e-9,
-            loc,
-        }
+        set.insert(Collider::new(idx as u64, entry.shape, entry.center.to_vec2()).with_kind(kind));
     }
-
-    /// Update one entry's AABB after a pure translation (its X-span is
-    /// unchanged, so its regular/large membership stays valid) and locally
-    /// restore sorted `min_x` order via insertion steps.
-    fn update(&mut self, idx: usize, aabb: Aabb) {
-        let item = SapItem::from_aabb(aabb, idx);
-        match self.loc[idx] {
-            SapLoc::Large(pos) => {
-                self.large[pos] = item;
-            }
-            SapLoc::Regular(mut pos) => {
-                let span = (aabb.max_x - aabb.min_x).max(0.0);
-                let bound = span * (1.0 + 1e-9) + 1e-9;
-                if bound > self.max_regular_span {
-                    self.max_regular_span = bound;
-                }
-                self.regular[pos] = item;
-                while pos > 0 && cmp_sap(&self.regular[pos], &self.regular[pos - 1]).is_lt() {
-                    self.regular.swap(pos, pos - 1);
-                    self.loc[self.regular[pos].idx] = SapLoc::Regular(pos);
-                    pos -= 1;
-                }
-                while pos + 1 < self.regular.len()
-                    && cmp_sap(&self.regular[pos + 1], &self.regular[pos]).is_lt()
-                {
-                    self.regular.swap(pos, pos + 1);
-                    self.loc[self.regular[pos].idx] = SapLoc::Regular(pos);
-                    pos += 1;
-                }
-                self.loc[idx] = SapLoc::Regular(pos);
-            }
-        }
-    }
-
-    /// Collect all entry indices (except `exclude`) whose AABB overlaps `q`,
-    /// sorted by ascending index (`EntityId` order).
-    fn query(&self, q: Aabb, exclude: usize, out: &mut Vec<usize>) {
-        out.clear();
-        let min_start = q.min_x - self.max_regular_span;
-        let lo = self.regular.partition_point(|it| it.min_x < min_start);
-        let hi = self.regular.partition_point(|it| it.min_x <= q.max_x);
-        for it in &self.regular[lo..hi] {
-            if it.idx != exclude
-                && it.max_x >= q.min_x
-                && it.min_y <= q.max_y
-                && q.min_y <= it.max_y
-            {
-                out.push(it.idx);
-            }
-        }
-        for it in &self.large {
-            if it.idx != exclude
-                && it.min_x <= q.max_x
-                && it.max_x >= q.min_x
-                && it.min_y <= q.max_y
-                && q.min_y <= it.max_y
-            {
-                out.push(it.idx);
-            }
-        }
-        out.sort_unstable();
-    }
-
-    /// Collect all overlapping `(low_idx, high_idx)` pairs within `margin`,
-    /// sorted deterministically by `(low_idx, high_idx)`.
-    fn all_pairs(&self, margin: f64, out: &mut Vec<(usize, usize)>) {
-        out.clear();
-        let reg = &self.regular;
-        for i in 0..reg.len() {
-            let a = reg[i];
-            let limit_x = a.max_x + margin;
-            let a_min_y = a.min_y - margin;
-            let a_max_y = a.max_y + margin;
-            for b in &reg[(i + 1)..] {
-                if b.min_x > limit_x {
-                    break;
-                }
-                if b.min_y <= a_max_y && a_min_y <= b.max_y {
-                    let pair = if a.idx < b.idx {
-                        (a.idx, b.idx)
-                    } else {
-                        (b.idx, a.idx)
-                    };
-                    out.push(pair);
-                }
-            }
-        }
-        for a in &self.large {
-            let q = Aabb {
-                min_x: a.min_x - margin,
-                min_y: a.min_y - margin,
-                max_x: a.max_x + margin,
-                max_y: a.max_y + margin,
-            };
-            let min_start = q.min_x - self.max_regular_span;
-            let lo = reg.partition_point(|it| it.min_x < min_start);
-            let hi = reg.partition_point(|it| it.min_x <= q.max_x);
-            for b in &reg[lo..hi] {
-                if b.max_x >= q.min_x && b.min_y <= q.max_y && q.min_y <= b.max_y {
-                    let pair = if a.idx < b.idx {
-                        (a.idx, b.idx)
-                    } else {
-                        (b.idx, a.idx)
-                    };
-                    out.push(pair);
-                }
-            }
-        }
-        for i in 0..self.large.len() {
-            let a = self.large[i];
-            let a_min_x = a.min_x - margin;
-            let a_max_x = a.max_x + margin;
-            let a_min_y = a.min_y - margin;
-            let a_max_y = a.max_y + margin;
-            for b in &self.large[(i + 1)..] {
-                if b.min_x <= a_max_x
-                    && a_min_x <= b.max_x
-                    && b.min_y <= a_max_y
-                    && a_min_y <= b.max_y
-                {
-                    let pair = if a.idx < b.idx {
-                        (a.idx, b.idx)
-                    } else {
-                        (b.idx, a.idx)
-                    };
-                    out.push(pair);
-                }
-            }
-        }
-        out.sort_unstable();
-    }
+    set
 }
 
-/// Shift entry `idx` by world-space `delta`, updating its cached body, AABB,
-/// broadphase slot, and any descendant collider entries.
-fn shift_entry(entries: &mut [Entry], broadphase: &mut Broadphase, idx: usize, delta: V) {
-    if delta == V::ZERO || !delta.is_finite() {
+/// Shift entry `idx` by world-space `delta`, updating its cached center,
+/// `ColliderSet` position, and any descendant collider entries.
+fn shift_entry(
+    entries: &mut [Entry],
+    collider_set: &mut ColliderSet<Vec2>,
+    idx: usize,
+    delta: V2,
+) {
+    if delta == V2::ZERO || !delta.is_finite() {
         return;
     }
     let e = &mut entries[idx];
     e.world_delta = e.world_delta + delta;
-    e.body.center = e.body.center + delta;
-    e.aabb = e.aabb.translated(delta);
-    let aabb = e.aabb;
-    broadphase.update(idx, aabb);
+    e.center = e.center + delta;
+    let pos = e.center.to_vec2();
+    collider_set.set_position(idx as u64, pos);
 
     if !entries[idx].descendants.is_empty() {
         let count = entries[idx].descendants.len();
         for k in 0..count {
             let desc = entries[idx].descendants[k];
             let de = &mut entries[desc];
-            de.body.center = de.body.center + delta;
-            de.aabb = de.aabb.translated(delta);
-            let daabb = de.aabb;
-            broadphase.update(desc, daabb);
+            de.center = de.center + delta;
+            let dpos = de.center.to_vec2();
+            collider_set.set_position(desc as u64, dpos);
         }
     }
+}
+
+/// Exact `f64` entry fraction for a point at `p` moving by `delta` into a
+/// circle of `radius` at the origin.
+fn ray_circle_f64(p: V2, delta: V2, radius: f64) -> Option<f64> {
+    let a = delta.dot(delta);
+    let b = p.dot(delta);
+    let c = p.dot(p) - radius * radius;
+    if a == 0.0 || c < 0.0 || b >= 0.0 {
+        return None;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    (0.0..=1.0).contains(&t).then_some(t.max(0.0))
+}
+
+/// Refine the contact normal (and `t`) to `f64` precision for a winning
+/// `sgl-physics` hit involving a curved ball-vs-ball or ball-vs-corner pair,
+/// where `sgl-physics`'s `f32` GJK slop slightly tilts curved normals.
+fn refine_round_contact(
+    me: &Entry,
+    other: &Entry,
+    delta: V2,
+    t: f64,
+    normal: V2,
+) -> (f64, V2) {
+    match (me.shape, other.shape) {
+        (Shape::Ball { radius: r1 }, Shape::Ball { radius: r2 }) => {
+            let p = me.center - other.center;
+            let reach = f64::from(r1) + f64::from(r2);
+            if let Some(exact_t) = ray_circle_f64(p, delta, reach)
+                && let Some(exact_n) = (p + delta * exact_t).unit()
+            {
+                return (exact_t, exact_n);
+            }
+        }
+        (Shape::Ball { radius }, Shape::Box { half })
+            if normal.x.abs() > 1e-4 && normal.y.abs() > 1e-4 =>
+        {
+            // Flat box faces already have exact axis-aligned normals; only refine corner hits.
+            let hit_rel = (me.center + delta * t) - other.center;
+            let corner = V2::new(
+                f64::from(half.x).copysign(hit_rel.x),
+                f64::from(half.y).copysign(hit_rel.y),
+            );
+            let from = (me.center - other.center) - corner;
+            if let Some(exact_t) = ray_circle_f64(from, delta, f64::from(radius))
+                && let Some(exact_n) = (from + delta * exact_t).unit()
+                && exact_n.x * corner.x >= 0.0
+                && exact_n.y * corner.y >= 0.0
+            {
+                return (exact_t, exact_n);
+            }
+        }
+        (Shape::Box { half }, Shape::Ball { radius })
+            if normal.x.abs() > 1e-4 && normal.y.abs() > 1e-4 =>
+        {
+            let hit_rel = other.center - (me.center + delta * t);
+            let corner = V2::new(
+                f64::from(half.x).copysign(hit_rel.x),
+                f64::from(half.y).copysign(hit_rel.y),
+            );
+            let from = (other.center - me.center) - corner;
+            if let Some(exact_t) = ray_circle_f64(from, -delta, f64::from(radius))
+                && let Some(exact_n) = (from - delta * exact_t).unit()
+                && exact_n.x * corner.x >= 0.0
+                && exact_n.y * corner.y >= 0.0
+            {
+                return (exact_t, -exact_n);
+            }
+        }
+        _ => {}
+    }
+    (t, normal)
+}
+
+/// Unit contact normal pointing from `other` (`j`) towards `me` (`i`) when
+/// `me` and `other` are within `touch`, or `None` if separated.
+///
+/// When `require_box_face_overlap` is true, two axis-aligned boxes must
+/// overlap strictly along at least one axis so diagonally separated corner
+/// neighbours (or a ledge a box has walked past) do not report phantom
+/// contacts.
+fn contact_normal_within(
+    me: &Entry,
+    other: &Entry,
+    other_collider: &Collider<Vec2>,
+    touch: f64,
+    require_box_face_overlap: bool,
+) -> Option<V2> {
+    let sep = distance(&me.shape, me.center.to_vec2(), other_collider)?;
+    if f64::from(sep.distance) > touch {
+        return None;
+    }
+    if require_box_face_overlap
+        && let (Shape::Box { half: ha }, Shape::Box { half: hb }) = (me.shape, other.shape)
+    {
+        let d = me.center - other.center;
+        let gx = d.x.abs() - (f64::from(ha.x) + f64::from(hb.x));
+        let gy = d.y.abs() - (f64::from(ha.y) + f64::from(hb.y));
+        if gx >= 0.0 && gy >= 0.0 {
+            return None;
+        }
+    }
+    let fallback = (me.center - other.center)
+        .unit()
+        .unwrap_or(V2::new(0.0, 1.0));
+    if sep.distance > 0.0 {
+        return Some(unit_from_f32(sep.normal, fallback));
+    }
+    // Touching or overlapping: use `planar::manifold` from `other` toward `me`.
+    if let Some(m) = planar::manifold(&planar_body(other), &planar_body(me)) {
+        return Some(unit_from_f32(m.normal, fallback));
+    }
+    Some(fallback)
 }
 
 impl System for Movement {
@@ -475,7 +561,8 @@ impl System for Movement {
         let mut all_collider_ids: Vec<EntityId> = Vec::new();
         let mut entries: Vec<Entry> = Vec::new();
         let mut id_to_entry: HashMap<EntityId, usize> = HashMap::new();
-        let mut mover_entities: Vec<(EntityId, V, Place)> = Vec::new();
+        let mut trigger_indices: Vec<usize> = Vec::new();
+        let mut mover_entities: Vec<(EntityId, V2, Place)> = Vec::new();
         let mut has_any_hierarchy_children = false;
 
         {
@@ -506,7 +593,7 @@ impl System for Movement {
                 let velocity = motion_values
                     .and_then(|vals| vals.get(fields.motion_velocity))
                     .and_then(Value::as_vec2)
-                    .map_or(V::ZERO, |(x, y)| V::new(x, y));
+                    .map_or(V2::ZERO, |(x, y)| V2::new(x, y));
 
                 if has_motion {
                     mover_entities.push((id, velocity, parent_place));
@@ -528,6 +615,9 @@ impl System for Movement {
                     )
                 {
                     let idx = entries.len();
+                    if entry.trigger {
+                        trigger_indices.push(idx);
+                    }
                     entries.push(entry);
                     id_to_entry.insert(id, idx);
                     if !entity.children.is_empty() {
@@ -580,28 +670,30 @@ impl System for Movement {
             })
             .collect();
 
-        let mut broadphase = Broadphase::build(&entries);
+        let mut collider_set = build_collider_set(&entries);
         let mut contacts = Contacts::new();
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        let mut candidates: Vec<usize> = Vec::new();
+        let mut scratch: Vec<usize> = Vec::new();
 
         // 2. Separate starting overlaps between solid colliders where at least
         //    one entity carries `motion`. Static-static and trigger pairs are
         //    never separated.
-        separate_starting_overlaps(&mut entries, &mut broadphase, &mut contacts, &mut pairs);
+        separate_starting_overlaps(&mut entries, &mut collider_set, &mut contacts, &mut scratch);
 
         // 3. Sweep each mover in ascending EntityId order.
-        let mut bodyless_moves: Vec<(EntityId, V, f64, V)> = Vec::new();
-        for mover in movers {
+        let mover_count = movers.len();
+        let mut bodyless_moves: Vec<(EntityId, V2, f64, V2)> = Vec::new();
+        for (mover_pos, mover) in movers.into_iter().enumerate() {
+            let has_later_movers = mover_pos + 1 < mover_count;
             match mover {
                 Mover::Collider(idx) => {
                     move_entry(
                         &mut entries,
-                        &mut broadphase,
+                        &mut collider_set,
+                        &trigger_indices,
                         idx,
                         dt,
+                        has_later_movers,
                         &mut contacts,
-                        &mut candidates,
                     );
                 }
                 Mover::Bodyless {
@@ -612,14 +704,13 @@ impl System for Movement {
                     descendants,
                 } => {
                     let delta = velocity * dt;
-                    if delta != V::ZERO && delta.is_finite() {
+                    if delta != V2::ZERO && delta.is_finite() {
                         bodyless_moves.push((id, delta, parent_rotation, parent_scale));
                         for desc in descendants {
                             let de = &mut entries[desc];
-                            de.body.center = de.body.center + delta;
-                            de.aabb = de.aabb.translated(delta);
-                            let daabb = de.aabb;
-                            broadphase.update(desc, daabb);
+                            de.center = de.center + delta;
+                            let dpos = de.center.to_vec2();
+                            collider_set.set_position(desc as u64, dpos);
                         }
                     }
                 }
@@ -631,7 +722,7 @@ impl System for Movement {
             apply_translation(world, id, delta, parent_rotation, parent_scale, fields);
         }
         for entry in &entries {
-            if entry.world_delta != V::ZERO {
+            if entry.world_delta != V2::ZERO {
                 apply_translation(
                     world,
                     entry.id,
@@ -651,24 +742,44 @@ impl System for Movement {
         //    and ensures all resting contacts (including static-static and pushed
         //    solids) are reflected in `collider.touching` and `collision` events.
         let mut resting: BTreeMap<EntityId, Vec<Contact2d>> = BTreeMap::new();
-        broadphase.all_pairs(TOUCH, &mut pairs);
-        for &(i, j) in &pairs {
-            if let Some(normal) = shapes::resting_contact(&entries[i].body, &entries[j].body, TOUCH)
-            {
-                let low = entries[i].id;
-                let high = entries[j].id;
-                record(&mut contacts, low, high, normal);
-                resting.entry(low).or_default().push(Contact2d {
-                    other: high,
-                    normal: (clean_zero(normal.x), clean_zero(normal.y)),
-                    trigger: entries[j].trigger,
-                });
-                resting.entry(high).or_default().push(Contact2d {
-                    other: low,
-                    normal: (clean_zero(-normal.x), clean_zero(-normal.y)),
-                    trigger: entries[i].trigger,
-                });
-            }
+        let touch_pad = Vec2::splat(TOUCH as f32);
+        for i in 0..entries.len() {
+            let pos_i = entries[i].center.to_vec2();
+            let half_i = entries[i].half_extents;
+            let q_min = pos_i - half_i - touch_pad;
+            let q_max = pos_i + half_i + touch_pad;
+            let _ = collider_set.colliders_near(q_min, q_max, &mut |col_j| {
+                let j = col_j.id as usize;
+                if j <= i {
+                    return;
+                }
+                let half_j = entries[j].half_extents;
+                if !aabb_overlaps(
+                    q_min,
+                    q_max,
+                    col_j.position - half_j,
+                    col_j.position + half_j,
+                ) {
+                    return;
+                }
+                if let Some(normal) =
+                    contact_normal_within(&entries[i], &entries[j], col_j, TOUCH, true)
+                {
+                    let low = entries[i].id;
+                    let high = entries[j].id;
+                    record(&mut contacts, low, high, normal);
+                    resting.entry(low).or_default().push(Contact2d {
+                        other: high,
+                        normal: (clean_zero(normal.x), clean_zero(normal.y)),
+                        trigger: entries[j].trigger,
+                    });
+                    resting.entry(high).or_default().push(Contact2d {
+                        other: low,
+                        normal: (clean_zero(-normal.x), clean_zero(-normal.y)),
+                        trigger: entries[i].trigger,
+                    });
+                }
+            });
         }
         for list in resting.values_mut() {
             list.sort_by_key(|contact| contact.other);
@@ -689,47 +800,70 @@ fn is_ancestor_or_descendant(entries: &[Entry], a: usize, b: usize) -> bool {
 /// Resolve starting solid-solid overlaps before movement sweeps.
 fn separate_starting_overlaps(
     entries: &mut [Entry],
-    broadphase: &mut Broadphase,
+    collider_set: &mut ColliderSet<Vec2>,
     contacts: &mut Contacts,
-    pairs: &mut Vec<(usize, usize)>,
+    candidates: &mut Vec<usize>,
 ) {
+    let n = entries.len();
     for _ in 0..MAX_SEPARATION_PASSES {
-        broadphase.all_pairs(0.0, pairs);
         let mut separated_any = false;
-        for &(i, j) in pairs.iter() {
-            if entries[i].trigger || entries[j].trigger {
+        for i in 0..n {
+            if entries[i].trigger || !entries[i].has_motion {
                 continue;
             }
-            if is_ancestor_or_descendant(entries, i, j) {
-                continue;
-            }
-            let mot_i = entries[i].has_motion;
-            let mot_j = entries[j].has_motion;
-            if !mot_i && !mot_j {
-                continue;
-            }
-            let g = shapes::gap(&entries[i].body, &entries[j].body);
-            if g >= 0.0 {
-                continue;
-            }
-            let normal = shapes::normal(&entries[i].body, &entries[j].body);
-            let push_total = -g + SKIN;
-            record(contacts, entries[i].id, entries[j].id, normal);
-            match (mot_i, mot_j) {
-                (true, false) => {
-                    shift_entry(entries, broadphase, i, normal * push_total);
+            let pos_i = entries[i].center.to_vec2();
+            let half_i = entries[i].half_extents;
+            let min_i = pos_i - half_i;
+            let max_i = pos_i + half_i;
+
+            candidates.clear();
+            let _ = collider_set.colliders_near(min_i, max_i, &mut |col_j| {
+                if col_j.kind == ColliderKind::Sensor {
+                    return;
                 }
-                (false, true) => {
-                    shift_entry(entries, broadphase, j, -normal * push_total);
+                let j = col_j.id as usize;
+                if j == i || (entries[j].has_motion && j < i) {
+                    return;
                 }
-                (true, true) => {
+                let half_j = entries[j].half_extents;
+                if !aabb_overlaps(
+                    min_i,
+                    max_i,
+                    col_j.position - half_j,
+                    col_j.position + half_j,
+                ) {
+                    return;
+                }
+                if is_ancestor_or_descendant(entries, i, j) {
+                    return;
+                }
+                candidates.push(j);
+            });
+
+            for &j in candidates.iter() {
+                let Some(manifold) =
+                    planar::manifold(&planar_body(&entries[j]), &planar_body(&entries[i]))
+                else {
+                    continue;
+                };
+                if manifold.depth <= 0.0 || !manifold.depth.is_finite() {
+                    continue;
+                }
+                let fallback = (entries[i].center - entries[j].center)
+                    .unit()
+                    .unwrap_or(V2::new(0.0, 1.0));
+                let normal = unit_from_f32(manifold.normal, fallback);
+                let push_total = f64::from(manifold.depth) + SKIN;
+                record(contacts, entries[i].id, entries[j].id, normal);
+                if entries[j].has_motion {
                     let half = push_total * 0.5;
-                    shift_entry(entries, broadphase, i, normal * half);
-                    shift_entry(entries, broadphase, j, -normal * half);
+                    shift_entry(entries, collider_set, i, normal * half);
+                    shift_entry(entries, collider_set, j, -normal * half);
+                } else {
+                    shift_entry(entries, collider_set, i, normal * push_total);
                 }
-                (false, false) => unreachable!(),
+                separated_any = true;
             }
-            separated_any = true;
         }
         if !separated_any {
             break;
@@ -740,13 +874,15 @@ fn separate_starting_overlaps(
 /// Move one collider entry for `dt`, pushing other movable solids when
 /// non-bouncing, reflecting on `bounce: true`, sliding otherwise, and recording
 /// all crossed triggers and solid contacts.
+#[allow(clippy::too_many_arguments)]
 fn move_entry(
     entries: &mut [Entry],
-    broadphase: &mut Broadphase,
+    collider_set: &mut ColliderSet<Vec2>,
+    trigger_indices: &[usize],
     idx: usize,
     dt: f64,
+    has_later_movers: bool,
     contacts: &mut Contacts,
-    candidates: &mut Vec<usize>,
 ) {
     let initial_velocity = entries[idx].velocity;
     let me_trigger = entries[idx].trigger;
@@ -758,115 +894,163 @@ fn move_entry(
     let mut time = dt;
     let mut moved = false;
 
-    for _ in 0..MAX_CONTACTS {
+    if me_trigger {
         let delta = path * time;
-        if delta == V::ZERO || !delta.is_finite() {
-            break;
-        }
-        let query_aabb = entries[idx].aabb.swept(delta).expanded(TOUCH);
-        broadphase.query(query_aabb, idx, candidates);
-
-        let body = entries[idx].body;
-        let mut block: Option<(f64, V, usize, bool)> = None;
-        if !me_trigger {
-            for &other_idx in candidates.iter() {
-                if entries[other_idx].trigger || is_ancestor_or_descendant(entries, idx, other_idx)
-                {
-                    continue;
-                }
-                let other_body = &entries[other_idx].body;
-                let (hit, started_inside) = if shapes::gap(&body, other_body) < 0.0 {
-                    let normal = shapes::normal(&body, other_body);
-                    ((delta.dot(normal) < 0.0).then_some((0.0, normal)), true)
-                } else {
-                    (shapes::sweep(&body, delta, other_body), false)
-                };
-                if let Some((t, normal)) = hit
-                    && block.is_none_or(|(first, ..)| t < first)
-                {
-                    block = Some((t, normal, other_idx, started_inside));
-                }
-            }
-        }
-
-        let travelled = delta * block.map_or(1.0, |(t, ..)| t);
-        record_triggers(entries, idx, travelled, candidates, contacts);
-
-        let Some((t, normal, other_idx, started_inside)) = block else {
-            shift_entry(entries, broadphase, idx, delta);
+        if delta != V2::ZERO && delta.is_finite() {
+            record_triggers(entries, collider_set, trigger_indices, idx, delta, contacts);
+            shift_entry(entries, collider_set, idx, delta);
             moved = true;
-            break;
-        };
-
-        record(contacts, me_id, entries[other_idx].id, normal);
-
-        // When a non-bouncing solid sweeps into another solid with `motion`,
-        // try to push the other solid out of the way along `-normal`.
-        if !me_bounce && !started_inside && entries[other_idx].has_motion {
-            let remaining = delta * (1.0 - t);
-            let into_dist = (-remaining.dot(normal)).max(0.0);
-            if into_dist > 0.0 {
-                let push_dir = -normal;
-                let mut chain = [usize::MAX; MAX_PUSH_DEPTH + 1];
-                chain[0] = idx;
-                let pushed = push_entry(
+        }
+    } else {
+        let config = mover_config();
+        for _ in 0..MAX_CONTACTS {
+            let delta = path * time;
+            if delta == V2::ZERO || !delta.is_finite() {
+                break;
+            }
+            let pos_f = entries[idx].center.to_vec2();
+            let delta_f = delta.to_vec2();
+            if !pos_f.is_finite() || !delta_f.is_finite() || !(pos_f + delta_f).is_finite() {
+                break;
+            }
+            let shape = entries[idx].shape;
+            let (moved_f, hit) = {
+                let filter = FilteredWorld {
+                    set: collider_set,
                     entries,
-                    broadphase,
-                    other_idx,
-                    push_dir,
-                    into_dist + SKIN,
-                    0,
-                    &mut chain,
-                    contacts,
-                );
-                if pushed > SKIN {
-                    if travelled != V::ZERO {
-                        shift_entry(entries, broadphase, idx, travelled);
-                        moved = true;
+                    exclude: idx,
+                };
+                match move_and_collide(&shape, pos_f, delta_f, &filter, ALL_LAYERS, &config) {
+                    Ok(result) => result,
+                    Err(_) => break,
+                }
+            };
+
+            let Some(hit) = hit else {
+                if delta_f != Vec2::ZERO && moved_f == Vec2::ZERO {
+                    break;
+                }
+                record_triggers(entries, collider_set, trigger_indices, idx, delta, contacts);
+                shift_entry(entries, collider_set, idx, delta);
+                moved = true;
+                break;
+            };
+
+            let other_idx = hit.id as usize;
+            let fallback = (-delta).unit().unwrap_or(V2::new(0.0, 1.0));
+            let raw_t = f64::from(hit.t).clamp(0.0, 1.0);
+            let raw_normal = unit_from_f32(hit.normal, fallback);
+            let (t, normal) =
+                refine_round_contact(&entries[idx], &entries[other_idx], delta, raw_t, raw_normal);
+            let travelled = delta * t;
+
+            record_triggers(
+                entries,
+                collider_set,
+                trigger_indices,
+                idx,
+                travelled,
+                contacts,
+            );
+            record(contacts, me_id, entries[other_idx].id, normal);
+
+            let started_inside = hit.t == 0.0
+                && planar::manifold(&planar_body(&entries[other_idx]), &planar_body(&entries[idx]))
+                    .is_some_and(|m| m.depth > 0.0);
+
+            // When a non-bouncing solid sweeps into another solid with `motion`,
+            // try to push the other solid out of the way along `-normal`.
+            if !me_bounce && !started_inside && entries[other_idx].has_motion {
+                let remaining = delta * (1.0 - t);
+                let into_dist = (-remaining.dot(normal)).max(0.0);
+                if into_dist > 0.0 {
+                    let push_dir = -normal;
+                    let mut chain = [usize::MAX; MAX_PUSH_DEPTH + 1];
+                    chain[0] = idx;
+                    let pushed = push_entry(
+                        entries,
+                        collider_set,
+                        trigger_indices,
+                        other_idx,
+                        push_dir,
+                        into_dist + SKIN,
+                        0,
+                        &mut chain,
+                        contacts,
+                    );
+                    if pushed > SKIN {
+                        if travelled != V2::ZERO {
+                            shift_entry(entries, collider_set, idx, travelled);
+                            moved = true;
+                        }
+                        time *= 1.0 - t;
+                        continue;
+                    } else if pushed > 0.0 {
+                        // Partial push smaller than `SKIN`: advance up to `SKIN`
+                        // clearance behind the pushed solid, then slide.
+                        let step_delta = travelled + normal * (SKIN - pushed);
+                        if step_delta != V2::ZERO {
+                            shift_entry(entries, collider_set, idx, step_delta);
+                            moved = true;
+                        }
+                        let into = path.dot(normal);
+                        path = path - normal * into;
+                        time *= 1.0 - t;
+                        continue;
                     }
-                    time *= 1.0 - t;
-                    continue;
-                } else if pushed > 0.0 {
-                    // Partial push smaller than `SKIN`: advance up to `SKIN`
-                    // clearance behind the pushed solid, then slide.
-                    let step_delta = travelled + normal * (SKIN - pushed);
-                    if step_delta != V::ZERO {
-                        shift_entry(entries, broadphase, idx, step_delta);
-                        moved = true;
-                    }
-                    let into = path.dot(normal);
-                    path = path - normal * into;
-                    time *= 1.0 - t;
-                    continue;
                 }
             }
-        }
 
-        let step_delta = travelled + normal * SKIN;
-        if step_delta != V::ZERO {
-            shift_entry(entries, broadphase, idx, step_delta);
-            moved = true;
+            let step_delta = V2::from_vec2(moved_f);
+            let delta_len_sq = delta.dot(delta);
+            let t_used = if delta_len_sq > 0.0 {
+                (step_delta.dot(delta) / delta_len_sq).clamp(0.0, 1.0)
+            } else {
+                t
+            };
+            if step_delta != V2::ZERO {
+                shift_entry(entries, collider_set, idx, step_delta);
+                moved = true;
+            }
+            let into = path.dot(normal);
+            if me_bounce {
+                path = path - normal * (2.0 * into);
+                velocity = path;
+            } else {
+                path = path - normal * into;
+            }
+            time *= 1.0 - t_used;
         }
-        let into = path.dot(normal);
-        if me_bounce {
-            path = path - normal * (2.0 * into);
-            velocity = path;
-        } else {
-            path = path - normal * into;
-        }
-        time *= 1.0 - t;
     }
 
-    if moved {
-        let touch_aabb = entries[idx].aabb.expanded(TOUCH);
-        broadphase.query(touch_aabb, idx, candidates);
-        let body = entries[idx].body;
-        for &other_idx in candidates.iter() {
-            if shapes::gap(&body, &entries[other_idx].body) <= TOUCH {
-                let normal = shapes::normal(&body, &entries[other_idx].body);
+    // Record contacts with other movers before later movers in the step move away.
+    // Static neighbours are captured by the post-movement resting pass in Step 5.
+    if moved && has_later_movers {
+        let pos_i = entries[idx].center.to_vec2();
+        let half_i = entries[idx].half_extents;
+        let touch_pad = Vec2::splat(TOUCH as f32);
+        let q_min = pos_i - half_i - touch_pad;
+        let q_max = pos_i + half_i + touch_pad;
+        let _ = collider_set.colliders_near(q_min, q_max, &mut |col_other| {
+            let other_idx = col_other.id as usize;
+            if other_idx == idx || !entries[other_idx].has_motion {
+                return;
+            }
+            let half_j = entries[other_idx].half_extents;
+            if !aabb_overlaps(
+                q_min,
+                q_max,
+                col_other.position - half_j,
+                col_other.position + half_j,
+            ) {
+                return;
+            }
+            if let Some(normal) =
+                contact_normal_within(&entries[idx], &entries[other_idx], col_other, TOUCH, true)
+            {
                 record(contacts, me_id, entries[other_idx].id, normal);
             }
-        }
+        });
     }
 
     if me_bounce && velocity != initial_velocity {
@@ -882,9 +1066,10 @@ fn move_entry(
 #[allow(clippy::too_many_arguments)]
 fn push_entry(
     entries: &mut [Entry],
-    broadphase: &mut Broadphase,
+    collider_set: &mut ColliderSet<Vec2>,
+    trigger_indices: &[usize],
     idx: usize,
-    dir: V,
+    dir: V2,
     dist: f64,
     depth: usize,
     chain: &mut [usize; MAX_PUSH_DEPTH + 1],
@@ -894,58 +1079,78 @@ fn push_entry(
         return 0.0;
     }
     chain[depth + 1] = idx;
-    let start = entries[idx].body.center;
+    let start = entries[idx].center;
     let my_id = entries[idx].id;
     let mut remaining_dist = dist;
-    let mut local_candidates: Vec<usize> = Vec::new();
+    let config = mover_config();
 
     for _ in 0..MAX_CONTACTS {
         if remaining_dist <= 0.0 {
             break;
         }
         let delta = dir * remaining_dist;
-        let query_aabb = entries[idx].aabb.swept(delta).expanded(TOUCH);
-        broadphase.query(query_aabb, idx, &mut local_candidates);
-
-        let body = entries[idx].body;
-        let mut block: Option<(f64, V, usize, bool)> = None;
-        for &other_idx in &local_candidates {
-            if entries[other_idx].trigger || is_ancestor_or_descendant(entries, idx, other_idx) {
-                continue;
-            }
-            let other_body = &entries[other_idx].body;
-            let (hit, started_inside) = if shapes::gap(&body, other_body) < 0.0 {
-                let normal = shapes::normal(&body, other_body);
-                ((delta.dot(normal) < 0.0).then_some((0.0, normal)), true)
-            } else {
-                (shapes::sweep(&body, delta, other_body), false)
-            };
-            if let Some((t, normal)) = hit
-                && block.is_none_or(|(first, ..)| t < first)
-            {
-                block = Some((t, normal, other_idx, started_inside));
-            }
+        let pos_f = entries[idx].center.to_vec2();
+        let delta_f = delta.to_vec2();
+        if !pos_f.is_finite() || !delta_f.is_finite() || !(pos_f + delta_f).is_finite() {
+            break;
         }
+        let shape = entries[idx].shape;
+        let (moved_f, hit) = {
+            let filter = FilteredWorld {
+                set: collider_set,
+                entries,
+                exclude: idx,
+            };
+            match move_and_collide(&shape, pos_f, delta_f, &filter, ALL_LAYERS, &config) {
+                Ok(result) => result,
+                Err(_) => break,
+            }
+        };
 
-        let travelled = delta * block.map_or(1.0, |(t, ..)| t);
-        record_triggers(entries, idx, travelled, &local_candidates, contacts);
-
-        let Some((t, normal, obs_idx, started_inside)) = block else {
-            shift_entry(entries, broadphase, idx, delta);
+        let Some(hit) = hit else {
+            if delta_f != Vec2::ZERO && moved_f == Vec2::ZERO {
+                break;
+            }
+            record_triggers(entries, collider_set, trigger_indices, idx, delta, contacts);
+            shift_entry(entries, collider_set, idx, delta);
             break;
         };
 
+        let obs_idx = hit.id as usize;
+        let fallback = (-delta).unit().unwrap_or(V2::new(0.0, 1.0));
+        let raw_t = f64::from(hit.t).clamp(0.0, 1.0);
+        let raw_normal = unit_from_f32(hit.normal, fallback);
+        let (t, normal) =
+            refine_round_contact(&entries[idx], &entries[obs_idx], delta, raw_t, raw_normal);
+        let travelled = delta * t;
+
+        record_triggers(
+            entries,
+            collider_set,
+            trigger_indices,
+            idx,
+            travelled,
+            contacts,
+        );
         record(contacts, my_id, entries[obs_idx].id, normal);
 
+        let started_inside = hit.t == 0.0
+            && planar::manifold(&planar_body(&entries[obs_idx]), &planar_body(&entries[idx]))
+                .is_some_and(|m| m.depth > 0.0);
+
         let in_chain = chain[..=(depth + 1)].contains(&obs_idx);
-        if !started_inside && !in_chain && entries[obs_idx].has_motion && depth + 1 < MAX_PUSH_DEPTH
+        if !started_inside
+            && !in_chain
+            && entries[obs_idx].has_motion
+            && depth + 1 < MAX_PUSH_DEPTH
         {
             let rem_vec = delta * (1.0 - t);
             let into_obs = (-rem_vec.dot(normal)).max(0.0);
             if into_obs > 0.0 {
                 let obs_pushed = push_entry(
                     entries,
-                    broadphase,
+                    collider_set,
+                    trigger_indices,
                     obs_idx,
                     -normal,
                     into_obs + SKIN,
@@ -954,56 +1159,146 @@ fn push_entry(
                     contacts,
                 );
                 if obs_pushed > SKIN {
-                    if travelled != V::ZERO {
-                        shift_entry(entries, broadphase, idx, travelled);
+                    if travelled != V2::ZERO {
+                        shift_entry(entries, collider_set, idx, travelled);
                     }
                     remaining_dist *= 1.0 - t;
                     continue;
                 } else if obs_pushed > 0.0 {
                     let step_delta = travelled + normal * (SKIN - obs_pushed);
                     if step_delta.dot(dir) > 0.0 {
-                        shift_entry(entries, broadphase, idx, step_delta);
+                        shift_entry(entries, collider_set, idx, step_delta);
                     }
                     break;
                 }
             }
         }
 
-        let step_delta = travelled + normal * SKIN;
+        let step_delta = V2::from_vec2(moved_f);
         if step_delta.dot(dir) > 0.0 {
-            shift_entry(entries, broadphase, idx, step_delta);
+            shift_entry(entries, collider_set, idx, step_delta);
         }
         break;
     }
 
     chain[depth + 1] = usize::MAX;
-    (entries[idx].body.center - start).dot(dir).max(0.0)
+    (entries[idx].center - start).dot(dir).max(0.0)
+}
+
+fn check_trigger_pair(
+    entries: &[Entry],
+    idx: usize,
+    other_idx: usize,
+    col_other: &Collider<Vec2>,
+    travelled: V2,
+    travelled_f: Vec2,
+    contacts: &mut Contacts,
+) {
+    let me_id = entries[idx].id;
+    if let Some(normal) =
+        contact_normal_within(&entries[idx], &entries[other_idx], col_other, TOUCH, false)
+    {
+        record(contacts, me_id, entries[other_idx].id, normal);
+        return;
+    }
+    if travelled_f != Vec2::ZERO {
+        let solid_sensor = [Collider {
+            kind: ColliderKind::Solid,
+            ..*col_other
+        }];
+        if let Ok(Some(hit)) = cast(
+            &entries[idx].shape,
+            entries[idx].center.to_vec2(),
+            travelled_f,
+            &solid_sensor[..],
+            ALL_LAYERS,
+        ) {
+            let fallback = (-travelled).unit().unwrap_or(V2::new(0.0, 1.0));
+            record(
+                contacts,
+                me_id,
+                entries[other_idx].id,
+                unit_from_f32(hit.normal, fallback),
+            );
+        }
+    }
 }
 
 fn record_triggers(
     entries: &[Entry],
+    collider_set: &ColliderSet<Vec2>,
+    trigger_indices: &[usize],
     idx: usize,
-    travelled: V,
-    candidates: &[usize],
+    travelled: V2,
     contacts: &mut Contacts,
 ) {
     let me_trigger = entries[idx].trigger;
-    let me_id = entries[idx].id;
-    let body = &entries[idx].body;
-    for &other_idx in candidates {
-        if !(me_trigger || entries[other_idx].trigger) {
-            continue;
-        }
-        let other_body = &entries[other_idx].body;
-        let normal = if shapes::gap(body, other_body) <= TOUCH {
-            Some(shapes::normal(body, other_body))
-        } else {
-            shapes::sweep(body, travelled, other_body).map(|(_, normal)| normal)
-        };
-        if let Some(normal) = normal {
-            record(contacts, me_id, entries[other_idx].id, normal);
-        }
+    if !me_trigger && trigger_indices.is_empty() {
+        return;
     }
+    let pos_f = entries[idx].center.to_vec2();
+    let half = entries[idx].half_extents;
+    let travelled_f = travelled.to_vec2();
+    let pad = Vec2::splat(TOUCH as f32);
+    let start_min = pos_f - half;
+    let start_max = pos_f + half;
+    let query_min = start_min.min(start_min + travelled_f) - pad;
+    let query_max = start_max.max(start_max + travelled_f) + pad;
+
+    if !me_trigger && trigger_indices.len() <= DIRECT_TRIGGER_SCAN_LIMIT {
+        for &other_idx in trigger_indices {
+            if other_idx == idx {
+                continue;
+            }
+            let other = &entries[other_idx];
+            let other_pos = other.center.to_vec2();
+            if !aabb_overlaps(
+                query_min,
+                query_max,
+                other_pos - other.half_extents,
+                other_pos + other.half_extents,
+            ) {
+                continue;
+            }
+            let col_other = Collider::new(other_idx as u64, other.shape, other_pos)
+                .with_kind(ColliderKind::Sensor);
+            check_trigger_pair(
+                entries,
+                idx,
+                other_idx,
+                &col_other,
+                travelled,
+                travelled_f,
+                contacts,
+            );
+        }
+        return;
+    }
+
+    let _ = collider_set.colliders_near(query_min, query_max, &mut |col_other| {
+        let other_idx = col_other.id as usize;
+        if other_idx == idx || !(me_trigger || entries[other_idx].trigger) {
+            return;
+        }
+        let half_j = entries[other_idx].half_extents;
+        if !aabb_overlaps(
+            query_min,
+            query_max,
+            col_other.position - half_j,
+            col_other.position + half_j,
+        ) {
+            return;
+        }
+        check_trigger_pair(
+            entries,
+            idx,
+            other_idx,
+            col_other,
+            travelled,
+            travelled_f,
+            contacts,
+        );
+    });
 }
 
 /// Rewrite each collider's `touching` and send `collision` for each pair
@@ -1085,47 +1380,110 @@ fn update_touching(
     }
 }
 
+/// Pre-check that the rotated rectangle passes `sgl_physics::Convex::polygon`'s
+/// strict counter-clockwise convexity validation in `f32` so degenerate or
+/// ultra-thin rotated boxes never panic.
+fn is_strictly_convex_rotated_rect(hx: f32, hy: f32, cos: f32, sin: f32) -> bool {
+    if !(hx > 0.0 && hy > 0.0 && hx.is_finite() && hy.is_finite()) {
+        return false;
+    }
+    let scale = cos.abs().max(sin.abs());
+    if scale == 0.0 || !scale.is_finite() {
+        return false;
+    }
+    let (nc, ns) = (cos / scale, sin / scale);
+    let len = (nc * nc + ns * ns).sqrt();
+    if len == 0.0 || !len.is_finite() {
+        return false;
+    }
+    let (c, s) = (nc / len, ns / len);
+    let raw = [
+        Vec2::new(-hx, -hy),
+        Vec2::new(hx, -hy),
+        Vec2::new(hx, hy),
+        Vec2::new(-hx, hy),
+    ];
+    let mut pts = [Vec2::ZERO; 4];
+    for (dst, p) in pts.iter_mut().zip(raw) {
+        let turned = Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y);
+        if !turned.is_finite() {
+            return false;
+        }
+        *dst = turned;
+    }
+    (0..4).all(|i| {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let edge = b - a;
+        (0..4).filter(|&j| j != i && j != (i + 1) % 4).all(|j| {
+            let to = pts[j] - a;
+            edge.x * to.y - edge.y * to.x > 0.0
+        })
+    })
+}
+
 fn build_entry(
     id: EntityId,
     world_place: Place,
     parent_place: Place,
     col_vals: &[Value],
     has_motion: bool,
-    velocity: V,
+    velocity: V2,
     fields: FieldIndices,
 ) -> Option<Entry> {
-    let scale = V::new(world_place.scale.x.abs(), world_place.scale.y.abs());
+    if !world_place.position.is_finite() || !world_place.position.to_vec2().is_finite() {
+        return None;
+    }
+    let scale = V2::new(world_place.scale.x.abs(), world_place.scale.y.abs());
     let radius = col_vals
         .get(fields.collider_radius)
         .and_then(Value::as_f64)
         .unwrap_or_default();
     let shape = if radius > 0.0 {
-        Shape::Circle {
-            radius: radius * scale.x.max(scale.y),
+        let r = (radius * scale.x.max(scale.y)) as f32;
+        if !(r > 0.0 && r.is_finite()) {
+            return None;
         }
+        Shape::Ball { radius: r }
     } else {
         let (sx, sy) = col_vals
             .get(fields.collider_size)
             .and_then(Value::as_vec2)
             .unwrap_or_default();
-        Shape::box_with_rotation(
-            V::new(sx.abs() * scale.x, sy.abs() * scale.y) * 0.5,
-            world_place.rotation,
-        )
+        let hx = (sx.abs() * scale.x * 0.5) as f32;
+        let hy = (sy.abs() * scale.y * 0.5) as f32;
+        if !hx.is_finite() || !hy.is_finite() || (hx <= 0.0 && hy <= 0.0) {
+            return None;
+        }
+        let rot = if world_place.rotation.is_finite() {
+            world_place.rotation
+        } else {
+            0.0
+        };
+        if rot == 0.0 {
+            Shape::Box {
+                half: Vec2::new(hx, hy),
+            }
+        } else {
+            let (sin64, cos64) = rot.sin_cos();
+            let (cos, sin) = (cos64 as f32, sin64 as f32);
+            if is_strictly_convex_rotated_rect(hx, hy, cos, sin) {
+                let corners = [
+                    Vec2::new(-hx, -hy),
+                    Vec2::new(hx, -hy),
+                    Vec2::new(hx, hy),
+                    Vec2::new(-hx, hy),
+                ];
+                Shape::Convex(Convex::polygon(&corners, cos, sin))
+            } else {
+                Shape::Box {
+                    half: Vec2::new(hx, hy),
+                }
+            }
+        }
     };
-    let sized = match shape {
-        Shape::Circle { radius } => radius > 0.0 && radius.is_finite(),
-        Shape::Box { half, .. } => half != V::ZERO && half.is_finite(),
-    };
-    if !sized {
-        return None;
-    }
-    let body = Body {
-        center: world_place.position,
-        shape,
-    };
-    let aabb = Aabb::from_body(&body);
-    if !aabb.is_finite() {
+    let half_extents = shape.half_extents();
+    if !half_extents.is_finite() {
         return None;
     }
     let trigger = col_vals
@@ -1138,14 +1496,15 @@ fn build_entry(
         .unwrap_or_default();
     Some(Entry {
         id,
-        body,
-        aabb,
+        center: world_place.position,
+        shape,
+        half_extents,
         trigger,
         bounce,
         has_motion,
         velocity,
         velocity_dirty: false,
-        world_delta: V::ZERO,
+        world_delta: V2::ZERO,
         parent_rotation: parent_place.rotation,
         parent_scale: parent_place.scale,
         descendants: Vec::new(),
@@ -1159,7 +1518,7 @@ fn local_place_from_entity(entity: &crate::world::Entity, fields: FieldIndices) 
     let position = vals
         .get(fields.transform_position)
         .and_then(Value::as_vec2)
-        .map_or(V::ZERO, |(x, y)| V::new(x, y));
+        .map_or(V2::ZERO, |(x, y)| V2::new(x, y));
     let rotation = vals
         .get(fields.transform_rotation)
         .and_then(Value::as_f64)
@@ -1167,7 +1526,7 @@ fn local_place_from_entity(entity: &crate::world::Entity, fields: FieldIndices) 
     let scale = vals
         .get(fields.transform_scale)
         .and_then(Value::as_vec2)
-        .map_or(V::new(1.0, 1.0), |(x, y)| V::new(x, y));
+        .map_or(V2::new(1.0, 1.0), |(x, y)| V2::new(x, y));
     Place {
         position,
         rotation,
@@ -1234,13 +1593,13 @@ fn collect_descendant_entries(
 fn apply_translation(
     world: &mut World,
     id: EntityId,
-    delta: V,
+    delta: V2,
     parent_rotation: f64,
-    parent_scale: V,
+    parent_scale: V2,
     fields: FieldIndices,
 ) {
     let turned = delta.rotated(-parent_rotation);
-    let local_delta = V::new(turned.x / parent_scale.x, turned.y / parent_scale.y);
+    let local_delta = V2::new(turned.x / parent_scale.x, turned.y / parent_scale.y);
     if !local_delta.is_finite() {
         return;
     }
@@ -1276,7 +1635,7 @@ fn apply_translation(
     }
 }
 
-fn set_velocity(world: &mut World, id: EntityId, velocity: V, fields: FieldIndices) {
+fn set_velocity(world: &mut World, id: EntityId, velocity: V2, fields: FieldIndices) {
     if !velocity.is_finite() {
         return;
     }
@@ -1293,5 +1652,21 @@ fn set_velocity(world: &mut World, id: EntityId, velocity: V, fields: FieldIndic
     };
     if let Some(slot) = vals.get_mut(fields.motion_velocity) {
         *slot = Value::Vec2(velocity.x, velocity.y);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_rect_convexity_guard_rejects_degenerate_and_accepts_valid_obbs() {
+        let (sin, cos) = std::f32::consts::FRAC_PI_4.sin_cos();
+        assert!(is_strictly_convex_rotated_rect(10.0, 4.0, cos, sin));
+        assert!(!is_strictly_convex_rotated_rect(0.0, 4.0, cos, sin));
+        assert!(!is_strictly_convex_rotated_rect(10.0, 0.0, cos, sin));
+        assert!(!is_strictly_convex_rotated_rect(1e-25, 1e-25, cos, sin));
+        assert!(!is_strictly_convex_rotated_rect(10.0, 4.0, 0.0, 0.0));
+        assert!(!is_strictly_convex_rotated_rect(f32::NAN, 4.0, cos, sin));
     }
 }
