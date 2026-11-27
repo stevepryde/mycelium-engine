@@ -2,9 +2,11 @@
 //!
 //! Each `pub fn test_<name>()` runs in a world of its own, made new for it
 //! from the game's content and holding nothing but the bare root entity
-//! until the test puts something in. The test drives that world through
-//! the test host API: the host API a handler has, with every request
-//! carried out at once, plus stepping, input, the seed and assertions.
+//! until the test puts something in (or calls `boot_game()` to boot the
+//! configured `root` prefab and `start_scene` like a standalone launch). The
+//! test drives that world through the test host API: the host API a handler
+//! has, with every request carried out at once, plus booting, stepping,
+//! input, the seed and assertions.
 //!
 //! A test that calls `step` is one more script on the native stack than a
 //! game ever has: the test, a handler and the answers nested inside it. All
@@ -36,6 +38,11 @@ const MAX_STEPS: i64 = 100_000;
 
 /// What a test can call on top of [`HOST_API`].
 pub const TEST_API: &[HostFunction] = &[
+    HostFunction {
+        name: "boot_game",
+        signature: "boot_game()",
+        description: "Boot the configured game as a standalone launch does: build the `root` prefab on `root()`, load `start_scene`, and queue their startup events. Call before spawning entities or loading a scene.",
+    },
     HostFunction {
         name: "step",
         signature: "step(n?)",
@@ -318,6 +325,11 @@ impl TestHost<'_> {
             Err(NyblError::fatal(message, line))
         };
         Some(match (name, args) {
+            ("boot_game", []) => self
+                .world
+                .boot_project()
+                .map(|()| Nv::None)
+                .map_err(|problem| NyblError::runtime(problem, line)),
             ("step", []) => {
                 self.world.step();
                 Ok(Nv::None)

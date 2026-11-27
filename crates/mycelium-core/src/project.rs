@@ -289,11 +289,68 @@ impl World {
             failed.entry(file).or_default().push(problem);
         }
 
-        let start = start && self.role.is_authority();
+        if start {
+            self.start_project();
+        } else if self.role.is_authority() {
+            // Bare world (game tests): local player is present and its
+            // `player_joined` is delivered on the first step unless
+            // `boot_project` boots the game first.
+            for player in self.players().collect::<Vec<_>>() {
+                self.announce(crate::defs::PLAYER_JOINED, player);
+            }
+        }
+
+        self.report_failures(&failed, |_| true);
+        self.report_cycles(&BTreeSet::new(), &BTreeSet::new());
+        let clean = failed.is_empty();
+        self.stale = failed;
+        clean
+    }
+
+    /// Boot the configured game on a fresh bare world, as
+    /// [`World::load_project`] does: build the `root` prefab onto
+    /// [`World::root`], load `start_scene`, and queue their startup events
+    /// ahead of initial `player_joined` events.
+    ///
+    /// Refused if this world is not authoritative, has already been booted,
+    /// or is no longer bare (a scene is loaded, entities were created, the
+    /// root entity was modified, steps have run, or players/events changed).
+    pub fn boot_project(&mut self) -> Result<(), String> {
+        if !self.role.is_authority() {
+            return Err("a client cannot boot the game: its entities are the server's".to_string());
+        }
+        if self.booted {
+            return Err(
+                "boot_game() was already called; call it once on a fresh test world before spawning or loading a scene"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = self.non_bare_reason() {
+            return Err(format!(
+                "boot_game() must be called on a fresh test world before spawning or loading a scene ({reason})"
+            ));
+        }
+        // Drop the initial bare-world `player_joined` announcement(s) so
+        // `start_project` queues them behind `spawned` and `scene_loaded`,
+        // matching standalone startup (`load_project`) identically.
+        self.state.queue.clear();
+        self.start_project();
+        Ok(())
+    }
+
+    /// Build the configured `root` prefab onto `world.root()`, load
+    /// `start_scene`, and queue `player_joined` for initial players behind
+    /// their startup events. Shared by [`World::load_project`] and
+    /// [`World::boot_project`].
+    fn start_project(&mut self) {
+        if !self.role.is_authority() {
+            return;
+        }
+        self.booted = true;
         let usable = |prefab: &Option<String>| {
             prefab
                 .clone()
-                .filter(|prefab| start && self.defs.prefabs.contains_key(prefab))
+                .filter(|prefab| self.defs.prefabs.contains_key(prefab))
         };
         let (root, scene) = (
             usable(&self.defs.settings.root),
@@ -308,17 +365,73 @@ impl World {
         }
         // The players a world starts with have joined a game that is there
         // to hear it. On a client no player joins: its own is the server's.
-        if self.role.is_authority() {
-            for player in self.players().collect::<Vec<_>>() {
-                self.announce(crate::defs::PLAYER_JOINED, player);
-            }
+        for player in self.players().collect::<Vec<_>>() {
+            self.announce(crate::defs::PLAYER_JOINED, player);
         }
+    }
 
-        self.report_failures(&failed, |_| true);
-        self.report_cycles(&BTreeSet::new(), &BTreeSet::new());
-        let clean = failed.is_empty();
-        self.stale = failed;
-        clean
+    /// Why this world is no longer a fresh bare world suitable for
+    /// [`World::boot_project`], or `None` if it is still bare.
+    fn non_bare_reason(&self) -> Option<&'static str> {
+        if self.state.tick != 0 {
+            return Some("the world has already stepped");
+        }
+        if self.state.scene.is_some()
+            || self.state.scene_name.is_some()
+            || self.state.pending_scene.is_some()
+        {
+            return Some("a scene is already loaded");
+        }
+        if self.state.entities.len() != 1 || self.state.next_id != 2 {
+            return Some("entities have already been created");
+        }
+        let Some(root) = self.state.entities.get(&self.state.root) else {
+            return Some("root entity is missing");
+        };
+        if !root.components.is_empty()
+            || !root.behaviours.is_empty()
+            || !root.children.is_empty()
+            || root.prefab.is_some()
+            || root.name.is_some()
+            || !root.visible
+            || !root.enabled
+            || root.persistent
+            || root.removing
+        {
+            return Some("root entity has already been modified");
+        }
+        let expected_players: Vec<crate::value::PlayerId> = self.local.into_iter().collect();
+        if self.state.players.len() != expected_players.len()
+            || !expected_players.iter().all(|id| {
+                self.state
+                    .players
+                    .get(id)
+                    .is_some_and(|player| player.actions.is_empty())
+            })
+        {
+            return Some("players or input actions have already been modified");
+        }
+        let expected_queue_len = if self.defs.handled(crate::defs::PLAYER_JOINED, self.role) {
+            expected_players.len()
+        } else {
+            0
+        };
+        let queue_matches = self.state.queue.len() == expected_queue_len
+            && self
+                .state
+                .queue
+                .iter()
+                .zip(&expected_players)
+                .all(|(event, player)| {
+                    event.name == crate::defs::PLAYER_JOINED
+                        && event.target == crate::step::Target::Broadcast
+                        && event.payload == [crate::value::Value::Int(i64::from(player.0))]
+                        && event.link.is_none()
+                });
+        if !queue_matches {
+            return Some("events have already been queued");
+        }
+        None
     }
 
     /// Queue the reports in `failed` whose file `wanted` picks, each once.

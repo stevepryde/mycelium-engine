@@ -394,7 +394,10 @@ pub fn test_the_paddle_sends_the_ball_up() {
 - **Each test runs in a new world** built from the content on disk,
   holding only a bare root entity: the `root` prefab is not built and
   `start_scene` is not loaded. Put in what the test needs with `spawn` or
-  `load_scene`. Nothing carries over between tests.
+  `load_scene`, or call `boot_game()` on a fresh test world to boot the
+  configured `root` prefab on `root()`, load `start_scene`, and queue their
+  startup events just as a standalone launch does. Nothing carries over
+  between tests.
 - Every test world starts from seed 1, so a test gives the same result every
   run. `seed(n)` restarts the random stream from `n`.
 - A test takes no parameters. Helpers are plain `fn`; any other `pub fn` is
@@ -420,6 +423,7 @@ Test-only functions:
 
 | Function | Does |
 | --- | --- |
+| `boot_game()` | Boots the configured game like a standalone launch: builds the `root` prefab on `root()`, loads `start_scene`, and queues their startup events ahead of `player_joined`. Call on a fresh test world (optionally after `seed(n)`) before spawning or loading a scene. |
 | `step(n?)` | Advances the world by `n` steps (1 to 100,000; default 1). |
 | `set_action(action, held, value?, player?)` | Sets a declared input action as a player would. `value` defaults to 1 when held, 0 when not; `player` to 1. |
 | `join_player() -> Int` | Adds a player, as a connection to a server does, and returns its number. |

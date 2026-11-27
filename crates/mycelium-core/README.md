@@ -795,8 +795,10 @@ pub fn test_holding_up_climbs() {
 - **Each test runs in a world of its own**, made new for it from the game's
   content. It holds the bare root entity and nothing else: the `root`
   prefab is not built and `start_scene` is not loaded. The test puts in
-  what it needs with `spawn` or `load_scene`. Nothing carries over from one
-  test to the next.
+  what it needs with `spawn` or `load_scene`, or calls `boot_game()` on the
+  fresh world to boot the configured `root` prefab onto `root()` and load
+  `start_scene` exactly as a standalone launch does. Nothing carries over
+  from one test to the next.
 - The world is standalone: every behaviour runs, whatever its side. One
   whose side is not `authority` is refused there what it is refused on a
   client (see Multiplayer), so a test catches it. The world has the local
@@ -839,6 +841,7 @@ On top of that (`TEST_API`):
 
 | Function | Does |
 | --- | --- |
+| `boot_game()` | Boots the configured game as a standalone launch does: builds the `root` prefab on `root()`, loads `start_scene`, and queues their startup events ahead of `player_joined`. Must be called on a fresh test world (optionally after `seed(n)`) before spawning entities or loading a scene. |
 | `step(n?)` | Advances the world by `n` fixed steps, from 1 to 100,000; one if left out. |
 | `set_action(action, held, value?, player?)` | Sets an input action declared in `game.ron`, as the client does. `value`, from 0 to 1, defaults to 1 when held and 0 when not; `player` to the local player, 1. |
 | `join_player() -> Int` | Adds a player, as a connection to a server does, and returns its number. |

@@ -729,6 +729,9 @@ pub struct World {
     pub(crate) replica: Option<Replica>,
     /// On a client: why it cannot take a delta and waits for a snapshot.
     pub(crate) awaiting: Option<String>,
+    /// Whether this world has run project startup (`load_project` or
+    /// `boot_project`).
+    pub(crate) booted: bool,
 }
 
 impl World {
@@ -786,6 +789,7 @@ impl World {
             resync: false,
             replica: None,
             awaiting: (role == Role::Client).then(|| crate::replication::NO_SNAPSHOT.to_string()),
+            booted: false,
         };
         crate::builtins::install(&mut world);
         world

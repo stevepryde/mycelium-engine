@@ -3,7 +3,7 @@
 mod common;
 
 use common::{load_clean, source};
-use mycelium_core::{DiagnosticKind, TestReport, TestResult, run_tests};
+use mycelium_core::{DiagnosticKind, TEST_API, TestReport, TestResult, Value, World, run_tests};
 use serde_json::json;
 
 /// A game with a paddle that climbs at 120 units a second while `up` is
@@ -549,4 +549,347 @@ pub fn test_not_near() {
     assert!(nested.contains("`position.y`"), "{nested}");
     let far = message(&report, "test_not_near");
     assert!(far.contains("`y`") && !far.contains("`x`"), "{far}");
+}
+
+/// A title-to-gameplay game with a configured `root` controller prefab and
+/// `start_scene`, used to verify `boot_game()` matches standalone `load_project`.
+const BOOT_GAME: &[(&str, &str)] = &[
+    (
+        "game.ron",
+        r#"(
+            root: "route",
+            start_scene: "title",
+            tick_rate: 60,
+            actions: (confirm: ["Enter"]),
+        )"#,
+    ),
+    (
+        "route.component.ron",
+        r#"(fields: (
+            stage: (type: Str, default: "init"),
+            events: (type: List(Str)),
+            roll: (type: Int),
+            scene_id: (type: Entity),
+        ))"#,
+    ),
+    (
+        "marker.component.ron",
+        r#"(fields: (label: (type: Str)))"#,
+    ),
+    (
+        "route.behaviour.nybl",
+        r#"components("route")
+
+fn note(me, text) {
+    let events = me.route.events
+    events.push(text)
+    me.route.events = events
+    return me
+}
+
+pub fn on_spawned(me, event) {
+    let id = me.id
+    me.route.roll = random_int(0, 1000000)
+    return note(me, "root_spawned:{id}")
+}
+
+pub fn on_scene_loaded(me, event) {
+    let name = event.scene
+    me.route.stage = name
+    me.route.scene_id = scene()
+    return note(me, "scene_loaded:{name}")
+}
+
+pub fn on_player_joined(me, event) {
+    let player = event.player
+    return note(me, "player_joined:{player}")
+}
+
+pub fn on_action_pressed(me, event) {
+    let action = event.action
+    if action == "confirm" && me.route.stage == "title" {
+        load_scene("coast")
+        return note(me, "action:{action}")
+    }
+    return me
+}
+"#,
+    ),
+    (
+        "scene_banner.behaviour.nybl",
+        r#"components("marker")
+
+pub fn on_spawned(me, event) {
+    let id = me.id
+    let label = me.marker.label
+    let r = get(root(), "route")
+    let events = r.events
+    events.push("scene_spawned:{label}:{id}")
+    set(root(), "route", "events", events)
+    return me
+}
+"#,
+    ),
+    (
+        "route.prefab.ron",
+        r#"(
+            behaviours: ["route"],
+            children: [(components: (marker: (label: "hud")))],
+        )"#,
+    ),
+    (
+        "title.prefab.ron",
+        r#"(
+            components: (marker: (label: "title")),
+            behaviours: ["scene_banner"],
+            children: [(components: (marker: (label: "logo")))],
+        )"#,
+    ),
+    (
+        "coast.prefab.ron",
+        r#"(
+            components: (marker: (label: "coast")),
+            behaviours: ["scene_banner"],
+        )"#,
+    ),
+];
+
+/// Issue #50: `boot_game()` boots the configured `root` prefab onto `root()`,
+/// loads `start_scene`, and queues startup events identically to a standalone
+/// `World::load_project` launch, while leaving tests that omit `boot_game()`
+/// in the existing bare-world default.
+#[test]
+fn boot_game_matches_standalone_load_project_and_keeps_bare_default() {
+    assert!(TEST_API.iter().any(|f| f.name == "boot_game"));
+
+    // Run the standalone reference with seed 1 (default test seed) and seed 42.
+    let run_standalone = |seed: u64| {
+        let mut world = World::new(seed);
+        let clean = world.load_project(&source(BOOT_GAME));
+        assert!(clean, "{:?}", world.drain_diagnostics());
+        assert_eq!(world.drain_diagnostics(), []);
+        let root_id = world.root();
+        let initial_scene = world.scene().unwrap();
+        world.step();
+        world.set_action("confirm", true, 1.0);
+        world.step();
+        // `load_scene("coast")` requested in tick 2 takes effect at start of tick 3.
+        world.step();
+        assert_eq!(world.drain_diagnostics(), []);
+        let events: Vec<String> = world
+            .field(root_id, "route", "events")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let roll = match world.field(root_id, "route", "roll").unwrap() {
+            Value::Int(n) => *n,
+            other => panic!("expected int roll, got {other:?}"),
+        };
+        let stage = world
+            .field(root_id, "route", "stage")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        let final_scene = world.scene().unwrap();
+        (root_id.0, initial_scene.0, final_scene.0, stage, roll, events)
+    };
+
+    let (root_id, init_scene, final_scene, stage, roll_1, events_1) = run_standalone(1);
+    let (_, _, _, _, roll_42, events_42) = run_standalone(42);
+    assert_eq!(root_id, 1);
+    assert_eq!(stage, "coast");
+    assert_ne!(roll_1, roll_42);
+    assert_eq!(
+        events_1,
+        vec![
+            "root_spawned:1".to_string(),
+            format!("scene_spawned:title:{init_scene}"),
+            "scene_loaded:title".to_string(),
+            "player_joined:1".to_string(),
+            "action:confirm".to_string(),
+            format!("scene_spawned:coast:{final_scene}"),
+            "scene_loaded:coast".to_string(),
+        ]
+    );
+    assert_eq!(events_42, events_1);
+
+    let events_nybl: String = events_1
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let test_file = format!(
+        r#"pub fn test_bare_default_unchanged() {{
+    assert_eq(root(), 1)
+    assert_eq(get(root(), "route"), none)
+    assert_eq(scene(), none)
+    assert_eq(children(root()), [])
+    step()
+    assert_eq(get(root(), "route"), none)
+}}
+
+pub fn test_boot_game_matches_standalone() {{
+    boot_game()
+    assert_eq(root(), {root_id})
+    assert_eq(scene(), {init_scene})
+    assert_eq(get(root(), "route").stage, "init")
+    assert_eq(get(root(), "route").events, [])
+
+    step()
+    assert_eq(get(root(), "route").stage, "title")
+    assert_eq(get(root(), "route").scene_id, {init_scene})
+    assert_eq(get(root(), "route").roll, {roll_1})
+
+    set_action("confirm", true)
+    step()
+    step()
+    assert_eq(scene(), {final_scene})
+    assert_eq(get(root(), "route").stage, "coast")
+    assert_eq(get(root(), "route").scene_id, {final_scene})
+    assert_eq(get(root(), "route").events, [{events_nybl}])
+}}
+
+pub fn test_seed_before_boot_game() {{
+    seed(42)
+    boot_game()
+    step()
+    assert_eq(get(root(), "route").roll, {roll_42})
+    set_action("confirm", true)
+    step(2)
+    assert_eq(get(root(), "route").stage, "coast")
+    assert_eq(get(root(), "route").events, [{events_nybl}])
+}}
+"#
+    );
+
+    let files: Vec<(&str, &str)> = BOOT_GAME
+        .iter()
+        .copied()
+        .chain([("boot.test.nybl", test_file.as_str())])
+        .collect();
+    let report = run_tests(&source(&files), None);
+    assert_eq!(report.problems, []);
+    assert_eq!(report.content, []);
+    assert_eq!(report.tests.len(), 3);
+    for test in &report.tests {
+        assert_eq!(test.failure, None, "{}", test.name);
+        assert_eq!(test.diagnostics, [], "{}", test.name);
+    }
+}
+
+/// Issue #50: `boot_game()` succeeds gracefully when `root` and/or `start_scene`
+/// are omitted from `game.ron`, and still rejects a second `boot_game()` call.
+#[test]
+fn boot_game_handles_omitted_root_and_start_scene() {
+    let cases = [
+        ("neither", "()", false, false),
+        ("root_only", r#"(root: "session")"#, true, false),
+        ("scene_only", r#"(start_scene: "court")"#, false, true),
+    ];
+
+    for (label, game_ron, has_root, has_scene) in cases {
+        let test_src = format!(
+            r#"pub fn test_boot() {{
+    boot_game()
+    assert_eq(get(root(), "transform") != none, {has_root})
+    assert_eq(scene() != none, {has_scene})
+    step()
+    let again = try_call(fn() {{ boot_game() }})
+    assert(again.is_err(), "second boot_game() must fail")
+}}
+
+pub fn test_double_boot_without_step() {{
+    boot_game()
+    let again = try_call(fn() {{ boot_game() }})
+    assert(again.is_err(), "second boot_game() must fail even before stepping")
+}}
+"#
+        );
+        let files = [
+            ("game.ron", game_ron),
+            ("session.prefab.ron", "(components: (transform: ()))"),
+            ("court.prefab.ron", "(components: (transform: ()))"),
+            ("omitted.test.nybl", test_src.as_str()),
+        ];
+        let report = run_tests(&source(&files), None);
+        assert_eq!(report.problems, [], "{label}");
+        assert_eq!(report.content, [], "{label}");
+        for test in &report.tests {
+            assert_eq!(test.failure, None, "{label}: {}", test.name);
+        }
+    }
+}
+
+/// Issue #50: `boot_game()` fails with a clear runtime error if called twice,
+/// with arguments, or after the world is no longer bare (spawning, loading a
+/// scene, stepping, setting actions, or queuing events).
+#[test]
+fn boot_game_refuses_non_bare_world_and_misuse() {
+    let report = run(
+        &[(
+            "misuse.test.nybl",
+            r#"pub fn test_twice() {
+    boot_game()
+    boot_game()
+}
+
+pub fn test_after_spawn() {
+    spawn("paddle")
+    boot_game()
+}
+
+pub fn test_after_load_scene() {
+    load_scene("court")
+    boot_game()
+}
+
+pub fn test_after_step() {
+    step()
+    boot_game()
+}
+
+pub fn test_after_set_action() {
+    set_action("up", true)
+    boot_game()
+}
+
+pub fn test_after_send() {
+    send("shove", {"by": 1.0})
+    boot_game()
+}
+
+pub fn test_with_args() {
+    boot_game(1)
+}
+"#,
+        )],
+        None,
+    );
+
+    assert_eq!(report.problems, []);
+    let expected = [
+        ("misuse::test_twice", 3, "boot_game()"),
+        ("misuse::test_after_spawn", 8, "fresh test world"),
+        ("misuse::test_after_load_scene", 13, "fresh test world"),
+        ("misuse::test_after_step", 18, "fresh test world"),
+        ("misuse::test_after_set_action", 23, "fresh test world"),
+        ("misuse::test_after_send", 28, "fresh test world"),
+        ("misuse::test_with_args", 32, "usage: boot_game()"),
+    ];
+    for (name, line, needle) in expected {
+        let test = named(&report, name);
+        assert!(!test.passed, "{name} should fail");
+        let failure = test.failure.as_ref().unwrap();
+        assert_eq!(failure.line, Some(line), "{name}: {failure:?}");
+        assert!(
+            failure.message.contains(needle),
+            "{name}: expected `{needle}` in `{}`",
+            failure.message
+        );
+    }
 }
