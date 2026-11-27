@@ -194,13 +194,17 @@ world has authority. The client samples and blends the clips. The
 - **Movement.** Every step, each entity with `motion` and `transform` moves
   by `velocity × dt()`. Velocity is in world space; the engine converts the
   move into the entity's own `transform.position`.
-- **Shapes.** A collider is centred on its entity and scaled by its world
-  scale (a circle by the larger axis). Rotation is ignored: boxes stay
-  axis-aligned.
-- **Solids.** A collider that is not a `trigger` is solid. A moving solid is
-  swept along its whole path each step, so it cannot pass through another
-  solid however fast it goes or however thin the other is. Where it would
-  hit, it stops just short of the surface (0.01 units) and then:
+- **Shapes.** A collider is centred on its entity, rotated by its world
+  rotation (box colliders become oriented boxes; circles are
+  rotation-invariant) and scaled by its world scale (a circle by the larger
+  axis).
+- **Solids.** A collider that is not a `trigger` is solid. Before movement
+  sweeps, overlapping solid pairs where at least one entity has `motion`
+  are separated cleanly (moving against static pushes the mover out; two
+  movers split separation evenly). A moving solid is then swept along its
+  whole path each step, so it cannot pass through another solid however
+  fast it goes or however thin the other is. Where it would hit, it stops
+  just short of the surface (0.01 units) and then:
   - with `bounce: true` its velocity is reflected off the surface, at the
     same speed, and it travels the rest of the step in the new direction;
     `motion.velocity` is updated.
@@ -209,17 +213,19 @@ world has authority. The client samples and blends the clips. The
     pressing against the surface until a script changes it.
 
   Up to 4 contacts are resolved per entity per step; time left after the
-  fourth is not travelled. An entity that starts a step overlapping a solid
-  is not pushed out; it is blocked only while moving deeper into it.
-- **What moves what.** Only an entity's own `motion` moves it. A moving
-  solid is blocked by every other solid, moving or not, and pushes nothing.
-  A solid without `motion` never moves: use one for walls and bricks.
+  fourth is not travelled.
+- **What moves what.** A solid without `motion` never moves: use one for
+  walls and bricks. A moving solid with `bounce: false` can push another
+  solid that has `motion` along the contact direction (recursively up to a
+  bounded chain depth), stopping cleanly if the pushed solid is pinned
+  against an obstacle. A bouncing solid reflects instead of pushing.
 - **Triggers.** A `trigger` reports contact with any collider its path
-  crosses, or that crosses it, and changes neither entity's movement.
-- **Contact.** Two colliders are in contact during a step when a moving one
-  hits, crosses or ends the step touching the other (within 0.02 units).
-  Only pairs where at least one has `motion` are checked: two colliders
-  without `motion` never report each other.
+  crosses, or that crosses it, never separates overlaps, and changes
+  neither entity's movement.
+- **Contact.** All enabled colliders are checked each step, including pairs
+  where neither entity has `motion`. Two colliders are in contact during a
+  step when a moving one hits or crosses the other, when a starting overlap
+  is separated, or when they end the step touching (within 0.02 units).
 - **Events.** `collision` is sent once per contact, when it starts: not
   again while the two stay in contact, and again after they part and meet
   once more. It goes to both entities, lower id first. `other` is the other

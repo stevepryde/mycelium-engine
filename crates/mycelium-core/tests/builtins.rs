@@ -1030,3 +1030,645 @@ pub fn answer_support_state(me, params) {
         serde_json::json!([])
     );
 }
+
+const HITS_COMPONENT: (&str, &str) = (
+    "hits.component.ron",
+    r#"(fields: (
+        count: (type: Int),
+        other: (type: Entity),
+        normal: (type: Vec2),
+    ))"#,
+);
+
+const HITS_BEHAVIOUR: (&str, &str) = (
+    "hits.behaviour.nybl",
+    r#"components("hits")
+pub fn on_collision(me, event) {
+    me.hits.count += 1
+    me.hits.other = event.other
+    me.hits.normal = event.normal
+    return me
+}
+"#,
+);
+
+/// Issue #39: A moving solid (`bounce: false`) pushes another moving solid
+/// (e.g. a paddle pushing a ball or a player pushing crates), and stops cleanly
+/// without clipping when the pushed chain hits a static wall.
+#[test]
+fn a_moving_solid_pushes_another_moving_solid_and_stops_at_walls() {
+    let mut world = common::load_clean(&[
+        HITS_COMPONENT,
+        HITS_BEHAVIOUR,
+        (
+            "paddle.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (0.0, 0.0)),
+                    motion: (velocity: (300.0, 0.0)),
+                    collider: (size: (16.0, 40.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "ball.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (20.0, 0.0)),
+                    motion: (velocity: (0.0, 0.0)),
+                    collider: (radius: 8.0, bounce: true),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "crate.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (50.0, 0.0)),
+                    motion: (velocity: (0.0, 0.0)),
+                    collider: (size: (16.0, 16.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "wall.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (100.0, 0.0)),
+                    collider: (size: (16.0, 100.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+    ]);
+
+    let paddle = world.spawn("paddle", None).unwrap();
+    let ball = world.spawn("ball", None).unwrap();
+    let crate_b = world.spawn("crate", None).unwrap();
+    let wall = world.spawn("wall", None).unwrap();
+
+    // Paddle starts at x=0 (right edge 8), ball at x=20 (left edge 12, right 28),
+    // crate at x=50 (left edge 42, right 58), wall at x=100 (left face 92).
+    // After 3 steps (15 units travel), paddle pushes the ball unhindered and the
+    // ball has not yet reached the crate (right edge ~39 < 42).
+    for _ in 0..3 {
+        step(&mut world);
+    }
+    let (px, _) = position(&world, paddle);
+    let (bx, _) = position(&world, ball);
+    assert!(
+        (px - 15.0).abs() < 0.05,
+        "paddle should not be held back by the ball: px={px}"
+    );
+    assert!(
+        bx >= px + 8.0 + 8.0 - 1e-6,
+        "ball must be pushed ahead of paddle without overlap: px={px}, bx={bx}"
+    );
+    assert_eq!(hits(&world, paddle).0, 1);
+    assert_eq!(hits(&world, paddle).1, Some(ball));
+    assert_eq!(hits(&world, ball).0, 1);
+    assert_eq!(hits(&world, ball).1, Some(paddle));
+
+    // After 2 more steps (25 units total), the pushed ball reaches and pushes the crate too.
+    for _ in 0..2 {
+        step(&mut world);
+    }
+    let (px, _) = position(&world, paddle);
+    let (cx, _) = position(&world, crate_b);
+    assert!((px - 25.0).abs() < 0.05, "chain push does not slow paddle: px={px}");
+    assert!(cx > 50.0, "crate was pushed forward: cx={cx}");
+    assert_eq!(hits(&world, ball).0, 2);
+    assert_eq!(hits(&world, ball).1, Some(crate_b));
+    assert_eq!(hits(&world, crate_b).0, 1);
+    assert_eq!(hits(&world, crate_b).1, Some(ball));
+
+    // Continue pushing until the ball pushes the crate against the wall at x=92.
+    for _ in 0..40 {
+        step(&mut world);
+        let (px, _) = position(&world, paddle);
+        let (bx, _) = position(&world, ball);
+        let (cx, _) = position(&world, crate_b);
+        assert!(cx + 8.0 <= 92.0 + 1e-6, "crate clipped wall: cx={cx}");
+        assert!(bx + 8.0 <= cx - 8.0 + 1e-6, "ball clipped crate: bx={bx}, cx={cx}");
+        assert!(px + 8.0 <= bx - 8.0 + 1e-6, "paddle clipped ball: px={px}, bx={bx}");
+    }
+
+    // Wall never moves; chain settles neatly pinned against the wall.
+    assert_eq!(position(&world, wall), (100.0, 0.0));
+    let (cx, _) = position(&world, crate_b);
+    let (bx, _) = position(&world, ball);
+    let (px, _) = position(&world, paddle);
+    assert!((cx - 84.0).abs() < 0.1, "crate pinned at wall: cx={cx}");
+    assert!((bx - 68.0).abs() < 0.1, "ball pinned against crate: bx={bx}");
+    assert!((px - 52.0).abs() < 0.1, "paddle pinned against ball: px={px}");
+}
+
+/// Issue #39: Starting overlaps between solid colliders separate cleanly on
+/// the first step and emit `collision`, while triggers and static-static solid
+/// pairs are never separated.
+#[test]
+fn starting_overlaps_separate_cleanly_and_emit_collision() {
+    let mut world = common::load_clean(&[
+        HITS_COMPONENT,
+        HITS_BEHAVIOUR,
+        (
+            "static_box.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    collider: (size: (20.0, 20.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "mover_box.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    motion: (velocity: (0.0, 0.0)),
+                    collider: (size: (20.0, 20.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "trigger_box.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    collider: (size: (20.0, 20.0), trigger: true),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+    ]);
+
+    // 1. Moving solid overlapping a static solid (x=0 vs x=12 -> 8 units overlap).
+    let wall = world.spawn("static_box", None).unwrap();
+    world
+        .set_field(wall, "transform", "position", Value::Vec2(0.0, 0.0))
+        .unwrap();
+    let mover = world.spawn("mover_box", None).unwrap();
+    world
+        .set_field(mover, "transform", "position", Value::Vec2(12.0, 0.0))
+        .unwrap();
+
+    // 2. Two moving solids overlapping each other (far away at y=200).
+    let pair_a = world.spawn("mover_box", None).unwrap();
+    world
+        .set_field(pair_a, "transform", "position", Value::Vec2(0.0, 200.0))
+        .unwrap();
+    let pair_b = world.spawn("mover_box", None).unwrap();
+    world
+        .set_field(pair_b, "transform", "position", Value::Vec2(10.0, 200.0))
+        .unwrap();
+
+    // 3. Trigger overlapping a moving solid (far away at y=400): must NOT separate.
+    let trig = world.spawn("trigger_box", None).unwrap();
+    world
+        .set_field(trig, "transform", "position", Value::Vec2(0.0, 400.0))
+        .unwrap();
+    let trig_mover = world.spawn("mover_box", None).unwrap();
+    world
+        .set_field(trig_mover, "transform", "position", Value::Vec2(5.0, 400.0))
+        .unwrap();
+
+    // 4. Two static solids overlapping (far away at y=600): must NOT separate.
+    let s1 = world.spawn("static_box", None).unwrap();
+    world
+        .set_field(s1, "transform", "position", Value::Vec2(0.0, 600.0))
+        .unwrap();
+    let s2 = world.spawn("static_box", None).unwrap();
+    world
+        .set_field(s2, "transform", "position", Value::Vec2(8.0, 600.0))
+        .unwrap();
+
+    step(&mut world);
+
+    // Moving vs static: wall stays put, mover pushed out to x = 20.01.
+    assert_eq!(position(&world, wall), (0.0, 0.0));
+    let (mx, my) = position(&world, mover);
+    assert!(
+        (20.0..=20.05).contains(&mx) && my == 0.0,
+        "mover=({mx}, {my})"
+    );
+    assert_eq!(hits(&world, mover).0, 1);
+    assert_eq!(hits(&world, mover).1, Some(wall));
+    assert_close(hits(&world, mover).2, (1.0, 0.0), CLOSE, "mover normal");
+    assert_eq!(hits(&world, wall).0, 1);
+    assert_close(hits(&world, wall).2, (-1.0, 0.0), CLOSE, "wall normal");
+
+    // Moving vs moving: split 50/50 symmetrically from centers (0, 200) and (10, 200).
+    let (ax, ay) = position(&world, pair_a);
+    let (bx, by) = position(&world, pair_b);
+    assert!(ay == 200.0 && by == 200.0);
+    assert!(
+        (20.0..=20.05).contains(&(bx - ax)),
+        "sep={}",
+        bx - ax
+    );
+    assert!(((ax + bx) * 0.5 - 5.0).abs() < 1e-6, "midpoint preserved");
+    assert_eq!(hits(&world, pair_a).0, 1);
+    assert_eq!(hits(&world, pair_b).0, 1);
+
+    // Trigger vs mover: positions unchanged, contact still reported.
+    assert_eq!(position(&world, trig), (0.0, 400.0));
+    assert_eq!(position(&world, trig_mover), (5.0, 400.0));
+    assert_eq!(hits(&world, trig).0, 1);
+    assert_eq!(hits(&world, trig_mover).0, 1);
+
+    // Static vs static: positions unchanged.
+    assert_eq!(position(&world, s1), (0.0, 600.0));
+    assert_eq!(position(&world, s2), (8.0, 600.0));
+}
+
+/// Issue #39: Two colliders that both lack `motion` still report each other
+/// in `collider.touching`, `collision` events, and `World::contacts(id)`.
+#[test]
+fn static_colliders_without_motion_report_touching_collision_and_contacts() {
+    let mut world = common::load_clean(&[
+        HITS_COMPONENT,
+        HITS_BEHAVIOUR,
+        (
+            "static_solid.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    collider: (size: (20.0, 20.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "static_zone.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    collider: (size: (20.0, 20.0), trigger: true),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+    ]);
+
+    let a = world.spawn("static_solid", None).unwrap();
+    world
+        .set_field(a, "transform", "position", Value::Vec2(0.0, 0.0))
+        .unwrap();
+    let b = world.spawn("static_zone", None).unwrap();
+    world
+        .set_field(b, "transform", "position", Value::Vec2(10.0, 0.0))
+        .unwrap();
+
+    step(&mut world);
+
+    assert_eq!(
+        world.field(a, "collider", "touching"),
+        Some(&Value::List(vec![Value::Entity(Some(b))]))
+    );
+    assert_eq!(
+        world.field(b, "collider", "touching"),
+        Some(&Value::List(vec![Value::Entity(Some(a))]))
+    );
+    assert_eq!(hits(&world, a).0, 1);
+    assert_eq!(hits(&world, a).1, Some(b));
+    assert_close(hits(&world, a).2, (-1.0, 0.0), CLOSE, "a normal");
+    assert_eq!(hits(&world, b).0, 1);
+    assert_eq!(hits(&world, b).1, Some(a));
+    assert_close(hits(&world, b).2, (1.0, 0.0), CLOSE, "b normal");
+    assert_eq!(
+        world.contacts(a),
+        &[Contact2d {
+            other: b,
+            normal: (-1.0, 0.0),
+            trigger: true,
+        }]
+    );
+    assert_eq!(
+        world.contacts(b),
+        &[Contact2d {
+            other: a,
+            normal: (1.0, 0.0),
+            trigger: false,
+        }]
+    );
+
+    // Staying in contact does not re-emit `collision`.
+    step(&mut world);
+    assert_eq!(hits(&world, a).0, 1);
+    assert_eq!(hits(&world, b).0, 1);
+
+    // Moving apart clears `touching` and `contacts`; moving back re-emits `collision`.
+    world
+        .set_field(b, "transform", "position", Value::Vec2(100.0, 0.0))
+        .unwrap();
+    step(&mut world);
+    assert_eq!(
+        world.field(a, "collider", "touching"),
+        Some(&Value::List(Vec::new()))
+    );
+    assert_eq!(world.contacts(a), &[]);
+
+    world
+        .set_field(b, "transform", "position", Value::Vec2(10.0, 0.0))
+        .unwrap();
+    step(&mut world);
+    assert_eq!(hits(&world, a).0, 2);
+    assert_eq!(hits(&world, b).0, 2);
+}
+
+/// Issue #39: Box colliders respect 2D `transform.rotation`, deflecting
+/// circles and boxes off tilted faces with rotated normals while ignoring the
+/// empty corners of the axis-aligned bounding box.
+#[test]
+fn rotated_box_colliders_deflect_off_tilted_faces_and_miss_empty_aabb_corners() {
+    let frac_pi_4 = std::f64::consts::FRAC_PI_4;
+    let inv_sqrt_2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    let mut world = common::load_clean(&[
+        HITS_COMPONENT,
+        HITS_BEHAVIOUR,
+        (
+            "ramp.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    collider: (size: (80.0, 16.0)),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "ball.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    motion: (velocity: (0.0, 600.0)),
+                    collider: (radius: 6.0, bounce: true),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+        (
+            "box_ball.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    motion: (velocity: (0.0, 600.0)),
+                    collider: (size: (12.0, 12.0), bounce: true),
+                    hits: (),
+                ),
+                behaviours: ["hits"],
+            )"#,
+        ),
+    ]);
+
+    // Ramp 1 at (0, 0) tilted +45°: top-right face normal is (+1/√2, -1/√2).
+    // A downward velocity (0, 600) reflects off (+1/√2, -1/√2) into (+600, 0)!
+    let ramp1 = world.spawn("ramp", None).unwrap();
+    world
+        .set_field(ramp1, "transform", "position", Value::Vec2(0.0, 0.0))
+        .unwrap();
+    world
+        .set_field(ramp1, "transform", "rotation", Value::Float(frac_pi_4))
+        .unwrap();
+
+    let circle = world.spawn("ball", None).unwrap();
+    world
+        .set_field(circle, "transform", "position", Value::Vec2(0.0, -40.0))
+        .unwrap();
+
+    // Ramp 2 at (300, 0) tilted +45°: test with a moving box collider.
+    let ramp2 = world.spawn("ramp", None).unwrap();
+    world
+        .set_field(ramp2, "transform", "position", Value::Vec2(300.0, 0.0))
+        .unwrap();
+    world
+        .set_field(ramp2, "transform", "rotation", Value::Float(frac_pi_4))
+        .unwrap();
+
+    let box_mover = world.spawn("box_ball", None).unwrap();
+    world
+        .set_field(box_mover, "transform", "position", Value::Vec2(300.0, -40.0))
+        .unwrap();
+
+    // Ramp 3 at (600, 0) tilted +45° (80x16 -> AABB extends ~±34 in X and Y).
+    // The empty top-left corner around (600 - 28, -28) is inside the AABB
+    // ([-34, +34]^2) but well outside the rotated box!
+    let ramp3 = world.spawn("ramp", None).unwrap();
+    world
+        .set_field(ramp3, "transform", "position", Value::Vec2(600.0, 0.0))
+        .unwrap();
+    world
+        .set_field(ramp3, "transform", "rotation", Value::Float(frac_pi_4))
+        .unwrap();
+
+    let corner_circle = world.spawn("ball", None).unwrap();
+    world
+        .set_field(
+            corner_circle,
+            "transform",
+            "position",
+            Value::Vec2(624.0, -45.0),
+        )
+        .unwrap();
+    world
+        .set_field(
+            corner_circle,
+            "motion",
+            "velocity",
+            Value::Vec2(0.0, 120.0),
+        )
+        .unwrap();
+
+    let corner_box = world.spawn("box_ball", None).unwrap();
+    world
+        .set_field(
+            corner_box,
+            "transform",
+            "position",
+            Value::Vec2(576.0, 45.0),
+        )
+        .unwrap();
+    world
+        .set_field(
+            corner_box,
+            "motion",
+            "velocity",
+            Value::Vec2(0.0, -120.0),
+        )
+        .unwrap();
+
+    for _ in 0..10 {
+        step(&mut world);
+    }
+
+    // Both circle and box deflected cleanly off the 45° ramp into (+600, 0).
+    assert_close(velocity(&world, circle), (600.0, 0.0), 1e-6, "circle bounce");
+    assert_eq!(hits(&world, circle).0, 1);
+    assert_close(
+        hits(&world, circle).2,
+        (inv_sqrt_2, -inv_sqrt_2),
+        1e-6,
+        "circle rotated normal",
+    );
+
+    assert_close(
+        velocity(&world, box_mover),
+        (600.0, 0.0),
+        1e-6,
+        "box bounce",
+    );
+    assert_eq!(hits(&world, box_mover).0, 1);
+    assert_close(
+        hits(&world, box_mover).2,
+        (inv_sqrt_2, -inv_sqrt_2),
+        1e-6,
+        "box rotated normal",
+    );
+
+    // Movers passing through the empty AABB corners did NOT collide with ramp3.
+    // Over 10 steps at 120 units/s (20 units): corner_circle reaches y=-25 (inside AABB [-34, 34])
+    // and corner_box reaches y=+25 (inside AABB [-34, 34]) while staying clear of the tilted box.
+    assert_eq!(hits(&world, corner_circle).0, 0);
+    assert_close(position(&world, corner_circle), (624.0, -25.0), 1e-6, "corner circle");
+    assert_eq!(hits(&world, corner_box).0, 0);
+    assert_close(position(&world, corner_box), (576.0, 25.0), 1e-6, "corner box");
+}
+
+/// Issue #38: Broadphase + cached step runs hundreds of bouncing colliders
+/// deterministically and comfortably within a 60 Hz frame budget in release.
+#[test]
+fn broadphase_steps_hundreds_of_colliders_deterministically_within_budget() {
+    use std::time::Instant;
+
+    let build_arena = || {
+        let mut world = common::load_clean(&[
+            (
+                "wall.prefab.ron",
+                r#"(components: (transform: (), collider: (size: (1000.0, 20.0))))"#,
+            ),
+            (
+                "ball.prefab.ron",
+                r#"(components: (transform: (), motion: (), collider: (radius: 6.0, bounce: true)))"#,
+            ),
+            (
+                "block.prefab.ron",
+                r#"(components: (transform: (), motion: (), collider: (size: (12.0, 12.0), bounce: true)))"#,
+            ),
+            (
+                "zone.prefab.ron",
+                r#"(components: (transform: (), collider: (size: (40.0, 40.0), trigger: true)))"#,
+            ),
+        ]);
+
+        // 4 static arena boundary walls enclosing [-500, 500] x [-500, 500].
+        let wall_specs = [
+            ((0.0, -510.0), (1040.0, 20.0)),
+            ((0.0, 510.0), (1040.0, 20.0)),
+            ((-510.0, 0.0), (20.0, 1040.0)),
+            ((510.0, 0.0), (20.0, 1040.0)),
+        ];
+        for (pos, size) in wall_specs {
+            let wall = world.spawn("wall", None).unwrap();
+            world
+                .set_field(wall, "transform", "position", Value::Vec2(pos.0, pos.1))
+                .unwrap();
+            world
+                .set_field(wall, "collider", "size", Value::Vec2(size.0, size.1))
+                .unwrap();
+        }
+
+        // 4 static trigger zones.
+        for (zx, zy) in [(-200.0, -200.0), (200.0, -200.0), (-200.0, 200.0), (200.0, 200.0)] {
+            let zone = world.spawn("zone", None).unwrap();
+            world
+                .set_field(zone, "transform", "position", Value::Vec2(zx, zy))
+                .unwrap();
+        }
+
+        // 360 moving bouncing colliders (18x20 grid, mix of circles, AABBs, and rotated boxes).
+        let mut movers = Vec::with_capacity(360);
+        for row in 0..18 {
+            for col in 0..20 {
+                let idx = row * 20 + col;
+                let prefab = if idx % 2 == 0 { "ball" } else { "block" };
+                let id = world.spawn(prefab, None).unwrap();
+                let x = -450.0 + col as f64 * 47.0;
+                let y = -425.0 + row as f64 * 50.0;
+                let angle = (idx as f64) * 1.13;
+                let vx = angle.cos() * 240.0;
+                let vy = angle.sin() * 240.0;
+                world
+                    .set_field(id, "transform", "position", Value::Vec2(x, y))
+                    .unwrap();
+                if idx % 6 == 1 {
+                    world
+                        .set_field(id, "transform", "rotation", Value::Float(0.4))
+                        .unwrap();
+                }
+                world
+                    .set_field(id, "motion", "velocity", Value::Vec2(vx, vy))
+                    .unwrap();
+                movers.push(id);
+            }
+        }
+        (world, movers)
+    };
+
+    let (mut world_a, movers_a) = build_arena();
+    let (mut world_b, _) = build_arena();
+
+    let steps = 60;
+    let start = Instant::now();
+    for _ in 0..steps {
+        step(&mut world_a);
+    }
+    let elapsed = start.elapsed();
+    let avg_ms = elapsed.as_secs_f64() * 1000.0 / steps as f64;
+    eprintln!(
+        "368 colliders (360 moving/bouncing): {steps} steps in {:.2} ms (avg {:.3} ms/step)",
+        elapsed.as_secs_f64() * 1000.0,
+        avg_ms
+    );
+
+    for _ in 0..steps {
+        step(&mut world_b);
+    }
+
+    // 100% deterministic across repeated runs (entities + contacts).
+    assert_eq!(snapshot(&world_a), snapshot(&world_b));
+    for id in world_a.entities() {
+        assert_eq!(world_a.contacts(id), world_b.contacts(id));
+    }
+
+    // All 360 movers stayed inside the arena.
+    for id in movers_a {
+        let (x, y) = position(&world_a, id);
+        assert!(
+            x.abs() <= 500.0 && y.abs() <= 500.0,
+            "mover {id} escaped arena to ({x}, {y})"
+        );
+    }
+
+    #[cfg(not(debug_assertions))]
+    assert!(
+        avg_ms < 16.6,
+        "release step time {avg_ms:.3} ms exceeded 60 Hz frame budget (16.6 ms)"
+    );
+}
