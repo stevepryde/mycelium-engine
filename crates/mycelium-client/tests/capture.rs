@@ -179,12 +179,14 @@ fn depth_and_screen_hud_survive_capture_and_instance_removal() {
                 world: Mat4::from_translation(Vec3::new(self.camera_x, 0., 0.)),
                 fov_y: 60_f32.to_radians(),
                 near: 0.1,
+                ..Default::default()
             });
             frame.scene3d.lights.push(Sun3d {
                 direction: Vec3::NEG_Z,
                 illuminance: self.illuminance,
                 shadow_distance: 0.,
                 color: [1.; 3],
+                ..Default::default()
             });
             for (entity, x, z, mesh) in [
                 (1, 0., -3., Mesh3d::Sphere(BLUE)),
@@ -195,14 +197,12 @@ fn depth_and_screen_hud_survive_capture_and_instance_removal() {
                     continue;
                 }
                 let scale = if entity == 2 { self.side_scale } else { 1. };
-                frame.scene3d.meshes.push(MeshInstance3d {
+                frame.scene3d.meshes.push(MeshInstance3d::new(
                     entity,
-                    world: Mat4::from_translation(Vec3::new(x, 0., z))
-                        * Mat4::from_scale(Vec3::splat(scale)),
                     mesh,
-                    deformation: None,
-                    material_override: None,
-                });
+                    Mat4::from_translation(Vec3::new(x, 0., z))
+                        * Mat4::from_scale(Vec3::splat(scale)),
+                ));
             }
             frame.push_screen(0., Drawable::text("HUD", Vec2::new(10., 4.), 16., WHITE));
         }

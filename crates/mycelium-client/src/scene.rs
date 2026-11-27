@@ -65,6 +65,8 @@ pub(crate) struct Scene {
     world3d: Option<Box<crate::scene3d::World3d>>,
     #[cfg(feature = "render-3d")]
     pub(crate) presentation: (u32, u32),
+    #[cfg(feature = "render-3d")]
+    pub(crate) device_scale: f32,
     textures: Assets<Texture>,
     text: TextRenderer,
     white: Handle<Texture>,
@@ -85,6 +87,8 @@ impl Scene {
             world3d: None,
             #[cfg(feature = "render-3d")]
             presentation: canvas,
+            #[cfg(feature = "render-3d")]
+            device_scale: 1.0,
             textures,
             text: TextRenderer::new(FONT).expect("the bundled font parses"),
             white,
@@ -147,6 +151,13 @@ impl Scene {
             .unwrap_or_else(|| self.renderer.scene_view())
     }
 
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn frame_rate_limit(&self) -> Option<u32> {
+        self.world3d
+            .as_ref()
+            .and_then(|world| world.frame_rate.limit())
+    }
+
     /// Translate `frame` into the draw list and upload any glyph pages it
     /// needed.
     pub(crate) fn prepare(&mut self, gpu: &Gpu, frame: &Frame) {
@@ -156,9 +167,22 @@ impl Scene {
         self.camera = camera;
         self.list.clear();
         #[cfg(feature = "render-3d")]
-        if self.world3d.is_some() || frame.scene3d.camera.is_some() {
-            let size = self.canvas;
-            self.world3d(gpu).prepare(gpu, size, &frame.scene3d);
+        {
+            if self.world3d.is_some() || frame.scene3d.camera.is_some() {
+                let size = self.canvas;
+                self.world3d(gpu).prepare(gpu, size, &frame.scene3d);
+            }
+            let hud_scale = if frame.scene3d.camera.is_some() {
+                let output = crate::scene3d::World3d::output_size(
+                    frame.scene3d.resolution,
+                    self.presentation,
+                    self.canvas,
+                );
+                (output.0 as f32 / self.canvas.0.max(1) as f32).clamp(1.0, 4.0)
+            } else {
+                1.0
+            };
+            self.text.set_pixel_scale(hud_scale);
         }
         for item in &frame.items {
             #[cfg(feature = "render-3d")]
@@ -283,6 +307,7 @@ impl Scene {
                 gpu,
                 self.renderer.scene_view(),
                 self.presentation,
+                self.device_scale,
                 &mut self.list,
                 &self.textures,
             )

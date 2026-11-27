@@ -66,6 +66,12 @@ impl Models3d {
         self.loaded.get(path).map(|model| Arc::clone(&model.parts))
     }
 
+    pub(crate) fn materials(&self, path: &str) -> &[MaterialId] {
+        self.loaded
+            .get(path)
+            .map_or(&[], |model| model.materials.as_slice())
+    }
+
     /// The nodes, joints and clips that pose the model at `path`.
     pub(crate) fn rig(&self, path: &str) -> Option<Arc<Rig>> {
         self.loaded.get(path).map(|model| Arc::clone(&model.rig))

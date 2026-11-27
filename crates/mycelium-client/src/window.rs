@@ -43,6 +43,8 @@ struct Runner<A> {
     pad_ids: BTreeMap<GamepadId, u32>,
     next_pad: u32,
     last_frame: Option<Instant>,
+    #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+    next_frame_at: Option<Instant>,
     occluded: bool,
     capture_requested: bool,
     pointer_captured: bool,
@@ -81,6 +83,8 @@ pub fn run<A: App + 'static>(config: ClientConfig, app: A) -> Result<(), Error> 
         pad_ids: BTreeMap::new(),
         next_pad: 0,
         last_frame: None,
+        #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+        next_frame_at: None,
         occluded: false,
         capture_requested: false,
         pointer_captured: false,
@@ -270,6 +274,13 @@ impl<A: App> Runner<A> {
         if let Some((width, height)) = self.resize.take() {
             graphics.context.resize(width, height);
         }
+        #[cfg(feature = "render-3d")]
+        {
+            graphics.scene.presentation = graphics.context.surface_size();
+            if let Some(window) = &self.window {
+                graphics.scene.device_scale = window.scale_factor() as f32;
+            }
+        }
         let now = Instant::now();
         let elapsed = self.last_frame.map_or(Duration::ZERO, |last| now - last);
         self.last_frame = Some(now);
@@ -280,6 +291,13 @@ impl<A: App> Runner<A> {
             Some((&graphics.context, &mut graphics.scene)),
             elapsed,
         );
+        #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+        {
+            self.next_frame_at = graphics
+                .scene
+                .frame_rate_limit()
+                .map(|fps| now + Duration::from_secs_f64(1.0 / f64::from(fps)));
+        }
         self.update_pointer_capture(
             cfg!(not(target_arch = "wasm32"))
                 && self.config.visible
@@ -291,7 +309,6 @@ impl<A: App> Runner<A> {
         }
         #[cfg(feature = "render-3d")]
         {
-            graphics.scene.presentation = graphics.context.surface_size();
             graphics.scene.render_offscreen(&graphics.context);
             if let Some(window) = &self.window {
                 graphics.context.present(
@@ -469,7 +486,16 @@ impl<A: App> ApplicationHandler for Runner<A> {
             // A browser calls back once per display frame for a requested
             // redraw; polling between them would only spin.
             #[cfg(not(target_arch = "wasm32"))]
-            event_loop.set_control_flow(ControlFlow::Poll);
+            {
+                #[cfg(feature = "render-3d")]
+                if let Some(next) = self.next_frame_at
+                    && Instant::now() < next
+                {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+                    return;
+                }
+                event_loop.set_control_flow(ControlFlow::Poll);
+            }
             #[cfg(target_arch = "wasm32")]
             event_loop.set_control_flow(ControlFlow::Wait);
             if let Some(window) = &self.window {

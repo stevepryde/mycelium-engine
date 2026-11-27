@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [features]
 render-3d = ["dep:sgl-3d", "dep:wgpu", "dep:sgl-webgpu", "dep:pollster"]

@@ -652,7 +652,10 @@ fn a_model_places_its_instanced_meshes_and_lights_with_its_entity() {
 #[test]
 fn hiding_a_parent_hides_descendant_3d_meshes_and_lights() {
     let mut game = game(&[
-        ("game.ron", r##"(start_scene: "room", canvas: (160, 100), background: "#000000")"##),
+        (
+            "game.ron",
+            r##"(start_scene: "room", canvas: (160, 100), background: "#000000")"##,
+        ),
         (
             "room.prefab.ron",
             r##"(
@@ -677,7 +680,8 @@ fn hiding_a_parent_hides_descendant_3d_meshes_and_lights() {
             )"##,
         ),
     ]);
-    let mut client = Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
     let mesh_group = game.process.world.singleton("mesh_group").unwrap();
     let light_group = game.process.world.singleton("light_group").unwrap();
 
@@ -745,7 +749,11 @@ fn component_visible_false_hides_mesh3d_light3d_and_directional_light3d() {
     client.advance(&mut game, Duration::ZERO);
     let frame0 = client.capture().unwrap();
     let bg = frame0.pixel(4, 4).unwrap();
-    assert_eq!(frame0.pixel(80, 50).unwrap(), bg, "mesh3d.visible=false must hide mesh");
+    assert_eq!(
+        frame0.pixel(80, 50).unwrap(),
+        bg,
+        "mesh3d.visible=false must hide mesh"
+    );
 
     // Show mesh, keep both lights hidden -> dark unlit silhouette.
     game.process
@@ -754,7 +762,10 @@ fn component_visible_false_hides_mesh3d_light3d_and_directional_light3d() {
         .unwrap();
     client.advance(&mut game, Duration::ZERO);
     let [r, g, b, _] = client.capture().unwrap().pixel(80, 50).unwrap();
-    assert!(r < 20 && g < 20 && b < 20, "hidden lights must not illuminate: {r},{g},{b}");
+    assert!(
+        r < 20 && g < 20 && b < 20,
+        "hidden lights must not illuminate: {r},{g},{b}"
+    );
 
     // Show point light -> bright red.
     game.process
@@ -837,11 +848,20 @@ fn material_override_tints_glows_and_blends_one_instance_without_affecting_its_s
     // 1. Albedo tint on right instance turns it red while sibling stays identical.
     game.process
         .world
-        .set_field(right, "material_override", "tint", Value::Str("#ff0000".into()))
+        .set_field(
+            right,
+            "material_override",
+            "tint",
+            Value::Str("#ff0000".into()),
+        )
         .unwrap();
     client.advance(&mut game, Duration::ZERO);
     let tinted = client.capture().unwrap();
-    assert_eq!(sample_left(&tinted), base_left, "sibling must remain untouched by tint");
+    assert_eq!(
+        sample_left(&tinted),
+        base_left,
+        "sibling must remain untouched by tint"
+    );
     let [r, g, b, _] = sample_right(&tinted);
     assert!(
         r > 40 && r > g.saturating_add(25) && r > b.saturating_add(25),
@@ -851,7 +871,12 @@ fn material_override_tints_glows_and_blends_one_instance_without_affecting_its_s
     // 2. Alpha translucency blends right instance over the blue backdrop while sibling stays opaque.
     game.process
         .world
-        .set_field(right, "material_override", "tint", Value::Str("#ffffff".into()))
+        .set_field(
+            right,
+            "material_override",
+            "tint",
+            Value::Str("#ffffff".into()),
+        )
         .unwrap();
     game.process
         .world
@@ -887,11 +912,21 @@ fn material_override_tints_glows_and_blends_one_instance_without_affecting_its_s
         .unwrap();
     game.process
         .world
-        .set_field(right, "material_override", "emissive", Value::Str("#00ff00".into()))
+        .set_field(
+            right,
+            "material_override",
+            "emissive",
+            Value::Str("#00ff00".into()),
+        )
         .unwrap();
     game.process
         .world
-        .set_field(right, "material_override", "emissive_strength", Value::Float(3.0))
+        .set_field(
+            right,
+            "material_override",
+            "emissive_strength",
+            Value::Float(3.0),
+        )
         .unwrap();
     client.advance(&mut game, Duration::ZERO);
     let glowing = client.capture().unwrap();
@@ -920,7 +955,12 @@ fn material_override_tints_glows_and_blends_one_instance_without_affecting_its_s
     );
 
     // Also verify `inspect_entity` includes `world_transform3d` for entities with `material_override` or `particles3d`.
-    let info = call(&mut game, &mut client, "inspect_entity", json!({ "entity": left }));
+    let info = call(
+        &mut game,
+        &mut client,
+        "inspect_entity",
+        json!({ "entity": left }),
+    );
     assert!(info["world_transform3d"].is_object());
     let reports = game.process.collected.take().unwrap_or_default();
     assert!(reports.is_empty(), "unexpected reports: {reports:?}");
@@ -985,15 +1025,21 @@ fn particles3d_emits_visible_glowing_and_blended_particles_and_respects_visibili
     let smoke = game.process.world.singleton("smoke").unwrap();
 
     // `inspect_entity` reports world_transform3d for particles3d entities.
-    let inspected = call(&mut game, &mut client, "inspect_entity", json!({ "entity": sparks }));
+    let inspected = call(
+        &mut game,
+        &mut client,
+        "inspect_entity",
+        json!({ "entity": sparks }),
+    );
     assert!(inspected["world_transform3d"].is_object());
 
-    let bright_pixels = |img: &Capture, x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
-        x_range
-            .flat_map(|x| y_range.clone().map(move |y| img.pixel(x, y).unwrap()))
-            .filter(|&[r, g, b, _]| u32::from(r) + u32::from(g) + u32::from(b) > 80)
-            .count()
-    };
+    let bright_pixels =
+        |img: &Capture, x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+            x_range
+                .flat_map(|x| y_range.clone().map(move |y| img.pixel(x, y).unwrap()))
+                .filter(|&[r, g, b, _]| u32::from(r) + u32::from(g) + u32::from(b) > 80)
+                .count()
+        };
 
     // Advance several frames: both additive sparks (center) and blended smoke (right) render brightly.
     for _ in 0..4 {
@@ -1058,6 +1104,388 @@ fn particles3d_emits_visible_glowing_and_blended_particles_and_respects_visibili
         bright_pixels(&reburst_img, 55..105, 35..85) > 20,
         "flipping active false->true must re-trigger burst"
     );
+
+    let reports = game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}
+
+#[test]
+fn graphics3d_parses_every_sgl_setting_and_preserves_legacy_defaults() {
+    use mycelium_client::{
+        AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, ContactShadows,
+        DepthOfField, DynamicGiQuality, FogQuality, Frame, FrameRate, FsrQuality, MotionBlur,
+        PlanarReflections, RayTracedShadowQuality, ReflectionMethod, RenderPreset, Resolution3d,
+        ScreenSpaceIndirect, ScreenSpaceReflections, ShadowQuality, Sharpening, SmaaQuality,
+        SoftShadows, ToneMapping, Upscaling, WorldSpaceReflections,
+    };
+
+    let mut game = game(&[
+        ("game.ron", r#"(start_scene: "room", canvas: (160, 90))"#),
+        (
+            "room.prefab.ron",
+            r#"(children: [
+                (name: "cam", components: (camera3d: (), transform3d: (position: (0, 0, 5)))),
+                (name: "gfx", components: (graphics3d: ())),
+            ])"#,
+        ),
+    ]);
+    let gfx = game.process.world.singleton("gfx").unwrap();
+
+    // Helper to extract a fresh Frame from the world via Drawing.
+    let draw_frame = |game: &mut Game| -> (Frame, Vec<mycelium_core::Diagnostic>) {
+        let mut frame = Frame::new((160, 90));
+        let mut reports = Vec::new();
+        game.drawing
+            .draw(&game.process.world, &mut frame, 1.0, &mut reports);
+        (frame, reports)
+    };
+
+    // 1. Default `graphics3d: ()` preserves legacy defaults (Low preset, Canvas, AA Off).
+    let (frame, reports) = draw_frame(&mut game);
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+    assert_eq!(frame.scene3d.resolution, Resolution3d::Canvas);
+    assert_eq!(frame.scene3d.settings.preset, RenderPreset::Low);
+    assert_eq!(frame.scene3d.settings.antialiasing, Antialiasing::Off);
+    assert_eq!(frame.scene3d.settings.smaa_quality, SmaaQuality::Medium);
+    assert_eq!(frame.scene3d.settings.bloom, Bloom::Preset);
+    assert_eq!(frame.scene3d.frame_rate, FrameRate::Display);
+
+    // 2. Legacy `smaa: "high"` with unset `antialiasing` selects SMAA + High quality.
+    game.process
+        .world
+        .set_field(gfx, "graphics3d", "smaa", Value::Str("high".into()))
+        .unwrap();
+    let (frame, reports) = draw_frame(&mut game);
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+    assert_eq!(frame.scene3d.settings.antialiasing, Antialiasing::Smaa);
+    assert_eq!(frame.scene3d.settings.smaa_quality, SmaaQuality::High);
+
+    // 3. Explicit `antialiasing` overrides legacy `smaa`, and every SGL 0.13.0 field parses.
+    let overrides: &[(&str, Value)] = &[
+        ("preset", Value::Str("high".into())),
+        ("resolution", Value::Str("three_quarter".into())),
+        ("upscaling", Value::Str("on".into())),
+        ("antialiasing", Value::Str("fsr3".into())),
+        ("smaa_quality", Value::Str("ultra".into())),
+        ("fsr_quality", Value::Str("balanced".into())),
+        ("sharpening", Value::Str("on".into())),
+        ("sharpness", Value::Float(1.5)), // clamped to 1.0
+        ("anisotropic_filtering", Value::Str("16x".into())),
+        ("bloom", Value::Str("on".into())),
+        ("tone_mapping", Value::Str("agx".into())),
+        ("shadow_quality", Value::Str("low".into())),
+        ("soft_shadows", Value::Str("on".into())),
+        ("ambient_occlusion", Value::Str("ultra".into())),
+        ("screen_space_indirect", Value::Str("high".into())),
+        ("screen_space_reflections", Value::Str("full".into())),
+        ("reflection_method", Value::Str("velvet".into())),
+        ("world_space_reflections", Value::Str("all".into())),
+        ("planar_reflections", Value::Str("quarter".into())),
+        ("hardware_ray_tracing", Value::Bool(true)),
+        ("ray_traced_shadows", Value::Bool(true)),
+        ("ray_traced_shadow_quality", Value::Str("low".into())),
+        ("contact_shadows", Value::Str("long".into())),
+        ("occlusion_culling", Value::Bool(true)),
+        ("atmosphere", Value::Bool(false)),
+        ("fog_quality", Value::Str("low".into())),
+        ("dynamic_gi", Value::Str("low".into())),
+        ("fog_filter", Value::Bool(false)),
+        ("volume_paths", Value::Bool(false)),
+        ("heat_distortion", Value::Bool(true)),
+        ("depth_of_field", Value::Str("high".into())),
+        ("motion_blur", Value::Str("reduced".into())),
+        ("frame_rate", Value::Str("144".into())),
+    ];
+    for (field, val) in overrides {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", field, val.clone())
+            .unwrap();
+    }
+    let (frame, reports) = draw_frame(&mut game);
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+    let s = frame.scene3d.settings;
+    assert_eq!(s.preset, RenderPreset::High);
+    assert_eq!(frame.scene3d.resolution, Resolution3d::ThreeQuarter);
+    assert_eq!(s.upscaling, Upscaling::On);
+    assert_eq!(s.antialiasing, Antialiasing::Fsr3);
+    assert_eq!(s.smaa_quality, SmaaQuality::Ultra);
+    assert_eq!(s.fsr_quality, FsrQuality::Balanced);
+    assert_eq!(s.sharpening, Sharpening::On);
+    assert_eq!(s.sharpness, 1.0);
+    assert_eq!(s.anisotropic_filtering, AnisotropicFiltering::X16);
+    assert_eq!(s.bloom, Bloom::On);
+    assert_eq!(s.tone_mapping, ToneMapping::Agx);
+    assert_eq!(s.shadow_quality, ShadowQuality::Low);
+    assert_eq!(s.soft_shadows, SoftShadows::On);
+    assert_eq!(s.ambient_occlusion, AmbientOcclusionQuality::Ultra);
+    assert_eq!(s.screen_space_indirect, ScreenSpaceIndirect::High);
+    assert_eq!(s.screen_space_reflections, ScreenSpaceReflections::Full);
+    assert_eq!(s.reflection_method, ReflectionMethod::Velvet);
+    assert_eq!(s.world_space_reflections, WorldSpaceReflections::All);
+    assert_eq!(s.planar_reflections, PlanarReflections::Quarter);
+    assert!(s.hardware_ray_tracing);
+    assert!(s.ray_traced_shadows);
+    assert_eq!(s.ray_traced_shadow_quality, RayTracedShadowQuality::Low);
+    assert_eq!(s.contact_shadows, ContactShadows::Long);
+    assert!(s.occlusion_culling);
+    assert!(!s.atmosphere);
+    assert_eq!(s.fog_quality, FogQuality::Low);
+    assert_eq!(s.dynamic_gi, DynamicGiQuality::Low);
+    assert!(!s.fog_filter);
+    assert!(!s.volume_paths);
+    assert!(s.heat_distortion);
+    assert_eq!(s.depth_of_field, DepthOfField::High);
+    assert_eq!(s.motion_blur, MotionBlur::Reduced);
+    assert_eq!(frame.scene3d.frame_rate, FrameRate::Fps144);
+
+    // 4. Verify all remaining enum variants across AA, resolution, tone mapping, frame rate.
+    for (aa_str, aa_exp) in [
+        ("preset", Antialiasing::Preset),
+        ("off", Antialiasing::Off),
+        ("smaa", Antialiasing::Smaa),
+        ("taa", Antialiasing::Taa),
+        ("fsr2", Antialiasing::Fsr2),
+        ("fsr3", Antialiasing::Fsr3),
+    ] {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "antialiasing", Value::Str(aa_str.into()))
+            .unwrap();
+        let (frame, reports) = draw_frame(&mut game);
+        assert!(reports.is_empty());
+        assert_eq!(frame.scene3d.settings.antialiasing, aa_exp);
+    }
+    for (res_str, res_exp) in [
+        ("canvas", Resolution3d::Canvas),
+        ("preset", Resolution3d::Preset),
+        ("720p", Resolution3d::Hd),
+        ("1080p", Resolution3d::FullHd),
+        ("native", Resolution3d::Native),
+        ("three_quarter", Resolution3d::ThreeQuarter),
+        ("half", Resolution3d::Half),
+    ] {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "resolution", Value::Str(res_str.into()))
+            .unwrap();
+        let (frame, reports) = draw_frame(&mut game);
+        assert!(reports.is_empty());
+        assert_eq!(frame.scene3d.resolution, res_exp);
+    }
+    for (tm_str, tm_exp) in [
+        ("khronos_pbr_neutral", ToneMapping::KhronosPbrNeutral),
+        ("aces_filmic", ToneMapping::AcesFilmic),
+        ("agx", ToneMapping::Agx),
+    ] {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "tone_mapping", Value::Str(tm_str.into()))
+            .unwrap();
+        let (frame, reports) = draw_frame(&mut game);
+        assert!(reports.is_empty());
+        assert_eq!(frame.scene3d.settings.tone_mapping, tm_exp);
+    }
+    for (fps_str, fps_exp) in [
+        ("display", FrameRate::Display),
+        ("60", FrameRate::Fps60),
+        ("90", FrameRate::Fps90),
+        ("120", FrameRate::Fps120),
+        ("144", FrameRate::Fps144),
+        ("240", FrameRate::Fps240),
+    ] {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "frame_rate", Value::Str(fps_str.into()))
+            .unwrap();
+        let (frame, reports) = draw_frame(&mut game);
+        assert!(reports.is_empty());
+        assert_eq!(frame.scene3d.frame_rate, fps_exp);
+    }
+}
+
+#[test]
+fn rectangle_light_illuminates_mesh_and_advanced_sgl_pipeline_renders_cleanly() {
+    let mut game = game(&[
+        (
+            "game.ron",
+            r##"(start_scene: "room", canvas: (160, 100), background: "#000000")"##,
+        ),
+        (
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (name: "gfx", components: (graphics3d: (
+                        preset: "high",
+                        antialiasing: "taa",
+                        tone_mapping: "agx",
+                        shadow_quality: "high",
+                        soft_shadows: "on",
+                        ambient_occlusion: "medium",
+                        screen_space_indirect: "low",
+                        screen_space_reflections: "half",
+                        reflection_method: "velvet",
+                        world_space_reflections: "moving",
+                        planar_reflections: "half",
+                        contact_shadows: "short",
+                        occlusion_culling: true,
+                        atmosphere: true,
+                        fog_quality: "low",
+                        dynamic_gi: "low",
+                        fog_filter: true,
+                        depth_of_field: "low",
+                        motion_blur: "reduced",
+                    ))),
+                    (name: "cam", components: (
+                        camera3d: (
+                            fov_y: 60.0,
+                            near: 0.1,
+                            dof_focus_distance: 5.0,
+                            dof_f_number: 4.0,
+                            motion_blur_shutter: 0.5,
+                        ),
+                        transform3d: (position: (0, 0.5, 5)),
+                    )),
+                    (name: "env", components: (environment3d: (
+                        ambient: 0.0,
+                        sky_mode: "sky",
+                        backdrop_mode: "color",
+                        backdrop_color: "#000000",
+                        fog_density: 0.01,
+                        fog_anisotropy: 0.3,
+                        fog_length: 32.0,
+                        agx_look: "punchy",
+                        exposure_stops: 0.0,
+                        auto_exposure: false,
+                        local_exposure_highlights: 0.9,
+                        local_exposure_shadows: 0.9,
+                        ao_radius: 0.6,
+                        ssgi_radius: 4.0,
+                        grade_temperature: 0.02,
+                        grade_post_saturation: 1.05,
+                        mist_thin_color: "#445566",
+                        mist_dense_color: "#778899",
+                        mist_opacity: 0.2,
+                        outline_width: 2.0,
+                        outline_visible_color: "#00ff00ff",
+                    ))),
+                    (name: "sun", components: (
+                        directional_light3d: (
+                            color: "#ffffff",
+                            illuminance: 0.5,
+                            shadow_distance: 20.0,
+                            shadow_cascades: 3,
+                            shadow_opacity: 0.9,
+                            fog_energy: 1.0,
+                            angular_diameter: 1.0,
+                        ),
+                        transform3d: (rotation: (-0.6, 0.4, 0.0)),
+                    )),
+                    (name: "rect_light", components: (
+                        light3d: (
+                            shape: "rect",
+                            color: "#ff2200",
+                            intensity: 45.0,
+                            range: 8.0,
+                            width: 1.8,
+                            height: 0.9,
+                            casts_shadow: true,
+                            shadow_opacity: 1.0,
+                            specular: 1.0,
+                            fog_energy: 0.5,
+                        ),
+                        transform3d: (position: (0, 0, 2.2)),
+                    )),
+                    (name: "box", components: (
+                        mesh3d: (
+                            shape: "box",
+                            color: "#ffffff",
+                            casts_shadow: true,
+                            mobility: "static",
+                            outlined: true,
+                        ),
+                        transform3d: (position: (0, 0, 0)),
+                    )),
+                    (name: "mirror", components: (
+                        mesh3d: (shape: "box", color: "#888888", mobility: "static"),
+                        planar_reflector3d: (normal: (0, 1, 0)),
+                        transform3d: (position: (0, -1.2, 0), scale: (6, 0.1, 6)),
+                    )),
+                    (name: "gi", components: (
+                        dynamic_gi_volume3d: (spacing: (2, 2, 2), probes_x: 3, probes_y: 2, probes_z: 3),
+                        transform3d: (position: (0, 0, 0)),
+                    )),
+                    (name: "fog_box", components: (
+                        fog_volume3d: (size: (4, 2, 4), density: 0.05, color: "#99aacc", edge_fade: 0.2),
+                        transform3d: (position: (0, 0, -2)),
+                    )),
+                    (name: "mist_puff", components: (
+                        mist3d: (),
+                        transform3d: (position: (0, -0.8, 1.0)),
+                    )),
+                    (name: "probe", components: (
+                        reflection_probe3d: (size: (8, 6, 8), face_size: 64, refresh: "once"),
+                        transform3d: (position: (0, 0.5, 0)),
+                    )),
+                ],
+            )"##,
+        ),
+    ]);
+    game.process.collected = Some(Vec::new());
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+
+    // Render multiple frames so temporal passes, DDGI, and live probe refresh run cleanly.
+    for _ in 0..3 {
+        client.advance(&mut game, Duration::from_millis(16));
+    }
+    let capture = client.capture().unwrap();
+    let [r, g, b, _] = capture.pixel(80, 55).unwrap();
+    assert!(
+        r > 80 && r > g.saturating_add(30) && r > b.saturating_add(30),
+        "rectangle light should strongly illuminate the box red: {r},{g},{b}"
+    );
+
+    // Switch live to FSR2, FSR3, orthographic camera, and hardware ray tracing without errors.
+    let gfx = game.process.world.singleton("gfx").unwrap();
+    let cam = game.process.world.singleton("cam").unwrap();
+    for (aa, rt) in [("fsr2", false), ("fsr3", true)] {
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "antialiasing", Value::Str(aa.into()))
+            .unwrap();
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "hardware_ray_tracing", Value::Bool(rt))
+            .unwrap();
+        game.process
+            .world
+            .set_field(gfx, "graphics3d", "ray_traced_shadows", Value::Bool(rt))
+            .unwrap();
+        client.advance(&mut game, Duration::from_millis(16));
+        let img = client.capture().unwrap();
+        let [r, _, _, _] = img.pixel(80, 55).unwrap();
+        assert!(r > 40, "expected lit box under {aa} (rt={rt}), got r={r}");
+    }
+
+    // Switch camera3d to orthographic projection and verify clean render.
+    game.process
+        .world
+        .set_field(
+            cam,
+            "camera3d",
+            "projection",
+            Value::Str("orthographic".into()),
+        )
+        .unwrap();
+    game.process
+        .world
+        .set_field(cam, "camera3d", "ortho_height", Value::Float(4.0))
+        .unwrap();
+    client.advance(&mut game, Duration::from_millis(16));
+    let ortho_img = client.capture().unwrap();
+    let [r, _, _, _] = ortho_img.pixel(80, 55).unwrap();
+    assert!(r > 40, "orthographic camera should render lit box: r={r}");
 
     let reports = game.process.collected.take().unwrap_or_default();
     assert!(reports.is_empty(), "unexpected reports: {reports:?}");

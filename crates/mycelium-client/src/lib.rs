@@ -27,8 +27,18 @@ pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};
 #[cfg(feature = "render-3d")]
 pub use scene3d::{
-    Camera3d, Deformation3d, Environment3d, Light, LightShape, MaterialOverride3d, Mesh3d,
-    MeshInstance3d, ParticleEmitter3d, Resolution3d, SceneFrame3d, SmaaQuality, Sun3d,
+    AgxLook, AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, AutoExposure,
+    BackdropMode3d, Bloom, Camera3d, ColorGrading, ColorGradingGlobal, ColorGradingSection,
+    CompensationCurve, ContactShadows, Deformation3d, DepthOfField, DepthOfFieldParameters,
+    DynamicGiQuality, DynamicGiVolume, Environment3d, EnvironmentLight, Exposure, Fog, FogQuality,
+    FogVolume, FrameRate, FsrQuality, Light, LightShape, LiveSpecularProbe, LocalExposure,
+    MaterialOverride3d, Mesh3d, MeshInstance3d, Mist, Mobility, MotionBlur, MotionBlurParameters,
+    ParticleEmitter3d, PlanarReflections, PlanarReflector, PlanarReflector3d, ProbeRefreshPace,
+    Projection3d, RayTracedShadowQuality, ReflectionMethod, ReflectionProbe3d,
+    ReflectionProbeRefresh, RenderPreset, Resolution3d, SceneFrame3d, SceneResolution,
+    ScreenSpaceIndirect, ScreenSpaceReflections, Settings as GraphicsSettings3d, ShadowQuality,
+    Sharpening, Sky, SkyMode3d, SmaaQuality, SoftShadows, SpecularProbeBox, Sun3d, ToneMapping,
+    Upscaling, WorldSpaceReflections, default_graphics_settings,
 };
 #[cfg(feature = "render-3d")]
 pub use sgl_2d::canvas::srgb_to_linear;

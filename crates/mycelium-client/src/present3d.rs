@@ -25,15 +25,50 @@ async fn device(
         })
         .await
         .map_err(|e| Error::Gpu(e.to_string()))?;
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("Mycelium 3D"),
-            required_limits: sgl_3d::graphics_device::limits(&adapter),
-            required_features: sgl_3d::graphics_device::features(&adapter),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| Error::Gpu(e.to_string()))?;
+    let required_limits = sgl_3d::graphics_device::limits(&adapter);
+    let base_features = sgl_3d::graphics_device::features(&adapter)
+        | sgl_3d::graphics_device::fsr_features(&adapter)
+        | sgl_3d::graphics_device::texture_compression_features(&adapter);
+    let ray_tracing = sgl_3d::graphics_device::ray_tracing_features(&adapter);
+    let request = if !ray_tracing.is_empty() {
+        // SAFETY: wgpu requires this token to request EXPERIMENTAL_RAY_QUERY;
+        // SGL3D only checks the feature when the adapter advertises it, and
+        // hardware ray tracing remains opt-in via Settings::hardware_ray_tracing.
+        #[allow(unsafe_code)]
+        let experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        match adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("Mycelium 3D"),
+                required_limits: required_limits.clone(),
+                required_features: base_features | ray_tracing,
+                experimental_features,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(pair) => Ok(pair),
+            Err(_) => {
+                adapter
+                    .request_device(&wgpu::DeviceDescriptor {
+                        label: Some("Mycelium 3D"),
+                        required_limits,
+                        required_features: base_features,
+                        ..Default::default()
+                    })
+                    .await
+            }
+        }
+    } else {
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("Mycelium 3D"),
+                required_limits,
+                required_features: base_features,
+                ..Default::default()
+            })
+            .await
+    };
+    let (device, queue) = request.map_err(|e| Error::Gpu(e.to_string()))?;
     Ok((adapter, Gpu { device, queue }))
 }
 

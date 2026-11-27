@@ -52,11 +52,43 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | | `model` | `Str` | `""` | GLB path in the content directory. A nonempty path takes priority over the shape. |
 | | `color` | `Str` | `"#ffffff"` | Base colour for the primitive. |
 | | `visible` | `Bool` | `true` | Hides this mesh when `false`. |
+| | `casts_shadow` | `Bool` | `true` | Whether shadows, rays and probe captures include this instance. |
+| | `mobility` | `Str` | `"moving"` | `"moving"` or `"static"` instance hint. |
+| | `outlined` | `Bool` | `false` | Includes this instance in the scene outline selection. |
 | `camera3d` | `fov_y` | `Float` | `60.0` | Perspective vertical field of view in degrees. The lowest camera entity id is active. |
+| | `near` | `Float` | `0.1` | Positive near clipping distance in metres. |
+| | `far` | `Float` | `1000.0` | Far clipping distance in metres (orthographic). |
+| | `projection` | `Str` | `"perspective"` | `"perspective"` or `"orthographic"`. |
+| | `ortho_height` | `Float` | `10.0` | Orthographic vertical span in world metres. |
+| | `cut` | `Bool` | `false` | Signals a camera cut/teleport to reset temporal history. |
+| | `visibility_mask` | `Int` | `0` | Bitmask of enabled material visibility groups. |
+| | `dof_focus_distance` | `Float` | `10.0` | Depth-of-field focus plane distance in metres. |
+| | `dof_f_number` | `Float` | `1.0` | Depth-of-field aperture f-number. |
+| | `dof_sensor_height` | `Float` | `0.01866` | Depth-of-field sensor height in metres. |
+| | `motion_blur_shutter` | `Float` | `0.5` | Motion blur shutter angle fraction (`0.5` = 180°). |
 | `directional_light3d` | `color` | `Str` | `"#ffffff"` | Light colour. |
-| | `illuminance` | `Float` | π | Strength of the directional light. |
+| | `illuminance` | `Float` | π | Strength of the directional light (lux). |
 | | `shadow_distance` | `Float` | `0.0` | Directional shadow depth in metres. Zero disables shadows. |
+| | `shadow_cascades` | `Int` | `2` | Number of directional shadow cascades (`1..=4`). |
+| | `shadow_opacity` | `Float` | `1.0` | Shadow darkness (`0.0..=1.0`). |
+| | `fog_energy` | `Float` | `1.0` | Volumetric fog scattering multiplier. |
+| | `angular_diameter` | `Float` | `0.53` | Light disc angular diameter in degrees. |
 | | `visible` | `Bool` | `true` | Turns off this directional light when `false`. |
+| `light3d` | `shape` | `Str` | `"point"` | `"point"`, `"spot"`, or `"rect"` (shines along local −Z; rect width along +X). |
+| | `color` | `Str` | `"#ffffff"` | Light colour. |
+| | `intensity` | `Float` | `25.0` | Luminous intensity (candela). |
+| | `range` | `Float` | `7.0` | Attenuation cutoff radius in metres. |
+| | `radius` | `Float` | `0.025` | Source sphere radius in metres (point/spot). |
+| | `inner_angle` / `outer_angle` | `Float` | `20.0` / `35.0` | Spotlight cone half-angles in degrees. |
+| | `width` / `height` | `Float` | `1.0` / `1.0` | Rectangle light emitter dimensions in metres. |
+| | `casts_shadow` / `shadow_opacity` | `Bool` / `Float` | `false` / `1.0` | Local shadow casting and darkness (`0.0..=1.0`). |
+| | `specular` / `fog_energy` / `baked` | `Float` / `Float` / `Bool` | `1.0` / `0.0` / `false` | Specular scale, volumetric fog energy, and baked-light flag. |
+| | `visible` | `Bool` | `true` | Turns off this light when `false`. |
+| `dynamic_gi_volume3d` | `spacing`, `probes_x/y/z`, `centered`, `visible` | `Vec3`, `Int`, `Bool` | `(2,2,2)`, `8/4/8`, `true`, `true` | DDGI dynamic diffuse GI probe lattice (lowest visible entity wins). |
+| `fog_volume3d` | `size`, `density`, `color`, `edge_fade`, `visible` | `Vec3`, `Float`, `Str`, `Bool` | `(2,2,2)`, `1.0`, `"#ffffff"`, `0.1`, `true` | Localized volumetric fog box placed by `transform3d`. |
+| `mist3d` | `visible` | `Bool` | `true` | Ground mist billboard position styled by `environment3d.mist_*`. |
+| `planar_reflector3d` | `normal`, `visible` | `Vec3`, `Bool` | `(0,1,0)`, `true` | Planar mirror/water reflector bound to this entity's opaque/masked `mesh3d` materials. |
+| `reflection_probe3d` | `size`, `blend`, `box_projection`, `proxy_size`, `face_size`, `hidden_groups`, `refresh`, `visible` | `Vec3`, `Bool`, `Int`, `Str` | `(10,10,10)`, `(0.5,0.5,0.5)`, `true`, `(0,0,0)`, `128`, `0`, `"once"`, `true` | Live GPU-captured specular reflection probe (`refresh`: `"once"`, `"always"`, `"face_per_frame"`). |
 | `material_override` | `tint` | `Str` | `"#ffffff"` | Multiplicative albedo tint for `mesh3d`. |
 | | `alpha` | `Float` | `1.0` | Opacity multiplier (`0.0..=1.0`); values below `1.0` blend translucently. |
 | | `emissive` | `Str` | `"#000000"` | Additive emissive colour. |
@@ -75,8 +107,28 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | | `emissive` | `Float` | `1.5` | HDR glow multiplier (`> 1.0` uses additive blending; `<= 1.0` uses alpha blending). |
 | | `active` | `Bool` | `true` | Whether continuous emission is running; live particles finish their lifetime. |
 | | `visible` | `Bool` | `true` | Hides rendered particles when `false`. |
-| `graphics3d` | `resolution` | `Str` | `"canvas"` | Authored resolution (`"canvas"`) or physical presentation pixels (`"native"`, or capped at `"720p"` or `"1080p"`). The lowest settings entity ID wins. |
-| | `smaa` | `Str` | `"off"` | 3D edge smoothing. Select `"low"`, `"medium"`, `"high"` or `"ultra"` to enable it. |
+| `graphics3d` | `preset` | `Str` | `"low"` | Quality preset (`"low"`, `"high"`). The lowest settings entity ID wins. |
+| | `resolution` | `Str` | `"canvas"` | `"canvas"`, `"preset"`, `"720p"`, `"1080p"`, `"native"`, `"three_quarter"`, or `"half"`. |
+| | `upscaling` | `Str` | `"off"` | Spatial reconstruction (`"off"`, `"on"`). |
+| | `antialiasing` | `Str` | `""` | `""` (falls back to `smaa`), `"preset"`, `"off"`, `"smaa"`, `"taa"`, `"fsr2"`, `"fsr3"`. |
+| | `smaa` / `smaa_quality` | `Str` | `"off"` / `""` | SMAA quality (`"off"`, `"low"`, `"medium"`, `"high"`, `"ultra"`). |
+| | `fsr_quality` | `Str` | `"quality"` | `"native_aa"`, `"quality"`, `"balanced"`, `"performance"`, `"ultra_performance"`. |
+| | `sharpening` / `sharpness` | `Str` / `Float` | `"preset"` / `0.8` | RCAS sharpening (`"preset"`, `"off"`, `"on"`) and strength (`0.0..=1.0`). |
+| | `anisotropic_filtering` | `Str` | `"8x"` | `"off"`, `"2x"`, `"4x"`, `"8x"`, `"16x"`. |
+| | `bloom` | `Str` | `"preset"` | `"preset"` (follows `environment3d.bloom`), `"off"`, `"on"`. |
+| | `tone_mapping` | `Str` | `"khronos_pbr_neutral"` | `"khronos_pbr_neutral"`, `"aces_filmic"`, `"agx"`. |
+| | `shadow_quality` / `soft_shadows` | `Str` | `"high"` / `"preset"` | Shadow map quality (`"low"`, `"high"`) and contact-hardening (`"preset"`, `"off"`, `"on"`). |
+| | `ambient_occlusion` | `Str` | `"off"` | XeGTAO quality (`"off"`, `"low"`, `"medium"`, `"high"`, `"ultra"`). |
+| | `screen_space_indirect` | `Str` | `"off"` | SSGI quality (`"off"`, `"low"`, `"high"`). |
+| | `screen_space_reflections` / `reflection_method` | `Str` | `"off"` / `"crystal"` | SSR (`"off"`, `"half"`, `"full"`) and method (`"crystal"`, `"velvet"`). |
+| | `world_space_reflections` / `planar_reflections` | `Str` | `"off"` / `"half"` | WSR (`"off"`, `"moving"`, `"all"`) and planar reflections (`"off"`, `"quarter"`, `"half"`, `"full"`). |
+| | `hardware_ray_tracing` / `ray_traced_shadows` / `ray_traced_shadow_quality` | `Bool` / `Bool` / `Str` | `false` / `false` / `"preset"` | Hardware ray tracing and ray-traced shadows (`"preset"`, `"low"`, `"high"`). |
+| | `contact_shadows` / `occlusion_culling` | `Str` / `Bool` | `"off"` / `false` | Contact shadows (`"off"`, `"short"`, `"medium"`, `"long"`) and two-phase GPU occlusion culling. |
+| | `atmosphere` / `fog_quality` / `fog_filter` | `Bool` / `Str` / `Bool` | `true` / `"high"` / `true` | Volumetric fog/mist toggle, froxel quality (`"low"`, `"high"`), and Gaussian filter. |
+| | `dynamic_gi` | `Str` | `"high"` | DDGI probe ray budget (`"off"`, `"low"`, `"high"`). |
+| | `volume_paths` / `heat_distortion` | `Bool` | `true` / `false` | Measured volume paths and camera-path heat distortion. |
+| | `depth_of_field` / `motion_blur` | `Str` | `"off"` / `"off"` | Depth of field (`"off"`, `"low"`, `"medium"`, `"high"`) and motion blur (`"off"`, `"reduced"`, `"full"`). |
+| | `frame_rate` | `Str` | `"display"` | Presentation cap (`"display"`, `"60"`, `"90"`, `"120"`, `"144"`, `"240"`). |
 
 The [3D guide](../../../../docs/guide/3d.md#light-a-scene) describes the
 replicated `light3d` and `environment3d` components.

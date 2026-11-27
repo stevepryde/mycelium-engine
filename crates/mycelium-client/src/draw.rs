@@ -178,7 +178,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(crate) fn new(canvas: (u32, u32)) -> Self {
+    pub fn new(canvas: (u32, u32)) -> Self {
         let canvas = Vec2::new(canvas.0 as f32, canvas.1 as f32);
         Self {
             camera: Camera2d {
