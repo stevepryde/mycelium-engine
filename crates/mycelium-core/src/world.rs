@@ -7,6 +7,9 @@ use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
 use sgl_core::math::{Mat4, Vec2, Vec3};
 
+use crate::builtins::spatial3d::{
+    COLLIDER3D, GroundHit, MoveCapsuleResult, Raycast3dHit, Spatial3dCache, WALK_SURFACE,
+};
 use crate::defs::{
     Definitions, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM, TRANSFORM3D,
 };
@@ -212,6 +215,8 @@ pub(crate) struct WorldCaches {
     /// Cached `(effective_visible, effective_enabled)` for live entities.
     /// Invariant: if a child is cached, its parent is cached too.
     effective_flags: HashMap<EntityId, (bool, bool)>,
+    /// Derived 3D spatial broadphase for `collider3d` and `walk_surface`.
+    spatial3d: Spatial3dCache,
 }
 
 /// Dirty-flagged hierarchical 2D/3D world transform cache.
@@ -231,6 +236,7 @@ impl Default for WorldCaches {
             component_singletons: HashMap::new(),
             transforms: TransformCache::default(),
             effective_flags: HashMap::new(),
+            spatial3d: Spatial3dCache::default(),
         }
     }
 }
@@ -369,6 +375,7 @@ impl WorldCaches {
         self.component_singletons.clear();
         self.transforms.clear();
         self.effective_flags.clear();
+        self.spatial3d.clear();
     }
 
     pub(crate) fn mark_names_dirty(&mut self) {
@@ -381,6 +388,11 @@ impl WorldCaches {
 
     pub(crate) fn mark_transform_3d_dirty(&mut self, state: &State, id: EntityId) {
         self.transforms.mark_3d_dirty(state, id);
+        self.spatial3d.mark_dirty();
+    }
+
+    pub(crate) fn mark_spatial3d_dirty(&mut self) {
+        self.spatial3d.mark_dirty();
     }
 
     pub(crate) fn mark_flags_dirty(&mut self, state: &State, id: EntityId) {
@@ -397,6 +409,7 @@ impl WorldCaches {
     pub(crate) fn evict_entity(&mut self, id: EntityId) {
         self.transforms.evict(id);
         self.effective_flags.remove(&id);
+        self.spatial3d.mark_dirty();
     }
 
     fn ensure_names(&mut self, state: &State) {
@@ -550,6 +563,60 @@ impl WorldCaches {
 
     pub(crate) fn effective_enabled(&mut self, state: &State, id: EntityId) -> bool {
         self.effective(state, id).1
+    }
+
+    pub(crate) fn raycast3d(
+        &mut self,
+        state: &State,
+        origin: (f64, f64, f64),
+        dir: (f64, f64, f64),
+        max_dist: f64,
+        mask: i64,
+    ) -> Raycast3dHit {
+        self.spatial3d
+            .ensure_fresh(state, &mut self.transforms, &mut self.effective_flags);
+        self.spatial3d.raycast3d(origin, dir, max_dist, mask)
+    }
+
+    pub(crate) fn ground_height(
+        &mut self,
+        state: &State,
+        x: f64,
+        y: f64,
+        z: f64,
+        radius: f64,
+        max_step_up: f64,
+    ) -> GroundHit {
+        self.spatial3d
+            .ensure_fresh(state, &mut self.transforms, &mut self.effective_flags);
+        self.spatial3d.ground_height(x, y, z, radius, max_step_up)
+    }
+
+    pub(crate) fn move_capsule(
+        &mut self,
+        state: &State,
+        pos: (f64, f64, f64),
+        delta: (f64, f64, f64),
+        radius: f64,
+        height: f64,
+        mask: i64,
+    ) -> MoveCapsuleResult {
+        self.spatial3d
+            .ensure_fresh(state, &mut self.transforms, &mut self.effective_flags);
+        self.spatial3d
+            .move_capsule(pos, delta, radius, height, mask)
+    }
+
+    pub(crate) fn overlap_sphere(
+        &mut self,
+        state: &State,
+        center: (f64, f64, f64),
+        radius: f64,
+        mask: i64,
+    ) -> Vec<EntityId> {
+        self.spatial3d
+            .ensure_fresh(state, &mut self.transforms, &mut self.effective_flags);
+        self.spatial3d.overlap_sphere(center, radius, mask)
     }
 }
 
@@ -922,7 +989,9 @@ impl World {
             .ok_or_else(|| format!("no entity {id}"))?;
         if entity.enabled != enabled {
             entity.enabled = enabled;
-            self.caches.borrow_mut().mark_flags_dirty(&self.state, id);
+            let mut caches = self.caches.borrow_mut();
+            caches.mark_flags_dirty(&self.state, id);
+            caches.mark_spatial3d_dirty();
         }
         Ok(())
     }
@@ -1000,6 +1069,8 @@ impl World {
             self.caches
                 .borrow_mut()
                 .mark_transform_3d_dirty(&self.state, id);
+        } else if component == COLLIDER3D || component == WALK_SURFACE {
+            self.caches.borrow_mut().mark_spatial3d_dirty();
         }
         Ok(())
     }
@@ -1037,6 +1108,66 @@ impl World {
     /// world orientation for 3D entities, or `(0.0, 0.0, rot)` for 2D entities.
     pub fn world_rotation(&self, id: EntityId) -> (f64, f64, f64) {
         self.caches.borrow_mut().world_rotation(&self.state, id)
+    }
+
+    /// Cast a 3D ray from `origin` along `dir` up to `max_dist` against active
+    /// solid `collider3d` and `walk_surface` entities matching `mask` (`mask <= 0`
+    /// matches all layers).
+    pub fn raycast3d(
+        &self,
+        origin: (f64, f64, f64),
+        dir: (f64, f64, f64),
+        max_dist: f64,
+        mask: i64,
+    ) -> Raycast3dHit {
+        self.caches
+            .borrow_mut()
+            .raycast3d(&self.state, origin, dir, max_dist, mask)
+    }
+
+    /// Query active `walk_surface` entities overlapping `(x, z)` within `radius`
+    /// for the highest walkable surface at or below `y + max_step_up`.
+    pub fn ground_height(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        radius: f64,
+        max_step_up: f64,
+    ) -> GroundHit {
+        self.caches
+            .borrow_mut()
+            .ground_height(&self.state, x, y, z, radius, max_step_up)
+    }
+
+    /// Sweep and slide a vertical capsule (foot at `pos`, `radius`, total `height`)
+    /// by `delta` against active solid `collider3d` entities and `walk_surface`
+    /// ceiling clearances matching `mask` (`mask <= 0` matches all layers).
+    pub fn move_capsule(
+        &self,
+        pos: (f64, f64, f64),
+        delta: (f64, f64, f64),
+        radius: f64,
+        height: f64,
+        mask: i64,
+    ) -> MoveCapsuleResult {
+        self.caches
+            .borrow_mut()
+            .move_capsule(&self.state, pos, delta, radius, height, mask)
+    }
+
+    /// Return deterministically sorted entity ids of active `collider3d`
+    /// (including triggers) and `walk_surface` entities overlapping the sphere
+    /// at `center` of `radius` matching `mask` (`mask <= 0` matches all layers).
+    pub fn overlap_sphere(
+        &self,
+        center: (f64, f64, f64),
+        radius: f64,
+        mask: i64,
+    ) -> Vec<EntityId> {
+        self.caches
+            .borrow_mut()
+            .overlap_sphere(&self.state, center, radius, mask)
     }
 
     /// The lowest live entity id with a `camera3d` component.
@@ -1114,6 +1245,8 @@ impl World {
                 caches.mark_transform_2d_dirty(&self.state, id);
             } else if component == TRANSFORM3D {
                 caches.mark_transform_3d_dirty(&self.state, id);
+            } else if component == COLLIDER3D || component == WALK_SURFACE {
+                caches.mark_spatial3d_dirty();
             }
         }
         Ok(())

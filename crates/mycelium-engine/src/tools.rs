@@ -1038,9 +1038,16 @@ fn inspect_entity(world: &World, args: &Json) -> Result<Vec<Content>, String> {
         "rotation": placed.rotation,
         "scale": { "x": placed.scale.x, "y": placed.scale.y },
     });
-    let has_3d = ["mesh3d", "camera3d", "directional_light3d", "light3d"]
-        .iter()
-        .any(|kind| world.component(id, kind).is_some())
+    let has_3d = [
+        "mesh3d",
+        "camera3d",
+        "directional_light3d",
+        "light3d",
+        "collider3d",
+        "walk_surface",
+    ]
+    .iter()
+    .any(|kind| world.component(id, kind).is_some())
         || std::iter::successors(Some(id), |ancestor| world.parent(*ancestor))
             .any(|ancestor| world.component(ancestor, "transform3d").is_some());
     if has_3d {

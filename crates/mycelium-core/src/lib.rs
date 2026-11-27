@@ -43,6 +43,9 @@ pub mod wire;
 mod wiring;
 mod world;
 
+pub use builtins::spatial3d::{
+    COLLIDER3D, GroundHit, MoveCapsuleResult, Raycast3dHit, WALK_SURFACE,
+};
 pub use bundle::{BUNDLE_FILE, content_hash, pack_bundle, unpack_bundle};
 pub use defs::{
     ACTION_PRESSED, ACTION_RELEASED, AskDef, BehaviourDef, Definitions, ExportDef, FieldDef,

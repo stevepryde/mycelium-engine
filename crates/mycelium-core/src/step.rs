@@ -23,6 +23,7 @@
 
 use serde::Serialize;
 
+use crate::builtins::spatial3d::{COLLIDER3D, WALK_SURFACE};
 use crate::defs::{REMOVED, Side, TICK, TRANSFORM, TRANSFORM3D};
 use crate::diagnostics::{Diagnostic, DiagnosticKind};
 use crate::script::{Effect, Failure, Requests};
@@ -402,6 +403,7 @@ impl World {
                 self.state.next_id = returned.next_id;
                 let mut dirty_2d = false;
                 let mut dirty_3d = false;
+                let mut dirty_spatial3d = false;
                 let mut added_component = false;
                 if let Some(entity) = self.state.entities.get_mut(&id) {
                     if let Some(trace) = &mut self.trace {
@@ -429,19 +431,24 @@ impl World {
                             dirty_2d = true;
                         } else if name == TRANSFORM3D {
                             dirty_3d = true;
+                        } else if name == COLLIDER3D || name == WALK_SURFACE {
+                            dirty_spatial3d = true;
                         }
                         if entity.components.insert(name, values).is_none() {
                             added_component = true;
                         }
                     }
                 }
-                if dirty_2d || dirty_3d || added_component {
+                if dirty_2d || dirty_3d || dirty_spatial3d || added_component {
                     let mut caches = self.caches.borrow_mut();
                     if dirty_2d {
                         caches.mark_transform_2d_dirty(&self.state, id);
                     }
                     if dirty_3d {
                         caches.mark_transform_3d_dirty(&self.state, id);
+                    }
+                    if dirty_spatial3d {
+                        caches.mark_spatial3d_dirty();
                     }
                     if added_component {
                         caches.mark_names_dirty();
@@ -569,6 +576,8 @@ impl World {
                     self.caches
                         .borrow_mut()
                         .mark_transform_3d_dirty(&self.state, entity);
+                } else if component == COLLIDER3D || component == WALK_SURFACE {
+                    self.caches.borrow_mut().mark_spatial3d_dirty();
                 }
             }
             Effect::SetVisible { entity, visible } => {

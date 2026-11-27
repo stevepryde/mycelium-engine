@@ -357,6 +357,26 @@ pub const HOST_API: &[HostFunction] = &[
         signature: "lerp(a, b, t) -> Float | Vec2 | Vec3",
         description: "Linear interpolation `a + (b - a) * t` for two Float, Vec2, or Vec3 values.",
     },
+    HostFunction {
+        name: "raycast3d",
+        signature: "raycast3d(origin, dir, max_dist, mask) -> {hit, entity, point, normal, distance}",
+        description: "Cast a 3D ray from `origin` along `dir` up to `max_dist` against active solid `collider3d` and `walk_surface` entities matching `mask` (`mask <= 0` matches all layers).",
+    },
+    HostFunction {
+        name: "ground_height",
+        signature: "ground_height(x, y, z, radius, max_step_up) -> {supported, y, normal, material, entity, ceiling_y}",
+        description: "Query active `walk_surface` entities overlapping `(x, z)` within `radius` for the highest walkable surface at or below `y + max_step_up`.",
+    },
+    HostFunction {
+        name: "move_capsule",
+        signature: "move_capsule(pos, delta, radius, height, mask) -> {position, hit_wall, hit_ceiling, blocker}",
+        description: "Sweep and slide a vertical capsule (foot at `pos`, `radius`, total `height`) by `delta` against active solid `collider3d` entities and `walk_surface` ceiling clearances matching `mask` (`mask <= 0` matches all layers).",
+    },
+    HostFunction {
+        name: "overlap_sphere",
+        signature: "overlap_sphere(center, radius, mask) -> [Int]",
+        description: "Return sorted entity ids of active `collider3d` (including triggers) and `walk_surface` entities overlapping the sphere at `center` of `radius` matching `mask` (`mask <= 0` matches all layers).",
+    },
 ];
 
 /// What one top-level script call may use, with everything it runs: a
@@ -1790,6 +1810,100 @@ impl<'a> Host<'a> {
                 let target = entity(0)?;
                 Nv::Bool(caches.borrow_mut().effective_enabled(state, target))
             }
+            "raycast3d" => {
+                count(4, 4)?;
+                let origin = read_vec3_arg(&args[0], name, &usage)?;
+                let dir = read_vec3_arg(&args[1], name, &usage)?;
+                let max_dist = read_finite_number(&args[2], name, &usage)?;
+                let mask = integer(3)?;
+                let hit = caches
+                    .borrow_mut()
+                    .raycast3d(state, origin, dir, max_dist, mask);
+                let point = vec3_to_script(hit.point.0, hit.point.1, hit.point.2)
+                    .map_err(|error| error.message)?;
+                let normal = vec3_to_script(hit.normal.0, hit.normal.1, hit.normal.2)
+                    .map_err(|error| error.message)?;
+                Nv::try_new_struct(
+                    ENGINE_MODULE.to_string(),
+                    "raycast3d_hit".to_string(),
+                    vec![
+                        ("hit".to_string(), Nv::Bool(hit.hit)),
+                        ("entity".to_string(), hit.entity.map_or(Nv::None, id)),
+                        ("point".to_string(), point),
+                        ("normal".to_string(), normal),
+                        ("distance".to_string(), Nv::Number(hit.distance)),
+                    ],
+                    line,
+                )
+                .map_err(|error| error.message)?
+            }
+            "ground_height" => {
+                count(5, 5)?;
+                let x = read_finite_number(&args[0], name, &usage)?;
+                let y = read_finite_number(&args[1], name, &usage)?;
+                let z = read_finite_number(&args[2], name, &usage)?;
+                let radius = read_finite_number(&args[3], name, &usage)?;
+                let max_step_up = read_finite_number(&args[4], name, &usage)?;
+                let ground = caches
+                    .borrow_mut()
+                    .ground_height(state, x, y, z, radius, max_step_up);
+                let normal = vec3_to_script(ground.normal.0, ground.normal.1, ground.normal.2)
+                    .map_err(|error| error.message)?;
+                Nv::try_new_struct(
+                    ENGINE_MODULE.to_string(),
+                    "ground_hit".to_string(),
+                    vec![
+                        ("supported".to_string(), Nv::Bool(ground.supported)),
+                        ("y".to_string(), Nv::Number(ground.y)),
+                        ("normal".to_string(), normal),
+                        ("material".to_string(), Nv::from(ground.material.as_str())),
+                        ("entity".to_string(), ground.entity.map_or(Nv::None, id)),
+                        ("ceiling_y".to_string(), Nv::Number(ground.ceiling_y)),
+                    ],
+                    line,
+                )
+                .map_err(|error| error.message)?
+            }
+            "move_capsule" => {
+                count(5, 5)?;
+                let pos = read_vec3_arg(&args[0], name, &usage)?;
+                let delta = read_vec3_arg(&args[1], name, &usage)?;
+                let radius = read_finite_number(&args[2], name, &usage)?;
+                let height = read_finite_number(&args[3], name, &usage)?;
+                if radius < 0.0 || height < 0.0 {
+                    return Err(
+                        "move_capsule: `radius` and `height` must be non-negative".to_string()
+                    );
+                }
+                let mask = integer(4)?;
+                let moved = caches
+                    .borrow_mut()
+                    .move_capsule(state, pos, delta, radius, height, mask);
+                let position = vec3_to_script(moved.position.0, moved.position.1, moved.position.2)
+                    .map_err(|error| error.message)?;
+                Nv::try_new_struct(
+                    ENGINE_MODULE.to_string(),
+                    "move_capsule_result".to_string(),
+                    vec![
+                        ("position".to_string(), position),
+                        ("hit_wall".to_string(), Nv::Bool(moved.hit_wall)),
+                        ("hit_ceiling".to_string(), Nv::Bool(moved.hit_ceiling)),
+                        ("blocker".to_string(), moved.blocker.map_or(Nv::None, id)),
+                    ],
+                    line,
+                )
+                .map_err(|error| error.message)?
+            }
+            "overlap_sphere" => {
+                count(3, 3)?;
+                let center = read_vec3_arg(&args[0], name, &usage)?;
+                let radius = read_finite_number(&args[1], name, &usage)?;
+                let mask = integer(2)?;
+                let found = caches
+                    .borrow_mut()
+                    .overlap_sphere(state, center, radius, mask);
+                ids(found)?
+            }
             "set_visible" => {
                 authority_only("visibility")?;
                 count(2, 2)?;
@@ -2042,6 +2156,17 @@ fn read_finite_number(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Re
         _ => return Err(usage()),
     };
     check_finite(raw, name)
+}
+
+fn read_vec3_arg(
+    value: &Nv,
+    name: &str,
+    usage: &impl Fn() -> String,
+) -> Result<(f64, f64, f64), String> {
+    match read_vec_arg(value, name, usage)? {
+        VecArg::V3(x, y, z) => Ok((x, y, z)),
+        VecArg::V2(..) => Err(usage()),
+    }
 }
 
 fn read_vec_arg(value: &Nv, name: &str, usage: &impl Fn() -> String) -> Result<VecArg, String> {

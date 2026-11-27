@@ -5,6 +5,7 @@ mod animation;
 mod drawing;
 mod motion;
 mod shapes;
+pub(crate) mod spatial3d;
 mod timer;
 
 use crate::{FieldType, RecordDef, Value, World};
@@ -15,6 +16,7 @@ use crate::{FieldType, RecordDef, Value, World};
 pub(crate) fn install(world: &mut World) {
     drawing::declare(world);
     animation::declare(world);
+    spatial3d::declare(world);
     world
         .declare_component(RecordDef::builtin(
             "pointer",
