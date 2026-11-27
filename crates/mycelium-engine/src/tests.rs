@@ -1533,3 +1533,49 @@ pub fn on_tick(me, event) {
     assert!((mix.gain - 0.25).abs() < 1e-5, "got {}", mix.gain);
     assert!((mix.pan - 1.0).abs() < 1e-5, "got {}", mix.pan);
 }
+
+#[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
+#[test]
+fn dev_data_dir_reads_mycelium_data_dir_and_ignores_empty() {
+    assert_eq!(crate::parse_dev_data_dir(None), None);
+    assert_eq!(crate::parse_dev_data_dir(Some("".into())), None);
+    assert_eq!(
+        crate::parse_dev_data_dir(Some("/tmp/slot-a".into())),
+        Some(std::path::PathBuf::from("/tmp/slot-a"))
+    );
+
+    const CHILD_MODE: &str = "MYCELIUM_DEV_DATA_DIR_TEST_CHILD";
+    if let Ok(mode) = std::env::var(CHILD_MODE) {
+        match mode.as_str() {
+            "set" => assert_eq!(
+                crate::dev_data_dir(),
+                Some(std::path::PathBuf::from("/tmp/mycelium-slot-a"))
+            ),
+            "empty" | "unset" => assert_eq!(crate::dev_data_dir(), None),
+            other => panic!("unexpected child mode: {other}"),
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let test_name = "tests::dev_data_dir_reads_mycelium_data_dir_and_ignores_empty";
+    for (mode, value) in [
+        ("set", Some("/tmp/mycelium-slot-a")),
+        ("empty", Some("")),
+        ("unset", None),
+    ] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(["--exact", test_name]).env(CHILD_MODE, mode);
+        match value {
+            Some(v) => cmd.env(mycelium_editor::ENV_DATA_DIR, v),
+            None => cmd.env_remove(mycelium_editor::ENV_DATA_DIR),
+        };
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child mode `{mode}` failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+}

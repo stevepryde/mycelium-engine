@@ -27,6 +27,9 @@ pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
 /// Set by the dev host on every process it spawns: the id the host addresses it by.
 pub const ENV_PROCESS_ID: &str = "MYCELIUM_PROCESS_ID";
+/// Set by the dev host on every native process it spawns: a durable per-process directory
+/// for development save data that survives restarts of that process.
+pub const ENV_DATA_DIR: &str = "MYCELIUM_DATA_DIR";
 
 /// In the address of a page the dev host serves, what [`ENV_CONTROL_URL`] is to a native
 /// process: `?control=ws://127.0.0.1:<port>`.

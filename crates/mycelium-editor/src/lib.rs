@@ -16,7 +16,8 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 
 pub use mycelium_protocol::{
-    Content, ContentFile, Diagnostic, GameMessage, LogLevel, RELOAD_LOG, Severity, ToolOutcome,
+    Content, ContentFile, Diagnostic, ENV_DATA_DIR, GameMessage, LogLevel, RELOAD_LOG, Severity,
+    ToolOutcome,
 };
 use serde_json::Value;
 

@@ -101,6 +101,12 @@ first step. Use `World::field` to read a typed `Value` and `World::set_field`
 to restore a field for the next step. Keep the callback short because it
 runs on the game thread before drawing. Connected clients skip the callback.
 
+When a shell stores save data on disk, `mycelium_engine::dev_data_dir()` returns
+the durable per-process directory supplied by the dev host (`MYCELIUM_DATA_DIR`,
+under `.mycelium/data/<id>/`) in native `editor` builds so separate named dev
+windows keep isolated saves across restarts. Without the `editor` feature and on
+`wasm32`, `dev_data_dir()` always returns `None`.
+
 ## Server
 
 `serve` builds the world with `Role::Server`, so every behaviour runs but

@@ -55,8 +55,8 @@ Lifecycle, run by the dev host:
 
 | Tool | Arguments | Use it to |
 | --- | --- | --- |
-| `list_processes` | | See the roles and every process: id (`<role>-<n>`, such as `client-2`), role, running or exited, pid, connected, and a page's `url`. |
-| `start_process` | `role` | Build and start a game under a new id, beside any already running; for a browser role, serve a new page and open it. Returns once it has connected (or after 10 s), or with the compiler errors. |
+| `list_processes` | | See the roles and every process: id (`<role>-<n>` or custom `name`, such as `client-2` or `slot-a`), role, running or exited, pid, connected, a native process's durable `data_dir`, and a page's `url`. |
+| `start_process` | `role`, `name` (optional) | Build and start a game under a new id (`<role>-<n>` by default, or `name` if given), beside any already running; for a browser role, serve a new page and open it. Reusing the `name` of an exited process starts a fresh run with its durable data directory. Returns once it has connected (or after 10 s), or with the compiler errors. |
 | `stop_process` | `process` | Kill a game, or stop a page. Its logs stay readable. |
 | `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world; a page loads itself again in its tab. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
@@ -160,6 +160,20 @@ controls back.
 `load_scene`, `inject_input` and `restore_world` do is never saved and is
 gone when the process restarts. Files are the only source of truth: to keep
 a change, edit the file.
+
+### Per-process development save data
+
+Every native process started by the dev host gets its own durable directory at
+`.mycelium/data/<id>/` (ignored by Git), passed in `MYCELIUM_DATA_DIR` and
+reported in `data_dir` by `start_process` and `list_processes`. A game shell can
+read it with `mycelium_engine::dev_data_dir()` and route its save adapter there
+when present (in release builds without `editor` and on `wasm32`,
+`dev_data_dir()` always returns `None`).
+
+Pass `name` to `start_process` (1–64 ASCII letters, digits, `-` or `_`) when you
+want isolated save slots across restarts or across multiple windows — for
+example `slot-a` and `slot-b`. The directory survives `restart_process` and
+`stop_process` followed by another `start_process` with the same `name`.
 
 ## In a browser
 

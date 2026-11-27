@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use mycelium_protocol::{
-    ContentFile, ENV_CONTROL_URL, ENV_PROCESS_ID, HostMessage, QUERY_CONTROL_URL, QUERY_PROCESS_ID,
-    ToolOutcome,
+    ContentFile, ENV_CONTROL_URL, ENV_DATA_DIR, ENV_PROCESS_ID, HostMessage, QUERY_CONTROL_URL,
+    QUERY_PROCESS_ID, ToolOutcome,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -62,6 +62,31 @@ struct Processes {
     next_run: u64,
 }
 
+/// Maximum length of a user-supplied process name.
+const MAX_PROCESS_NAME_LEN: usize = 64;
+
+/// Validate a user-supplied process name: 1..=64 ASCII alphanumeric, `-` or `_` characters.
+pub(crate) fn validate_process_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("process `name` must not be empty".into());
+    }
+    if name.len() > MAX_PROCESS_NAME_LEN {
+        return Err(format!(
+            "process `name` `{name}` is too long ({} bytes; max {MAX_PROCESS_NAME_LEN})",
+            name.len()
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!(
+            "invalid process `name` `{name}`: use only ASCII letters, digits, `-` and `_`"
+        ));
+    }
+    Ok(())
+}
+
 struct Process {
     role: String,
     /// Distinguishes runs of the same id across restarts.
@@ -70,6 +95,8 @@ struct Process {
     pid: Option<u32>,
     /// A page's address; `None` for a native process.
     url: Option<String>,
+    /// Durable per-process development data directory; `None` for a page.
+    data_dir: Option<PathBuf>,
     /// `None` while running, otherwise how it ended.
     exit: Option<String>,
     kill: Option<oneshot::Sender<()>>,
@@ -110,6 +137,9 @@ impl Process {
         });
         if let Some(url) = &self.url {
             status["url"] = json!(url);
+        }
+        if let Some(data_dir) = &self.data_dir {
+            status["data_dir"] = json!(data_dir.to_string_lossy());
         }
         status
     }
@@ -262,18 +292,50 @@ impl Host {
     }
 
     /// Build and start a new process in `role`, or for a browser role open a new page.
+    /// When `name` is `Some`, uses it as the process id (reusing an exited process's id and
+    /// durable data directory if it already exited, or refusing if still running).
     /// Returns its status once it has connected or [`CONNECT_TIMEOUT`] has passed.
-    pub async fn start(self: &Arc<Self>, role: &str) -> Result<Value, String> {
+    pub async fn start(self: &Arc<Self>, role: &str, name: Option<&str>) -> Result<Value, String> {
         let config = self.role(role)?;
         if config.browser {
             config.query(role)?;
         }
+        if let Some(name) = name {
+            validate_process_name(name)?;
+            if self
+                .lock()
+                .by_id
+                .get(name)
+                .is_some_and(|p| p.exit.is_none())
+            {
+                return Err(format!("process `{name}` is already running"));
+            }
+        }
         let built = self.build(role).await?;
-        let id = {
-            let mut procs = self.lock();
-            let index = procs.next_index.entry(role.to_string()).or_insert(0);
-            *index += 1;
-            format!("{role}-{index}")
+        let id = match name {
+            Some(name) => {
+                if self
+                    .lock()
+                    .by_id
+                    .get(name)
+                    .is_some_and(|p| p.exit.is_none())
+                {
+                    return Err(format!("process `{name}` is already running"));
+                }
+                name.to_string()
+            }
+            None => {
+                let mut procs = self.lock();
+                let procs = &mut *procs;
+                let index = procs.next_index.entry(role.to_string()).or_insert(0);
+                loop {
+                    *index += 1;
+                    let candidate = format!("{role}-{index}");
+                    if !procs.by_id.contains_key(&candidate) {
+                        break candidate;
+                    }
+                }
+            }
         };
         if config.browser {
             let url = self.serve_page(&id, role)?;
@@ -306,6 +368,7 @@ impl Host {
             run,
             pid: None,
             url: Some(url.clone()),
+            data_dir: None,
             exit: None,
             kill: None,
             log: VecDeque::new(),
@@ -457,11 +520,19 @@ impl Host {
 
     fn spawn(self: &Arc<Self>, id: &str, role: &str, exe: &Path) -> Result<(), String> {
         let config = self.role(role)?;
+        let data_dir = self.root.join(".mycelium").join("data").join(id);
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            format!(
+                "cannot create data directory {} for process `{id}`: {e}",
+                data_dir.display()
+            )
+        })?;
         let mut child = Command::new(exe)
             .args(&config.args)
             .current_dir(&self.root)
             .env(ENV_CONTROL_URL, &self.control_url)
             .env(ENV_PROCESS_ID, id)
+            .env(ENV_DATA_DIR, &data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -481,13 +552,17 @@ impl Host {
                     run,
                     pid: None,
                     url: None,
+                    data_dir: Some(data_dir.clone()),
                     exit: None,
                     kill: None,
                     log: VecDeque::new(),
                     link: None,
                 });
+            process.role = role.to_string();
             process.run = run;
             process.pid = child.id();
+            process.url = None;
+            process.data_dir = Some(data_dir);
             process.exit = None;
             process.kill = Some(kill_tx);
             process.link = None;

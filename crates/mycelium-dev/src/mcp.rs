@@ -53,15 +53,18 @@ fn host_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "list_processes",
-            "List the host's canonical project_root, the roles defined in myce.ron and every game process: its id (`<role>-<n>`, what other tools take as `process`), its role, its state (running or exited), pid and whether its control channel is connected. A browser role's process is a page: no pid, its address in `url`, connected while a tab has it open.",
+            "List the host's canonical project_root, the roles defined in myce.ron and every game process: its id (`<role>-<n>` or custom `name`, what other tools take as `process`), its role, its state (running or exited), pid, whether its control channel is connected, and a native process's durable `data_dir`. A browser role's process is a page: no pid or `data_dir`, its address in `url`, connected while a tab has it open.",
             schema(json!({ "type": "object", "properties": {} })),
         ),
         Tool::new(
             "start_process",
-            "Build the role's shell with the editor feature and start a new process in that role, beside any already running (e.g. a server and two clients). A browser role's shell is built for the browser and served as a page, which is opened in a browser; the result gives its `url`. Returns once it has connected (or after 10 s).",
+            "Build the role's shell with the editor feature and start a new process in that role, beside any already running (e.g. a server and two clients). Pass `name` to give the process a stable id; native processes receive a durable per-process directory in `MYCELIUM_DATA_DIR` (reported in `data_dir`) that survives restarts and stop/re-start under the same id. A browser role's shell is built for the browser and served as a page, which is opened in a browser; the result gives its `url`. Returns once it has connected (or after 10 s).",
             schema(json!({
                 "type": "object",
-                "properties": { "role": { "type": "string", "description": "Role name from myce.ron." } },
+                "properties": {
+                    "role": { "type": "string", "description": "Role name from myce.ron." },
+                    "name": { "type": "string", "description": "Optional stable process id (1-64 ASCII alphanumeric, `-` or `_` characters). Defaults to `<role>-<n>`. Reusing the name of an exited process starts a fresh run with its durable data directory." }
+                },
                 "required": ["role"],
             })),
         ),
@@ -156,7 +159,17 @@ impl McpHandler {
         Ok(match name {
             "list_processes" => json_result(Ok(host.list())),
             "start_process" => match str_arg("role") {
-                Some(role) => json_result(host.start(&role).await),
+                Some(role) => {
+                    let proc_name = match args.get("name") {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) => Ok(Some(s.as_str())),
+                        Some(_) => Err("`name` must be a string".to_string()),
+                    };
+                    match proc_name {
+                        Ok(proc_name) => json_result(host.start(&role, proc_name).await),
+                        Err(e) => error(e),
+                    }
+                }
                 None => error("`role` is required"),
             },
             "stop_process" => match host.resolve(process.as_deref()) {

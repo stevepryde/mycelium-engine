@@ -46,6 +46,31 @@ pub use server::serve;
 #[cfg(all(feature = "client", target_arch = "wasm32"))]
 pub use web::run;
 
+/// Durable per-process directory for development save data when this process was
+/// started by a dev host in a native `editor` build.
+///
+/// Reads `MYCELIUM_DATA_DIR` when built natively with the `editor` feature,
+/// returning `None` if it is unset or empty. Always returns `None` without the
+/// `editor` feature or on `wasm32`, so release builds never read dev-host
+/// environment variables.
+pub fn dev_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
+    {
+        parse_dev_data_dir(std::env::var_os(mycelium_editor::ENV_DATA_DIR))
+    }
+    #[cfg(not(all(feature = "editor", not(target_arch = "wasm32"))))]
+    {
+        None
+    }
+}
+
+#[cfg(all(feature = "editor", not(target_arch = "wasm32")))]
+fn parse_dev_data_dir(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Why a game could not run.
 #[derive(Debug)]
 pub enum Error {

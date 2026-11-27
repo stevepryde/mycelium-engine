@@ -66,8 +66,8 @@ Lifecycle, run by the dev host:
 
 | Tool | Does |
 | --- | --- |
-| `list_processes` | Roles from `myce.ron`, and every process: id (`<role>-<n>`), role, running or exited, pid, connected, and a page's `url` |
-| `start_process` | Build a role and start a new process (`role`), beside any already running, or open a new page; returns once it has connected, or after 10 s |
+| `list_processes` | Roles from `myce.ron`, and every process: id (`<role>-<n>` or custom `name`), role, running or exited, pid, connected, a native process's `data_dir`, and a page's `url` |
+| `start_process` | Build a role and start a new process (`role`, optional `name`), beside any already running, or open a new page; reusing an exited process's `name` starts a fresh run with its durable `data_dir`; returns once it has connected, or after 10 s |
 | `stop_process` | Kill a process, or stop a page; its logs stay readable |
 | `restart_process` | Stop, rebuild and start again under the same id; a page reloads in its tab |
 | `rebuild` | Build one role or all, returning compiler errors |
@@ -124,10 +124,13 @@ names starting with `.`.
 
 ## Process environment
 
-The dev host sets `MYCELIUM_CONTROL_URL` (the `ws://127.0.0.1:<port>` control channel) and
-`MYCELIUM_PROCESS_ID` on every native process it starts; a page gets both in its address
-(see [Pages](#pages)). A process whose protocol or engine version
-differs from the dev host's is refused.
+The dev host sets `MYCELIUM_CONTROL_URL` (the `ws://127.0.0.1:<port>` control channel),
+`MYCELIUM_PROCESS_ID`, and `MYCELIUM_DATA_DIR` on every native process it starts; a page gets
+the control URL and process id in its address (see [Pages](#pages)) and has no local data
+directory. `MYCELIUM_DATA_DIR` points to `<project_root>/.mycelium/data/<id>/`, created by the
+host and kept across `restart_process` and stop/re-start under the same `name`. Shells can read
+it via `mycelium_engine::dev_data_dir()`, and `.mycelium/` belongs in `.gitignore`. A process
+whose protocol or engine version differs from the dev host's is refused.
 
 ## Pages
 

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mycelium_editor::{Content, EditorLink, Event, LogLevel, ToolOutcome};
+use mycelium_editor::{Content, ENV_DATA_DIR, EditorLink, Event, LogLevel, ToolOutcome};
 
 /// A 1x1 PNG.
 const PIXEL_PNG: &str =
@@ -12,6 +12,9 @@ const PIXEL_PNG: &str =
 
 fn main() {
     println!("fake game started");
+    if let Ok(data_dir) = std::env::var(ENV_DATA_DIR) {
+        println!("data_dir: {data_dir}");
+    }
     let Some(link) = EditorLink::connect("standalone", "fake game") else {
         println!("no dev host; exiting");
         return;

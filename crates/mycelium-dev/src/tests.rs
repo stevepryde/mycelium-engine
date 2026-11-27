@@ -126,6 +126,10 @@ async fn a_tab_gets_every_file_then_each_change_before_its_notice() {
     assert_eq!(status["pid"], Value::Null, "{status}");
     assert_eq!(status["connected"], false, "{status}");
     assert_eq!(status["url"], url.as_str(), "{status}");
+    assert!(
+        status.get("data_dir").is_none(),
+        "a browser page has no local data_dir: {status}"
+    );
 
     let unopened = host.forward("web-1", "describe_game", json!({})).await;
     let unopened = unopened.unwrap_err();
@@ -366,5 +370,33 @@ async fn the_web_listener_serves_a_build_and_nothing_else() {
         "/",
     ] {
         assert_eq!(get(addr, path).await.0, 404, "{path}");
+    }
+}
+
+#[test]
+fn validate_process_name_enforces_safe_identifier_rules() {
+    use crate::host::validate_process_name;
+
+    for valid in [
+        "a",
+        "slot-a",
+        "window_1",
+        "Player2-Main_Slot",
+        &"x".repeat(64),
+    ] {
+        assert!(validate_process_name(valid).is_ok(), "{valid}");
+    }
+    for invalid in [
+        "",
+        "../escape",
+        "..",
+        ".hidden",
+        "a/b",
+        "a\\b",
+        "has space",
+        "slot.1",
+        &"x".repeat(65),
+    ] {
+        assert!(validate_process_name(invalid).is_err(), "{invalid}");
     }
 }

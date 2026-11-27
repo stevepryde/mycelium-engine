@@ -228,3 +228,184 @@ async fn version_mismatched_hello_is_refused() {
         "{reply:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn named_processes_get_isolated_durable_data_dirs_and_reject_invalid_or_duplicate_names() {
+    let project = fixture();
+    let canonical_root = project.path().canonicalize().unwrap();
+    let host = mycelium_dev::start(project.path()).await.unwrap();
+    let client = connect(&host).await;
+
+    // Invalid names are rejected before building or spawning.
+    let too_long = "a".repeat(65);
+    for bad in [
+        "",
+        "../escape",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "has space",
+        too_long.as_str(),
+    ] {
+        let res = call(
+            &client,
+            "start_process",
+            json!({ "role": "standalone", "name": bad }),
+        )
+        .await;
+        assert!(is_error(&res), "expected error for `{bad}`: {}", text(&res));
+    }
+
+    // Start two named processes and one auto-named process.
+    let a = call(
+        &client,
+        "start_process",
+        json!({ "role": "standalone", "name": "window-a" }),
+    )
+    .await;
+    assert!(!is_error(&a), "{}", text(&a));
+    let a: Value = serde_json::from_str(&text(&a)).unwrap();
+    assert_eq!(a["id"], "window-a", "{a}");
+    assert_eq!(a["connected"], true, "{a}");
+
+    let b = call(
+        &client,
+        "start_process",
+        json!({ "role": "standalone", "name": "window-b" }),
+    )
+    .await;
+    assert!(!is_error(&b), "{}", text(&b));
+    let b: Value = serde_json::from_str(&text(&b)).unwrap();
+    assert_eq!(b["id"], "window-b", "{b}");
+    assert_eq!(b["connected"], true, "{b}");
+
+    let auto = call(&client, "start_process", json!({ "role": "standalone" })).await;
+    assert!(!is_error(&auto), "{}", text(&auto));
+    let auto: Value = serde_json::from_str(&text(&auto)).unwrap();
+    assert_eq!(auto["id"], "standalone-1", "{auto}");
+    assert_eq!(auto["connected"], true, "{auto}");
+
+    // Starting a duplicate of a currently-running process is rejected cleanly.
+    let dup = call(
+        &client,
+        "start_process",
+        json!({ "role": "standalone", "name": "window-a" }),
+    )
+    .await;
+    assert!(
+        is_error(&dup) && text(&dup).contains("already running"),
+        "{}",
+        text(&dup)
+    );
+
+    let dir_a = PathBuf::from(a["data_dir"].as_str().unwrap());
+    let dir_b = PathBuf::from(b["data_dir"].as_str().unwrap());
+    let dir_auto = PathBuf::from(auto["data_dir"].as_str().unwrap());
+    assert_eq!(dir_a, canonical_root.join(".mycelium/data/window-a"));
+    assert_eq!(dir_b, canonical_root.join(".mycelium/data/window-b"));
+    assert_eq!(dir_auto, canonical_root.join(".mycelium/data/standalone-1"));
+    assert!(dir_a.is_dir() && dir_b.is_dir() && dir_auto.is_dir());
+    assert_ne!(dir_a, dir_b);
+    assert_ne!(dir_a, dir_auto);
+
+    // list_processes reports data_dir for every native process.
+    let listed = processes(&client).await;
+    let find = |id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(find("window-a")["data_dir"], a["data_dir"]);
+    assert_eq!(find("window-b")["data_dir"], b["data_dir"]);
+    assert_eq!(find("standalone-1")["data_dir"], auto["data_dir"]);
+
+    // Each child process actually received MYCELIUM_DATA_DIR matching its data_dir.
+    for (id, dir) in [
+        ("window-a", &dir_a),
+        ("window-b", &dir_b),
+        ("standalone-1", &dir_auto),
+    ] {
+        let expected = format!("data_dir: {}", dir.display());
+        let logged = eventually(|| async {
+            text(&call(&client, "read_logs", json!({ "process": id })).await).contains(&expected)
+        })
+        .await;
+        assert!(
+            logged,
+            "missing `{expected}` in logs of `{id}`:\n{}",
+            text(&call(&client, "read_logs", json!({ "process": id })).await)
+        );
+    }
+
+    // Write distinct save files into window-a and window-b.
+    let save_a = dir_a.join("campaign.ron");
+    let save_b = dir_b.join("campaign.ron");
+    std::fs::write(&save_a, "(job: \"courier\")").unwrap();
+    std::fs::write(&save_b, "(job: \"mechanic\")").unwrap();
+
+    // Restart window-a: new pid, same data_dir, save file survives untouched.
+    let old_pid_a = a["pid"].as_u64().unwrap();
+    let restarted_a = call(&client, "restart_process", json!({ "process": "window-a" })).await;
+    assert!(!is_error(&restarted_a), "{}", text(&restarted_a));
+    let restarted_a: Value = serde_json::from_str(&text(&restarted_a)).unwrap();
+    assert_eq!(restarted_a["id"], "window-a", "{restarted_a}");
+    assert_eq!(restarted_a["connected"], true, "{restarted_a}");
+    assert_eq!(restarted_a["data_dir"], a["data_dir"], "{restarted_a}");
+    assert_ne!(restarted_a["pid"].as_u64().unwrap(), old_pid_a);
+    assert_eq!(
+        std::fs::read_to_string(&save_a).unwrap(),
+        "(job: \"courier\")"
+    );
+
+    // Stop window-b, then start a fresh run with the same name: save file survives and
+    // stays completely isolated from window-a.
+    let old_pid_b = b["pid"].as_u64().unwrap();
+    let stopped_b = call(&client, "stop_process", json!({ "process": "window-b" })).await;
+    assert!(!is_error(&stopped_b), "{}", text(&stopped_b));
+    let stopped_b: Value = serde_json::from_str(&text(&stopped_b)).unwrap();
+    assert_eq!(stopped_b["state"], "exited", "{stopped_b}");
+    assert_eq!(
+        std::fs::read_to_string(&save_b).unwrap(),
+        "(job: \"mechanic\")"
+    );
+
+    let resumed_b = call(
+        &client,
+        "start_process",
+        json!({ "role": "standalone", "name": "window-b" }),
+    )
+    .await;
+    assert!(!is_error(&resumed_b), "{}", text(&resumed_b));
+    let resumed_b: Value = serde_json::from_str(&text(&resumed_b)).unwrap();
+    assert_eq!(resumed_b["id"], "window-b", "{resumed_b}");
+    assert_eq!(resumed_b["connected"], true, "{resumed_b}");
+    assert_eq!(resumed_b["data_dir"], b["data_dir"], "{resumed_b}");
+    assert_ne!(resumed_b["pid"].as_u64().unwrap(), old_pid_b);
+
+    let expected_b = format!("data_dir: {}", dir_b.display());
+    let seen_twice = eventually(|| async {
+        text(&call(&client, "read_logs", json!({ "process": "window-b" })).await)
+            .matches(&expected_b)
+            .count()
+            >= 2
+    })
+    .await;
+    assert!(
+        seen_twice,
+        "expected `{expected_b}` in fresh run logs:\n{}",
+        text(&call(&client, "read_logs", json!({ "process": "window-b" })).await)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&save_a).unwrap(),
+        "(job: \"courier\")"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&save_b).unwrap(),
+        "(job: \"mechanic\")"
+    );
+}
