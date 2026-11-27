@@ -1047,6 +1047,8 @@ fn inspect_entity(world: &World, args: &Json) -> Result<Vec<Content>, String> {
         "walk_surface",
         "material_override",
         "particles3d",
+        "audio_listener",
+        "audio_source3d",
     ]
     .iter()
     .any(|kind| world.component(id, kind).is_some())

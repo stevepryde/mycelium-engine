@@ -67,4 +67,4 @@ pub use trace::{
 };
 pub use value::{EntityId, FieldType, PlayerId, Value};
 pub use wiring::{AskWiring, EventWiring, Wiring, WiringCycle, WiringStep};
-pub use world::{Component, EntityInfo, System, Transform, Transform3d, World};
+pub use world::{Component, EntityInfo, SoundCue, System, Transform, Transform3d, World};

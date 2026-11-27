@@ -2,6 +2,7 @@
 //! `README.md` beside this file is their reference.
 
 mod animation;
+mod audio;
 mod drawing;
 mod motion;
 mod shapes;
@@ -15,6 +16,7 @@ use crate::{FieldType, RecordDef, Value, World};
 /// movement and collision, timers, then animation clocks.
 pub(crate) fn install(world: &mut World) {
     drawing::declare(world);
+    audio::declare(world);
     animation::declare(world);
     spatial3d::declare(world);
     world

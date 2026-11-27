@@ -654,6 +654,20 @@ fn is_3d_entity(state: &State, id: EntityId) -> bool {
     false
 }
 
+/// An ephemeral one-shot sound request queued during a step for the client
+/// audio driver to play. Never serialized in snapshots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundCue {
+    /// Asset path relative to the content directory (e.g. `"audio/step.wav"`).
+    pub clip: String,
+    /// Optional 3D world position; `None` plays as non-positional 2D audio.
+    pub position: Option<(f64, f64, f64)>,
+    /// Attenuation radius in metres (used when `position` is `Some`).
+    pub range: f64,
+    /// Linear volume multiplier (`>= 0.0`).
+    pub volume: f64,
+}
+
 /// Per-step work done in Rust. Systems run in the order they were added,
 /// after the step's first event delivery. A system keeps its state in
 /// components, like everything else. Systems are authority: a client world
@@ -674,6 +688,8 @@ pub struct World {
     pub(crate) local: Option<PlayerId>,
     pub(crate) systems: Vec<Box<dyn System>>,
     pub(crate) diagnostics: Diagnostics,
+    /// Ephemeral one-shot sound cues queued for the client audio driver.
+    pub(crate) sound_cues: Vec<SoundCue>,
     /// The events of the step in progress, for reporting chains.
     pub(crate) chain: Vec<Link>,
     /// Events delivered so far in the step in progress.
@@ -742,6 +758,7 @@ impl World {
             local,
             systems: Vec::new(),
             diagnostics: Diagnostics::default(),
+            sound_cues: Vec::new(),
             chain: Vec::new(),
             delivered: 0,
             stale: BTreeMap::new(),
@@ -1170,9 +1187,30 @@ impl World {
             .overlap_sphere(&self.state, center, radius, mask)
     }
 
+    /// Queue an ephemeral one-shot sound cue for the client audio driver.
+    pub fn push_sound_cue(&mut self, cue: SoundCue) {
+        self.sound_cues.push(cue);
+    }
+
+    /// Take every queued one-shot sound cue since the last call.
+    pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
+        std::mem::take(&mut self.sound_cues)
+    }
+
     /// The lowest live entity id with a `camera3d` component.
     pub fn active_camera3d(&self) -> Option<EntityId> {
         self.entities_with(&["camera3d"]).next()
+    }
+
+    /// The lowest live `effective_enabled` entity carrying `audio_listener`
+    /// with `active == true`, falling back to [`Self::active_camera3d`].
+    pub fn active_audio_listener(&self) -> Option<EntityId> {
+        self.entities_with(&["audio_listener"])
+            .find(|&id| {
+                self.effective_enabled(id)
+                    && self.field(id, "audio_listener", "active") == Some(&Value::Bool(true))
+            })
+            .or_else(|| self.active_camera3d())
     }
 
     /// One entity as plain data.
@@ -1287,6 +1325,7 @@ impl World {
         if let Some(old) = self.state.scene.take() {
             self.remove_tree(old, None);
         }
+        self.sound_cues.clear();
         let id = self.state.allocate();
         self.state.scene = Some(id);
         self.state.scene_name = Some(prefab.to_string());
