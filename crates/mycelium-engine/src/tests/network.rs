@@ -645,3 +645,102 @@ fn a_client_at_the_last_tick_takes_input() {
     assert_eq!(me.world().tick(), u64::MAX);
     assert_eq!(paddles(me.world()).len(), 1);
 }
+
+/// Incoming client `ClientMessage::Input` packets (e.g. press/release input
+/// from a connected client) must not overwrite actions held by a server-side
+/// `play_script` across multiple 4 ms server wakes, and client input must work
+/// again once `play_script` finishes.
+#[test]
+fn server_play_script_ignores_client_input_across_wakes_and_restores_it_after() {
+    let server = Running::start();
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut players = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut players, "the client to see its paddle", |all| {
+        paddles(all[0].world()).len() == 1
+    });
+    let number = players[0].number();
+    // Pause first so no client input can slip in before `play_script` starts.
+    text(server.call("pause", json!({})));
+    let paused_tick = players[0].world().tick();
+
+    // Send a play_script request on the server without blocking the client loop,
+    // so the client sends real `ClientMessage::Input` press+release packets
+    // while the script runs across many 4 ms wakes.
+    let (request, answer) = Request::local(
+        "play_script",
+        json!({
+            "code": format!(
+                r#"
+// Burn enough work per tick that 300 ticks span many 4 ms server wakes.
+let n = 0
+for i in range(0, 200) {{
+    n += i
+}}
+if step == 0 {{
+    set_action("up", true, 1.0, {number})
+}} else {{
+    // If a client Input(up=false) packet overwrote `up` between wakes,
+    // `action_held("up")` would drop to false here.
+    if !action_held("up", {number}) {{
+        stop({{"clobbered_at_step": step}})
+    }}
+}}
+"#
+            ),
+            "ticks": 300,
+        }),
+    );
+    server.requests.send(request).unwrap();
+
+    // Once the client observes `play_script` advancing ticks, repeatedly toggle
+    // `up` during the first half of the run so `ClientMessage::Input` packets
+    // (both held=true and held=false) arrive at the server between wakes, then
+    // release well before the script ends so no packet races with completion.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut toggle = false;
+    let mut toggled = 0u32;
+    let outcome = loop {
+        assert!(Instant::now() < deadline, "play_script timed out");
+        let tick = players[0].world().tick();
+        if tick > paused_tick && tick < paused_tick + 150 {
+            toggle = !toggle;
+            toggled += 1;
+            if toggle {
+                players[0].client.input().inject_press("up");
+            } else {
+                players[0].client.input().inject_release("up");
+            }
+        } else if toggle {
+            toggle = false;
+            players[0].client.input().inject_release("up");
+        }
+        players[0].turn();
+        if let Ok(GameMessage::Response { outcome, .. }) = answer.try_recv() {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(toggled >= 2, "client should have sent input mid-run");
+
+    let result: Json = serde_json::from_str(&text(outcome)).unwrap();
+    assert_eq!(result["stopped"], json!(false), "{result}");
+    assert_eq!(result["ticks_run"], json!(300), "{result}");
+    // Because `up` stayed held continuously from step 0 through step 299 without
+    // being clobbered to false and re-pressed, the paddle heard exactly 1 press.
+    until(
+        &mut players,
+        "client to receive the post-script paddle state",
+        |all| paddles(all[0].world()) == vec![(number, 1, -10.0)],
+    );
+
+    // Resume the server, flush the released state, and confirm client input works again.
+    text(server.call("resume", json!({})));
+    run_for(&mut players, Duration::from_millis(60));
+    players[0].client.input().inject_tap("up");
+    until(
+        &mut players,
+        "client input works again after play_script",
+        |all| paddles(all[0].world()) == vec![(number, 2, -20.0)],
+    );
+    assert_eq!(server.finish(), vec![(number, 2, -20.0)]);
+}

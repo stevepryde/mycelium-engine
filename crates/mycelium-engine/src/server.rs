@@ -111,9 +111,17 @@ fn log(events: Vec<SessionEvent>) {
 impl Host for Server {
     fn wake(&mut self) -> Option<Stepping> {
         let now_ms = self.now_ms();
+        #[cfg(feature = "editor")]
+        self.session
+            .set_accept_input(self.process.tools.playing.is_none());
         log(self.session.receive(&mut self.process.world, now_ms));
         #[cfg(feature = "editor")]
-        let stepping = self.editor_wake();
+        let stepping = {
+            let stepping = self.editor_wake();
+            self.session
+                .set_accept_input(self.process.tools.playing.is_none());
+            stepping
+        };
         #[cfg(not(feature = "editor"))]
         let stepping = Stepping::Run;
         // No step follows a paused wake, and only a send welcomes a client,

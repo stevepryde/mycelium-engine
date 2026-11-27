@@ -352,3 +352,78 @@ if step % 600 == 0 {
         "3000 scripted ticks took {elapsed:?}"
     );
 }
+
+#[test]
+fn buffered_set_action_leaves_no_phantom_events_on_stop_or_error_and_zeroes_residual_analog() {
+    // 1. `set_action` followed by `stop()` on the same tick does not queue `action_pressed`
+    //    or `action_released` when the world steps afterward.
+    let mut world = load_clean(STEER_GAME);
+    let mut script = PlayScript::compile(
+        &world,
+        r#"
+set_action("fire", true)
+print(action_held("fire"), action_value("fire"))
+set_action("right", true)
+stop("aborted")
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        script.run_tick(&mut world, 0).unwrap(),
+        PlayTick::Stop(json!("aborted"))
+    );
+    assert_eq!(script.output(), ["true 1"]);
+    script.release_actions(&mut world);
+    world.step();
+    world.step();
+    let player = only(&world, "actor");
+    assert_eq!(world.field(player, "actor", "shots"), Some(&Value::Int(0)));
+    assert_eq!(
+        world.field(player, "actor", "releases"),
+        Some(&Value::Int(0))
+    );
+    assert_eq!(
+        world.field(player, "transform", "position"),
+        Some(&Value::Vec2(0.0, 0.0))
+    );
+
+    // 2. `set_action` followed by a runtime error on the same tick also leaves zero phantom events.
+    let mut world = load_clean(STEER_GAME);
+    let mut script = PlayScript::compile(
+        &world,
+        r#"
+set_action("fire", true)
+set_action("right", true)
+let boom = [1][5]
+"#,
+    )
+    .unwrap();
+    assert!(script.run_tick(&mut world, 0).is_err());
+    script.release_actions(&mut world);
+    world.step();
+    world.step();
+    let player = only(&world, "actor");
+    assert_eq!(world.field(player, "actor", "shots"), Some(&Value::Int(0)));
+    assert_eq!(
+        world.field(player, "actor", "releases"),
+        Some(&Value::Int(0))
+    );
+    assert_eq!(
+        world.eval(r#"action_held("fire")"#).unwrap().value,
+        json!(false)
+    );
+
+    // 3. Residual analog value on an unheld action (`held = false, value = 0.4`) is zeroed on release.
+    let mut world = load_clean(STEER_GAME);
+    let (ticks_run, stopped, _) = run_script(&mut world, r#"set_action("right", false, 0.4)"#, 2);
+    assert_eq!(ticks_run, 2);
+    assert_eq!(stopped, None);
+    assert_eq!(
+        world.eval(r#"action_held("right")"#).unwrap().value,
+        json!(false)
+    );
+    assert_eq!(
+        world.eval(r#"action_value("right")"#).unwrap().value,
+        json!(0.0)
+    );
+}

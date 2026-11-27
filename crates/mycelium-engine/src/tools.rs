@@ -661,10 +661,7 @@ impl Process {
             match run.script.run_tick(&mut self.world, step_index) {
                 Ok(PlayTick::Continue) => {
                     before_step(&self.world);
-                    let step_started = Instant::now();
-                    self.world.step();
-                    self.tools.stepped(step_started.elapsed());
-                    self.flush();
+                    self.step();
                     after_step(&mut self.world);
                     run.ticks_run += 1;
                     if run.ticks_run >= run.max_ticks {

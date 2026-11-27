@@ -172,6 +172,7 @@ impl World {
             return;
         };
         if !entry.held {
+            entry.value = 0.0;
             entry.release = None;
             return;
         }

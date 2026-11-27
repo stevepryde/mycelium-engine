@@ -80,11 +80,16 @@ impl PlayScript {
 
     /// Run one controller tick before `world.step()`, with `step` bound to
     /// `step_index` (0-based within this run).
+    ///
+    /// `set_action` calls are validated immediately and buffered until the
+    /// tick finishes normally; if the tick calls `stop()` or raises an error,
+    /// its buffered `set_action` calls are discarded so no phantom input
+    /// events are queued.
     pub fn run_tick(&mut self, world: &mut World, step_index: u64) -> Result<PlayTick, EvalError> {
         let budget = Budget::new(&world.defs.settings, 0);
         let mut host = PlayHost {
             world,
-            touched_actions: &mut self.touched_actions,
+            pending_actions: Vec::new(),
             output: &mut self.output,
             output_bytes: &mut self.output_bytes,
             budget,
@@ -94,11 +99,20 @@ impl PlayScript {
         let result = self
             .instance
             .call_prepared(&self.entry, &[step_arg], &mut host);
-        if let Some(value) = host.stopped.take() {
+        let stopped = host.stopped.take();
+        let pending = std::mem::take(&mut host.pending_actions);
+        drop(host);
+        if let Some(value) = stopped {
             return Ok(PlayTick::Stop(value));
         }
         match result {
-            Ok(_) => Ok(PlayTick::Continue),
+            Ok(_) => {
+                for (player, action, held, value) in pending {
+                    let _ = world.set_player_action(player, &action, held, value);
+                    self.touched_actions.insert((player, action));
+                }
+                Ok(PlayTick::Continue)
+            }
             Err(error) => Err(eval_error(&Failure::from_nybl(&error), self.output.clone())),
         }
     }
@@ -191,7 +205,9 @@ fn starts_clean_line(rest: &str, column: u32) -> bool {
 
 struct PlayHost<'a> {
     world: &'a mut World,
-    touched_actions: &'a mut BTreeSet<(PlayerId, String)>,
+    /// `set_action` calls validated during this tick, applied only if the tick
+    /// completes normally and proceeds to `World::step`.
+    pending_actions: Vec<(PlayerId, String, bool, f64)>,
     output: &'a mut Vec<String>,
     output_bytes: &'a mut usize,
     budget: Budget,
@@ -199,6 +215,107 @@ struct PlayHost<'a> {
 }
 
 impl PlayHost<'_> {
+    fn effective_action(&self, player: PlayerId, action: &str) -> (bool, f64) {
+        let mut state = self
+            .world
+            .state
+            .players
+            .get(&player)
+            .and_then(|p| p.actions.get(action))
+            .copied()
+            .unwrap_or_default();
+        for (p, name, held, value) in &self.pending_actions {
+            if *p == player && name == action {
+                if *held {
+                    state.release = None;
+                    state.value = *value;
+                    let pressed = !std::mem::replace(&mut state.held, true);
+                    state.fresh |= pressed;
+                } else if state.held && state.fresh {
+                    state.release = Some(*value);
+                } else {
+                    state.value = *value;
+                    state.held = false;
+                }
+            }
+        }
+        (state.held, state.value)
+    }
+
+    fn read_pending_action(
+        &self,
+        name: &str,
+        args: &[Nv],
+        line: u32,
+    ) -> Option<Result<Nv, NyblError>> {
+        if self.pending_actions.is_empty() || !matches!(name, "action_held" | "action_value") {
+            return None;
+        }
+        let signature = HOST_API
+            .iter()
+            .find(|function| function.name == name)
+            .map_or(name, |function| function.signature);
+        let usage = || NyblError::runtime(format!("usage: {signature}"), line);
+        if !(1..=2).contains(&args.len()) {
+            return Some(Err(usage()));
+        }
+        let Some(Nv::Str(action)) = args.first() else {
+            return Some(Err(usage()));
+        };
+        let player = match args.get(1) {
+            None => 0,
+            Some(Nv::Int(player)) => match u32::try_from(*player) {
+                Ok(player) => player,
+                Err(_) => {
+                    return Some(Err(NyblError::runtime(
+                        format!("{name}: there is no player {player}"),
+                        line,
+                    )));
+                }
+            },
+            Some(_) => return Some(Err(usage())),
+        };
+        if !self
+            .world
+            .defs
+            .settings
+            .actions
+            .contains_key(action.as_str())
+        {
+            let declared: Vec<&str> = self
+                .world
+                .defs
+                .settings
+                .actions
+                .keys()
+                .map(String::as_str)
+                .collect();
+            return Some(Err(NyblError::runtime(
+                format!(
+                    "unknown action `{action}`; game.ron declares: {}",
+                    if declared.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        declared.join(", ")
+                    }
+                ),
+                line,
+            )));
+        }
+        let matching = self
+            .world
+            .state
+            .players
+            .keys()
+            .copied()
+            .filter(|id| player == 0 || *id == PlayerId(player))
+            .map(|id| self.effective_action(id, action.as_str()));
+        Some(Ok(match name {
+            "action_held" => Nv::Bool(matching.into_iter().any(|(held, _)| held)),
+            _ => Nv::Number(matching.fold(0.0, |largest: f64, (_, value)| largest.max(value))),
+        }))
+    }
+
     fn play_call(&mut self, name: &str, args: &[Nv], line: u32) -> Option<Result<Nv, NyblError>> {
         let function = PLAY_SCRIPT_API.iter().find(|f| f.name == name)?;
         let usage = || NyblError::runtime(format!("usage: {}", function.signature), line);
@@ -214,7 +331,7 @@ impl PlayHost<'_> {
             }
             ("set_action", [Nv::Str(action), Nv::Bool(held), rest @ ..]) if rest.len() <= 2 => {
                 let value = match rest.first() {
-                    Some(value) => number(value).filter(|value| value.is_finite()),
+                    Some(value) => number(value),
                     None => Some(f64::from(u8::from(*held))),
                 };
                 let player = match rest.get(1) {
@@ -233,14 +350,35 @@ impl PlayHost<'_> {
                         format!("unknown action `{action}`: add it to `actions` in game.ron"),
                         line,
                     )),
-                    (true, Some(value), Some(player)) => self
-                        .world
-                        .set_player_action(player, action.as_str(), *held, value)
-                        .map(|()| {
-                            self.touched_actions.insert((player, action.to_string()));
-                            Nv::None
-                        })
-                        .map_err(|problem| NyblError::runtime(problem, line)),
+                    (true, Some(value), Some(player)) => {
+                        if !(0.0..=1.0).contains(&value) {
+                            Err(NyblError::runtime(
+                                format!(
+                                    "input action `{action}` was given the value {value}, and an input value is from 0 to 1"
+                                ),
+                                line,
+                            ))
+                        } else if !self.world.state.players.contains_key(&player) {
+                            Err(NyblError::runtime(
+                                format!("there is no player {player}"),
+                                line,
+                            ))
+                        } else {
+                            self.budget
+                                .queue(size_of::<(PlayerId, String, bool, f64)>() + action.len());
+                            if let Some(why) = self.budget.exceeded() {
+                                Err(NyblError::fatal(why, line))
+                            } else {
+                                self.pending_actions.push((
+                                    player,
+                                    action.to_string(),
+                                    *held,
+                                    value,
+                                ));
+                                Ok(Nv::None)
+                            }
+                        }
+                    }
                     _ => Err(usage()),
                 }
             }
@@ -255,6 +393,9 @@ impl NyblHost for PlayHost<'_> {
             return Some(Err(NyblError::fatal(why, line)));
         }
         if let Some(result) = self.play_call(name, args, line) {
+            return Some(result);
+        }
+        if let Some(result) = self.read_pending_action(name, args, line) {
             return Some(result);
         }
         if script::changes_the_world(name) {

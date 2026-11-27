@@ -198,6 +198,9 @@ pub struct ServerSession {
     /// The length of the last snapshot sent: one is not made for a lane
     /// with less room.
     snapshot_bytes: usize,
+    /// Whether incoming `ClientMessage::Input` packets are applied to the
+    /// world. Disabled while server-side scripted play drives input.
+    accept_input: bool,
 }
 
 impl ServerSession {
@@ -210,7 +213,15 @@ impl ServerSession {
             content,
             peers: BTreeMap::new(),
             snapshot_bytes: 0,
+            accept_input: true,
         }
+    }
+
+    /// Enable or suppress applying incoming `ClientMessage::Input` packets to
+    /// the world. Connections, disconnects, hellos, keepalives, and snapshot
+    /// requests continue normally either way.
+    pub fn set_accept_input(&mut self, accept: bool) {
+        self.accept_input = accept;
     }
 
     /// The content hash hellos are compared with, after a reload. Players
@@ -393,7 +404,12 @@ impl ServerSession {
                 peer.requested = true;
                 return;
             }
-            (Some(player), ClientMessage::Input(actions)) => (player, actions),
+            (Some(player), ClientMessage::Input(actions)) => {
+                if !self.accept_input {
+                    return;
+                }
+                (player, actions)
+            }
         };
         for input in actions {
             let name = input.action;
