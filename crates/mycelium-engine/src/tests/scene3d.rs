@@ -708,3 +708,357 @@ fn hiding_a_parent_hides_descendant_3d_meshes_and_lights() {
         "hidden mesh parent must hide descendant mesh"
     );
 }
+
+#[test]
+fn component_visible_false_hides_mesh3d_light3d_and_directional_light3d() {
+    let mut game = game(&[
+        (
+            "game.ron",
+            r##"(start_scene: "room", canvas: (160, 100), background: "#000000")"##,
+        ),
+        (
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (components: (camera3d: (), transform3d: (position: (0, 0, 5)))),
+                    (components: (environment3d: (ambient: 0))),
+                    (name: "cube", components: (mesh3d: (color: "#ffffff", visible: false), transform3d: ())),
+                    (name: "lamp", components: (
+                        light3d: (color: "#ff0000", intensity: 40, range: 6, visible: false),
+                        transform3d: (position: (0, 0, 2)),
+                    )),
+                    (name: "sun", components: (
+                        directional_light3d: (color: "#0000ff", illuminance: 6.0, visible: false),
+                        transform3d: (),
+                    )),
+                ],
+            )"##,
+        ),
+    ]);
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    let cube = game.process.world.singleton("cube").unwrap();
+    let lamp = game.process.world.singleton("lamp").unwrap();
+    let sun = game.process.world.singleton("sun").unwrap();
+
+    // Hidden mesh renders pure background.
+    client.advance(&mut game, Duration::ZERO);
+    let frame0 = client.capture().unwrap();
+    let bg = frame0.pixel(4, 4).unwrap();
+    assert_eq!(frame0.pixel(80, 50).unwrap(), bg, "mesh3d.visible=false must hide mesh");
+
+    // Show mesh, keep both lights hidden -> dark unlit silhouette.
+    game.process
+        .world
+        .set_field(cube, "mesh3d", "visible", Value::Bool(true))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let [r, g, b, _] = client.capture().unwrap().pixel(80, 50).unwrap();
+    assert!(r < 20 && g < 20 && b < 20, "hidden lights must not illuminate: {r},{g},{b}");
+
+    // Show point light -> bright red.
+    game.process
+        .world
+        .set_field(lamp, "light3d", "visible", Value::Bool(true))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let [r, g, b, _] = client.capture().unwrap().pixel(80, 50).unwrap();
+    assert!(
+        r > 100 && r.saturating_sub(g) > 60 && r.saturating_sub(b) > 60,
+        "light3d.visible=true must illuminate red: {r},{g},{b}"
+    );
+
+    // Hide point light and show directional light -> bright blue.
+    game.process
+        .world
+        .set_field(lamp, "light3d", "visible", Value::Bool(false))
+        .unwrap();
+    game.process
+        .world
+        .set_field(sun, "directional_light3d", "visible", Value::Bool(true))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let [r, g, b, _] = client.capture().unwrap().pixel(80, 50).unwrap();
+    assert!(
+        b > 100 && b.saturating_sub(r) > 60 && b.saturating_sub(g) > 60,
+        "directional_light3d.visible=true must illuminate blue: {r},{g},{b}"
+    );
+}
+
+#[test]
+fn material_override_tints_glows_and_blends_one_instance_without_affecting_its_sibling() {
+    let glb = include_bytes!("../../../../examples/switch-room/game/props/crate.glb");
+    let files = MemorySource::new()
+        .with(
+            "game.ron",
+            r##"(start_scene: "room", canvas: (240, 160), background: "#0066ff")"##,
+        )
+        .with(
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (components: (camera3d: (fov_y: 90.0), transform3d: (position: (0, 0.4, 4)))),
+                    (name: "env", components: (environment3d: (ambient: 0.6))),
+                    (name: "sun", components: (directional_light3d: (illuminance: 4.0))),
+                    (name: "left", components: (
+                        mesh3d: (model: "art/crate.glb"),
+                        transform3d: (position: (-1.1, 0, 0)),
+                    )),
+                    (name: "right", components: (
+                        mesh3d: (model: "art/crate.glb"),
+                        material_override: (),
+                        transform3d: (position: (1.1, 0, 0)),
+                    )),
+                ],
+            )"##,
+        )
+        .with("art/crate.glb", glb.to_vec());
+    let mut game = Game::new(Arc::new(files), "game/".into(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+
+    let left = game.process.world.singleton("left").unwrap();
+    let right = game.process.world.singleton("right").unwrap();
+    let env = game.process.world.singleton("env").unwrap();
+    let sun = game.process.world.singleton("sun").unwrap();
+
+    // Baseline: identity material_override matches untouched sibling.
+    client.advance(&mut game, Duration::ZERO);
+    let baseline = client.capture().unwrap();
+    let sample_left = |img: &Capture| img.pixel(98, 84).unwrap();
+    let sample_right = |img: &Capture| img.pixel(142, 84).unwrap();
+    let base_left = sample_left(&baseline);
+    let base_right = sample_right(&baseline);
+    let bg = baseline.pixel(6, 6).unwrap();
+    assert_ne!(base_left, bg, "left crate should be visible");
+    assert_ne!(base_right, bg, "right crate should be visible");
+
+    // 1. Albedo tint on right instance turns it red while sibling stays identical.
+    game.process
+        .world
+        .set_field(right, "material_override", "tint", Value::Str("#ff0000".into()))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let tinted = client.capture().unwrap();
+    assert_eq!(sample_left(&tinted), base_left, "sibling must remain untouched by tint");
+    let [r, g, b, _] = sample_right(&tinted);
+    assert!(
+        r > 40 && r > g.saturating_add(25) && r > b.saturating_add(25),
+        "tinted instance should shift strongly red: {r},{g},{b} (was {base_right:?})"
+    );
+
+    // 2. Alpha translucency blends right instance over the blue backdrop while sibling stays opaque.
+    game.process
+        .world
+        .set_field(right, "material_override", "tint", Value::Str("#ffffff".into()))
+        .unwrap();
+    game.process
+        .world
+        .set_field(right, "material_override", "alpha", Value::Float(0.4))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let translucent = client.capture().unwrap();
+    assert_eq!(
+        sample_left(&translucent),
+        base_left,
+        "sibling must remain untouched by alpha"
+    );
+    let [_, _, b_base, _] = base_right;
+    let [_, _, b_trans, _] = sample_right(&translucent);
+    assert!(
+        b_trans > b_base.saturating_add(30),
+        "alpha 0.4 should blend blue backdrop through crate: base={base_right:?} trans={:?} bg={bg:?}",
+        sample_right(&translucent)
+    );
+
+    // 3. Emissive glow in a completely dark scene lights up right instance only.
+    game.process
+        .world
+        .set_field(env, "environment3d", "ambient", Value::Float(0.0))
+        .unwrap();
+    game.process
+        .world
+        .set_field(sun, "directional_light3d", "visible", Value::Bool(false))
+        .unwrap();
+    game.process
+        .world
+        .set_field(right, "material_override", "alpha", Value::Float(1.0))
+        .unwrap();
+    game.process
+        .world
+        .set_field(right, "material_override", "emissive", Value::Str("#00ff00".into()))
+        .unwrap();
+    game.process
+        .world
+        .set_field(right, "material_override", "emissive_strength", Value::Float(3.0))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let glowing = client.capture().unwrap();
+    let [lr, lg, lb, _] = sample_left(&glowing);
+    let [rr, rg, rb, _] = sample_right(&glowing);
+    assert!(
+        lr < 20 && lg < 20 && lb < 20,
+        "unlit sibling must stay dark: {lr},{lg},{lb}"
+    );
+    assert!(
+        rg > 120 && rg > rr.saturating_add(60) && rg > rb.saturating_add(60),
+        "emissive override must glow bright green: {rr},{rg},{rb}"
+    );
+
+    // 4. `enabled: false` disables override without removing component, and inspect_entity sees 3D transform.
+    game.process
+        .world
+        .set_field(right, "material_override", "enabled", Value::Bool(false))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let disabled = client.capture().unwrap();
+    let [dr, dg, db, _] = sample_right(&disabled);
+    assert!(
+        dr < 20 && dg < 20 && db < 20,
+        "enabled=false must clear emissive override: {dr},{dg},{db}"
+    );
+
+    // Also verify `inspect_entity` includes `world_transform3d` for entities with `material_override` or `particles3d`.
+    let info = call(&mut game, &mut client, "inspect_entity", json!({ "entity": left }));
+    assert!(info["world_transform3d"].is_object());
+    let reports = game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}
+
+#[test]
+fn particles3d_emits_visible_glowing_and_blended_particles_and_respects_visibility() {
+    let mut game = game(&[
+        (
+            "game.ron",
+            r##"(start_scene: "room", canvas: (160, 120), background: "#000000", tick_rate: 60)"##,
+        ),
+        (
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (components: (camera3d: (fov_y: 60.0), transform3d: (position: (0, 0, 4)))),
+                    (components: (environment3d: (ambient: 0.2, bloom: 0.3))),
+                    (name: "sparks", components: (
+                        transform3d: (position: (0, 0, 0)),
+                        particles3d: (
+                            rate: 60.0,
+                            burst: 24,
+                            lifetime: 0.5,
+                            speed: 0.5,
+                            spread: 25.0,
+                            gravity: (0.0, 0.0, 0.0),
+                            size_start: 0.5,
+                            size_end: 0.1,
+                            color_start: "#ffaa22",
+                            color_end: "#ff2200",
+                            emissive: 2.5,
+                            active: true,
+                            visible: true,
+                        ),
+                    )),
+                    (name: "smoke", components: (
+                        transform3d: (position: (1.2, 0, 0)),
+                        particles3d: (
+                            rate: 0.0,
+                            burst: 12,
+                            lifetime: 0.5,
+                            speed: 0.2,
+                            spread: 15.0,
+                            gravity: (0.0, 0.0, 0.0),
+                            size_start: 0.45,
+                            size_end: 0.45,
+                            color_start: "#aaccff",
+                            color_end: "#88aadd",
+                            emissive: 0.5,
+                            active: true,
+                            visible: true,
+                        ),
+                    )),
+                ],
+            )"##,
+        ),
+    ]);
+    let mut client =
+        Headless::new(&game.config).expect("3D GPU integration needs a headless adapter");
+    let sparks = game.process.world.singleton("sparks").unwrap();
+    let smoke = game.process.world.singleton("smoke").unwrap();
+
+    // `inspect_entity` reports world_transform3d for particles3d entities.
+    let inspected = call(&mut game, &mut client, "inspect_entity", json!({ "entity": sparks }));
+    assert!(inspected["world_transform3d"].is_object());
+
+    let bright_pixels = |img: &Capture, x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| {
+        x_range
+            .flat_map(|x| y_range.clone().map(move |y| img.pixel(x, y).unwrap()))
+            .filter(|&[r, g, b, _]| u32::from(r) + u32::from(g) + u32::from(b) > 80)
+            .count()
+    };
+
+    // Advance several frames: both additive sparks (center) and blended smoke (right) render brightly.
+    for _ in 0..4 {
+        client.advance(&mut game, Duration::from_millis(50));
+    }
+    let active_img = client.capture().unwrap();
+    let spark_count = bright_pixels(&active_img, 55..105, 35..85);
+    let smoke_count = bright_pixels(&active_img, 105..155, 35..85);
+    assert!(
+        spark_count > 30,
+        "expected glowing additive particles near center, got {spark_count} bright pixels"
+    );
+    assert!(
+        smoke_count > 15,
+        "expected blended smoke particles on right, got {smoke_count} bright pixels"
+    );
+
+    // Setting `particles3d.visible = false` hides particles immediately.
+    game.process
+        .world
+        .set_field(sparks, "particles3d", "visible", Value::Bool(false))
+        .unwrap();
+    game.process
+        .world
+        .set_field(smoke, "particles3d", "visible", Value::Bool(false))
+        .unwrap();
+    client.advance(&mut game, Duration::from_millis(16));
+    let hidden_img = client.capture().unwrap();
+    assert_eq!(
+        bright_pixels(&hidden_img, 40..155, 20..100),
+        0,
+        "hidden particles3d emitters must draw nothing"
+    );
+
+    // Re-show sparks, disable continuous emission (`active = false`), and let particles expire.
+    game.process
+        .world
+        .set_field(sparks, "particles3d", "visible", Value::Bool(true))
+        .unwrap();
+    game.process
+        .world
+        .set_field(sparks, "particles3d", "active", Value::Bool(false))
+        .unwrap();
+    for _ in 0..12 {
+        client.advance(&mut game, Duration::from_millis(60));
+    }
+    let expired_img = client.capture().unwrap();
+    assert_eq!(
+        bright_pixels(&expired_img, 40..120, 20..100),
+        0,
+        "inactive emitter particles must expire cleanly after lifetime"
+    );
+
+    // Flipping `active: false -> true` re-triggers `burst` immediately.
+    game.process
+        .world
+        .set_field(sparks, "particles3d", "active", Value::Bool(true))
+        .unwrap();
+    client.advance(&mut game, Duration::from_millis(16));
+    let reburst_img = client.capture().unwrap();
+    assert!(
+        bright_pixels(&reburst_img, 55..105, 35..85) > 20,
+        "flipping active false->true must re-trigger burst"
+    );
+
+    let reports = game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}

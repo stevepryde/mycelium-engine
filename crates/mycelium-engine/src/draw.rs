@@ -154,6 +154,9 @@ impl Drawing {
                 let Some(c) = world.component(id, kind) else {
                     continue;
                 };
+                if !visible(&c) {
+                    continue;
+                }
                 let Some(color) = self.color(id, kind, &c, reports) else {
                     continue;
                 };
@@ -354,4 +357,8 @@ fn vec2(c: &Component<'_>, field: &str) -> Vec2 {
 
 fn text<'a>(c: &Component<'a>, field: &str) -> &'a str {
     c.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+fn visible(c: &Component<'_>) -> bool {
+    c.get("visible").and_then(Value::as_bool) != Some(false)
 }

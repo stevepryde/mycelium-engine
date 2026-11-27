@@ -27,8 +27,8 @@ pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};
 #[cfg(feature = "render-3d")]
 pub use scene3d::{
-    Camera3d, Deformation3d, Environment3d, Light, LightShape, Mesh3d, MeshInstance3d,
-    Resolution3d, SceneFrame3d, SmaaQuality, Sun3d,
+    Camera3d, Deformation3d, Environment3d, Light, LightShape, MaterialOverride3d, Mesh3d,
+    MeshInstance3d, ParticleEmitter3d, Resolution3d, SceneFrame3d, SmaaQuality, Sun3d,
 };
 #[cfg(feature = "render-3d")]
 pub use sgl_2d::canvas::srgb_to_linear;

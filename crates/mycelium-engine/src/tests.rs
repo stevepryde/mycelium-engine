@@ -979,3 +979,84 @@ fn hiding_a_parent_skips_descendant_2d_drawables() {
     let restored = client.capture().unwrap();
     assert_near(&restored, (60, 60), [255, 0, 0], "re-enabling parent restores child rect");
 }
+
+#[test]
+fn component_visible_false_omits_2d_rect_circle_sprite_and_text() {
+    use mycelium_core::Value;
+
+    let mut png = Vec::new();
+    {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 200, 255, 255]));
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&img, 8, 8, image::ExtendedColorType::Rgba8)
+            .unwrap();
+    }
+    let source = MemorySource::new()
+        .with(
+            "game.ron",
+            r##"(start_scene: "room", canvas: (240, 120), background: "#101418")"##,
+        )
+        .with("art/icon.png", png)
+        .with(
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    (name: "r", components: (
+                        transform: (position: (30.0, 60.0)),
+                        rect: (size: (24.0, 24.0), color: "#ff0000", visible: false),
+                    )),
+                    (name: "c", components: (
+                        transform: (position: (90.0, 60.0)),
+                        circle: (radius: 12.0, color: "#00ff00", visible: false),
+                    )),
+                    (name: "s", components: (
+                        transform: (position: (150.0, 60.0)),
+                        sprite: (texture: "art/icon.png", size: (24.0, 24.0), visible: false),
+                    )),
+                    (name: "t", components: (
+                        transform: (position: (205.0, 60.0)),
+                        text: (text: "HI", size: 24.0, color: "#ffffff", visible: false),
+                    )),
+                ],
+            )"##,
+        );
+    let mut game = Game::new(Arc::new(source), "game/".to_string(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let mut client = match Headless::new(&game.config) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("skipped, no GPU: {e}");
+            return;
+        }
+    };
+    const BG: [u8; 3] = [0x10, 0x14, 0x18];
+
+    // All four drawables start with component `visible: false` — canvas is pure background.
+    client.advance(&mut game, Duration::ZERO);
+    let hidden = client.capture().unwrap();
+    for pos in [(30, 60), (90, 60), (150, 60)] {
+        assert_near(&hidden, pos, BG, "hidden 2D drawable must not render");
+    }
+    let text_lit = |capture: &Capture| {
+        (185..225)
+            .flat_map(|x| (40..80).map(move |y| capture.pixel(x, y).unwrap()))
+            .any(|p| p[0] > 100 && p[1] > 100 && p[2] > 100)
+    };
+    assert!(!text_lit(&hidden), "hidden text must not render");
+
+    // Flip `visible: true` on each component and verify all four appear.
+    for (name, comp) in [("r", "rect"), ("c", "circle"), ("s", "sprite"), ("t", "text")] {
+        let id = game.process.world.singleton(name).unwrap();
+        game.process
+            .world
+            .set_field(id, comp, "visible", Value::Bool(true))
+            .unwrap();
+    }
+    client.advance(&mut game, Duration::ZERO);
+    let shown = client.capture().unwrap();
+    assert_near(&shown, (30, 60), [255, 0, 0], "rect visible after toggle");
+    assert_near(&shown, (90, 60), [0, 255, 0], "circle visible after toggle");
+    assert_near(&shown, (150, 60), [0, 200, 255], "sprite visible after toggle");
+    assert!(text_lit(&shown), "text visible after toggle");
+}

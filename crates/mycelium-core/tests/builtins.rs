@@ -401,3 +401,197 @@ fn a_collider_with_no_size_touches_nothing() {
         }
     }
 }
+
+#[test]
+fn drawing_visibility_material_override_and_particles3d_schemas_snapshot_reload_and_step() {
+    use mycelium_core::Role;
+
+    let prefab = r#"(
+        name: "vfx_root",
+        children: [
+            (name: "shape2d", components: (
+                rect: (),
+                circle: (),
+                sprite: (),
+                text: (),
+            )),
+            (name: "prop3d", components: (
+                transform3d: (),
+                mesh3d: (),
+                material_override: (),
+                light3d: (),
+                directional_light3d: (),
+            )),
+            (name: "fx", components: (
+                transform3d: (),
+                particles3d: (),
+            )),
+        ],
+    )"#;
+    let files = common::source(&[
+        ("game.ron", r#"(start_scene: "room")"#),
+        ("room.prefab.ron", prefab),
+    ]);
+    let mut world = World::new(7);
+    assert!(world.load_project(&files));
+    assert_eq!(world.drain_diagnostics(), []);
+
+    let shape2d = world.singleton("shape2d").expect("shape2d");
+    let prop3d = world.singleton("prop3d").expect("prop3d");
+    let fx = world.singleton("fx").expect("fx");
+
+    // 1. Default `visible: true` on every drawable component.
+    for comp in ["rect", "circle", "sprite", "text"] {
+        assert_eq!(world.field(shape2d, comp, "visible"), Some(&Value::Bool(true)));
+    }
+    for comp in ["mesh3d", "light3d", "directional_light3d"] {
+        assert_eq!(world.field(prop3d, comp, "visible"), Some(&Value::Bool(true)));
+    }
+    assert_eq!(world.field(fx, "particles3d", "visible"), Some(&Value::Bool(true)));
+
+    // 2. Exact default schema values for `material_override`.
+    assert_eq!(
+        world.field(prop3d, "material_override", "tint"),
+        Some(&Value::Str("#ffffff".into()))
+    );
+    assert_eq!(
+        world.field(prop3d, "material_override", "alpha"),
+        Some(&Value::Float(1.0))
+    );
+    assert_eq!(
+        world.field(prop3d, "material_override", "emissive"),
+        Some(&Value::Str("#000000".into()))
+    );
+    assert_eq!(
+        world.field(prop3d, "material_override", "emissive_strength"),
+        Some(&Value::Float(0.0))
+    );
+    assert_eq!(
+        world.field(prop3d, "material_override", "enabled"),
+        Some(&Value::Bool(true))
+    );
+
+    // 3. Exact default schema values for `particles3d`.
+    assert_eq!(world.field(fx, "particles3d", "rate"), Some(&Value::Float(12.0)));
+    assert_eq!(world.field(fx, "particles3d", "burst"), Some(&Value::Int(0)));
+    assert_eq!(world.field(fx, "particles3d", "lifetime"), Some(&Value::Float(1.0)));
+    assert_eq!(world.field(fx, "particles3d", "speed"), Some(&Value::Float(2.0)));
+    assert_eq!(world.field(fx, "particles3d", "spread"), Some(&Value::Float(30.0)));
+    assert_eq!(
+        world.field(fx, "particles3d", "gravity"),
+        Some(&Value::Vec3(0.0, -4.0, 0.0))
+    );
+    assert_eq!(world.field(fx, "particles3d", "size_start"), Some(&Value::Float(0.15)));
+    assert_eq!(world.field(fx, "particles3d", "size_end"), Some(&Value::Float(0.02)));
+    assert_eq!(
+        world.field(fx, "particles3d", "color_start"),
+        Some(&Value::Str("#ffaa44".into()))
+    );
+    assert_eq!(
+        world.field(fx, "particles3d", "color_end"),
+        Some(&Value::Str("#ff3300".into()))
+    );
+    assert_eq!(world.field(fx, "particles3d", "emissive"), Some(&Value::Float(1.5)));
+    assert_eq!(world.field(fx, "particles3d", "active"), Some(&Value::Bool(true)));
+    assert_eq!(world.field(fx, "particles3d", "visible"), Some(&Value::Bool(true)));
+
+    // 4. Mutating fields and running headless `World::step()` is a clean no-op.
+    world.set_field(shape2d, "rect", "visible", Value::Bool(false)).unwrap();
+    world.set_field(shape2d, "text", "visible", Value::Bool(false)).unwrap();
+    world.set_field(shape2d, "sprite", "visible", Value::Bool(false)).unwrap();
+    world.set_field(prop3d, "mesh3d", "visible", Value::Bool(false)).unwrap();
+    world.set_field(prop3d, "light3d", "visible", Value::Bool(false)).unwrap();
+    world
+        .set_field(prop3d, "material_override", "tint", Value::Str("#ff2244".into()))
+        .unwrap();
+    world
+        .set_field(prop3d, "material_override", "alpha", Value::Float(0.4))
+        .unwrap();
+    world
+        .set_field(prop3d, "material_override", "emissive", Value::Str("#00ff88".into()))
+        .unwrap();
+    world
+        .set_field(prop3d, "material_override", "emissive_strength", Value::Float(3.5))
+        .unwrap();
+    world.set_field(fx, "particles3d", "burst", Value::Int(24)).unwrap();
+    world.set_field(fx, "particles3d", "rate", Value::Float(40.0)).unwrap();
+
+    for _ in 0..10 {
+        step(&mut world);
+    }
+    assert_eq!(world.field(prop3d, "mesh3d", "visible"), Some(&Value::Bool(false)));
+    assert_eq!(world.field(prop3d, "material_override", "alpha"), Some(&Value::Float(0.4)));
+    assert_eq!(world.field(fx, "particles3d", "burst"), Some(&Value::Int(24)));
+
+    // 5. Snapshot and restore round-trip every new field.
+    let snap = world.snapshot();
+    let mut restored = World::new(9);
+    assert!(restored.load_project(&files));
+    restored.restore(&snap).unwrap();
+    assert_eq!(restored.field(shape2d, "rect", "visible"), Some(&Value::Bool(false)));
+    assert_eq!(restored.field(prop3d, "mesh3d", "visible"), Some(&Value::Bool(false)));
+    assert_eq!(
+        restored.field(prop3d, "material_override", "tint"),
+        Some(&Value::Str("#ff2244".into()))
+    );
+    assert_eq!(
+        restored.field(prop3d, "material_override", "emissive_strength"),
+        Some(&Value::Float(3.5))
+    );
+    assert_eq!(restored.field(fx, "particles3d", "burst"), Some(&Value::Int(24)));
+    assert_eq!(restored.field(fx, "particles3d", "rate"), Some(&Value::Float(40.0)));
+
+    // 6. Hot reload updates untouched authored fields and preserves runtime mutations.
+    let edited = files.with(
+        "room.prefab.ron",
+        r##"(
+            name: "vfx_root",
+            children: [
+                (name: "shape2d", components: (
+                    rect: (),
+                    circle: (visible: false),
+                    sprite: (),
+                    text: (),
+                )),
+                (name: "prop3d", components: (
+                    transform3d: (),
+                    mesh3d: (),
+                    material_override: (tint: "#00ff00", enabled: false),
+                    light3d: (),
+                    directional_light3d: (visible: false),
+                )),
+                (name: "fx", components: (
+                    transform3d: (),
+                    particles3d: (rate: 99.0, speed: 5.5),
+                )),
+            ],
+        )"##,
+    );
+    let report = world.reload(&edited, &["room.prefab.ron".to_string()]);
+    assert_eq!(report.failed, []);
+    // Untouched fields adopt hot-reloaded values.
+    assert_eq!(world.field(shape2d, "circle", "visible"), Some(&Value::Bool(false)));
+    assert_eq!(
+        world.field(prop3d, "directional_light3d", "visible"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        world.field(prop3d, "material_override", "enabled"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(world.field(fx, "particles3d", "speed"), Some(&Value::Float(5.5)));
+    // Runtime-mutated fields stay preserved.
+    assert_eq!(
+        world.field(prop3d, "material_override", "tint"),
+        Some(&Value::Str("#ff2244".into()))
+    );
+    assert_eq!(world.field(fx, "particles3d", "rate"), Some(&Value::Float(40.0)));
+
+    // 7. Built-in replication includes `material_override`, `particles3d`, and `visible`.
+    let mut server = common::world_in(Role::Server, &edited);
+    let mut client = common::world_in(Role::Client, &edited);
+    client
+        .apply_snapshot(&server.replication_snapshot())
+        .unwrap();
+    assert_eq!(common::replicated(&client), common::replicated(&server));
+}

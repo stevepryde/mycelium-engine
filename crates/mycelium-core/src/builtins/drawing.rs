@@ -14,6 +14,7 @@ pub(crate) fn declare(world: &mut World) {
             ("color", FieldType::Str, white()),
             ("z", FieldType::Float, Value::Float(0.0)),
             ("screen", FieldType::Bool, Value::Bool(false)),
+            ("visible", FieldType::Bool, Value::Bool(true)),
         ]
     };
     let with = |mut first: Vec<(&'static str, FieldType, Value)>| {
@@ -60,6 +61,7 @@ pub(crate) fn declare(world: &mut World) {
                 ("shape", FieldType::Str, Value::Str("box".into())),
                 ("model", FieldType::Str, Value::Str(String::new())),
                 ("color", FieldType::Str, white()),
+                ("visible", FieldType::Bool, Value::Bool(true)),
             ],
         ),
         RecordDef::builtin(
@@ -78,6 +80,7 @@ pub(crate) fn declare(world: &mut World) {
                     Value::Float(std::f64::consts::PI),
                 ),
                 ("shadow_distance", FieldType::Float, Value::Float(0.0)),
+                ("visible", FieldType::Bool, Value::Bool(true)),
             ],
         ),
         RecordDef::builtin(
@@ -93,6 +96,37 @@ pub(crate) fn declare(world: &mut World) {
                 ("outer_angle", FieldType::Float, Value::Float(35.0)),
                 ("casts_shadow", FieldType::Bool, Value::Bool(false)),
                 ("fog_energy", FieldType::Float, Value::Float(0.0)),
+                ("visible", FieldType::Bool, Value::Bool(true)),
+            ],
+        ),
+        RecordDef::builtin(
+            "material_override",
+            "Per-instance albedo tint, alpha and emissive override for a mesh3d entity.",
+            vec![
+                ("tint", FieldType::Str, white()),
+                ("alpha", FieldType::Float, Value::Float(1.0)),
+                ("emissive", FieldType::Str, Value::Str("#000000".into())),
+                ("emissive_strength", FieldType::Float, Value::Float(0.0)),
+                ("enabled", FieldType::Bool, Value::Bool(true)),
+            ],
+        ),
+        RecordDef::builtin(
+            "particles3d",
+            "Lightweight 3D billboard particle emitter launching along local +Y.",
+            vec![
+                ("rate", FieldType::Float, Value::Float(12.0)),
+                ("burst", FieldType::Int, Value::Int(0)),
+                ("lifetime", FieldType::Float, Value::Float(1.0)),
+                ("speed", FieldType::Float, Value::Float(2.0)),
+                ("spread", FieldType::Float, Value::Float(30.0)),
+                ("gravity", FieldType::Vec3, Value::Vec3(0.0, -4.0, 0.0)),
+                ("size_start", FieldType::Float, Value::Float(0.15)),
+                ("size_end", FieldType::Float, Value::Float(0.02)),
+                ("color_start", FieldType::Str, Value::Str("#ffaa44".into())),
+                ("color_end", FieldType::Str, Value::Str("#ff3300".into())),
+                ("emissive", FieldType::Float, Value::Float(1.5)),
+                ("active", FieldType::Bool, Value::Bool(true)),
+                ("visible", FieldType::Bool, Value::Bool(true)),
             ],
         ),
         RecordDef::builtin(

@@ -300,35 +300,46 @@ impl Driver {
             app.frame(&mut ctx)
         };
         let dt = self.clock.fixed_dt();
-        let alpha = match stepping {
+        let (alpha, frame_dt) = match stepping {
             Stepping::Run => {
                 self.clock.begin_frame(elapsed);
                 while self.clock.step() {
                     app.step(self.input.step(), dt);
                 }
                 self.clock.finish();
-                self.clock.alpha
+                (
+                    self.clock.alpha,
+                    elapsed.saturating_sub(self.clock.dropped_dt).as_secs_f32(),
+                )
             }
-            Stepping::Pause => 1.0,
+            Stepping::Pause => (1.0, 0.0),
             Stepping::Steps(n) => {
                 for _ in 0..n {
                     app.step(self.input.step(), dt);
                 }
-                1.0
+                (1.0, n as f32 * dt)
             }
             Stepping::StepsWithin { steps, budget } => {
                 let started = web_time::Instant::now();
+                let mut ran = 0u32;
                 for _ in 0..steps {
                     app.step(self.input.step(), dt);
+                    ran += 1;
                     if started.elapsed() >= budget {
                         break;
                     }
                 }
-                1.0
+                (1.0, ran as f32 * dt)
             }
         };
         if let Some((gpu, scene)) = graphics {
             self.frame.reset();
+            #[cfg(feature = "render-3d")]
+            {
+                self.frame.scene3d.dt = frame_dt;
+            }
+            #[cfg(not(feature = "render-3d"))]
+            let _ = frame_dt;
             app.draw(&mut self.frame, alpha);
             scene.prepare(gpu, &self.frame);
         }

@@ -33,12 +33,12 @@ coordinates, unaffected by the camera.
 | `camera` | `zoom` | `Float` | `1.0` | Above 0. The view is centred on this entity and shows `canvas / zoom` units. With several cameras the lowest entity id is used; with none, world (0, 0) is the canvas's top-left corner. |
 
 `rect`, `circle`, `sprite` and `text` also have `color: Str` (default
-`"#ffffff"`), `z: Float` (default `0.0`) and `screen: Bool` (default
-`false`).
+`"#ffffff"`), `z: Float` (default `0.0`), `screen: Bool` (default `false`) and
+`visible: Bool` (default `true`).
 
 ## 3D drawing
 
-Use `transform3d` to place meshes, cameras and lights in a right-handed
+Use `transform3d` to place meshes, cameras, lights and particles in a right-handed
 space with metres as units and +Y up. Cameras and lights face local −Z.
 
 | Component | Field | Type | Default | Meaning |
@@ -46,10 +46,30 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | `mesh3d` | `shape` | `Str` | `"box"` | Built-in box or sphere. |
 | | `model` | `Str` | `""` | GLB path in the content directory. A nonempty path takes priority over the shape. |
 | | `color` | `Str` | `"#ffffff"` | Base colour for the primitive. |
+| | `visible` | `Bool` | `true` | Hides this mesh when `false`. |
 | `camera3d` | `fov_y` | `Float` | `60.0` | Perspective vertical field of view in degrees. The lowest camera entity id is active. |
 | `directional_light3d` | `color` | `Str` | `"#ffffff"` | Light colour. |
 | | `illuminance` | `Float` | π | Strength of the directional light. |
 | | `shadow_distance` | `Float` | `0.0` | Directional shadow depth in metres. Zero disables shadows. |
+| | `visible` | `Bool` | `true` | Turns off this directional light when `false`. |
+| `material_override` | `tint` | `Str` | `"#ffffff"` | Multiplicative albedo tint for `mesh3d`. |
+| | `alpha` | `Float` | `1.0` | Opacity multiplier (`0.0..=1.0`); values below `1.0` blend translucently. |
+| | `emissive` | `Str` | `"#000000"` | Additive emissive colour. |
+| | `emissive_strength` | `Float` | `0.0` | Linear HDR multiplier applied to `emissive`. |
+| | `enabled` | `Bool` | `true` | Toggles the override without removing the component. |
+| `particles3d` | `rate` | `Float` | `12.0` | Continuous emission rate (particles per second) while `active`. |
+| | `burst` | `Int` | `0` | One-shot burst emitted on spawn, burst change, or `active` `false -> true`. |
+| | `lifetime` | `Float` | `1.0` | Particle lifetime in seconds. |
+| | `speed` | `Float` | `2.0` | Launch speed in m/s along local `+Y`. |
+| | `spread` | `Float` | `30.0` | Cone half-angle in degrees around local `+Y` (`180.0` = full sphere). |
+| | `gravity` | `Vec3` | `(0.0, -4.0, 0.0)` | Acceleration in m/s². |
+| | `size_start` | `Float` | `0.15` | Billboard size at birth in metres. |
+| | `size_end` | `Float` | `0.02` | Billboard size at death in metres. |
+| | `color_start` | `Str` | `"#ffaa44"` | Starting hex colour (`#rrggbb` or `#rrggbbaa`). |
+| | `color_end` | `Str` | `"#ff3300"` | Ending hex colour (`#rrggbb` or `#rrggbbaa`). |
+| | `emissive` | `Float` | `1.5` | HDR glow multiplier (`> 1.0` uses additive blending; `<= 1.0` uses alpha blending). |
+| | `active` | `Bool` | `true` | Whether continuous emission is running; live particles finish their lifetime. |
+| | `visible` | `Bool` | `true` | Hides rendered particles when `false`. |
 | `graphics3d` | `resolution` | `Str` | `"canvas"` | Authored resolution (`"canvas"`) or physical presentation pixels (`"native"`, or capped at `"720p"` or `"1080p"`). The lowest settings entity ID wins. |
 | | `smaa` | `Str` | `"off"` | 3D edge smoothing. Select `"low"`, `"medium"`, `"high"` or `"ultra"` to enable it. |
 
