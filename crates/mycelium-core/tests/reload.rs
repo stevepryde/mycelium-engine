@@ -1038,3 +1038,126 @@ pub fn on_poke(me, event) {
     assert!(game.save(path, "").failed.is_empty());
     assert!(!game.world.exports().contains_key("adder"));
 }
+
+/// A `ContentSource` that panics if touched: proves `retry_pending_deletions`
+/// does no I/O when nothing is unblocked.
+struct PanicSource;
+
+impl mycelium_core::ContentSource for PanicSource {
+    fn list(&self) -> Result<Vec<String>, String> {
+        panic!("retry_pending_deletions must not list files when nothing is unblocked");
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+        panic!("retry_pending_deletions must not read `{path}` when nothing is unblocked");
+    }
+}
+
+/// Issue #47: pending deletions stay quiet while any live entity still uses
+/// the deleted prefab, and remove both the prefab and its transitively
+/// unblocked behaviour once the last live entity disappears.
+#[test]
+fn retry_pending_deletions_clears_prefab_and_behaviour_once_last_entity_goes() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"room\")"),
+        ("room.prefab.ron", "()"),
+        COUNTER,
+        POKE,
+        ("adder.behaviour.nybl", ADDER),
+        ADDER_PREFAB,
+    ]);
+    assert!(!game.world.has_pending_deletions());
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+
+    let scene = game.world.scene().unwrap();
+    let first = game.world.spawn("adder", Some(scene)).unwrap();
+    let _second = game.world.spawn("adder", Some(scene)).unwrap();
+
+    let report = game.change(&[("adder.prefab.ron", None), ("adder.behaviour.nybl", None)]);
+    assert_eq!(report.reloaded, []);
+    assert_eq!(report.failed.len(), 2);
+    assert!(game.world.has_pending_deletions());
+    // While live entities exist, retry is a no-op and does not touch the source.
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+
+    // Removing one entity while another still lives stays a no-op.
+    assert!(game.world.remove(first));
+    game.world.step();
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+
+    // Reloading the scene removes the last live entity: retry now removes both
+    // the prefab and the behaviour in one pass without saving any file.
+    game.world.load_scene("room").unwrap();
+    let source = game.source();
+    let report = game
+        .world
+        .retry_pending_deletions(&source)
+        .expect("pending deletions should be re-evaluated");
+    assert_eq!(
+        reloaded(&report),
+        [(FileKind::Prefab, "adder"), (FileKind::Behaviour, "adder")]
+    );
+    assert!(report.reloaded.iter().all(|entry| entry.removed));
+    assert_eq!(report.failed, []);
+    assert!(!game.world.has_pending_deletions());
+    let defs = game.world.definitions();
+    assert!(!defs.prefabs.contains_key("adder"));
+    assert!(!defs.behaviours.contains_key("adder"));
+    // Nothing left pending: subsequent retries do no I/O.
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+}
+
+/// Issue #47: a pending scene change also blocks prefab deletion until cleared,
+/// and a prefab blocked by both a live entity and another loaded prefab
+/// re-evaluates once to drop the obsolete entity failure without retrying
+/// forever on later ticks.
+#[test]
+fn retry_pending_deletions_handles_pending_scene_and_partial_unblocking() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"room\")"),
+        ("room.prefab.ron", "()"),
+        ("temp.prefab.ron", "()"),
+        ("base.prefab.ron", "()"),
+        ("wrapper.prefab.ron", "(prefab: \"base\")"),
+    ]);
+    let before_pending = game.world.snapshot();
+
+    // Queue a pending scene change to `temp`, then delete `temp.prefab.ron`.
+    game.world.eval("load_scene(\"temp\")").unwrap();
+    let report = game.change(&[("temp.prefab.ron", None)]);
+    assert_eq!(report.failed.len(), 1);
+    assert!(game.world.has_pending_deletions());
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+
+    // Restoring clears `pending_scene`, so `temp` is now removable.
+    game.world.restore(&before_pending).unwrap();
+    let source = game.source();
+    let report = game
+        .world
+        .retry_pending_deletions(&source)
+        .expect("pending scene cleared");
+    assert_eq!(reloaded(&report), [(FileKind::Prefab, "temp")]);
+    assert!(report.reloaded[0].removed);
+    assert_eq!(report.failed, []);
+    assert!(!game.world.has_pending_deletions());
+
+    // `base` is blocked by both `wrapper.prefab.ron` (not deleted) and a live entity.
+    let live = game.world.spawn("base", None).unwrap();
+    let report = game.change(&[("base.prefab.ron", None)]);
+    assert_eq!(report.failed.len(), 2, "{:?}", report.failed);
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+
+    // Once the live entity goes, retry updates the failure list to drop the
+    // obsolete entity diagnostic, then stops retrying while only `wrapper` remains.
+    assert!(game.world.remove(live));
+    let source = game.source();
+    let report = game
+        .world
+        .retry_pending_deletions(&source)
+        .expect("live blocker dropped");
+    assert_eq!(report.reloaded, []);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.failed[0].file, "wrapper.prefab.ron");
+    assert!(game.world.has_pending_deletions());
+    assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
+}

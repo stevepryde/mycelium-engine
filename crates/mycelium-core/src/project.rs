@@ -304,6 +304,8 @@ impl World {
         self.report_cycles(&BTreeSet::new(), &BTreeSet::new());
         let clean = failed.is_empty();
         self.stale = failed;
+        self.pending_deletions.clear();
+        self.live_blocked_prefabs.clear();
         clean
     }
 

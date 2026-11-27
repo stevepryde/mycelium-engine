@@ -857,6 +857,245 @@ mod editor {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Issue #47: deleting a prefab and its tick behaviour while an entity
+    /// lives retains them with a failure citing that entity; once `load_scene`
+    /// removes the entity, `reload_status` and the window failing count clear
+    /// without saving another file, while `recent_reports` preserves the
+    /// earlier diagnostic.
+    #[test]
+    fn pending_deletions_resolve_after_load_scene_without_another_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-engine-pending-del-scene-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        for (path, text) in LAMP_GAME {
+            write(path, text);
+        }
+        let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7, None);
+        game.process.collected = Some(Vec::new());
+        let (mut app, mut client) = driven(game);
+        call(&mut app, &mut client, "pause", json!({}));
+
+        // 1. Add a prefab with a tick behaviour, spawn it under the active scene, and step.
+        write(
+            "lantern.behaviour.nybl",
+            "components(\"lamp\")\n\npub fn on_tick(me, event) {\n    me.lamp.on = !me.lamp.on\n    return me\n}\n",
+        );
+        write("lantern.prefab.ron", r#"(behaviours: ["lantern"])"#);
+        app.changes.push(vec![
+            "game/lantern.behaviour.nybl".into(),
+            "game/lantern.prefab.ron".into(),
+        ]);
+        call(
+            &mut app,
+            &mut client,
+            "spawn_prefab",
+            json!({ "prefab": "lantern" }),
+        );
+        let spawned_text = answer_text(&app);
+        let lantern_id = app
+            .game
+            .process
+            .world
+            .entities()
+            .find(|id| {
+                app.game
+                    .process
+                    .world
+                    .entity_info(*id)
+                    .is_some_and(|info| info.prefab.as_deref() == Some("lantern"))
+            })
+            .expect("lantern entity spawned");
+        assert!(
+            spawned_text.contains(&format!("entity {lantern_id}")),
+            "{spawned_text}"
+        );
+        call(&mut app, &mut client, "step", json!({ "ticks": 3 }));
+
+        // 2. Delete both source files while the entity exists.
+        std::fs::remove_file(dir.join("lantern.prefab.ron")).unwrap();
+        std::fs::remove_file(dir.join("lantern.behaviour.nybl")).unwrap();
+        app.changes.push(vec![
+            "game/lantern.prefab.ron".into(),
+            "game/lantern.behaviour.nybl".into(),
+        ]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        let failed_status = answer_json(&app);
+        let entity_tag = format!("entity {lantern_id}");
+        let failing = failed_status["failing"].as_array().unwrap();
+        assert_eq!(failing.len(), 2, "{failed_status}");
+        assert!(
+            failing
+                .iter()
+                .any(|item| item.as_str().unwrap().contains(&entity_tag)),
+            "failing should cite live entity {lantern_id}: {failed_status}"
+        );
+        assert_eq!(app.game.process.tools.failing_count(), 2);
+
+        // 3. Reload the original scene so the lantern entity disappears.
+        call(&mut app, &mut client, "load_scene", json!({ "scene": "room" }));
+        call(
+            &mut app,
+            &mut client,
+            "query_entities",
+            json!({ "prefab": "lantern" }),
+        );
+        assert_eq!(answer_json(&app)["total"], json!(0));
+
+        // 4. Without saving any source file, reload_status and window status
+        // reflect the resolved deletion, while recent_reports keeps the history.
+        call(&mut app, &mut client, "reload_status", json!({}));
+        let resolved = answer_json(&app);
+        assert_eq!(resolved["failing"], json!([]), "{resolved}");
+        assert_eq!(app.game.process.tools.failing_count(), 0);
+        assert_eq!(resolved["last_reload"]["changed"], json!([]), "{resolved}");
+        let reloaded_list: Vec<&str> = resolved["last_reload"]["reloaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            reloaded_list.contains(&"prefab `lantern` (removed)")
+                && reloaded_list.contains(&"behaviour `lantern` (removed)"),
+            "{resolved}"
+        );
+        let recent = resolved["recent_reports"].as_array().unwrap();
+        assert!(
+            recent
+                .iter()
+                .any(|entry| entry.as_str().unwrap().contains(&entity_tag)),
+            "earlier diagnostic should remain in recent_reports: {resolved}"
+        );
+        let defs = app.game.process.world.definitions();
+        assert!(!defs.prefabs.contains_key("lantern"));
+        assert!(!defs.behaviours.contains_key("lantern"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #47: pending deletions also resolve automatically after `eval`,
+    /// `restore_world`, and script-driven removal during `step`.
+    #[test]
+    fn pending_deletions_resolve_after_eval_restore_and_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-engine-pending-del-ops-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).unwrap();
+        for (path, text) in LAMP_GAME {
+            write(path, text);
+        }
+        write(
+            "ephemeral.behaviour.nybl",
+            "pub fn on_tick(me, event) {\n    remove(me.id)\n    return me\n}\n",
+        );
+        write("ephemeral.prefab.ron", r#"(behaviours: ["ephemeral"])"#);
+
+        let mut game = Game::new(Arc::new(DiskSource::new(&dir)), "game/".into(), 7, None);
+        game.process.collected = Some(Vec::new());
+        let (mut app, mut client) = driven(game);
+        call(&mut app, &mut client, "pause", json!({}));
+        call(
+            &mut app,
+            &mut client,
+            "snapshot_world",
+            json!({ "name": "clean" }),
+        );
+
+        // Case A: resolved via `eval` calling `remove(id)`.
+        call(
+            &mut app,
+            &mut client,
+            "spawn_prefab",
+            json!({ "prefab": "ephemeral" }),
+        );
+        let id = app
+            .game
+            .process
+            .world
+            .entities()
+            .find(|id| {
+                app.game
+                    .process
+                    .world
+                    .entity_info(*id)
+                    .is_some_and(|info| info.prefab.as_deref() == Some("ephemeral"))
+            })
+            .unwrap();
+        std::fs::remove_file(dir.join("ephemeral.prefab.ron")).unwrap();
+        app.changes.push(vec!["game/ephemeral.prefab.ron".into()]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        assert_eq!(app.game.process.tools.failing_count(), 1);
+        call(
+            &mut app,
+            &mut client,
+            "eval",
+            json!({ "code": format!("remove({id})") }),
+        );
+        assert_eq!(app.game.process.tools.failing_count(), 0);
+        assert!(
+            !app.game
+                .process
+                .world
+                .definitions()
+                .prefabs
+                .contains_key("ephemeral")
+        );
+
+        // Bring the prefab back for Case B (`restore_world`).
+        write("ephemeral.prefab.ron", r#"(behaviours: ["ephemeral"])"#);
+        app.changes.push(vec!["game/ephemeral.prefab.ron".into()]);
+        call(
+            &mut app,
+            &mut client,
+            "spawn_prefab",
+            json!({ "prefab": "ephemeral" }),
+        );
+        std::fs::remove_file(dir.join("ephemeral.prefab.ron")).unwrap();
+        app.changes.push(vec!["game/ephemeral.prefab.ron".into()]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        assert_eq!(app.game.process.tools.failing_count(), 1);
+        call(
+            &mut app,
+            &mut client,
+            "restore_world",
+            json!({ "snapshot": "clean" }),
+        );
+        assert_eq!(app.game.process.tools.failing_count(), 0);
+
+        // Bring the prefab back for Case C (script removes itself during `step`).
+        write("ephemeral.prefab.ron", r#"(behaviours: ["ephemeral"])"#);
+        app.changes.push(vec!["game/ephemeral.prefab.ron".into()]);
+        call(
+            &mut app,
+            &mut client,
+            "spawn_prefab",
+            json!({ "prefab": "ephemeral" }),
+        );
+        std::fs::remove_file(dir.join("ephemeral.prefab.ron")).unwrap();
+        std::fs::remove_file(dir.join("ephemeral.behaviour.nybl")).unwrap();
+        app.changes.push(vec![
+            "game/ephemeral.prefab.ron".into(),
+            "game/ephemeral.behaviour.nybl".into(),
+        ]);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        assert_eq!(app.game.process.tools.failing_count(), 2);
+        call(&mut app, &mut client, "step", json!({ "ticks": 1 }));
+        assert_eq!(app.game.process.tools.failing_count(), 0);
+        call(&mut app, &mut client, "reload_status", json!({}));
+        let status = answer_json(&app);
+        assert_eq!(status["failing"], json!([]), "{status}");
+        let defs = app.game.process.world.definitions();
+        assert!(!defs.prefabs.contains_key("ephemeral"));
+        assert!(!defs.behaviours.contains_key("ephemeral"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

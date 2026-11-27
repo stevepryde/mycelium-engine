@@ -79,6 +79,8 @@ impl Process {
         #[cfg(feature = "editor")]
         self.tools.stepped(started.elapsed());
         self.flush();
+        #[cfg(feature = "editor")]
+        self.recheck_pending_deletions();
     }
 
     /// Print every report made since the last flush to stderr and, in

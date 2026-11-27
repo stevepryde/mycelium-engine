@@ -94,6 +94,7 @@ impl World {
             dirty: BTreeSet::new(),
             prefabs_read: BTreeSet::new(),
             gone: Vec::new(),
+            pending_deletions: BTreeSet::new(),
         };
         for (path, why) in &files.rejected {
             if touched(path) || self.stale.contains_key(path) {
@@ -113,6 +114,7 @@ impl World {
             reloaded,
             restart,
             failed,
+            pending_deletions,
             ..
         } = round;
 
@@ -151,7 +153,36 @@ impl World {
             }
         }
         self.stale = failed;
+        self.live_blocked_prefabs = pending_deletions
+            .iter()
+            .filter(|(kind, name)| {
+                *kind == FileKind::Prefab && prefab_in_use_by_world(&self.state, name)
+            })
+            .map(|(_, name)| name.clone())
+            .collect();
+        self.pending_deletions = pending_deletions;
         report
+    }
+
+    /// Whether any deleted definition is still retained because something was
+    /// using it on the last reload.
+    pub fn has_pending_deletions(&self) -> bool {
+        !self.pending_deletions.is_empty()
+    }
+
+    /// Re-evaluate pending definition deletions once a deleted prefab's last
+    /// live use (entity or pending scene change) has disappeared. Returns
+    /// `None` without touching `source` when nothing is pending or every
+    /// live-blocked deletion is still in use.
+    pub fn retry_pending_deletions(&mut self, source: &dyn ContentSource) -> Option<ReloadReport> {
+        let ready = self
+            .live_blocked_prefabs
+            .iter()
+            .any(|name| !prefab_in_use_by_world(&self.state, name));
+        if !ready {
+            return None;
+        }
+        Some(self.reload(source, &[]))
     }
 
     /// Bring live state to the definitions just swapped in, given the ones
@@ -441,6 +472,9 @@ struct Round<'a> {
     prefabs_read: BTreeSet<String>,
     /// The definitions whose files are gone.
     gone: Vec<(FileKind, String)>,
+    /// The deleted definitions that could not be removed yet because
+    /// something still uses them.
+    pending_deletions: BTreeSet<(FileKind, String)>,
 }
 
 impl Round<'_> {
@@ -590,6 +624,7 @@ impl Round<'_> {
         for (kind, name) in gone {
             if let Some(file) = declared(&self.defs, kind, &name) {
                 self.failed.insert(file, self.uses(kind, &name));
+                self.pending_deletions.insert((kind, name));
             }
         }
     }
@@ -655,14 +690,8 @@ impl Round<'_> {
             return uses;
         }
         let file = declared(&self.defs, kind, name).unwrap_or_default();
-        let mut built = self.state.entities.iter().filter(|(_, entity)| {
-            let begins_a_build = entity
-                .origin
-                .as_ref()
-                .is_some_and(|origin| origin.path.is_empty());
-            begins_a_build && !entity.removing && entity.prefab.as_deref() == Some(name)
-        });
-        if let Some((first, _)) = built.next() {
+        let mut built = live_prefab_roots(self.state, name);
+        if let Some(first) = built.next() {
             let others = match built.count() {
                 0 => String::new(),
                 1 => " and 1 other".to_string(),
@@ -777,6 +806,27 @@ fn remap(
     for child in &mut node.children {
         remap(child, old, new);
     }
+}
+
+/// Live root entities whose build began from prefab `name`.
+fn live_prefab_roots<'a>(state: &'a State, name: &'a str) -> impl Iterator<Item = EntityId> + 'a {
+    state
+        .entities
+        .iter()
+        .filter(move |(_, entity)| {
+            let begins_a_build = entity
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.path.is_empty());
+            begins_a_build && !entity.removing && entity.prefab.as_deref() == Some(name)
+        })
+        .map(|(id, _)| *id)
+}
+
+/// Whether the live world still uses prefab `name`: either a live entity
+/// built from it exists, or a pending scene change names it.
+fn prefab_in_use_by_world(state: &State, name: &str) -> bool {
+    state.pending_scene.as_deref() == Some(name) || live_prefab_roots(state, name).next().is_some()
 }
 
 /// The file a definition the game declares came from. `None` for what the

@@ -243,6 +243,7 @@ impl Process {
     /// tests that have finished and a `step` call whose last step has run,
     /// and take what the dev host sent.
     pub(crate) fn begin_tools(&mut self) {
+        self.recheck_pending_deletions();
         #[cfg(not(target_arch = "wasm32"))]
         self.finish_tests();
         // A `step` call is answered in the frame after its last step, which
@@ -310,6 +311,22 @@ impl Process {
             before,
             report,
         })
+    }
+
+    /// Re-evaluate pending definition deletions if any live blocker has gone,
+    /// recording the resulting reload while keeping earlier diagnostics in
+    /// `recent_reports`.
+    pub(crate) fn recheck_pending_deletions(&mut self) {
+        let before = self.world.definitions().settings.clone();
+        let Some(report) = self.world.retry_pending_deletions(self.source.as_ref()) else {
+            return;
+        };
+        let reload = Reload {
+            changed: Vec::new(),
+            before,
+            report,
+        };
+        self.reloaded(reload, Vec::new());
     }
 
     /// Record and report a reload. `restart` names the settings this role
@@ -441,6 +458,8 @@ impl Process {
             "scene_info" => Ok(self.scene_info()),
             "load_scene" => string_arg(args, "scene").and_then(|scene| {
                 self.world.load_scene(scene)?;
+                self.flush();
+                self.recheck_pending_deletions();
                 Ok(text(format!(
                     "loaded scene `{scene}` as entity {}",
                     self.world.scene().map_or(0, |id| id.0)
@@ -452,7 +471,10 @@ impl Process {
             "snapshot_world" => self.snapshot_world(args),
             "restore_world" => self.restore_world(args),
             "describe_game" => Ok(self.describe_game()),
-            "reload_status" => Ok(self.reload_status()),
+            "reload_status" => {
+                self.recheck_pending_deletions();
+                Ok(self.reload_status())
+            }
             _ => return None,
         };
         // A tool may have made reports (a scene that failed to build).
@@ -575,9 +597,13 @@ impl Process {
     fn eval(&mut self, args: &Json) -> Result<Vec<Content>, String> {
         let code = string_arg(args, "code")?;
         match self.world.eval(code) {
-            Ok(done) => Ok(json_text(
-                &json!({ "value": done.value, "output": done.output }),
-            )),
+            Ok(done) => {
+                self.flush();
+                self.recheck_pending_deletions();
+                Ok(json_text(
+                    &json!({ "value": done.value, "output": done.output }),
+                ))
+            }
             Err(failed) => {
                 let line = failed
                     .line
@@ -702,6 +728,8 @@ impl Process {
             format!("snapshot `{name}` was not restored, and the world is unchanged: {why}")
         })?;
         let name = name.clone();
+        self.flush();
+        self.recheck_pending_deletions();
         Ok(text(format!(
             "restored snapshot `{name}`: tick {}, {} entities",
             self.world.tick(),

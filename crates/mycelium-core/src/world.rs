@@ -1,7 +1,7 @@
 //! The world: entities, their components and the hierarchy.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,8 @@ use crate::builtins::spatial3d::{
     COLLIDER3D, GroundHit, MoveCapsuleResult, Raycast3dHit, Spatial3dCache, WALK_SURFACE,
 };
 use crate::defs::{
-    Definitions, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM, TRANSFORM3D,
+    Definitions, FileKind, Overrides, PrefabNode, REMOVED, RecordDef, Role, SPAWNED, TRANSFORM,
+    TRANSFORM3D,
 };
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::replication::{Baseline, Replica};
@@ -715,6 +716,12 @@ pub struct World {
     /// The content files whose present text is not what is running, each
     /// with why. A reload tries them again.
     pub(crate) stale: BTreeMap<String, Vec<Diagnostic>>,
+    /// Definitions whose files were deleted while still in use and are kept
+    /// loaded until nothing uses them.
+    pub(crate) pending_deletions: BTreeSet<(FileKind, String)>,
+    /// Deleted prefabs whose last reload was blocked by live world state
+    /// (live entities built from the prefab or a pending scene change).
+    pub(crate) live_blocked_prefabs: BTreeSet<String>,
     /// The record of recent activity, while the app has it switched on.
     pub(crate) trace: Option<Trace>,
     /// The replicated state last sent, which the next delta is taken
@@ -783,6 +790,8 @@ impl World {
             chain: Vec::new(),
             delivered: 0,
             stale: BTreeMap::new(),
+            pending_deletions: BTreeSet::new(),
+            live_blocked_prefabs: BTreeSet::new(),
             trace: None,
             baseline: None,
             sequence: 0,
