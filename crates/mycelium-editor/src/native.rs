@@ -29,7 +29,7 @@ pub struct EditorLink {
     incoming: Receiver<Event>,
     connected: Arc<AtomicBool>,
     /// Dropped when `EditorLink` is dropped, waking the I/O thread out of any
-    /// reconnect backoff so it exits promptly.
+    /// reconnect backoff or graceful-shutdown wait so it exits promptly.
     _stop: Sender<()>,
 }
 
@@ -62,19 +62,10 @@ impl EditorLink {
         let (stop_tx, stop_rx) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
         let thread_connected = connected.clone();
-        let reply = out_tx.clone();
         std::thread::Builder::new()
             .name("mycelium-editor-link".into())
             .spawn(move || {
-                run_loop(
-                    &url,
-                    &hello,
-                    &out_rx,
-                    &in_tx,
-                    &stop_rx,
-                    &reply,
-                    &thread_connected,
-                );
+                run_loop(&url, &hello, &out_rx, &in_tx, &stop_rx, &thread_connected);
                 thread_connected.store(false, Ordering::Relaxed);
             })
             .ok()?;
@@ -123,7 +114,6 @@ fn run_loop(
     out_rx: &Receiver<GameMessage>,
     in_tx: &Sender<Event>,
     stop_rx: &Receiver<()>,
-    reply: &Sender<GameMessage>,
     connected: &AtomicBool,
 ) {
     let mut backoff = INITIAL_BACKOFF;
@@ -133,7 +123,7 @@ fn run_loop(
             return;
         }
         connected.store(false, Ordering::Relaxed);
-        match run_once(url, hello, out_rx, in_tx, stop_rx, reply, connected) {
+        match run_once(url, hello, out_rx, in_tx, stop_rx, connected) {
             AttemptOutcome::Stop => return,
             AttemptOutcome::Refused(reason) => {
                 eprintln!("mycelium-editor: control channel closed: {reason}");
@@ -166,7 +156,6 @@ fn run_once(
     out_rx: &Receiver<GameMessage>,
     in_tx: &Sender<Event>,
     stop_rx: &Receiver<()>,
-    reply: &Sender<GameMessage>,
     connected: &AtomicBool,
 ) -> AttemptOutcome {
     let Some(authority) = url
@@ -206,6 +195,10 @@ fn run_once(
         };
     }
 
+    // Fresh per-connection channel for Request replies so slow in-flight tools
+    // finishing after a dev host restart can never send a stale Response onto
+    // the new host's connection.
+    let (resp_tx, resp_rx) = mpsc::channel::<GameMessage>();
     let mut welcomed = false;
     loop {
         if matches!(stop_rx.try_recv(), Err(TryRecvError::Disconnected)) {
@@ -220,6 +213,11 @@ fn run_once(
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return AttemptOutcome::Stop,
+            }
+        }
+        while let Ok(response) = resp_rx.try_recv() {
+            if let Err(err) = send(&mut socket, &response) {
+                return AttemptOutcome::Retry { err, welcomed };
             }
         }
         let text = match socket.read() {
@@ -262,14 +260,34 @@ fn run_once(
                 return AttemptOutcome::Refused(format!("refused: {reason}"));
             }
             HostMessage::Shutdown => {
-                let _ = in_tx.send(Event::Shutdown);
+                if in_tx.send(Event::Shutdown).is_ok() {
+                    // Keep the WebSocket open until the game actually drops EditorLink
+                    // on exit, without reading more messages or reconnecting.
+                    loop {
+                        while let Ok(message) = out_rx.try_recv() {
+                            if send(&mut socket, &message).is_err() {
+                                return AttemptOutcome::Stop;
+                            }
+                        }
+                        match stop_rx.recv_timeout(READ_TIMEOUT) {
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                                while let Ok(message) = out_rx.try_recv() {
+                                    let _ = send(&mut socket, &message);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = socket.close(None);
                 return AttemptOutcome::Stop;
             }
             HostMessage::Request { id, tool, args } => Event::Request(Request {
                 tool,
                 args,
                 id,
-                reply: Some(Reply::Channel(reply.clone())),
+                reply: Some(Reply::Channel(resp_tx.clone())),
             }),
             HostMessage::FilesChanged { paths } => Event::FilesChanged(paths),
             // For a browser page only.
@@ -291,6 +309,9 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
+
+    use mycelium_protocol::{Content, ToolOutcome};
+    use serde_json::json;
 
     use super::*;
 
@@ -315,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnects_after_control_listener_restarts() {
+    fn reconnects_after_control_listener_restarts_and_drops_stale_responses() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("ws://{addr}");
@@ -323,17 +344,28 @@ mod tests {
         let link = EditorLink::connect_with(url, Some("game-1".into()), "standalone", "Pong")
             .expect("spawned link");
 
-        // First connection succeeds and receives Welcome.
+        // First connection succeeds and receives Welcome + an in-flight Request (id=1).
         let mut ws1 = accept_one(&listener);
         let h1 = read_hello(&mut ws1);
         assert_eq!(h1.process_id.as_deref(), Some("game-1"));
         send_host(&mut ws1, &HostMessage::Welcome);
+        send_host(
+            &mut ws1,
+            &HostMessage::Request {
+                id: 1,
+                tool: "run_tests".into(),
+                args: json!({}),
+            },
+        );
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !link.is_connected() {
-            assert!(Instant::now() < deadline, "did not connect initially");
+        let stale_request = loop {
+            assert!(Instant::now() < deadline, "did not receive first request");
+            if let Some(Event::Request(req)) = link.poll().next() {
+                break req;
+            }
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
 
         // Drop both the connection and the listener to simulate a dev host restart.
         let _ = ws1.close(None);
@@ -360,7 +392,52 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // Shutdown arrives as Event::Shutdown and stops the reconnect loop.
+        // Answering the stale request from ws1 must NOT be forwarded onto ws2!
+        stale_request.respond(ToolOutcome::Ok {
+            content: vec![Content::Text {
+                text: "stale result".into(),
+            }],
+        });
+        // Send a fresh request on ws2 with the SAME id=1 and verify ws2 only sees the fresh reply.
+        send_host(
+            &mut ws2,
+            &HostMessage::Request {
+                id: 1,
+                tool: "describe_game".into(),
+                args: json!({}),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fresh_request = loop {
+            assert!(Instant::now() < deadline, "did not receive fresh request");
+            if let Some(Event::Request(req)) = link.poll().next() {
+                break req;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        fresh_request.respond(ToolOutcome::Ok {
+            content: vec![Content::Text {
+                text: "fresh result".into(),
+            }],
+        });
+
+        let Message::Text(reply_text) = ws2.read().unwrap() else {
+            panic!("expected response text frame");
+        };
+        let reply: GameMessage = serde_json::from_str(&reply_text).unwrap();
+        assert_eq!(
+            reply,
+            GameMessage::Response {
+                id: 1,
+                outcome: ToolOutcome::Ok {
+                    content: vec![Content::Text {
+                        text: "fresh result".into(),
+                    }],
+                },
+            }
+        );
+
+        // Shutdown arrives as Event::Shutdown and keeps ws2 open until EditorLink is dropped.
         send_host(&mut ws2, &HostMessage::Shutdown);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut got_shutdown = false;
@@ -371,6 +448,25 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // ws2 is still open while EditorLink is alive (non-blocking peek returns WouldBlock).
+        ws2.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(matches!(
+            ws2.read(),
+            Err(tungstenite::Error::Io(ref e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        ));
+
+        // Dropping EditorLink closes ws2 cleanly.
+        drop(link);
+        ws2.get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(matches!(
+            ws2.read(),
+            Ok(Message::Close(_)) | Err(tungstenite::Error::ConnectionClosed)
+        ));
     }
 
     #[test]

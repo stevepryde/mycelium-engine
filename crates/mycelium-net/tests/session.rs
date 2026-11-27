@@ -815,3 +815,66 @@ fn oversized_input_message_disconnects_peer_with_violation() {
     twin.step();
     assert_eq!(game.server.snapshot(), twin.snapshot());
 }
+
+#[test]
+fn client_chunks_queued_input_by_max_input_actions() {
+    use mycelium_core::wire::MAX_INPUT_ACTIONS;
+
+    let (client_io, mut server_io) = memory_duplex_with(&RELIABLE).unwrap();
+    let mut client_io = Some(client_io);
+    let content = arena();
+    let mut session = ClientSession::with_connector(
+        move |_| {
+            let io = client_io.take().ok_or("no server is up")?;
+            Ok(Box::new(io) as Connection)
+        },
+        hash(&content),
+    );
+    let mut world = world(Role::Client, &content);
+    let mut now_ms = 0u64;
+
+    // Complete handshake so the client is joined.
+    for _ in 0..10 {
+        now_ms += TURN_MS;
+        session.receive(&mut world, now_ms);
+        for event in server_io.poll(now_ms) {
+            if let ServerEvent::Message { conn, .. } = event {
+                let welcome = ServerMessage::Welcome {
+                    player: PlayerId(1),
+                };
+                server_io
+                    .send(conn, Delivery::RELIABLE_ORDERED, &welcome.encode())
+                    .unwrap();
+            }
+        }
+        server_io.flush(now_ms);
+        if matches!(session.status(), ClientStatus::Joined { .. }) {
+            break;
+        }
+    }
+    assert!(matches!(session.status(), ClientStatus::Joined { .. }));
+
+    // Supply 600 distinct action changes in one input() call (> 2 * MAX_INPUT_ACTIONS).
+    let names: Vec<String> = (0..600).map(|i| format!("act_{i}")).collect();
+    session.input(names.iter().map(|n| (n.as_str(), true, 1.0)), now_ms);
+
+    let mut received_chunks = Vec::new();
+    for _ in 0..10 {
+        now_ms += TURN_MS;
+        session.receive(&mut world, now_ms);
+        for event in server_io.poll(now_ms) {
+            if let ServerEvent::Message { payload, .. } = event {
+                let decoded = ClientMessage::decode(&payload)
+                    .expect("chunked input must decode within MAX_INPUT_ACTIONS");
+                let ClientMessage::Input(actions) = decoded else {
+                    panic!("expected input, got {decoded:?}");
+                };
+                assert!(actions.len() <= MAX_INPUT_ACTIONS);
+                received_chunks.push(actions.len());
+            }
+        }
+        server_io.flush(now_ms);
+    }
+
+    assert_eq!(received_chunks, vec![MAX_INPUT_ACTIONS, MAX_INPUT_ACTIONS, 600 - 2 * MAX_INPUT_ACTIONS]);
+}

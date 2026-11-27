@@ -19,9 +19,16 @@ use crate::host::Host;
 
 /// Changes closer together than this are looked at once.
 const DEBOUNCE: Duration = Duration::from_millis(100);
+/// Files up to this size (all `.ron`, `.nybl`, and small assets) are always
+/// content-hashed. Larger binary files are only hashed when `modified` is
+/// missing or within [`RECENT_MTIME_WINDOW`] of `SystemTime::now()`.
+pub(crate) const LARGE_FILE_BYTES: u64 = 256 * 1024;
+/// Window around `SystemTime::now()` during which even large files are
+/// content-hashed so same-second, same-size rewrites are never missed.
+const RECENT_MTIME_WINDOW: Duration = Duration::from_secs(2);
 
 /// What a file looked like when it was last seen: modification time, size,
-/// and a deterministic content hash (when readable).
+/// and a deterministic content hash (when hashed and readable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     modified: Option<SystemTime>,
@@ -50,16 +57,17 @@ pub fn watch(host: Arc<Host>) -> notify::Result<RecommendedWatcher> {
     Ok(watcher)
 }
 
-/// Every file under `<root>/game`, by path relative to `root` with `/`
-/// separators. Names starting with `.` are skipped, as the engine skips
-/// them.
-pub fn scan(root: &Path) -> BTreeMap<String, Stamp> {
-    let mut files = BTreeMap::new();
-    walk(&root.join("game"), "game/", &mut files);
-    files
+/// Every file path under `<root>/game`, relative to `root` with `/`
+/// separators, without reading or hashing file contents. Names starting
+/// with `.` are skipped, as the engine skips them.
+pub fn list_paths(root: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    walk_paths(&root.join("game"), "game/", &mut paths);
+    paths.sort();
+    paths
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Stamp>) {
+fn walk_paths(dir: &Path, prefix: &str, paths: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -71,17 +79,77 @@ fn walk(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Stamp>) {
         let Ok(meta) = entry.metadata() else { continue };
         let path = format!("{prefix}{name}");
         if meta.is_dir() {
-            walk(&entry.path(), &format!("{path}/"), files);
+            walk_paths(&entry.path(), &format!("{path}/"), paths);
         } else {
-            let entry_path = entry.path();
-            files.insert(
-                path,
-                Stamp {
-                    modified: meta.modified().ok(),
-                    len: meta.len(),
-                    hash: hash_file(&entry_path),
-                },
-            );
+            paths.push(path);
+        }
+    }
+}
+
+/// Every file under `<root>/game`, by path relative to `root` with `/`
+/// separators. Names starting with `.` are skipped, as the engine skips
+/// them.
+pub fn scan(root: &Path) -> BTreeMap<String, Stamp> {
+    scan_with_previous(root, &BTreeMap::new())
+}
+
+/// [`scan`], reusing cached hashes for unchanged large files (`> 256 KiB`)
+/// whose `mtime` is older than [`RECENT_MTIME_WINDOW`] so `sync_files()`
+/// stays fast even with large 3D/audio assets.
+pub fn scan_with_previous(
+    root: &Path,
+    previous: &BTreeMap<String, Stamp>,
+) -> BTreeMap<String, Stamp> {
+    let mut files = BTreeMap::new();
+    let now = SystemTime::now();
+    walk(&root.join("game"), "game/", now, previous, &mut files);
+    files
+}
+
+fn is_recent(modified: Option<SystemTime>, now: SystemTime) -> bool {
+    let Some(mtime) = modified else {
+        return true;
+    };
+    match now.duration_since(mtime) {
+        Ok(age) => age <= RECENT_MTIME_WINDOW,
+        // Future mtime (e.g. clock skew): treat as recent.
+        Err(_) => true,
+    }
+}
+
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    now: SystemTime,
+    previous: &BTreeMap<String, Stamp>,
+    files: &mut BTreeMap<String, Stamp>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let path = format!("{prefix}{name}");
+        if meta.is_dir() {
+            walk(&entry.path(), &format!("{path}/"), now, previous, files);
+        } else {
+            let modified = meta.modified().ok();
+            let len = meta.len();
+            let hash = if len <= LARGE_FILE_BYTES || is_recent(modified, now) {
+                hash_file(&entry.path())
+            } else if let Some(prev) = previous
+                .get(&path)
+                .filter(|prev| prev.modified == modified && prev.len == len)
+            {
+                prev.hash
+            } else {
+                None
+            };
+            files.insert(path, Stamp { modified, len, hash });
         }
     }
 }

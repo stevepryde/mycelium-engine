@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use mycelium_core::wire::{ActionInput, ClientMessage, PROTOCOL_VERSION, ServerMessage};
+use mycelium_core::wire::{
+    ActionInput, ClientMessage, MAX_INPUT_ACTIONS, PROTOCOL_VERSION, ServerMessage,
+};
 use mycelium_core::{PlayerId, World};
 use sgl_net::{ClientEvent, Delivery, DenyReason, DisconnectReason};
 
@@ -152,13 +154,15 @@ impl Link {
     }
 
     fn send_input(&mut self) {
-        if self.unsent.is_empty() {
-            return;
-        }
-        let input = ClientMessage::Input(self.unsent.clone()).encode();
-        // Refused for now, they go with the next attempt.
-        if self.io.send(Delivery::RELIABLE_ORDERED, &input).is_ok() {
-            self.unsent.clear();
+        while !self.unsent.is_empty() {
+            let chunk_len = self.unsent.len().min(MAX_INPUT_ACTIONS);
+            let input = ClientMessage::Input(self.unsent[..chunk_len].to_vec()).encode();
+            // Refused for now, this chunk and what follows go with the next attempt.
+            if self.io.send(Delivery::RELIABLE_ORDERED, &input).is_ok() {
+                self.unsent.drain(..chunk_len);
+            } else {
+                break;
+            }
         }
     }
 }

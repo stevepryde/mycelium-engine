@@ -209,14 +209,28 @@ mod tests {
     #[test]
     fn engine_version_includes_git_revision_and_refuses_different_revision() {
         let pkg = env!("CARGO_PKG_VERSION");
-        let rev = ENGINE_VERSION
-            .strip_prefix(&format!("{pkg}+"))
-            .unwrap_or_else(|| panic!("expected `{pkg}+<rev>`, got `{ENGINE_VERSION}`"));
-        assert_eq!(rev.len(), 12, "expected 12-char short git hash: `{rev}`");
-        assert!(
-            rev.bytes().all(|b| b.is_ascii_hexdigit()),
-            "expected hex git hash: `{rev}`"
-        );
+        let in_git_repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.git")
+            .exists();
+        let other_version = if in_git_repo {
+            let rev = ENGINE_VERSION
+                .strip_prefix(&format!("{pkg}+"))
+                .unwrap_or_else(|| panic!("expected `{pkg}+<rev>`, got `{ENGINE_VERSION}`"));
+            assert_eq!(rev.len(), 12, "expected 12-char short git hash: `{rev}`");
+            assert!(
+                rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected hex git hash: `{rev}`"
+            );
+            let other_rev = if rev == "000000000000" {
+                "111111111111"
+            } else {
+                "000000000000"
+            };
+            format!("{pkg}+{other_rev}")
+        } else {
+            assert_eq!(ENGINE_VERSION, pkg);
+            format!("{pkg}+000000000000")
+        };
 
         let matching = Hello {
             protocol_version: PROTOCOL_VERSION,
@@ -228,13 +242,8 @@ mod tests {
         };
         assert_eq!(matching.incompatibility(), None);
 
-        let other_rev = if rev == "000000000000" {
-            "111111111111"
-        } else {
-            "000000000000"
-        };
         let mismatched = Hello {
-            engine_version: format!("{pkg}+{other_rev}"),
+            engine_version: other_version,
             ..matching
         };
         let reason = mismatched

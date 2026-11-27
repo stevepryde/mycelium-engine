@@ -580,3 +580,136 @@ async fn control_listener_uses_deterministic_port_and_adopts_reconnecting_native
     assert_ne!(dev2.control_addr.port(), control_port);
     drop(blocker);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopted_process_disconnect_marks_exited_and_skips_browser_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("myce.ron"),
+        r#"(mcp_port: 0, roles: {
+            "web": (package: "client", browser: true),
+            "desktop": (package: "client"),
+        })"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("game")).unwrap();
+    let (_dev, host) = crate::serve(dir.path()).await.unwrap();
+    let url = format!("ws://{}", _dev.control_addr);
+
+    // A native process whose role is "web" (a browser role!) must NOT be adopted under "web".
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let hello = GameMessage::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        engine_version: ENGINE_VERSION.into(),
+        process_id: Some("web-1".into()),
+        role: "web".into(),
+        pid: Some(std::process::id()),
+        name: "Native".into(),
+    });
+    ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws).await, Some(HostMessage::Welcome));
+    assert_eq!(host.list()["processes"][0]["role"], "desktop");
+
+    // Closing the WebSocket without stop_process marks the adopted process exited.
+    drop(ws);
+    for _ in 0..50 {
+        if host.list()["processes"][0]["state"] == "exited" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = &host.list()["processes"][0];
+    assert_eq!(status["state"], "exited", "{status}");
+    assert_eq!(status["exit"], "disconnected", "{status}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_unresponsive_adopted_process_terminates_its_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("myce.ron"),
+        r#"(mcp_port: 0, roles: { "standalone": (package: "game") })"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("game")).unwrap();
+    let (_dev, host) = crate::serve(dir.path()).await.unwrap();
+    let url = format!("ws://{}", _dev.control_addr);
+
+    // Spawn an external dummy process that ignores Shutdown and never closes WS.
+    let mut dummy = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let dummy_pid = dummy.id();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let hello = GameMessage::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        engine_version: ENGINE_VERSION.into(),
+        process_id: Some("adopted-hang".into()),
+        role: "standalone".into(),
+        pid: Some(dummy_pid),
+        name: "Hanging".into(),
+    });
+    ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws).await, Some(HostMessage::Welcome));
+
+    // Do NOT drop `ws` when HostMessage::Shutdown arrives: host must force-kill `dummy_pid`.
+    let stopped = host.stop("adopted-hang").await.unwrap();
+    assert_eq!(stopped["state"], "exited", "{stopped}");
+    assert_eq!(stopped["exit"], "stopped", "{stopped}");
+    let status = dummy.wait().unwrap();
+    assert!(!status.success(), "dummy should have been signaled");
+    drop(ws);
+}
+
+#[test]
+fn watch_skips_rehashing_settled_large_files_and_lists_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("game/model.glb");
+    let small = dir.path().join("game/game.ron");
+    std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+    let size = (crate::watch::LARGE_FILE_BYTES as usize) + 1024;
+    std::fs::write(&big, vec![0x11u8; size]).unwrap();
+    std::fs::write(&small, "()").unwrap();
+
+    // list_paths returns sorted relative paths without hidden files.
+    std::fs::write(dir.path().join("game/.hidden"), "x").unwrap();
+    assert_eq!(
+        crate::watch::list_paths(dir.path()),
+        vec!["game/game.ron".to_string(), "game/model.glb".to_string()]
+    );
+
+    // Recent large file: same-second, same-size rewrite is detected.
+    let s1 = crate::watch::scan(dir.path());
+    let mtime = std::fs::metadata(&big).unwrap().modified().unwrap();
+    std::fs::write(&big, vec![0x22u8; size]).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let s2 = crate::watch::scan_with_previous(dir.path(), &s1);
+    assert_eq!(
+        crate::watch::changed(&s1, &s2),
+        vec!["game/model.glb".to_string()]
+    );
+
+    // Settled large file (> 2s old): scan_with_previous carries forward its stamp with no spurious change.
+    let old_mtime = std::time::SystemTime::now() - Duration::from_secs(10);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let s3 = crate::watch::scan_with_previous(dir.path(), &s2);
+    let s4 = crate::watch::scan_with_previous(dir.path(), &s3);
+    assert!(crate::watch::changed(&s3, &s4).is_empty());
+}

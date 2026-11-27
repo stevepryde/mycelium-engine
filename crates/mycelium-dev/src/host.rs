@@ -111,6 +111,12 @@ struct Process {
     url: Option<String>,
     /// Durable per-process development data directory; `None` for a page.
     data_dir: Option<PathBuf>,
+    /// `true` when this native process reconnected after a dev host restart
+    /// and has no spawned `Child` handle owned by this host.
+    adopted: bool,
+    /// `true` once `stop` / `stop_all` / `kill_all_now` has begun stopping
+    /// this process.
+    stopping: bool,
     /// `None` while running, otherwise how it ended.
     exit: Option<String>,
     kill: Option<oneshot::Sender<()>>,
@@ -189,7 +195,7 @@ impl Host {
     /// each process behind the notice, on the same channel.
     pub fn sync_files(&self) {
         let mut files = self.lock_files();
-        let now = watch::scan(&self.root);
+        let now = watch::scan_with_previous(&self.root, &files);
         let paths = watch::changed(&files, &now);
         *files = now;
         if !paths.is_empty() {
@@ -383,6 +389,8 @@ impl Host {
             pid: None,
             url: Some(url.clone()),
             data_dir: None,
+            adopted: false,
+            stopping: false,
             exit: None,
             kill: None,
             log: VecDeque::new(),
@@ -446,7 +454,7 @@ impl Host {
     /// [`GRACEFUL_SHUTDOWN_TIMEOUT`]), or stop a page: mark it exited and close
     /// its tab's channel.
     pub async fn stop(&self, id: &str) -> Result<Value, String> {
-        let (is_page, sent_shutdown, has_kill) = {
+        let (is_page, sent_shutdown) = {
             let mut procs = self.lock();
             let p = procs
                 .by_id
@@ -458,51 +466,69 @@ impl Host {
                     p.link = None;
                     p.push_log(true, "[host] page stopped".into());
                 }
-                (true, false, false)
+                (true, false)
             } else {
+                p.stopping = true;
                 let sent = p.exit.is_none()
                     && p.link
                         .as_ref()
                         .is_some_and(|link| link.tx.send(HostMessage::Shutdown).is_ok());
-                (false, sent, p.kill.is_some())
+                (false, sent)
             }
         };
         if !is_page {
             if sent_shutdown {
                 let deadline = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
                 while tokio::time::Instant::now() < deadline {
-                    let exited = self.lock().by_id.get(id).is_none_or(|p| {
-                        p.exit.is_some() || (!has_kill && p.link.is_none())
-                    });
+                    let exited = self
+                        .lock()
+                        .by_id
+                        .get(id)
+                        .is_none_or(|p| p.exit.is_some());
                     if exited {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
-            let kill = {
+            let (kill, adopted_pid) = {
                 let mut procs = self.lock();
                 if let Some(p) = procs.by_id.get_mut(id) {
                     if p.exit.is_some() {
                         p.kill.take();
-                        None
-                    } else if let Some(kill) = p.kill.take() {
-                        Some(kill)
+                        (None, None)
+                    } else if p.adopted {
+                        (None, p.pid)
                     } else {
-                        // Adopted native process without a Child handle.
-                        p.exit = Some("stopped".into());
-                        p.link = None;
-                        p.push_log(true, "[host] process stopped".into());
-                        None
+                        (p.kill.take(), None)
                     }
                 } else {
-                    None
+                    (None, None)
                 }
             };
-            if let Some(kill) = kill {
-                let _ = kill.send(());
+            if let Some(pid) = adopted_pid {
+                terminate_adopted_pid(pid).await;
+                if let Some(p) = self.lock().by_id.get_mut(id)
+                    && p.adopted
+                    && p.exit.is_none()
+                {
+                    p.exit = Some("stopped".into());
+                    p.link = None;
+                    p.push_log(true, "[host] process stopped".into());
+                }
+            } else {
+                if let Some(kill) = kill {
+                    let _ = kill.send(());
+                }
+                // Wait for the spawned child's exit task (even if a concurrent
+                // stop already took `p.kill`).
                 for _ in 0..100 {
-                    if self.lock().by_id.get(id).is_some_and(|p| p.exit.is_some()) {
+                    if self
+                        .lock()
+                        .by_id
+                        .get(id)
+                        .is_none_or(|p| p.exit.is_some())
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -515,34 +541,33 @@ impl Host {
     /// Gracefully stop every running native child process, force-killing any
     /// that do not exit within [`GRACEFUL_SHUTDOWN_TIMEOUT`].
     pub async fn stop_all(&self) {
-        let targets: Vec<(String, bool, bool)> = {
-            let procs = self.lock();
+        let targets: Vec<(String, bool)> = {
+            let mut procs = self.lock();
             procs
                 .by_id
-                .iter()
+                .iter_mut()
                 .filter(|(_, p)| p.url.is_none() && p.exit.is_none())
                 .map(|(id, p)| {
+                    p.stopping = true;
                     let sent = p
                         .link
                         .as_ref()
                         .is_some_and(|link| link.tx.send(HostMessage::Shutdown).is_ok());
-                    (id.clone(), sent, p.kill.is_some())
+                    (id.clone(), sent)
                 })
                 .collect()
         };
         if targets.is_empty() {
             return;
         }
-        if targets.iter().any(|(_, sent, _)| *sent) {
+        if targets.iter().any(|(_, sent)| *sent) {
             let deadline = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
             while tokio::time::Instant::now() < deadline {
                 let all_done = {
                     let procs = self.lock();
-                    targets.iter().all(|(id, _, has_kill)| {
-                        procs.by_id.get(id).is_none_or(|p| {
-                            p.exit.is_some() || (!*has_kill && p.link.is_none())
-                        })
-                    })
+                    targets
+                        .iter()
+                        .all(|(id, _)| procs.by_id.get(id).is_none_or(|p| p.exit.is_some()))
                 };
                 if all_done {
                     break;
@@ -550,10 +575,11 @@ impl Host {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-        let mut killed = Vec::new();
+        let mut spawned_waiting = Vec::new();
+        let mut adopted_to_kill = Vec::new();
         {
             let mut procs = self.lock();
-            for (id, _, _) in &targets {
+            for (id, _) in &targets {
                 let Some(p) = procs.by_id.get_mut(id) else {
                     continue;
                 };
@@ -561,21 +587,34 @@ impl Host {
                     p.kill.take();
                     continue;
                 }
-                if let Some(kill) = p.kill.take() {
-                    let _ = kill.send(());
-                    killed.push(id.clone());
+                if p.adopted {
+                    adopted_to_kill.push((id.clone(), p.pid));
                 } else {
-                    p.exit = Some("stopped".into());
-                    p.link = None;
-                    p.push_log(true, "[host] process stopped".into());
+                    if let Some(kill) = p.kill.take() {
+                        let _ = kill.send(());
+                    }
+                    spawned_waiting.push(id.clone());
                 }
             }
         }
-        if !killed.is_empty() {
+        for (id, pid) in adopted_to_kill {
+            if let Some(pid) = pid {
+                terminate_adopted_pid(pid).await;
+            }
+            if let Some(p) = self.lock().by_id.get_mut(&id)
+                && p.adopted
+                && p.exit.is_none()
+            {
+                p.exit = Some("stopped".into());
+                p.link = None;
+                p.push_log(true, "[host] process stopped".into());
+            }
+        }
+        if !spawned_waiting.is_empty() {
             for _ in 0..100 {
                 let all_exited = {
                     let procs = self.lock();
-                    killed
+                    spawned_waiting
                         .iter()
                         .all(|id| procs.by_id.get(id).is_none_or(|p| p.exit.is_some()))
                 };
@@ -590,17 +629,34 @@ impl Host {
     /// Synchronously trigger shutdown/kill for all tracked processes when
     /// [`crate::DevHost`] is dropped.
     pub(crate) fn kill_all_now(&self) {
-        let mut procs = self.lock();
-        for p in procs.by_id.values_mut() {
-            // Drop every control link so connected peers see the channel close.
-            if let Some(link) = p.link.take()
-                && p.kill.is_some()
-            {
-                let _ = link.tx.send(HostMessage::Shutdown);
+        let mut adopted_pids = Vec::new();
+        {
+            let mut procs = self.lock();
+            for p in procs.by_id.values_mut() {
+                let live_native = p.url.is_none() && p.exit.is_none();
+                if live_native {
+                    p.stopping = true;
+                }
+                // Drop every control link so connected peers see the channel close.
+                if let Some(link) = p.link.take()
+                    && live_native
+                {
+                    let _ = link.tx.send(HostMessage::Shutdown);
+                }
+                if p.adopted {
+                    if p.exit.is_none() {
+                        if let Some(pid) = p.pid {
+                            adopted_pids.push(pid);
+                        }
+                        p.exit = Some("stopped".into());
+                    }
+                } else if let Some(kill) = p.kill.take() {
+                    let _ = kill.send(());
+                }
             }
-            if let Some(kill) = p.kill.take() {
-                let _ = kill.send(());
-            }
+        }
+        for pid in adopted_pids {
+            terminate_adopted_pid_sync(pid);
         }
     }
 
@@ -702,6 +758,8 @@ impl Host {
                     pid: None,
                     url: None,
                     data_dir: Some(data_dir.clone()),
+                    adopted: false,
+                    stopping: false,
                     exit: None,
                     kill: None,
                     log: VecDeque::new(),
@@ -712,6 +770,8 @@ impl Host {
             process.pid = child.id();
             process.url = None;
             process.data_dir = Some(data_dir);
+            process.adopted = false;
+            process.stopping = false;
             process.exit = None;
             process.kill = Some(kill_tx);
             process.link = None;
@@ -810,7 +870,7 @@ impl Host {
         let _files = self.lock_files();
         let files = pid
             .is_none()
-            .then(|| self.content(watch::scan(&self.root).into_keys()));
+            .then(|| self.content(watch::list_paths(&self.root)));
         let mut procs = self.lock();
         let p = if procs.by_id.contains_key(id) {
             procs
@@ -828,22 +888,39 @@ impl Host {
             let run = procs.next_run;
             let candidate = self.root.join(".mycelium").join("data").join(id);
             let data_dir = candidate.is_dir().then_some(candidate);
-            let adopted_role = if self.config.roles.contains_key(role) {
-                role.to_string()
-            } else {
-                self.config
-                    .roles
-                    .keys()
-                    .find(|known| id.starts_with(&format!("{known}-")))
-                    .cloned()
-                    .unwrap_or_else(|| role.to_string())
-            };
+            let adopted_role = self
+                .config
+                .roles
+                .get(role)
+                .filter(|cfg| !cfg.browser)
+                .map(|_| role.to_string())
+                .or_else(|| {
+                    self.config
+                        .roles
+                        .iter()
+                        .find(|(known, cfg)| !cfg.browser && id.starts_with(&format!("{known}-")))
+                        .map(|(known, _)| known.clone())
+                })
+                .unwrap_or_else(|| {
+                    if self.config.roles.get(role).is_some_and(|cfg| cfg.browser) {
+                        self.config
+                            .roles
+                            .iter()
+                            .find(|(_, cfg)| !cfg.browser)
+                            .map(|(known, _)| known.clone())
+                            .unwrap_or_else(|| format!("{role}-native"))
+                    } else {
+                        role.to_string()
+                    }
+                });
             let mut process = Process {
                 role: adopted_role,
                 run,
                 pid: Some(pid),
                 url: None,
                 data_dir,
+                adopted: true,
+                stopping: false,
                 exit: None,
                 kill: None,
                 log: VecDeque::new(),
@@ -895,6 +972,15 @@ impl Host {
             && p.link.as_ref().is_some_and(|l| l.conn == conn)
         {
             p.link = None;
+            if p.adopted && p.exit.is_none() {
+                let reason = if p.stopping {
+                    "stopped"
+                } else {
+                    "disconnected"
+                };
+                p.exit = Some(reason.into());
+                p.push_log(true, format!("[host] adopted process exited: {reason}"));
+            }
         }
     }
 
@@ -982,6 +1068,67 @@ impl Host {
         }
     }
 }
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: &str) {
+    let _ = std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Terminate an adopted native process by OS PID (`SIGTERM`, then `SIGKILL` if
+/// still alive). Guards against signaling the dev host's own PID.
+#[cfg(unix)]
+async fn terminate_adopted_pid(pid: u32) {
+    if pid == std::process::id() || !pid_alive(pid) {
+        return;
+    }
+    signal_pid(pid, "-TERM");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while tokio::time::Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if pid_alive(pid) {
+        signal_pid(pid, "-KILL");
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_adopted_pid(_pid: u32) {}
+
+#[cfg(unix)]
+fn terminate_adopted_pid_sync(pid: u32) {
+    if pid == std::process::id() || !pid_alive(pid) {
+        return;
+    }
+    signal_pid(pid, "-TERM");
+    if pid_alive(pid) {
+        std::thread::sleep(Duration::from_millis(50));
+        if pid_alive(pid) {
+            signal_pid(pid, "-KILL");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_adopted_pid_sync(_pid: u32) {}
 
 /// The platform's program that opens `url` in the default browser.
 fn opener(url: &str) -> Command {
