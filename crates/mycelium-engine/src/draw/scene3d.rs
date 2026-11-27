@@ -5,13 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mycelium_client::{
-    Camera3d, Ctx, Environment3d, Frame, Light, LightShape, Mat4, Mesh3d, MeshInstance3d, Quat,
-    Resolution3d, SmaaQuality, Sun3d, Vec3, srgb_to_linear,
+    Camera3d, Ctx, Environment3d, Frame, Light, LightShape, Mat4, MaterialOverride3d, Mesh3d,
+    MeshInstance3d, ParticleEmitter3d, Quat, Resolution3d, SmaaQuality, Sun3d, Vec3,
+    srgb_to_linear,
 };
 use mycelium_core::{Component, ContentSource, Diagnostic, EntityId, Value, World};
 
 use super::pose3d::{Posed, RigInfo};
-use super::{Drawing, number, text};
+use super::{Drawing, number, text, visible};
 
 #[derive(Clone, Copy)]
 pub(super) struct Local {
@@ -140,6 +141,9 @@ impl Drawing {
                 continue;
             }
             let component = world.component(id, "mesh3d").expect("mesh entity");
+            if !visible(&component) {
+                continue;
+            }
             let path = text(&component, "model");
             let mesh = if path.is_empty() {
                 let Some(color) = self.color(id, "mesh3d", &component, reports) else {
@@ -158,14 +162,171 @@ impl Drawing {
             } else {
                 Mesh3d::Model(path.to_owned())
             };
+            let material_override = self.material_override(world, id, reports);
             frame.scene3d.meshes.push(MeshInstance3d {
                 entity: id.0,
                 world: self.placed3d(world, id, alpha, &mut placed),
                 mesh,
                 deformation: deformations.remove(&id),
+                material_override,
             });
         }
+        self.draw_particles(world, frame, alpha, &mut placed, reports);
         self.draw_lighting(world, frame, alpha, &mut placed, reports);
+    }
+
+    fn material_override(
+        &mut self,
+        world: &World,
+        id: EntityId,
+        reports: &mut Vec<Diagnostic>,
+    ) -> Option<MaterialOverride3d> {
+        let ov = world.component(id, "material_override")?;
+        if ov.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        let tint_str = text(&ov, "tint");
+        let tint = match super::parse_color(tint_str) {
+            Some([r, g, b, _]) => [r, g, b].map(srgb_to_linear),
+            None => {
+                self.once(
+                    reports,
+                    &format!("material_override.tint={tint_str}"),
+                    || {
+                        format!(
+                            "entity {id}: material_override.tint `{tint_str}` is not #rrggbb or #rrggbbaa"
+                        )
+                    },
+                );
+                [1.0; 3]
+            }
+        };
+        let alpha_raw = number(&ov, "alpha");
+        let alpha = if alpha_raw.is_finite() {
+            alpha_raw.clamp(0.0, 1.0)
+        } else {
+            self.once(reports, "material_override.alpha", || {
+                format!("entity {id}: material_override.alpha must be finite")
+            });
+            1.0
+        };
+        let emissive_str = text(&ov, "emissive");
+        let emissive_rgb = match super::parse_color(emissive_str) {
+            Some([r, g, b, _]) => [r, g, b].map(srgb_to_linear),
+            None => {
+                self.once(
+                    reports,
+                    &format!("material_override.emissive={emissive_str}"),
+                    || {
+                        format!(
+                            "entity {id}: material_override.emissive `{emissive_str}` is not #rrggbb or #rrggbbaa"
+                        )
+                    },
+                );
+                [0.0; 3]
+            }
+        };
+        let strength_raw = number(&ov, "emissive_strength");
+        let strength = if strength_raw.is_finite() {
+            strength_raw.max(0.0)
+        } else {
+            self.once(reports, "material_override.emissive_strength", || {
+                format!("entity {id}: material_override.emissive_strength must be finite")
+            });
+            0.0
+        };
+        let emissive = emissive_rgb.map(|c| c * strength);
+        Some(MaterialOverride3d {
+            tint,
+            alpha,
+            emissive,
+        })
+    }
+
+    fn draw_particles(
+        &mut self,
+        world: &World,
+        frame: &mut Frame,
+        alpha: f32,
+        placed: &mut Placed3d,
+        reports: &mut Vec<Diagnostic>,
+    ) {
+        for id in world.entities_with(&["particles3d"]) {
+            let component = world
+                .component(id, "particles3d")
+                .expect("particles3d entity");
+            let color_start = self.particle_color(id, &component, "color_start", reports);
+            let color_end = self.particle_color(id, &component, "color_end", reports);
+            let rate = nonneg_finite(number(&component, "rate"));
+            let burst = component
+                .get("burst")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, i64::from(u32::MAX)) as u32;
+            let lifetime = nonneg_finite(number(&component, "lifetime"));
+            let speed_raw = number(&component, "speed");
+            let speed = if speed_raw.is_finite() {
+                speed_raw
+            } else {
+                0.0
+            };
+            let spread_raw = number(&component, "spread");
+            let spread = if spread_raw.is_finite() {
+                spread_raw.clamp(0.0, 180.0)
+            } else {
+                0.0
+            };
+            let (gx, gy, gz) = component
+                .get("gravity")
+                .and_then(Value::as_vec3)
+                .unwrap_or((0.0, -4.0, 0.0));
+            let gravity = Vec3::new(gx as f32, gy as f32, gz as f32);
+            let gravity = if gravity.is_finite() {
+                gravity
+            } else {
+                Vec3::ZERO
+            };
+            let size_start = nonneg_finite(number(&component, "size_start"));
+            let size_end = nonneg_finite(number(&component, "size_end"));
+            let emissive = nonneg_finite(number(&component, "emissive"));
+            let active = world.effective_enabled(id)
+                && component.get("active").and_then(Value::as_bool) != Some(false);
+            let is_visible = world.effective_visible(id) && visible(&component);
+            frame.scene3d.particles.push(ParticleEmitter3d {
+                entity: id.0,
+                world: self.placed3d(world, id, alpha, placed),
+                rate,
+                burst,
+                lifetime,
+                speed,
+                spread,
+                gravity,
+                size_start,
+                size_end,
+                color_start,
+                color_end,
+                emissive,
+                active,
+                visible: is_visible,
+            });
+        }
+    }
+
+    fn particle_color(
+        &mut self,
+        id: EntityId,
+        component: &Component<'_>,
+        field: &str,
+        reports: &mut Vec<Diagnostic>,
+    ) -> [f32; 4] {
+        let value = text(component, field);
+        if let Some([r, g, b, a]) = super::parse_color(value) {
+            return [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a];
+        }
+        self.once(reports, &format!("particles3d.{field}={value}"), || {
+            format!("entity {id}: particles3d.{field} `{value}` is not #rrggbb or #rrggbbaa")
+        });
+        [1.0; 4]
     }
 
     fn draw_lighting(
@@ -196,6 +357,9 @@ impl Drawing {
             let component = world
                 .component(id, "directional_light3d")
                 .expect("light entity");
+            if !visible(&component) {
+                continue;
+            }
             let Some([r, g, b, _]) = self.color(id, "directional_light3d", &component, reports)
             else {
                 continue;
@@ -223,6 +387,9 @@ impl Drawing {
                 continue;
             }
             let component = world.component(id, "light3d").expect("light entity");
+            if !visible(&component) {
+                continue;
+            }
             if number(&component, "intensity") == 0. {
                 continue;
             }
@@ -283,6 +450,14 @@ impl Drawing {
                 });
             }
         }
+    }
+}
+
+fn nonneg_finite(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
     }
 }
 

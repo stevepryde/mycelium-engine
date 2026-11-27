@@ -181,6 +181,7 @@ fn depth_and_screen_hud_survive_capture_and_instance_removal() {
                         * Mat4::from_scale(Vec3::splat(scale)),
                     mesh,
                     deformation: None,
+                    material_override: None,
                 });
             }
             frame.push_screen(0., Drawable::text("HUD", Vec2::new(10., 4.), 16., WHITE));

@@ -20,6 +20,7 @@ pub use sgl_3d::settings::SmaaQuality;
 
 use crate::models3d::Models3d;
 
+mod particles;
 mod primitive;
 
 /// A right-handed perspective camera. Local forward is −Z, up is +Y.
@@ -79,6 +80,15 @@ pub enum Mesh3d {
     Model(String),
 }
 
+/// Per-instance linear material multipliers and additive emission applied on top
+/// of a mesh's base materials.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialOverride3d {
+    pub tint: [f32; 3],
+    pub alpha: f32,
+    pub emissive: [f32; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct MeshInstance3d {
     /// The stable Mycelium entity ID.
@@ -87,6 +97,29 @@ pub struct MeshInstance3d {
     pub world: Mat4,
     /// A deforming model's pose. None shows it as bound.
     pub deformation: Option<Deformation3d>,
+    /// Optional per-instance tint, alpha and emission override.
+    pub material_override: Option<MaterialOverride3d>,
+}
+
+/// A 3D billboard particle emitter extracted from `particles3d`.
+/// `color_start` and `color_end` are linear RGB plus straight alpha in `0..=1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleEmitter3d {
+    pub entity: u64,
+    pub world: Mat4,
+    pub rate: f32,
+    pub burst: u32,
+    pub lifetime: f32,
+    pub speed: f32,
+    pub spread: f32,
+    pub gravity: Vec3,
+    pub size_start: f32,
+    pub size_end: f32,
+    pub color_start: [f32; 4],
+    pub color_end: [f32; 4],
+    pub emissive: f32,
+    pub active: bool,
+    pub visible: bool,
 }
 
 /// A rig's joint matrices (`Rig::joint_matrices`) and morph weights.
@@ -134,12 +167,17 @@ pub struct SceneFrame3d {
     pub resolution: Resolution3d,
     /// SMAA quality for the 3D world. None disables antialiasing.
     pub smaa: Option<SmaaQuality>,
+    /// Elapsed simulation time for this frame in seconds, used to advance
+    /// client-side 3D VFX such as `particles3d`.
+    pub dt: f32,
     pub camera: Option<Camera3d>,
     pub meshes: Vec<MeshInstance3d>,
     /// SGL draws the first two directional lights.
     pub lights: Vec<Sun3d>,
     /// Local SGL lights keyed by Mycelium entity id, with linear RGB colors.
     pub local_lights: Vec<(u64, Light)>,
+    /// Active 3D particle emitters keyed by Mycelium entity id.
+    pub particles: Vec<ParticleEmitter3d>,
     pub environment: Option<Environment3d>,
     pub background: [f32; 3],
 }
@@ -148,10 +186,12 @@ impl SceneFrame3d {
     pub(crate) fn reset(&mut self) {
         self.resolution = Resolution3d::default();
         self.smaa = None;
+        self.dt = 0.0;
         self.camera = None;
         self.meshes.clear();
         self.lights.clear();
         self.local_lights.clear();
+        self.particles.clear();
         self.environment = None;
         self.background = [0.; 3];
     }
@@ -198,12 +238,20 @@ impl SceneFrame3d {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FaultKey {
+    Camera,
+    Particles,
+    Entity(u64),
+}
+
 pub(crate) struct World3d {
     pub(crate) scene: sgl_3d::Scene,
     pub(crate) models: Models3d,
     pub(crate) reports: Vec<String>,
-    faults: HashMap<Option<u64>, String>,
+    faults: HashMap<FaultKey, String>,
     lights: HashMap<u64, LightId>,
+    particles: particles::ParticleSystem3d,
     renderer: sgl_3d::Renderer,
     view: sgl_3d::View,
     settings: Settings,
@@ -223,6 +271,8 @@ struct Placed {
     extras: Vec<InstanceId>,
     /// The model's point and spot lights, in its order.
     lights: Vec<LightId>,
+    /// Last applied per-instance material override (`None` = base materials).
+    material_override: Option<sgl_3d::MaterialOverride>,
     visible_this_frame: bool,
 }
 
@@ -251,18 +301,22 @@ impl World3d {
             &settings,
         )
         .expect("SGL accepts the logical canvas as an offscreen output");
+        let mut scene = sgl_3d::Scene::with_options(
+            &gpu.device,
+            &gpu.queue,
+            sgl_3d::SceneOptions {
+                ray_data: sgl_3d::RayData::Disabled,
+            },
+        );
+        let particles = particles::ParticleSystem3d::new(gpu, &mut scene)
+            .expect("SGL accepts the procedural 3D particle sprite");
         Self {
-            scene: sgl_3d::Scene::with_options(
-                &gpu.device,
-                &gpu.queue,
-                sgl_3d::SceneOptions {
-                    ray_data: sgl_3d::RayData::Disabled,
-                },
-            ),
+            scene,
             models: Models3d::default(),
             reports: Vec::new(),
             faults: HashMap::new(),
             lights: HashMap::new(),
+            particles,
             renderer,
             view,
             settings,
@@ -319,7 +373,7 @@ impl World3d {
         let previous_faults = std::mem::take(&mut self.faults);
         if frame.camera.is_some() && self.input.is_none() {
             self.faults.insert(
-                None,
+                FaultKey::Camera,
                 "active 3D camera needs an invertible world transform, a positive near plane \
                  and a vertical field of view between 0 and π"
                     .into(),
@@ -329,7 +383,7 @@ impl World3d {
         for item in &frame.meshes {
             if let Err(error) = self.place(gpu, item, &mut suns) {
                 self.faults.insert(
-                    Some(item.entity),
+                    FaultKey::Entity(item.entity),
                     format!("entity {} mesh3d: {error}", item.entity),
                 );
             }
@@ -346,6 +400,13 @@ impl World3d {
             }
         }
         self.sync_lights(gpu, &frame.local_lights);
+        if let Err(error) = self
+            .particles
+            .step(gpu, &mut self.scene, frame.dt, &frame.particles)
+        {
+            self.faults
+                .insert(FaultKey::Particles, format!("particles3d: {error}"));
+        }
         for (source, error) in &self.faults {
             if previous_faults.get(source) != Some(error) {
                 self.reports.push(error.clone());
@@ -404,8 +465,10 @@ impl World3d {
                 }
             };
             if let Err(error) = result {
-                self.faults
-                    .insert(Some(entity), format!("entity {entity} light3d: {error}"));
+                self.faults.insert(
+                    FaultKey::Entity(entity),
+                    format!("entity {entity} light3d: {error}"),
+                );
             }
         }
     }
@@ -451,12 +514,30 @@ impl World3d {
                     id,
                     extras: Vec::new(),
                     lights: Vec::new(),
+                    material_override: None,
                     visible_this_frame: true,
                 });
                 id
             }
         };
         let placed = self.instances.get_mut(&item.entity).expect("just placed");
+        let desired_override = item
+            .material_override
+            .map(|ov| sgl_3d::MaterialOverride {
+                tint: ov.tint,
+                alpha: ov.alpha.clamp(0.0, 1.0),
+                emissive: ov.emissive,
+            })
+            .filter(|ov| !ov.is_identity());
+        let override_changed = placed.material_override != desired_override;
+        if override_changed {
+            self.scene.set_instance_material_override(
+                &gpu.device,
+                &gpu.queue,
+                id,
+                desired_override,
+            )?;
+        }
         let parts = parts.unwrap_or_default();
         let wanted = parts.instanced.iter().flat_map(|(model, transforms)| {
             transforms.iter().map(|transform| InstanceState {
@@ -471,19 +552,39 @@ impl World3d {
                     if self.scene.instance(extra)? != &state {
                         self.scene.set_instance(&gpu.queue, extra, state)?;
                     }
+                    if override_changed {
+                        self.scene.set_instance_material_override(
+                            &gpu.device,
+                            &gpu.queue,
+                            extra,
+                            desired_override,
+                        )?;
+                    }
                 }
-                None => placed.extras.push(self.scene.add_instance(
-                    &gpu.device,
-                    &gpu.queue,
-                    state,
-                    Mobility::Moving,
-                )?),
+                None => {
+                    let extra = self.scene.add_instance(
+                        &gpu.device,
+                        &gpu.queue,
+                        state,
+                        Mobility::Moving,
+                    )?;
+                    placed.extras.push(extra);
+                    if desired_override.is_some() {
+                        self.scene.set_instance_material_override(
+                            &gpu.device,
+                            &gpu.queue,
+                            extra,
+                            desired_override,
+                        )?;
+                    }
+                }
             }
             kept += 1;
         }
         for extra in placed.extras.drain(kept..) {
             self.scene.remove_instance(extra)?;
         }
+        placed.material_override = desired_override;
         let mut lit = 0;
         for (light, transform) in &parts.lights {
             match light.place(item.world * *transform) {
@@ -711,6 +812,7 @@ mod tests {
             mesh: Mesh3d::Box([1., 0., 0., 1.]),
             world: Mat4::from_translation(Vec3::new(0., 0., -3.)),
             deformation: None,
+            material_override: None,
         });
         frame.push_screen(
             0.,
