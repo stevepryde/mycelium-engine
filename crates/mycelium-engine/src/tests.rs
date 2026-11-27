@@ -1301,6 +1301,171 @@ fn component_visible_false_omits_2d_rect_circle_sprite_and_text() {
 }
 
 #[test]
+fn tile_strip_renders_uncapped_and_capped_strips_with_clean_clipping_and_live_resize() {
+    use mycelium_core::Value;
+
+    const BG: [u8; 3] = [0x10, 0x14, 0x18];
+    const LEFT_EDGE: [u8; 3] = [255, 0, 0];
+    const LEFT_BODY: [u8; 3] = [255, 160, 0];
+    const MID_A: [u8; 3] = [0, 220, 0];
+    const MID_B: [u8; 3] = [0, 180, 255];
+    const MID_C: [u8; 3] = [240, 0, 240];
+    const RIGHT_BODY: [u8; 3] = [240, 240, 0];
+    const RIGHT_EDGE: [u8; 3] = [0, 80, 255];
+
+    let make_tile = |bands: &[(u32, [u8; 3])]| -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(18 * 18 * 4);
+        for _y in 0..18 {
+            for x in 0..18u32 {
+                let rgb = bands
+                    .iter()
+                    .find(|(end, _)| x < *end)
+                    .map(|(_, c)| *c)
+                    .unwrap();
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        Capture {
+            width: 18,
+            height: 18,
+            rgba,
+        }
+        .to_png()
+        .unwrap()
+    };
+
+    let left_png = make_tile(&[(4, LEFT_EDGE), (18, LEFT_BODY)]);
+    let center_png = make_tile(&[(4, MID_A), (14, MID_B), (18, MID_C)]);
+    let right_png = make_tile(&[(14, RIGHT_BODY), (18, RIGHT_EDGE)]);
+
+    let source = MemorySource::new()
+        .with(
+            "game.ron",
+            r##"(start_scene: "room", canvas: (320, 160), background: "#101418")"##,
+        )
+        .with("tiles/left.png", left_png)
+        .with("tiles/center.png", center_png)
+        .with("tiles/right.png", right_png)
+        .with(
+            "room.prefab.ron",
+            r##"(
+                children: [
+                    // 140-unit ledge centred at (160, 40) -> spans x = 90..230, y = 31..49.
+                    (name: "ledge_140", components: (
+                        transform: (position: (160.0, 40.0)),
+                        tile_strip: (
+                            left: "tiles/left.png",
+                            center: "tiles/center.png",
+                            right: "tiles/right.png",
+                            size: (140.0, 18.0),
+                        ),
+                    )),
+                    // 178-unit ledge centred at (160, 90) -> spans x = 71..249, y = 81..99.
+                    (name: "ledge_178", components: (
+                        transform: (position: (160.0, 90.0)),
+                        tile_strip: (
+                            left: "tiles/left.png",
+                            center: "tiles/center.png",
+                            right: "tiles/right.png",
+                            size: (178.0, 18.0),
+                        ),
+                    )),
+                    // Ordinary sprite keeps its stretch behaviour intact: 18px tile stretched to 72px (4x).
+                    // Centred at (160, 130) -> spans x = 124..196; left 4px band stretches to 16px (124..140).
+                    (name: "stretched", components: (
+                        transform: (position: (160.0, 130.0)),
+                        sprite: (texture: "tiles/left.png", size: (72.0, 18.0)),
+                    )),
+                ],
+            )"##,
+        );
+
+    let mut game = Game::new(Arc::new(source), "game/".to_string(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let mut client = match Headless::new(&game.config) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("skipped, no GPU: {e}");
+            return;
+        }
+    };
+
+    client.advance(&mut game, Duration::ZERO);
+    let cap = client.capture().unwrap();
+
+    // --- 140-unit ledge: x = 90..230 at y = 40 ---
+    // Left cap: 90..108 (90..94 LEFT_EDGE, 94..108 LEFT_BODY)
+    assert_near(&cap, (89, 40), BG, "140: outside left");
+    assert_near(&cap, (90, 40), LEFT_EDGE, "140: left cap outer edge");
+    assert_near(&cap, (93, 40), LEFT_EDGE, "140: left cap edge end");
+    assert_near(&cap, (94, 40), LEFT_BODY, "140: left cap body start (unstretched)");
+    assert_near(&cap, (107, 40), LEFT_BODY, "140: left cap body end");
+    // Full center tile 0: 108..126 (108..112 MID_A, 112..122 MID_B, 122..126 MID_C)
+    assert_near(&cap, (109, 40), MID_A, "140: center[0] band A");
+    assert_near(&cap, (116, 40), MID_B, "140: center[0] band B");
+    assert_near(&cap, (124, 40), MID_C, "140: center[0] band C");
+    // Partial final center tile: 198..212 (14 px = 4 MID_A + 10 MID_B; MID_C clipped away!)
+    assert_near(&cap, (199, 40), MID_A, "140: partial center band A");
+    assert_near(&cap, (203, 40), MID_B, "140: partial center band B");
+    assert_near(&cap, (211, 40), MID_B, "140: partial center clipped before band C");
+    // Right cap: 212..230 (212..226 RIGHT_BODY, 226..230 RIGHT_EDGE)
+    assert_near(&cap, (212, 40), RIGHT_BODY, "140: right cap body start");
+    assert_near(&cap, (225, 40), RIGHT_BODY, "140: right cap body end");
+    assert_near(&cap, (226, 40), RIGHT_EDGE, "140: right cap outer edge start");
+    assert_near(&cap, (229, 40), RIGHT_EDGE, "140: right cap outer edge end");
+    assert_near(&cap, (230, 40), BG, "140: outside right");
+
+    // --- 178-unit ledge: x = 71..249 at y = 90 ---
+    // Left cap: 71..89
+    assert_near(&cap, (70, 90), BG, "178: outside left");
+    assert_near(&cap, (71, 90), LEFT_EDGE, "178: left cap outer edge");
+    assert_near(&cap, (75, 90), LEFT_BODY, "178: left cap body (unstretched)");
+    // 7 full center tiles: 89..215; partial final tile: 215..231 (16 px = 4 MID_A + 10 MID_B + 2 MID_C)
+    assert_near(&cap, (216, 90), MID_A, "178: partial center band A");
+    assert_near(&cap, (220, 90), MID_B, "178: partial center band B");
+    assert_near(&cap, (229, 90), MID_C, "178: partial center retains 2px of band C");
+    assert_near(&cap, (230, 90), MID_C, "178: partial center end");
+    // Right cap: 231..249 (231..245 RIGHT_BODY, 245..249 RIGHT_EDGE)
+    assert_near(&cap, (231, 90), RIGHT_BODY, "178: right cap body start");
+    assert_near(&cap, (245, 90), RIGHT_EDGE, "178: right cap outer edge");
+    assert_near(&cap, (248, 90), RIGHT_EDGE, "178: right cap outer edge end");
+    assert_near(&cap, (249, 90), BG, "178: outside right");
+
+    // --- Ordinary sprite still stretches ---
+    assert_near(&cap, (135, 130), LEFT_EDGE, "sprite 4px band stretched to 16px");
+    assert_near(&cap, (145, 130), LEFT_BODY, "sprite body starts after stretched band");
+
+    // --- Live resize updates the strip immediately on the next frame ---
+    let ledge = game.process.world.singleton("ledge_140").unwrap();
+    game.process
+        .world
+        .set_field(ledge, "tile_strip", "size", Value::Vec2(90.0, 18.0))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let resized = client.capture().unwrap();
+    // 90-unit strip centred at 160 -> spans x = 115..205:
+    // left cap 115..133, 3 full centers 133..187, right cap 187..205.
+    assert_near(&resized, (95, 40), BG, "resized: old left edge cleared");
+    assert_near(&resized, (114, 40), BG, "resized: outside new left");
+    assert_near(&resized, (115, 40), LEFT_EDGE, "resized: new left cap edge");
+    assert_near(&resized, (119, 40), LEFT_BODY, "resized: new left cap body");
+    assert_near(&resized, (186, 40), MID_C, "resized: 3rd full center end");
+    assert_near(&resized, (187, 40), RIGHT_BODY, "resized: new right cap body");
+    assert_near(&resized, (201, 40), RIGHT_EDGE, "resized: new right cap edge");
+    assert_near(&resized, (205, 40), BG, "resized: outside new right");
+    assert_near(&resized, (225, 40), BG, "resized: old right edge cleared");
+
+    // --- Hiding via `visible: false` hides the strip ---
+    game.process
+        .world
+        .set_field(ledge, "tile_strip", "visible", Value::Bool(false))
+        .unwrap();
+    client.advance(&mut game, Duration::ZERO);
+    let hidden = client.capture().unwrap();
+    assert_near(&hidden, (160, 40), BG, "hidden tile_strip is not drawn");
+}
+
+#[test]
 fn audio_player_headless_spatialization_panning_attenuation_and_rotation() {
     use std::f64::consts::FRAC_PI_2;
 

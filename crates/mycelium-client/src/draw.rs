@@ -41,16 +41,39 @@ pub enum Align {
     Right,
 }
 
+/// A sub-rectangle of a texture in texture pixels, from top-left `(x, y)`
+/// spanning `(width, height)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl SourceRect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
 /// One thing to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Drawable {
-    /// A texture centred on `position`; `scale` multiplies its pixel size.
+    /// A texture centred on `position`; `scale` multiplies its pixel size
+    /// (or `src`'s pixel size when `src` is `Some`).
     Sprite {
         texture: TextureId,
         position: Vec2,
         rotation: f32,
         scale: Vec2,
         tint: Color,
+        src: Option<SourceRect>,
     },
     /// A filled rectangle.
     Rect {
@@ -91,6 +114,7 @@ impl Drawable {
             rotation: 0.0,
             scale: Vec2::ONE,
             tint: [1.0; 4],
+            src: None,
         }
     }
 

@@ -63,8 +63,9 @@ draws first and equal `z` keeps push order.
 
 `Drawable` is one of:
 
-- `Sprite { texture, position, rotation, scale, tint }`: centred; `scale`
-  multiplies the texture's pixel size. `Drawable::sprite(texture, pos)`.
+- `Sprite { texture, position, rotation, scale, tint, src }`: centred; `scale`
+  multiplies the texture's pixel size (or `src`'s pixel size when `Some`).
+  `Drawable::sprite(texture, pos)`.
 - `Rect { center, size, rotation, color }`: `Drawable::rect(center, size, color)`.
 - `Circle { center, radius, color }`: anti-aliased.
 - `Line { from, to, width, color }`.

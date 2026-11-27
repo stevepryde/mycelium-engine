@@ -413,6 +413,7 @@ fn drawing_visibility_material_override_and_particles3d_schemas_snapshot_reload_
                 rect: (),
                 circle: (),
                 sprite: (),
+                tile_strip: (),
                 text: (),
             )),
             (name: "prop3d", components: (
@@ -441,9 +442,18 @@ fn drawing_visibility_material_override_and_particles3d_schemas_snapshot_reload_
     let fx = world.singleton("fx").expect("fx");
 
     // 1. Default `visible: true` on every drawable component.
-    for comp in ["rect", "circle", "sprite", "text"] {
+    for comp in ["rect", "circle", "sprite", "tile_strip", "text"] {
         assert_eq!(world.field(shape2d, comp, "visible"), Some(&Value::Bool(true)));
     }
+    assert_eq!(world.field(shape2d, "tile_strip", "left"), Some(&Value::Str(String::new())));
+    assert_eq!(world.field(shape2d, "tile_strip", "center"), Some(&Value::Str(String::new())));
+    assert_eq!(world.field(shape2d, "tile_strip", "right"), Some(&Value::Str(String::new())));
+    assert_eq!(world.field(shape2d, "tile_strip", "size"), Some(&Value::Vec2(0.0, 0.0)));
+    assert_eq!(world.field(shape2d, "tile_strip", "tile_size"), Some(&Value::Vec2(0.0, 0.0)));
+    assert!(
+        world.definitions().components["tile_strip"].replicated,
+        "tile_strip must be replicated"
+    );
     for comp in ["mesh3d", "light3d", "directional_light3d"] {
         assert_eq!(world.field(prop3d, comp, "visible"), Some(&Value::Bool(true)));
     }

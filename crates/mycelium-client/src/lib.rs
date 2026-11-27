@@ -21,7 +21,7 @@ mod web;
 mod window;
 
 pub use app::{App, ClientConfig, Ctx, Stepping};
-pub use draw::{Align, Camera2d, Color, DrawItem, Drawable, Frame, Space};
+pub use draw::{Align, Camera2d, Color, DrawItem, Drawable, Frame, SourceRect, Space};
 pub use headless::Headless;
 pub use input::{Action, ActionState, AxisDir, Binding, Bindings, Input};
 pub use scene::{Capture, TextureId};

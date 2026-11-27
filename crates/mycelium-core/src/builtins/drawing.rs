@@ -41,6 +41,17 @@ pub(crate) fn declare(world: &mut World) {
             ]),
         ),
         RecordDef::builtin(
+            "tile_strip",
+            "A horizontal tiled strip centred on the entity, with optional fixed left/right end caps and a repeating center tile. A partially filled final center tile is clipped cleanly instead of stretched. `size` is the total `(width, height)` in world/canvas units (`0` uses native tile size). `tile_size` optionally overrides the drawn `(width, height)` of one tile; `(0, 0)` scales tiles uniformly to match strip height.",
+            with(vec![
+                ("left", FieldType::Str, Value::Str(String::new())),
+                ("center", FieldType::Str, Value::Str(String::new())),
+                ("right", FieldType::Str, Value::Str(String::new())),
+                ("size", FieldType::Vec2, Value::Vec2(0.0, 0.0)),
+                ("tile_size", FieldType::Vec2, Value::Vec2(0.0, 0.0)),
+            ]),
+        ),
+        RecordDef::builtin(
             "text",
             "A line of text. `size` is its height in canvas units. `align` is `left`, `center` or `right` of the entity's position.",
             with(vec![

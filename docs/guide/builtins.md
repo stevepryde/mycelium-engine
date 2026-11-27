@@ -4,7 +4,7 @@ The engine declares these in every game. Use them in prefabs and in a
 behaviour's `components(..)` like your own; a game cannot redeclare them.
 Every field is optional in a prefab and takes the default shown.
 
-`transform` and the drawing components (`rect`, `circle`, `sprite`, `text`)
+`transform` and the drawing components (`rect`, `circle`, `sprite`, `tile_strip`, `text`)
 and `camera` are replicated: a server sends them to its clients, so a
 client draws a game correctly without any mark. `motion`, `collider` and
 `timer` are not replicated, and movement, collision and timers run only
@@ -31,24 +31,34 @@ smoothed between the previous and current step.
 | `circle` | `radius` | `Float` | `8.0` | Centred on the entity. |
 | `sprite` | `texture` | `Str` | `""` | Image path in `game/`, such as `"ball/ball.png"`. |
 | | `size` | `Vec2` | `(0.0, 0.0)` | Drawn size; `(0, 0)` uses the image's own. `color` tints it. |
+| `tile_strip` | `left` | `Str` | `""` | Optional left end-cap image path in `game/`. |
+| | `center` | `Str` | `""` | Optional repeating middle tile image path in `game/`. |
+| | `right` | `Str` | `""` | Optional right end-cap image path in `game/`. |
+| | `size` | `Vec2` | `(0.0, 0.0)` | Total strip `(width, height)` in units; `0` uses native tile size. |
+| | `tile_size` | `Vec2` | `(0.0, 0.0)` | Optional drawn `(width, height)` of one tile; `(0, 0)` scales tiles uniformly to match strip height. |
 | `text` | `text` | `Str` | `""` | One line of text. |
 | | `size` | `Float` | `16.0` | Height in units. |
 | | `align` | `Str` | `"center"` | `left`, `center` or `right` of the entity's position. |
 
-All four also have `color: Str` (default `"#ffffff"`), `z: Float` (default
-`0.0`) and `screen: Bool` (default `false`).
+All five also have `color: Str` (default `"#ffffff"`), `z: Float` (default
+`0.0`), `screen: Bool` (default `false`) and `visible: Bool` (default `true`).
 
 - An entity may carry several of them; each draws at the entity.
 - Higher `z` draws on top. Every world item draws below every
   `screen: true` item.
 - `screen: true` places the item in canvas coordinates, (0, 0) at the
   top-left of the window, unaffected by the camera: use it for a HUD.
-- A rect and a sprite rotate with the transform. A rect's size, a sprite's
-  size and a text's height scale with it; a circle's radius scales by the
-  larger axis.
+- A rect, sprite and tile strip rotate with the transform. A rect's size, a
+  sprite's size, a tile strip's size and a text's height scale with it; a
+  circle's radius scales by the larger axis.
 - Text is centred vertically on the entity.
-- A sprite's texture loads on first use and again when its file changes. One
-  that cannot load is reported once and not drawn.
+- A sprite's or tile strip's textures load on first use and again when their
+  files change. One that cannot load is reported once and not drawn.
+- In a `tile_strip`, end caps keep their art unstretched at the outer edges,
+  the center tile repeats across the middle span, and any partial final tile
+  clips cleanly rather than stretching. Strips narrower than the two end caps
+  clip the caps cleanly from their outer edges without overlap. Changing
+  `size` at runtime or during a reload updates the strip on the next frame.
 
 ## Camera
 

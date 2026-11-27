@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mycelium_client::{Align, Color, Ctx, Drawable, Frame, TextureId, Vec2};
+use mycelium_client::{Align, Color, Ctx, Drawable, Frame, SourceRect, TextureId, Vec2};
 use mycelium_core::{
     Component, ContentSource, Diagnostic, DiagnosticKind, EntityId, Transform, Value, World,
 };
@@ -15,7 +15,196 @@ pub use pose3d::ModelRig;
 mod scene3d;
 
 /// The components that put something on screen.
-const DRAWABLES: [&str; 4] = ["rect", "circle", "sprite", "text"];
+const DRAWABLES: [&str; 5] = ["rect", "circle", "sprite", "tile_strip", "text"];
+
+/// Upper bound on center tiles emitted by a single `tile_strip`.
+const MAX_STRIP_TILES: usize = 65_536;
+
+/// Tolerance for matching exact tile boundaries without emitting hair-thin slivers.
+const STRIP_EPS: f32 = 1e-4;
+
+/// One loaded tile input to [`layout_tile_strip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StripTile<T> {
+    pub texture: T,
+    pub pixels: Vec2,
+}
+
+/// One placed sprite quad emitted by [`layout_tile_strip`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StripPiece<T> {
+    pub texture: T,
+    /// Center offset in local strip space (strip centred at `(0, 0)`).
+    pub offset: Vec2,
+    /// Drawn size in local strip units (`src_size * scale`).
+    pub size: Vec2,
+    /// Sprite scale multiplying `src` size (or full texture size when `src` is `None`).
+    pub scale: Vec2,
+    /// Source sub-rect in texture pixels, or `None` for the full tile.
+    pub src: Option<SourceRect>,
+}
+
+/// Lay out a horizontal tiled strip centred at `(0, 0)` with optional fixed
+/// end caps and a repeating center tile. Partially filled tiles clip cleanly
+/// via `src` instead of stretching.
+pub(crate) fn layout_tile_strip<T: Copy>(
+    left: Option<StripTile<T>>,
+    center: Option<StripTile<T>>,
+    right: Option<StripTile<T>>,
+    size: Vec2,
+    tile_size: Vec2,
+) -> Vec<StripPiece<T>> {
+    if !(size.x.is_finite()
+        && size.y.is_finite()
+        && tile_size.x.is_finite()
+        && tile_size.y.is_finite()
+        && size.x >= 0.0
+        && size.y >= 0.0
+        && tile_size.x >= 0.0
+        && tile_size.y >= 0.0)
+    {
+        return Vec::new();
+    }
+    let valid = |tile: Option<StripTile<T>>| {
+        tile.filter(|t| {
+            t.pixels.x.is_finite()
+                && t.pixels.y.is_finite()
+                && t.pixels.x > 0.0
+                && t.pixels.y > 0.0
+        })
+    };
+    let left = valid(left);
+    let center = valid(center);
+    let right = valid(right);
+
+    let first_native_h = center
+        .or(left)
+        .or(right)
+        .map(|t| t.pixels.y)
+        .unwrap_or(0.0);
+    let strip_h = if size.y > 0.0 {
+        size.y
+    } else if tile_size.y > 0.0 {
+        tile_size.y
+    } else {
+        first_native_h
+    };
+    if !strip_h.is_finite() || strip_h <= 0.0 {
+        return Vec::new();
+    }
+
+    let tile_width = |tile: StripTile<T>| -> f32 {
+        if tile_size.x > 0.0 {
+            tile_size.x
+        } else {
+            tile.pixels.x * (strip_h / tile.pixels.y)
+        }
+    };
+    let left_w = left.map_or(0.0, tile_width);
+    let center_w = center.map_or(0.0, tile_width);
+    let right_w = right.map_or(0.0, tile_width);
+
+    let strip_w = if size.x > 0.0 {
+        size.x
+    } else {
+        left_w + center_w + right_w
+    };
+    if !strip_w.is_finite() || strip_w <= 0.0 {
+        return Vec::new();
+    }
+
+    let (drawn_left_w, drawn_right_w) = match (left, right) {
+        (Some(_), Some(_)) if left_w + right_w > strip_w => {
+            let lw = strip_w * (left_w / (left_w + right_w));
+            (lw, (strip_w - lw).max(0.0))
+        }
+        _ => (left_w.min(strip_w), right_w.min(strip_w)),
+    };
+    let mid_span = (strip_w - drawn_left_w - drawn_right_w).max(0.0);
+
+    let mut pieces = Vec::new();
+
+    if let Some(tile) = left
+        && drawn_left_w > STRIP_EPS
+    {
+        let scale = Vec2::new(left_w / tile.pixels.x, strip_h / tile.pixels.y);
+        let clipped = drawn_left_w < left_w - STRIP_EPS;
+        let src = clipped.then(|| {
+            SourceRect::new(
+                0.0,
+                0.0,
+                tile.pixels.x * (drawn_left_w / left_w),
+                tile.pixels.y,
+            )
+        });
+        pieces.push(StripPiece {
+            texture: tile.texture,
+            offset: Vec2::new(-strip_w * 0.5 + drawn_left_w * 0.5, 0.0),
+            size: Vec2::new(drawn_left_w, strip_h),
+            scale,
+            src,
+        });
+    }
+
+    if let Some(tile) = center
+        && mid_span > STRIP_EPS
+        && center_w > STRIP_EPS
+    {
+        let needed = (mid_span / center_w).ceil();
+        if needed <= MAX_STRIP_TILES as f32 {
+            let start_x = -strip_w * 0.5 + drawn_left_w;
+            let scale = Vec2::new(center_w / tile.pixels.x, strip_h / tile.pixels.y);
+            let full_tiles = ((mid_span + STRIP_EPS) / center_w).floor() as usize;
+            for i in 0..full_tiles {
+                let x = start_x + (i as f32 + 0.5) * center_w;
+                pieces.push(StripPiece {
+                    texture: tile.texture,
+                    offset: Vec2::new(x, 0.0),
+                    size: Vec2::new(center_w, strip_h),
+                    scale,
+                    src: None,
+                });
+            }
+            let covered = full_tiles as f32 * center_w;
+            let rem = mid_span - covered;
+            if rem > STRIP_EPS {
+                let clipped_px = tile.pixels.x * (rem / center_w);
+                pieces.push(StripPiece {
+                    texture: tile.texture,
+                    offset: Vec2::new(start_x + covered + rem * 0.5, 0.0),
+                    size: Vec2::new(rem, strip_h),
+                    scale,
+                    src: Some(SourceRect::new(0.0, 0.0, clipped_px, tile.pixels.y)),
+                });
+            }
+        }
+    }
+
+    if let Some(tile) = right
+        && drawn_right_w > STRIP_EPS
+    {
+        let scale = Vec2::new(right_w / tile.pixels.x, strip_h / tile.pixels.y);
+        let clipped = drawn_right_w < right_w - STRIP_EPS;
+        let src = clipped.then(|| {
+            let clipped_px = tile.pixels.x * (drawn_right_w / right_w);
+            SourceRect::new(
+                tile.pixels.x - clipped_px,
+                0.0,
+                clipped_px,
+                tile.pixels.y,
+            )
+        });
+        pieces.push(StripPiece {
+            texture: tile.texture,
+            offset: Vec2::new(strip_w * 0.5 - drawn_right_w * 0.5, 0.0),
+            size: Vec2::new(drawn_right_w, strip_h),
+            scale,
+            src,
+        });
+    }
+
+    pieces
+}
 
 #[derive(Default)]
 pub(crate) struct Drawing {
@@ -38,7 +227,7 @@ pub(crate) struct Placements {
 }
 
 impl Drawing {
-    /// Load every sprite texture not loaded yet. Needs a renderer.
+    /// Load every sprite and tile-strip texture not loaded yet. Needs a renderer.
     pub(crate) fn load_textures(
         &mut self,
         world: &World,
@@ -50,27 +239,46 @@ impl Drawing {
             return;
         }
         for id in world.entities_with(&["sprite"]) {
-            let Some(path) = world.field(id, "sprite", "texture").and_then(Value::as_str) else {
-                continue;
-            };
-            if path.is_empty() || self.textures.contains_key(path) {
-                continue;
+            if let Some(path) = world.field(id, "sprite", "texture").and_then(Value::as_str) {
+                self.load_texture(path, source, ctx, reports);
             }
-            let loaded = source
-                .read(path)
-                .and_then(|bytes| ctx.load_texture(&bytes).map_err(|e| e.to_string()));
-            let texture = match loaded {
-                Ok(texture) => {
-                    let (w, h) = ctx.texture_size(texture).unwrap_or((1, 1));
-                    Some((texture, Vec2::new(w as f32, h as f32)))
-                }
-                Err(problem) => {
-                    reports.push(report(path, format!("texture `{path}`: {problem}")));
-                    None
-                }
-            };
-            self.textures.insert(path.to_string(), texture);
         }
+        for id in world.entities_with(&["tile_strip"]) {
+            for field in ["left", "center", "right"] {
+                if let Some(path) = world
+                    .field(id, "tile_strip", field)
+                    .and_then(Value::as_str)
+                {
+                    self.load_texture(path, source, ctx, reports);
+                }
+            }
+        }
+    }
+
+    fn load_texture(
+        &mut self,
+        path: &str,
+        source: &dyn ContentSource,
+        ctx: &mut Ctx<'_>,
+        reports: &mut Vec<Diagnostic>,
+    ) {
+        if path.is_empty() || self.textures.contains_key(path) {
+            return;
+        }
+        let loaded = source
+            .read(path)
+            .and_then(|bytes| ctx.load_texture(&bytes).map_err(|e| e.to_string()));
+        let texture = match loaded {
+            Ok(texture) => {
+                let (w, h) = ctx.texture_size(texture).unwrap_or((1, 1));
+                Some((texture, Vec2::new(w as f32, h as f32)))
+            }
+            Err(problem) => {
+                reports.push(report(path, format!("texture `{path}`: {problem}")));
+                None
+            }
+        };
+        self.textures.insert(path.to_string(), texture);
     }
 
     /// Read changed assets again and show newly authored 3D placements immediately.
@@ -160,18 +368,33 @@ impl Drawing {
                 let Some(color) = self.color(id, kind, &c, reports) else {
                     continue;
                 };
-                let drawable = match kind {
-                    "rect" => Drawable::Rect {
-                        center: t.position,
-                        size: vec2(&c, "size") * t.scale.abs(),
-                        rotation: t.rotation,
-                        color,
-                    },
-                    "circle" => Drawable::Circle {
-                        center: t.position,
-                        radius: number(&c, "radius") * t.scale.abs().max_element(),
-                        color,
-                    },
+                let z = number(&c, "z");
+                let screen = c.get("screen").and_then(Value::as_bool) == Some(true);
+                let push = |frame: &mut Frame, drawable: Drawable| {
+                    if screen {
+                        frame.push_screen(z, drawable);
+                    } else {
+                        frame.push(z, drawable);
+                    }
+                };
+                match kind {
+                    "rect" => push(
+                        frame,
+                        Drawable::Rect {
+                            center: t.position,
+                            size: vec2(&c, "size") * t.scale.abs(),
+                            rotation: t.rotation,
+                            color,
+                        },
+                    ),
+                    "circle" => push(
+                        frame,
+                        Drawable::Circle {
+                            center: t.position,
+                            radius: number(&c, "radius") * t.scale.abs().max_element(),
+                            color,
+                        },
+                    ),
                     "sprite" => {
                         let path = text(&c, "texture");
                         let Some(Some((texture, pixels))) = self.textures.get(path) else {
@@ -188,12 +411,64 @@ impl Drawing {
                         } else {
                             size / *pixels
                         };
-                        Drawable::Sprite {
-                            texture: *texture,
-                            position: t.position,
-                            rotation: t.rotation,
-                            scale: fit * t.scale,
-                            tint: color,
+                        push(
+                            frame,
+                            Drawable::Sprite {
+                                texture: *texture,
+                                position: t.position,
+                                rotation: t.rotation,
+                                scale: fit * t.scale,
+                                tint: color,
+                                src: None,
+                            },
+                        );
+                    }
+                    "tile_strip" => {
+                        let left_path = text(&c, "left");
+                        let center_path = text(&c, "center");
+                        let right_path = text(&c, "right");
+                        if left_path.is_empty() && center_path.is_empty() && right_path.is_empty() {
+                            self.once(reports, &format!("{id}.tile_strip"), || {
+                                format!(
+                                    "entity {id}: tile_strip has no left, center or right texture"
+                                )
+                            });
+                            continue;
+                        }
+                        let resolve = |path: &str| -> Option<StripTile<TextureId>> {
+                            if path.is_empty() {
+                                return None;
+                            }
+                            self.textures
+                                .get(path)
+                                .and_then(|entry| *entry)
+                                .map(|(texture, pixels)| StripTile { texture, pixels })
+                        };
+                        let pieces = layout_tile_strip(
+                            resolve(left_path),
+                            resolve(center_path),
+                            resolve(right_path),
+                            vec2(&c, "size"),
+                            vec2(&c, "tile_size"),
+                        );
+                        for piece in pieces {
+                            let scaled = piece.offset * t.scale;
+                            let offset = if t.rotation == 0.0 {
+                                scaled
+                            } else {
+                                Vec2::from_angle(t.rotation).rotate(scaled)
+                            };
+                            push(
+                                frame,
+                                Drawable::Sprite {
+                                    texture: piece.texture,
+                                    position: t.position + offset,
+                                    rotation: t.rotation,
+                                    scale: piece.scale * t.scale,
+                                    tint: color,
+                                    src: piece.src,
+                                },
+                            );
                         }
                     }
                     _ => {
@@ -213,20 +488,17 @@ impl Drawing {
                         };
                         // Centred vertically on the entity; the client places
                         // text by its top edge.
-                        Drawable::Text {
-                            text: text(&c, "text").to_string(),
-                            position: t.position - Vec2::new(0.0, size / 2.0),
-                            size,
-                            color,
-                            align,
-                        }
+                        push(
+                            frame,
+                            Drawable::Text {
+                                text: text(&c, "text").to_string(),
+                                position: t.position - Vec2::new(0.0, size / 2.0),
+                                size,
+                                color,
+                                align,
+                            },
+                        );
                     }
-                };
-                let z = number(&c, "z");
-                if c.get("screen").and_then(Value::as_bool) == Some(true) {
-                    frame.push_screen(z, drawable);
-                } else {
-                    frame.push(z, drawable);
                 }
             }
         }
@@ -361,4 +633,188 @@ fn text<'a>(c: &Component<'a>, field: &str) -> &'a str {
 
 fn visible(c: &Component<'_>) -> bool {
     c.get("visible").and_then(Value::as_bool) != Some(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile(name: &'static str, w: f32, h: f32) -> StripTile<&'static str> {
+        StripTile {
+            texture: name,
+            pixels: Vec2::new(w, h),
+        }
+    }
+
+    fn assert_close(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 1e-4,
+            "{label}: got {actual}, expected {expected}"
+        );
+    }
+
+    fn assert_strip_spans(pieces: &[StripPiece<&'static str>], expected_width: f32, expected_h: f32) {
+        assert!(!pieces.is_empty(), "expected non-empty strip");
+        let mut cursor = -expected_width * 0.5;
+        for (i, piece) in pieces.iter().enumerate() {
+            assert_close(piece.offset.y, 0.0, &format!("piece {i} y"));
+            assert_close(piece.size.y, expected_h, &format!("piece {i} height"));
+            let left = piece.offset.x - piece.size.x * 0.5;
+            let right = piece.offset.x + piece.size.x * 0.5;
+            assert_close(left, cursor, &format!("piece {i} left flush"));
+            let src_size = piece
+                .src
+                .map_or(Vec2::new(18.0, 18.0), |r| Vec2::new(r.width, r.height));
+            // Verify drawn width equals src_width * scale.x when tiles are 18x18.
+            if (piece.size.x - src_size.x * piece.scale.x).abs() > 1e-3 {
+                panic!(
+                    "piece {i} drawn width {} != src_w * scale.x ({})",
+                    piece.size.x,
+                    src_size.x * piece.scale.x
+                );
+            }
+            cursor = right;
+        }
+        assert_close(cursor, expected_width * 0.5, "strip right edge");
+    }
+
+    #[test]
+    fn tile_strip_exact_multiple_emits_only_full_tiles() {
+        let l = Some(tile("L", 18.0, 18.0));
+        let c = Some(tile("C", 18.0, 18.0));
+        let r = Some(tile("R", 18.0, 18.0));
+        // 18 + 4 * 18 + 18 = 108
+        let pieces = layout_tile_strip(l, c, r, Vec2::new(108.0, 18.0), Vec2::ZERO);
+        assert_eq!(pieces.len(), 6);
+        assert_eq!(pieces[0].texture, "L");
+        assert!(pieces[0].src.is_none());
+        for p in &pieces[1..5] {
+            assert_eq!(p.texture, "C");
+            assert!(p.src.is_none());
+            assert_eq!(p.scale, Vec2::ONE);
+        }
+        assert_eq!(pieces[5].texture, "R");
+        assert!(pieces[5].src.is_none());
+        assert_strip_spans(&pieces, 108.0, 18.0);
+    }
+
+    #[test]
+    fn tile_strip_non_multiple_140_and_178_clip_final_center_tile() {
+        let l = Some(tile("L", 18.0, 18.0));
+        let c = Some(tile("C", 18.0, 18.0));
+        let r = Some(tile("R", 18.0, 18.0));
+
+        // 140 = 18 (L) + 5 * 18 (C) + 14 (clipped C) + 18 (R)
+        let p140 = layout_tile_strip(l, c, r, Vec2::new(140.0, 18.0), Vec2::ZERO);
+        assert_eq!(p140.len(), 8);
+        assert_eq!(p140[0].texture, "L");
+        assert!(p140[0].src.is_none());
+        for piece in &p140[1..6] {
+            assert_eq!(piece.texture, "C");
+            assert!(piece.src.is_none());
+            assert_eq!(piece.scale, Vec2::ONE);
+        }
+        let partial = p140[6];
+        assert_eq!(partial.texture, "C");
+        assert_eq!(partial.scale, Vec2::ONE);
+        assert_eq!(partial.src, Some(SourceRect::new(0.0, 0.0, 14.0, 18.0)));
+        assert_close(partial.size.x, 14.0, "140 partial width");
+        assert_eq!(p140[7].texture, "R");
+        assert!(p140[7].src.is_none());
+        assert_strip_spans(&p140, 140.0, 18.0);
+
+        // 178 = 18 (L) + 7 * 18 (C) + 16 (clipped C) + 18 (R)
+        let p178 = layout_tile_strip(l, c, r, Vec2::new(178.0, 18.0), Vec2::ZERO);
+        assert_eq!(p178.len(), 10);
+        assert_eq!(p178[0].texture, "L");
+        for piece in &p178[1..8] {
+            assert_eq!(piece.texture, "C");
+            assert!(piece.src.is_none());
+        }
+        let partial = p178[8];
+        assert_eq!(partial.texture, "C");
+        assert_eq!(partial.scale, Vec2::ONE);
+        assert_eq!(partial.src, Some(SourceRect::new(0.0, 0.0, 16.0, 18.0)));
+        assert_close(partial.size.x, 16.0, "178 partial width");
+        assert_eq!(p178[9].texture, "R");
+        assert_strip_spans(&p178, 178.0, 18.0);
+    }
+
+    #[test]
+    fn tile_strip_caps_only_no_caps_and_narrow_clipping() {
+        let l = Some(tile("L", 18.0, 18.0));
+        let c = Some(tile("C", 18.0, 18.0));
+        let r = Some(tile("R", 18.0, 18.0));
+
+        // Width equals caps only: center omitted cleanly.
+        let caps_fit = layout_tile_strip(l, c, r, Vec2::new(36.0, 18.0), Vec2::ZERO);
+        assert_eq!(caps_fit.len(), 2);
+        assert_eq!(caps_fit[0].texture, "L");
+        assert!(caps_fit[0].src.is_none());
+        assert_eq!(caps_fit[1].texture, "R");
+        assert!(caps_fit[1].src.is_none());
+        assert_strip_spans(&caps_fit, 36.0, 18.0);
+
+        // Narrower than caps: split cleanly without overlap, preserving outer edges.
+        let narrow = layout_tile_strip(l, c, r, Vec2::new(24.0, 18.0), Vec2::ZERO);
+        assert_eq!(narrow.len(), 2);
+        assert_eq!(narrow[0].texture, "L");
+        assert_eq!(narrow[0].src, Some(SourceRect::new(0.0, 0.0, 12.0, 18.0)));
+        assert_eq!(narrow[1].texture, "R");
+        assert_eq!(narrow[1].src, Some(SourceRect::new(6.0, 0.0, 12.0, 18.0)));
+        assert_strip_spans(&narrow, 24.0, 18.0);
+
+        // Single right cap narrower than cap width clips from its right edge.
+        let right_only = layout_tile_strip(None, None, r, Vec2::new(10.0, 18.0), Vec2::ZERO);
+        assert_eq!(right_only.len(), 1);
+        assert_eq!(right_only[0].src, Some(SourceRect::new(8.0, 0.0, 10.0, 18.0)));
+        assert_strip_spans(&right_only, 10.0, 18.0);
+
+        // No caps: center tiles span the entire strip width.
+        let center_only = layout_tile_strip(None, c, None, Vec2::new(40.0, 18.0), Vec2::ZERO);
+        assert_eq!(center_only.len(), 3);
+        assert!(center_only[0].src.is_none());
+        assert!(center_only[1].src.is_none());
+        assert_eq!(
+            center_only[2].src,
+            Some(SourceRect::new(0.0, 0.0, 4.0, 18.0))
+        );
+        assert_strip_spans(&center_only, 40.0, 18.0);
+    }
+
+    #[test]
+    fn tile_strip_uniform_scaling_explicit_tile_size_and_guards() {
+        let l = Some(tile("L", 18.0, 18.0));
+        let c = Some(tile("C", 18.0, 18.0));
+        let r = Some(tile("R", 18.0, 18.0));
+
+        // 2x strip height with tile_size (0, 0) scales tiles uniformly to 36x36.
+        // 140 = 36 (L) + 36 (C) + 32 (clipped C -> 16 source px * 2) + 36 (R)
+        let scaled = layout_tile_strip(l, c, r, Vec2::new(140.0, 36.0), Vec2::ZERO);
+        assert_eq!(scaled.len(), 4);
+        assert_eq!(scaled[0].scale, Vec2::splat(2.0));
+        assert_eq!(scaled[2].src, Some(SourceRect::new(0.0, 0.0, 16.0, 18.0)));
+        assert_eq!(scaled[2].scale, Vec2::splat(2.0));
+        assert_strip_spans(&scaled, 140.0, 36.0);
+
+        // Zero size falls back to native widths/heights (18 + 18 + 18 = 54).
+        let native = layout_tile_strip(l, c, r, Vec2::ZERO, Vec2::ZERO);
+        assert_eq!(native.len(), 3);
+        assert_strip_spans(&native, 54.0, 18.0);
+
+        // Explicit tile_size overrides drawn tile width/height when size.y is 0.
+        let custom = layout_tile_strip(l, c, r, Vec2::new(90.0, 0.0), Vec2::new(24.0, 12.0));
+        assert_eq!(custom.len(), 4); // 24 (L) + 24 (C) + 18 (clipped C) + 24 (R)
+        assert_close(custom[2].size.x, 18.0, "custom partial width");
+        assert_eq!(
+            custom[2].src,
+            Some(SourceRect::new(0.0, 0.0, 13.5, 18.0))
+        );
+        assert_strip_spans(&custom, 90.0, 12.0);
+
+        // Degenerate inputs emit nothing.
+        assert!(layout_tile_strip::<&str>(None, None, None, Vec2::new(100.0, 18.0), Vec2::ZERO).is_empty());
+        assert!(layout_tile_strip(l, c, r, Vec2::new(-10.0, 18.0), Vec2::ZERO).is_empty());
+        assert!(layout_tile_strip(l, c, r, Vec2::new(f32::NAN, 18.0), Vec2::ZERO).is_empty());
+    }
 }

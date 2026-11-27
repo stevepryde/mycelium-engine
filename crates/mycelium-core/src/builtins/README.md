@@ -27,12 +27,17 @@ coordinates, unaffected by the camera.
 | `circle` | `radius` | `Float` | `8.0` | Centred on the entity. |
 | `sprite` | `texture` | `Str` | `""` | Image path in the content directory. |
 | | `size` | `Vec2` | `(0.0, 0.0)` | Drawn size; `(0, 0)` uses the image's own. `color` tints it. |
+| `tile_strip` | `left` | `Str` | `""` | Optional left end-cap image path in the content directory. |
+| | `center` | `Str` | `""` | Optional repeating middle tile image path in the content directory. |
+| | `right` | `Str` | `""` | Optional right end-cap image path in the content directory. |
+| | `size` | `Vec2` | `(0.0, 0.0)` | Total strip `(width, height)` in world/canvas units (`0` uses native tile size). Partial final tiles clip cleanly instead of stretching. |
+| | `tile_size` | `Vec2` | `(0.0, 0.0)` | Optional drawn `(width, height)` of one tile; `(0, 0)` scales tiles uniformly to match strip height. |
 | `text` | `text` | `Str` | `""` | One line of text. |
 | | `size` | `Float` | `16.0` | Height in canvas units. |
 | | `align` | `Str` | `"center"` | `left`, `center` or `right` of the entity's position. |
 | `camera` | `zoom` | `Float` | `1.0` | Above 0. The view is centred on this entity and shows `canvas / zoom` units. With several cameras the lowest entity id is used; with none, world (0, 0) is the canvas's top-left corner. |
 
-`rect`, `circle`, `sprite` and `text` also have `color: Str` (default
+`rect`, `circle`, `sprite`, `tile_strip` and `text` also have `color: Str` (default
 `"#ffffff"`), `z: Float` (default `0.0`), `screen: Bool` (default `false`) and
 `visible: Bool` (default `true`).
 

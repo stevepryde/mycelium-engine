@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use mycelium_client::{
-    ActionState, App, Capture, ClientConfig, Ctx, Drawable, Frame, Headless, TextureId, Vec2,
+    ActionState, App, Capture, ClientConfig, Ctx, Drawable, Frame, Headless, SourceRect, TextureId,
+    Vec2,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -58,6 +59,20 @@ impl App for Scene {
                 rotation: 0.0,
                 scale: Vec2::splat(10.0),
                 tint: WHITE,
+                src: None,
+            },
+        );
+        // Right half of the 2×2 texture (green on top, white on bottom) at 10×:
+        // 1×2 source pixels -> spans 10×20 centred at (280, 50) = 275..285 × 40..60.
+        frame.push(
+            0.0,
+            Drawable::Sprite {
+                texture: self.sprite.unwrap(),
+                position: Vec2::new(280.0, 50.0),
+                rotation: 0.0,
+                scale: Vec2::splat(10.0),
+                tint: WHITE,
+                src: Some(SourceRect::new(1.0, 0.0, 1.0, 2.0)),
             },
         );
         frame.push_screen(
@@ -110,6 +125,11 @@ fn shapes_sprites_and_text_land_where_drawn() {
     assert_near(&c, 255, 45, [0, 255, 0, 255]);
     assert_near(&c, 245, 55, [0, 0, 255, 255]);
     assert_near(&c, 255, 55, [255, 255, 255, 255]);
+    // The 1×2 SourceRect slice at 10× spans 275..285 × 40..60 (green/white, no red/blue).
+    assert_near(&c, 273, 45, BLACK);
+    assert_near(&c, 280, 45, [0, 255, 0, 255]);
+    assert_near(&c, 280, 55, [255, 255, 255, 255]);
+    assert_near(&c, 287, 45, BLACK);
     let ink = |x0: u32, x1: u32, y0: u32, y1: u32| {
         (x0..x1)
             .flat_map(|x| (y0..y1).map(move |y| (x, y)))

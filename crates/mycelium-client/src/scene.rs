@@ -6,7 +6,9 @@ use sgl_2d::assets::{Assets, Handle, Texture};
 #[cfg(not(feature = "render-3d"))]
 use sgl_2d::canvas::Context;
 use sgl_2d::canvas::text::{TextChannel, TextRenderer, TextStyle};
-use sgl_2d::canvas::{Camera, DrawList, Gpu, LightFrame, Overlay, Renderer, Shape, SpriteInstance};
+use sgl_2d::canvas::{
+    Camera, DrawList, Gpu, LightFrame, Overlay, Rect as SglRect, Renderer, Shape, SpriteInstance,
+};
 use sgl_core::math::Vec2;
 
 use crate::Error;
@@ -175,7 +177,9 @@ impl Scene {
                     rotation,
                     scale,
                     tint,
+                    src,
                 } => out.push(SpriteInstance {
+                    src: src.map(|r| SglRect::new(r.x, r.y, r.width, r.height)),
                     rot: *rotation,
                     scale: *scale,
                     color: *tint,
