@@ -434,6 +434,106 @@ fn exported_server_runs_alone_and_needs_no_gpu() {
     assert!(running.is_none(), "the exported server exited: {running:?}");
 }
 
+/// Issue #51: `myce export macos-app` packages a `.app` bundle with `game.bundle` in
+/// `Contents/Resources/` and no symlink in `Contents/MacOS/`. Ad-hoc `codesign --force --deep`
+/// and `codesign --verify --deep --strict` succeed, and after deleting the project the signed
+/// `.app` launches from `/` with no source directory available.
+///
+/// Ignored by default, as `exported_build_runs_alone_and_opens_no_control_channel`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn exported_macos_app_signs_strictly_and_runs_alone() {
+    let engine = engine_root();
+    let scratch = Scratch::new("export-macos-app");
+    let repo = scratch.0.join("lantern_post");
+    let target = e2e_target(&engine);
+    let output = myce(
+        &[
+            "new",
+            repo.to_str().unwrap(),
+            "--engine",
+            engine.to_str().unwrap(),
+        ],
+        &scratch.0,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(MYCE)
+        .args(["export", "macos-app"])
+        .current_dir(&repo)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let app = repo.join("export/macos-app/lantern_post.app");
+    assert!(app.join("Contents/Info.plist").is_file());
+    assert!(app.join("Contents/MacOS/lantern_post").is_file());
+    assert!(app.join("Contents/Resources/game.bundle").is_file());
+    assert!(
+        std::fs::symlink_metadata(app.join("Contents/MacOS/game.bundle")).is_err(),
+        "no symlink or game.bundle beside the executable"
+    );
+
+    let shipped_app = scratch.0.join("lantern_post.app");
+    let cp = Command::new("cp")
+        .args(["-R"])
+        .arg(&app)
+        .arg(&shipped_app)
+        .output()
+        .unwrap();
+    assert!(
+        cp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    let sign = Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&shipped_app)
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    let verify = Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&shipped_app)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let game = Command::new(shipped_app.join("Contents/MacOS/lantern_post"))
+        .current_dir("/")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .spawn()
+        .unwrap();
+    let mut game = KillOnDrop(game);
+    std::thread::sleep(Duration::from_secs(3));
+    let running = game.0.try_wait().unwrap();
+    assert!(
+        running.is_none(),
+        "the signed macOS app exited: {running:?}"
+    );
+}
+
 /// Call `tool` until `done` holds of its answer, for up to 30 seconds; the last answer.
 fn poll(mcp: &mut Mcp, tool: &str, args: &str, done: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);

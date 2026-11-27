@@ -88,7 +88,7 @@ fn host_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "export",
-            "Build a release of the game for one target (native: the standalone role's executable; web: the same shell for the browser; server: the server role's headless executable), without the editor feature, into export/<target>/ in the project with the game bundle (game/ without tests) beside it. Builds that target only. Returns the directory and every file with its size, or the compiler's errors.",
+            "Build a release of the game for one target (native: the standalone role's executable; macos-app: a macOS .app bundle with Contents/Resources/game.bundle; web: the same shell for the browser; server: the server role's headless executable), without the editor feature, into export/<target>/ in the project with the game bundle (game/ without tests). Builds that target only. Returns the directory and every file with its size, or the compiler's errors.",
             schema(json!({
                 "type": "object",
                 "properties": { "target": { "type": "string", "enum": Target::NAMES } },

@@ -72,7 +72,7 @@ Lifecycle, run by the dev host:
 | `restart_process` | Stop, rebuild and start again under the same id; a page reloads in its tab |
 | `rebuild` | Build one role or all, returning compiler errors |
 | `read_logs` | Captured stdout/stderr (a page has none), game logs and diagnostics (`tail`, default 200; `errors_only`): a diagnostic is one `error <file>:<line>: <message>` or `warning ...` line, a print `[info] ...` |
-| `export` | Export for one `target`, `native`, `web` or `server` (see below); returns the output directory and every file with its size, or the compiler's errors |
+| `export` | Export for one `target`, `native`, `macos-app`, `web` or `server` (see below); returns the output directory and every file with its size, or the compiler's errors |
 | `read_guide` | The engine's agent guides by `topic`: `overview` (default), `world`, `builtins`, `3d`, `workflow`, `multiplayer`, embedded at build time from `docs/guide/` |
 
 The server's MCP instructions tell an agent to read the `overview` guide first.
@@ -102,6 +102,12 @@ leaves the previous one as it was. `export/` belongs in the game's `.gitignore`.
   `editor` feature and with symbols stripped. `export/native/` holds the executable, named
   after the project directory (`pong` for `examples/pong`), and `game.bundle` beside it. The
   executable reads the bundle and needs nothing else from the project.
+- `macos-app` (macOS only): builds the `standalone` role as `native` does and writes
+  `export/macos-app/<Title>.app/` with `Contents/Info.plist`, the executable in
+  `Contents/MacOS/`, and `game.bundle` in `Contents/Resources/game.bundle` (no symlink in
+  `Contents/MacOS/`, so ad-hoc or Developer ID `codesign --verify --deep --strict` succeeds).
+  If `icon.icns` exists in the project root or `game/icon.icns`, it is copied to
+  `Contents/Resources/icon.icns` and wired via `CFBundleIconFile`.
 - `web`: the same package built for `wasm32-unknown-unknown`
   (`rustup target add wasm32-unknown-unknown` once), with LTO at `opt-level = "s"`.
   `export/web/` holds `index.html`, `game.js` (the JS glue), `game_bg.wasm` (about 1.8 MB,

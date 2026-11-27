@@ -8,7 +8,7 @@ usage:
   myce new <dir> [--engine <path>] [--port <n>]   create a game repository; its MCP endpoint
                                                   uses port n (default 7801), its game server n+1000
   myce [dev]                                      run this game repository's dev host
-  myce export <native|web|server>                 export this game repository to export/<target>/";
+  myce export <native|macos-app|web|server>       export this game repository to export/<target>/";
 
 /// The engine's Git repository, the default engine dependency of a new game.
 const ENGINE_GIT: &str = "https://github.com/stevepryde/mycelium-engine";

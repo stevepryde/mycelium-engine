@@ -16,6 +16,7 @@ myce new my-game                   # a game repository: client, server and dev s
 cd my-game
 myce dev                           # build and run its dev host: MCP at http://127.0.0.1:7801/mcp
 myce export native                 # a standalone release in export/native/
+myce export macos-app              # a macOS .app bundle in export/macos-app/ (macOS only)
 myce export web                    # a static site in export/web/ (needs the wasm32-unknown-unknown target)
 myce export server                 # the headless server in export/server/
 ```

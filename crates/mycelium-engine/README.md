@@ -59,10 +59,12 @@ closes, and `serve(content_dir)` a server until it is killed. Where they
 read the game from:
 
 - Built without `editor` (an exported release, or `cargo run -p client`):
-  `game.bundle` beside the executable when there is one, so a release needs
-  no project directory. A bundle that cannot be read is an error, not a
-  reason to fall back to disk. Without a bundle it reads the content
-  directory, and fails if there is none.
+  `game.bundle` beside the executable when there is one, or on macOS
+  `Contents/Resources/game.bundle` when the executable sits in an `.app`
+  bundle's `Contents/MacOS/`, so a release needs no project directory and a
+  signed macOS `.app` needs no symlink beside the binary. A bundle that
+  cannot be read is an error, not a reason to fall back to disk. Without a
+  bundle it reads the content directory, and fails if there is none.
 - Built with `editor` (under the dev host): always the content directory,
   so edits reload. In a browser, the files the dev host sends.
 

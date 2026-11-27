@@ -61,7 +61,7 @@ Lifecycle, run by the dev host:
 | `restart_process` | `process` | Stop, rebuild and start again under the same id, with a fresh world; a page loads itself again in its tab. Needed after changing `shells/`, `Cargo.toml`, or `canvas`, `tick_rate`, `start_scene` or `root` in `game.ron`. |
 | `rebuild` | `role` (default all) | Build without starting, to see compiler errors. |
 | `read_logs` | `process`, `tail` (default 200), `errors_only` | Read the game's output, script `print`s and every diagnostic, oldest first. |
-| `export` | `target`: `native`, `web` or `server` | Build a release into `export/<target>/`. See [Export](#export). |
+| `export` | `target`: `native`, `macos-app`, `web` or `server` | Build a release into `export/<target>/`. See [Export](#export). |
 
 Observe:
 
@@ -671,12 +671,12 @@ changed two fields:
 
 ## Export
 
-`export` with `target` `native`, `web` or `server` (or
-`myce export native|web|server` in the repository, with no dev host or agent
+`export` with `target` `native`, `macos-app`, `web` or `server` (or
+`myce export native|macos-app|web|server` in the repository, with no dev host or agent
 needed) builds a role's shell in release mode without the `editor` feature
-and replaces `export/<target>/`: the `standalone` role's for `native` and
-`web`, the `server` role's for `server`. Beside the build is `game.bundle`, which is `game/`
-packed without `*.test.nybl` files and hidden files. Export builds only the
+and replaces `export/<target>/`: the `standalone` role's for `native`,
+`macos-app` and `web`, the `server` role's for `server`. Export packs `game/`
+into `game.bundle` without `*.test.nybl` files and hidden files. Export builds only the
 target asked for and runs no tests: run `run_tests` first. A failed export
 returns the compiler's errors and leaves the last export in place.
 `export/` is ignored by Git.
@@ -685,6 +685,14 @@ returns the compiler's errors and leaves the last export in place.
   repository directory, and `game.bundle`. Copy that directory anywhere
   and run the executable: it reads the bundle beside it, needs no project
   directory or Rust toolchain, and opens no control channel.
+- `macos-app` (macOS only): `export/macos-app/<Title>.app/` packages the
+  standalone executable in `Contents/MacOS/`, `game.bundle` in
+  `Contents/Resources/game.bundle` (with no symlink beside the binary, so
+  `codesign --verify --deep --strict` accepts it), an `Info.plist` using
+  the `title` from `game.ron`, and `Contents/Resources/icon.icns` when
+  `icon.icns` or `game/icon.icns` exists. The macOS standalone loader
+  reads `game.bundle` beside the executable first and falls back to
+  `Contents/Resources/game.bundle` inside an `.app` bundle.
 - `web`: `export/web/` holds `index.html`, `game.js`, `game_bg.wasm` and
   `game.bundle`, to host as static files from any server and under any
   path. It needs `rustup target add wasm32-unknown-unknown` once; the

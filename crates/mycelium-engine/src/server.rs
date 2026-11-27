@@ -12,6 +12,7 @@ use crate::process::{Process, Source, content, content_label, seed};
 /// Run the game as a headless server until the process is killed.
 ///
 /// The game is read as `run` reads it: `game.bundle` beside the executable
+/// (or in `Contents/Resources/game.bundle` inside a macOS `.app` bundle)
 /// when there is one and the build has no `editor` feature, otherwise
 /// `content_dir`, relative to the working directory. The server listens for
 /// UDP and WebSocket clients on the port `--port <n>` names (7777 without

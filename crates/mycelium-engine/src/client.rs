@@ -32,7 +32,8 @@ pub fn run_with_observer(
 /// argument is ignored: a launcher may add its own.
 ///
 /// A build without the `editor` feature reads `game.bundle` (the packed
-/// content that export writes) when it is beside the executable. Otherwise,
+/// content that export writes) when it is beside the executable, or from
+/// `Contents/Resources/game.bundle` inside a macOS `.app` bundle. Otherwise,
 /// and always in an editor build, it reads `content_dir`, relative to the
 /// working directory, which under the dev host is the project root (usually
 /// `"game"`).
