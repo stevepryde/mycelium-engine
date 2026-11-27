@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::defs::{
-    Definitions, FileKind, PrefabNode, RecordDef, SPAWNED, Settings, check_prefab_references,
+    Definitions, FileKind, PrefabNode, RecordDef, SPAWNED, Settings, check_inherited_key_conflicts,
+    check_prefab_references,
 };
 use crate::diagnostics::Diagnostic;
 use crate::project::{Files, LOAD_ORDER, Loaded, Problems, no_settings, read};
@@ -28,7 +29,7 @@ use crate::source::ContentSource;
 use crate::step::Target;
 use crate::value::{EntityId, Value};
 use crate::wiring;
-use crate::world::{Authored, Origin, State, World, expand};
+use crate::world::{Authored, Origin, OriginStep, State, World, child_steps, expand};
 
 /// One definition a reload replaced, added or removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -427,22 +428,36 @@ impl Patch<'_> {
             entity.persistent = now.persistent;
         }
 
-        // Children are matched by position. One the game has removed stays
-        // removed.
-        for index in 0..was.children.len().max(now.children.len()) {
-            let place = origin.child(index);
+        // Children are matched by author key when given, else by position
+        // among unkeyed siblings. One the game has removed stays removed.
+        let was_list = child_steps(&was.children);
+        let was_by_step: BTreeMap<&OriginStep, &Authored> = was_list
+            .iter()
+            .map(|(step, child)| (step, *child))
+            .collect();
+        let now_list = child_steps(&now.children);
+        let mut kept_steps = BTreeSet::new();
+        for (step, now_child) in &now_list {
+            let place = origin.child(step.clone());
             let child = self.placed.get(&place).copied();
-            match (was.children.get(index), now.children.get(index), child) {
-                (Some(was), Some(now), Some(child)) => self.entity(child, was, now, &place),
-                (None, Some(now), None) => {
+            match (was_by_step.get(step), child) {
+                (Some(was_child), Some(child)) => self.entity(child, was_child, now_child, &place),
+                (None, None) => {
                     let child = self.state.allocate();
                     self.state.insert(child, Some(id));
                     self.created.push(child);
                     self.state
-                        .instantiate(child, now, &place, &mut self.created, None);
+                        .instantiate(child, now_child, &place, &mut self.created, None);
                 }
-                (Some(_), None, Some(child)) => self.lost.push(child),
                 _ => {}
+            }
+            kept_steps.insert(step);
+        }
+        for (step, _) in &was_list {
+            if !kept_steps.contains(step)
+                && let Some(&child) = self.placed.get(&origin.child(step.clone()))
+            {
+                self.lost.push(child);
             }
         }
     }
@@ -725,7 +740,18 @@ impl Round<'_> {
         known.extend(self.defs.prefabs.keys().cloned());
         loop {
             let mut put_back = false;
-            for (file, line, message) in check_prefab_references(&self.defs.prefabs, &known) {
+            let active_edits: BTreeSet<String> = self
+                .prefabs_read
+                .iter()
+                .filter(|name| self.defs.prefabs.get(*name) != self.old.prefabs.get(*name))
+                .cloned()
+                .collect();
+            let mut problems = check_prefab_references(&self.defs.prefabs, &known);
+            problems.extend(check_inherited_key_conflicts(
+                &self.defs.prefabs,
+                &active_edits,
+            ));
+            for (file, line, message) in problems {
                 let Some((FileKind::Prefab, name)) = FileKind::of(&file) else {
                     continue;
                 };

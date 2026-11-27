@@ -495,6 +495,9 @@ pub struct PrefabDef {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PrefabNode {
     pub line: u32,
+    /// Optional non-empty sibling key for stable hot-reload matching (child nodes only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// The prefab this entity starts as.
     pub prefab: Option<String>,
     /// Optional non-empty name for hierarchy lookup.
@@ -547,6 +550,7 @@ impl PrefabNode {
     ) -> Result<Self, ron::Error> {
         let mut out = PrefabNode {
             line: node.line,
+            key: None,
             prefab: None,
             name: None,
             visible: None,
@@ -556,6 +560,13 @@ impl PrefabNode {
             behaviours: Vec::new(),
             children: Vec::new(),
         };
+        if let Some(key) = fields.get("key") {
+            let text = key.as_str()?;
+            if text.is_empty() {
+                return Err(key.error("child `key` must not be empty"));
+            }
+            out.key = Some(text.to_string());
+        }
         if let Some(prefab) = fields.get("prefab") {
             out.prefab = Some(prefab.as_str()?.to_string());
         }
@@ -598,8 +609,10 @@ impl PrefabNode {
             }
         }
         if let Some(children) = fields.get("children") {
+            let mut seen_keys = BTreeSet::new();
             for child in children.as_list()? {
                 let fields = child.as_struct(&[
+                    "key",
                     "prefab",
                     "name",
                     "visible",
@@ -609,8 +622,14 @@ impl PrefabNode {
                     "behaviours",
                     "children",
                 ])?;
-                out.children
-                    .push(Self::from_ron(child, &fields, components)?);
+                let parsed = Self::from_ron(child, &fields, components)?;
+                if let Some(ref key) = parsed.key
+                    && !seen_keys.insert(key.clone())
+                {
+                    let line = fields.get("key").map_or(child.line, |node| node.line);
+                    return Err(ron::Error::new(line, format!("duplicate child key `{key}`")));
+                }
+                out.children.push(parsed);
             }
         }
         Ok(out)
@@ -756,8 +775,9 @@ impl Definitions {
     }
 }
 
-/// Prefab references that cannot be followed: a name with no file, or a
-/// cycle. Each is (file, line, message).
+/// Prefab references that cannot be followed: a name with no file, a
+/// cycle, or a child key that collides with one inherited through `prefab`.
+/// Each is (file, line, message).
 pub(crate) fn check_prefab_references(
     prefabs: &BTreeMap<String, PrefabDef>,
     prefab_files: &BTreeSet<String>,
@@ -783,10 +803,95 @@ pub(crate) fn check_prefab_references(
                         path.join(" -> ")
                     ),
                 ));
+            } else if !node.children.is_empty() {
+                let inherited = inherited_child_keys(prefabs, target);
+                for child in &node.children {
+                    if let Some(ref key) = child.key
+                        && let Some(&(source_prefab, _)) = inherited.get(key.as_str())
+                    {
+                        problems.push((
+                            def.file.clone(),
+                            child.line,
+                            format!(
+                                "duplicate child key `{key}`: inherited prefab `{source_prefab}` already defines a child with that key"
+                            ),
+                        ));
+                    }
+                }
             }
         });
     }
     problems
+}
+
+/// Child key conflicts where a prefab in `changed` introduces a child key
+/// already defined by another prefab that inherits from it. Each is
+/// (file, line, message) attributed to the changed base prefab.
+pub(crate) fn check_inherited_key_conflicts(
+    prefabs: &BTreeMap<String, PrefabDef>,
+    changed: &BTreeSet<String>,
+) -> Vec<(String, u32, String)> {
+    let mut problems = Vec::new();
+    for def in prefabs.values() {
+        if changed.contains(&def.name) {
+            continue;
+        }
+        def.root.walk(&mut |node| {
+            let Some(target) = &node.prefab else { return };
+            if node.children.is_empty() {
+                return;
+            }
+            let inherited = inherited_child_keys(prefabs, target);
+            for child in &node.children {
+                if let Some(ref key) = child.key
+                    && let Some(&(source_prefab, source_line)) = inherited.get(key.as_str())
+                    && changed.contains(source_prefab)
+                    && let Some(source_def) = prefabs.get(source_prefab)
+                {
+                    problems.push((
+                        source_def.file.clone(),
+                        source_line,
+                        format!(
+                            "duplicate child key `{key}`: prefab `{}` inherits from `{source_prefab}` and already defines a child with that key",
+                            def.name
+                        ),
+                    ));
+                }
+            }
+        });
+    }
+    problems
+}
+
+/// Child keys contributed directly or transitively by `prefab`'s root
+/// (and anything its root inherits via `prefab:`), mapping
+/// `key -> (declaring_prefab_name, child_line)`.
+fn inherited_child_keys<'a>(
+    prefabs: &'a BTreeMap<String, PrefabDef>,
+    prefab: &'a str,
+) -> BTreeMap<&'a str, (&'a str, u32)> {
+    let mut keys = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut chain = Vec::new();
+    let mut current = Some(prefab);
+    while let Some(name) = current {
+        if !seen.insert(name) {
+            break;
+        }
+        let Some(def) = prefabs.get(name) else {
+            break;
+        };
+        chain.push((name, &def.root));
+        current = def.root.prefab.as_deref();
+    }
+    for (name, root) in chain.into_iter().rev() {
+        for child in &root.children {
+            if let Some(ref key) = child.key {
+                keys.entry(key.as_str()).or_insert((name, child.line));
+            }
+        }
+    }
+    keys
 }
 
 /// The chain of prefab references leading from `from` to `goal`, if any.

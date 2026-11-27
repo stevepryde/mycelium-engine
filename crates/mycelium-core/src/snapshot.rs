@@ -20,7 +20,7 @@ use serde_json::{Map, Value as Json};
 use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, RecordDef, Role};
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, PlayerId, Value};
-use crate::world::{Action, Entity, Origin, Player, State, World};
+use crate::world::{Action, Entity, Origin, OriginStep, Player, State, World};
 
 /// The snapshot format this build writes and reads. Format 1 held one set
 /// of input actions, for a world without players.
@@ -275,6 +275,14 @@ impl World {
                 let values =
                     record_from_json(def, fields).map_err(|why| format!("entity {id}: {why}"))?;
                 components.insert(name.clone(), values);
+            }
+            if let Some(ref origin) = saved.origin
+                && origin
+                    .path
+                    .iter()
+                    .any(|step| matches!(step, OriginStep::Key(key) if key.is_empty()))
+            {
+                return Err(format!("entity {id}: origin path contains an empty key"));
             }
             let entity = Entity {
                 parent: saved.parent,

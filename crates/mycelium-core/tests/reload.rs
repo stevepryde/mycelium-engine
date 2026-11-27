@@ -1161,3 +1161,463 @@ fn retry_pending_deletions_handles_pending_scene_and_partial_unblocking() {
     assert!(game.world.has_pending_deletions());
     assert!(game.world.retry_pending_deletions(&PanicSource).is_none());
 }
+
+/// Issue #52 acceptance test: removing a decoration before two keyed actors
+/// during play and hot-reloading preserves each actor's entity ID, mutated
+/// scripted state, and rendered name while removing the decoration.
+#[test]
+fn removing_decoration_before_keyed_actors_preserves_ids_state_and_names() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"plaza\")"),
+        (
+            "actor.component.ron",
+            r#"(fields: (
+                talks: (type: Int, default: 0),
+                greeting: (type: Str, default: "hello"),
+            ))"#,
+        ),
+        ("interact.event.ron", "()"),
+        (
+            "actor.behaviour.nybl",
+            r#"components("actor", "text")
+
+pub fn on_interact(me, event) {
+    me.actor.talks += 1
+    return me
+}
+"#,
+        ),
+        (
+            "actor.prefab.ron",
+            r#"(
+                components: (
+                    transform: (),
+                    text: (text: "Unnamed"),
+                    actor: (),
+                ),
+                behaviours: ["actor"],
+            )"#,
+        ),
+        (
+            "lantern.prefab.ron",
+            r#"(components: (transform: (), circle: (radius: 4.0)))"#,
+        ),
+        (
+            "plaza.prefab.ron",
+            r#"(
+                children: [
+                    (prefab: "lantern", name: "front_lantern"),
+                    (
+                        key: "ada",
+                        prefab: "actor",
+                        name: "Ada",
+                        components: (
+                            text: (text: "Ada"),
+                            actor: (greeting: "Good morning"),
+                        ),
+                    ),
+                    (
+                        key: "ben",
+                        prefab: "actor",
+                        name: "Ben",
+                        components: (
+                            text: (text: "Ben"),
+                            actor: (greeting: "Watch your step"),
+                        ),
+                    ),
+                ],
+            )"#,
+        ),
+    ]);
+    game.world.step();
+
+    let scene = game.world.scene().unwrap();
+    let lantern = game.world.child_named(scene, "front_lantern").unwrap();
+    let ada = game.world.child_named(scene, "Ada").unwrap();
+    let ben = game.world.child_named(scene, "Ben").unwrap();
+
+    // Interact with Ada twice and Ben once during play.
+    game.world
+        .send("interact", Target::Entity(ada), &[])
+        .unwrap();
+    game.world
+        .send("interact", Target::Entity(ada), &[])
+        .unwrap();
+    game.world
+        .send("interact", Target::Entity(ben), &[])
+        .unwrap();
+    game.world.step();
+    assert_eq!(int(&game.world, ada, "actor", "talks"), 2);
+    assert_eq!(int(&game.world, ben, "actor", "talks"), 1);
+
+    // Live edit: delete the decoration before Ada and Ben, and tweak an
+    // untouched authored field on Ben to confirm updates still reach him.
+    let report = game.save(
+        "plaza.prefab.ron",
+        r#"(
+            children: [
+                (
+                    key: "ada",
+                    prefab: "actor",
+                    name: "Ada",
+                    components: (
+                        text: (text: "Ada"),
+                        actor: (greeting: "Good morning"),
+                    ),
+                ),
+                (
+                    key: "ben",
+                    prefab: "actor",
+                    name: "Ben",
+                    components: (
+                        text: (text: "Ben"),
+                        actor: (greeting: "Mind the cobbles"),
+                    ),
+                ),
+            ],
+        )"#,
+    );
+    assert_eq!(reloaded(&report), [(FileKind::Prefab, "plaza")]);
+    assert_eq!(report.failed, []);
+
+    // Interact with both actors after reload and step so removals finish.
+    game.world
+        .send("interact", Target::Entity(ada), &[])
+        .unwrap();
+    game.world
+        .send("interact", Target::Entity(ben), &[])
+        .unwrap();
+    game.world.step();
+    assert_eq!(game.world.drain_diagnostics(), []);
+
+    // The decoration is gone; both actors kept their exact entity IDs,
+    // scripted state, and rendered names.
+    assert!(!game.world.contains(lantern));
+    assert_eq!(game.world.child_named(scene, "Ada"), Some(ada));
+    assert_eq!(game.world.child_named(scene, "Ben"), Some(ben));
+    assert_eq!(game.world.entity_name(ada), "Ada");
+    assert_eq!(game.world.entity_name(ben), "Ben");
+    assert_eq!(
+        game.world.field(ada, "text", "text"),
+        Some(&Value::Str("Ada".into()))
+    );
+    assert_eq!(
+        game.world.field(ben, "text", "text"),
+        Some(&Value::Str("Ben".into()))
+    );
+    assert_eq!(int(&game.world, ada, "actor", "talks"), 3);
+    assert_eq!(int(&game.world, ben, "actor", "talks"), 2);
+    assert_eq!(
+        game.world.field(ada, "actor", "greeting"),
+        Some(&Value::Str("Good morning".into()))
+    );
+    assert_eq!(
+        game.world.field(ben, "actor", "greeting"),
+        Some(&Value::Str("Mind the cobbles".into()))
+    );
+}
+
+/// Issue #52: reordering keyed actors (including nested children) preserves
+/// every actor's entity ID and runtime state while applying authored edits to
+/// the matching actor.
+#[test]
+fn reordering_keyed_actors_preserves_ids_and_state() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"stage\")"),
+        COUNTER,
+        POKE,
+        ("adder.behaviour.nybl", ADDER),
+        (
+            "stage.prefab.ron",
+            r#"(
+                children: [
+                    (
+                        key: "ada",
+                        name: "Ada",
+                        components: (counter: (n: 10), text: (text: "Ada v1")),
+                        behaviours: ["adder"],
+                        children: [
+                            (key: "hat", components: (counter: (n: 1))),
+                            (components: (counter: (n: 2))),
+                        ],
+                    ),
+                    (
+                        key: "ben",
+                        name: "Ben",
+                        components: (counter: (n: 20), text: (text: "Ben v1")),
+                        behaviours: ["adder"],
+                    ),
+                ],
+            )"#,
+        ),
+    ]);
+    game.world.step();
+
+    let scene = game.world.scene().unwrap();
+    let ada = game.world.child_named(scene, "Ada").unwrap();
+    let ben = game.world.child_named(scene, "Ben").unwrap();
+    let [ada_hat, ada_badge] = game.world.children(ada)[..] else {
+        panic!("Ada has two children");
+    };
+
+    // Mutate runtime state on Ada, Ben, and Ada's nested children.
+    game.world
+        .set_field(ada, "counter", "n", Value::Int(111))
+        .unwrap();
+    game.world
+        .set_field(ben, "counter", "n", Value::Int(222))
+        .unwrap();
+    game.world
+        .set_field(ada_hat, "counter", "n", Value::Int(77))
+        .unwrap();
+    game.world
+        .set_field(ada_badge, "counter", "n", Value::Int(88))
+        .unwrap();
+
+    // Swap Ada and Ben in the prefab, and edit each actor's untouched text.
+    let report = game.save(
+        "stage.prefab.ron",
+        r#"(
+            children: [
+                (
+                    key: "ben",
+                    name: "Ben",
+                    components: (counter: (n: 20), text: (text: "Ben v2")),
+                    behaviours: ["adder"],
+                ),
+                (
+                    key: "ada",
+                    name: "Ada",
+                    components: (counter: (n: 10), text: (text: "Ada v2")),
+                    behaviours: ["adder"],
+                    children: [
+                        (components: (counter: (n: 2))),
+                        (key: "hat", components: (counter: (n: 1))),
+                    ],
+                ),
+            ],
+        )"#,
+    );
+    assert_eq!(report.failed, []);
+    game.world.step();
+
+    assert_eq!(game.world.child_named(scene, "Ada"), Some(ada));
+    assert_eq!(game.world.child_named(scene, "Ben"), Some(ben));
+    assert_eq!(int(&game.world, ada, "counter", "n"), 111);
+    assert_eq!(int(&game.world, ben, "counter", "n"), 222);
+    assert_eq!(int(&game.world, ada_hat, "counter", "n"), 77);
+    assert_eq!(int(&game.world, ada_badge, "counter", "n"), 88);
+    assert_eq!(
+        game.world.field(ada, "text", "text"),
+        Some(&Value::Str("Ada v2".into()))
+    );
+    assert_eq!(
+        game.world.field(ben, "text", "text"),
+        Some(&Value::Str("Ben v2".into()))
+    );
+    assert_eq!(game.world.drain_diagnostics(), []);
+}
+
+/// Issue #52: inserting a new keyed child before existing keyed and unkeyed
+/// siblings spawns the new child without disturbing either keyed or unkeyed
+/// existing siblings.
+#[test]
+fn inserting_keyed_child_before_existing_siblings_preserves_keyed_and_unkeyed() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"room\")"),
+        COUNTER,
+        (
+            "spawner.behaviour.nybl",
+            "components(\"counter\")\n\npub fn on_spawned(me, event) {\n    me.counter.n += 100\n    return me\n}\n",
+        ),
+        (
+            "room.prefab.ron",
+            r#"(
+                children: [
+                    (name: "deco", components: (counter: (n: 1))),
+                    (key: "ada", name: "Ada", components: (counter: (n: 2))),
+                ],
+            )"#,
+        ),
+    ]);
+    game.world.step();
+
+    let scene = game.world.scene().unwrap();
+    let deco = game.world.child_named(scene, "deco").unwrap();
+    let ada = game.world.child_named(scene, "Ada").unwrap();
+    game.world
+        .set_field(deco, "counter", "n", Value::Int(51))
+        .unwrap();
+    game.world
+        .set_field(ada, "counter", "n", Value::Int(52))
+        .unwrap();
+
+    // Insert keyed Carol ahead of both the unkeyed decoration and keyed Ada.
+    let report = game.save(
+        "room.prefab.ron",
+        r#"(
+            children: [
+                (key: "carol", name: "Carol", components: (counter: (n: 3)), behaviours: ["spawner"]),
+                (name: "deco", components: (counter: (n: 1))),
+                (key: "ada", name: "Ada", components: (counter: (n: 2))),
+            ],
+        )"#,
+    );
+    assert_eq!(report.failed, []);
+    game.world.step();
+
+    let carol = game.world.child_named(scene, "Carol").unwrap();
+    assert_ne!(carol, deco);
+    assert_ne!(carol, ada);
+    assert_eq!(game.world.child_named(scene, "deco"), Some(deco));
+    assert_eq!(game.world.child_named(scene, "Ada"), Some(ada));
+    assert_eq!(int(&game.world, carol, "counter", "n"), 103);
+    assert_eq!(int(&game.world, deco, "counter", "n"), 51);
+    assert_eq!(int(&game.world, ada, "counter", "n"), 52);
+
+    // A keyed child removed at runtime stays removed on later reloads.
+    assert!(game.world.remove(ada));
+    game.world.step();
+    let report = game.save(
+        "room.prefab.ron",
+        r#"(
+            children: [
+                (key: "carol", name: "Carol", components: (counter: (n: 3)), behaviours: ["spawner"]),
+                (name: "deco", components: (counter: (n: 1))),
+                (key: "ada", name: "Ada", components: (counter: (n: 99))),
+            ],
+        )"#,
+    );
+    assert_eq!(report.failed, []);
+    game.world.step();
+    assert_eq!(game.world.child_named(scene, "Ada"), None);
+    assert_eq!(game.world.child_named(scene, "Carol"), Some(carol));
+    assert_eq!(game.world.child_named(scene, "deco"), Some(deco));
+    assert_eq!(game.world.drain_diagnostics(), []);
+}
+
+/// Issue #52: empty keys, duplicate sibling keys, root-level keys, and
+/// inherited sibling key collisions fail validation with clear messages and
+/// line numbers, leaving the last good prefab running.
+#[test]
+fn invalid_prefab_child_keys_are_rejected_with_line_numbers() {
+    let mut game = Game::new(&[
+        ("game.ron", "(start_scene: \"derived\")"),
+        COUNTER,
+        (
+            "base.prefab.ron",
+            r#"(
+                children: [
+                    (key: "ada", name: "Ada", components: (counter: (n: 1))),
+                ],
+            )"#,
+        ),
+        (
+            "derived.prefab.ron",
+            r#"(
+                prefab: "base",
+                children: [
+                    (key: "ben", name: "Ben", components: (counter: (n: 2))),
+                ],
+            )"#,
+        ),
+    ]);
+    let scene = game.world.scene().unwrap();
+    let ada = game.world.child_named(scene, "Ada").unwrap();
+    let ben = game.world.child_named(scene, "Ben").unwrap();
+
+    // Empty child key is rejected on its line.
+    let report = game.save(
+        "derived.prefab.ron",
+        "(\n  prefab: \"base\",\n  children: [\n    (key: \"\", name: \"Ben\"),\n  ],\n)",
+    );
+    assert_eq!(report.reloaded, []);
+    assert_eq!(failed(&report), [("derived.prefab.ron", Some(4))]);
+    assert!(
+        report.failed[0].message.contains("empty"),
+        "{:?}",
+        report.failed[0]
+    );
+
+    // Duplicate sibling key in the same children list is rejected on its line.
+    let report = game.save(
+        "derived.prefab.ron",
+        "(\n  prefab: \"base\",\n  children: [\n    (key: \"ben\", name: \"Ben\"),\n    (key: \"ben\", name: \"Ben2\"),\n  ],\n)",
+    );
+    assert_eq!(report.reloaded, []);
+    assert_eq!(failed(&report), [("derived.prefab.ron", Some(5))]);
+    assert!(
+        report.failed[0].message.contains("duplicate") && report.failed[0].message.contains("ben"),
+        "{:?}",
+        report.failed[0]
+    );
+
+    // Root-level `key` is not accepted on a prefab root.
+    let report = game.save(
+        "derived.prefab.ron",
+        "(\n  key: \"root\",\n  prefab: \"base\",\n)",
+    );
+    assert_eq!(report.reloaded, []);
+    assert_eq!(failed(&report), [("derived.prefab.ron", Some(2))]);
+
+    // Derived prefab defining a child key already defined by its base prefab is rejected.
+    let report = game.save(
+        "derived.prefab.ron",
+        "(\n  prefab: \"base\",\n  children: [\n    (key: \"ada\", name: \"ShadowAda\"),\n  ],\n)",
+    );
+    assert_eq!(report.reloaded, []);
+    assert_eq!(failed(&report), [("derived.prefab.ron", Some(4))]);
+    assert!(
+        report.failed[0].message.contains("ada") && report.failed[0].message.contains("base"),
+        "{:?}",
+        report.failed[0]
+    );
+
+    // Restore derived.prefab.ron to valid before testing a conflicting edit to base.prefab.ron.
+    let report = game.save(
+        "derived.prefab.ron",
+        r#"(
+            prefab: "base",
+            children: [
+                (key: "ben", name: "Ben", components: (counter: (n: 2))),
+            ],
+        )"#,
+    );
+    assert_eq!(report.failed, []);
+
+    // Base prefab edited to introduce a child key that collides with an
+    // existing derived prefab is also rejected, leaving base running as before.
+    let report = game.save(
+        "base.prefab.ron",
+        "(\n  children: [\n    (key: \"ada\", name: \"Ada\"),\n    (key: \"ben\", name: \"BaseBen\"),\n  ],\n)",
+    );
+    assert_eq!(report.reloaded, []);
+    assert_eq!(failed(&report), [("base.prefab.ron", Some(4))]);
+    assert!(
+        report.failed[0].message.contains("ben") && report.failed[0].message.contains("derived"),
+        "{:?}",
+        report.failed[0]
+    );
+
+    // Initial load_project also reports an inherited child key collision.
+    let mut fresh = World::new(1);
+    let colliding = MemorySource::new()
+        .with("game.ron", "()")
+        .with("base.prefab.ron", "(children: [(key: \"ada\")])")
+        .with(
+            "derived.prefab.ron",
+            "(\n  prefab: \"base\",\n  children: [\n    (key: \"ada\"),\n  ],\n)",
+        );
+    assert!(!fresh.load_project(&colliding));
+    let diagnostics = fresh.drain_diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].file, "derived.prefab.ron");
+    assert_eq!(diagnostics[0].line, Some(4));
+    assert!(diagnostics[0].message.contains("ada"));
+
+    // None of the invalid edits disturbed the running world.
+    assert_eq!(game.world.child_named(scene, "Ada"), Some(ada));
+    assert_eq!(game.world.child_named(scene, "Ben"), Some(ben));
+    assert_eq!(int(&game.world, ada, "counter", "n"), 1);
+    assert_eq!(int(&game.world, ben, "counter", "n"), 2);
+}

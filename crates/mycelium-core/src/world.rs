@@ -51,13 +51,22 @@ pub(crate) struct Entity {
     pub removing: bool,
 }
 
+/// One step from a prefab's root to a descendant: either an author-assigned
+/// sibling key or the child's ordinal among its unkeyed siblings.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum OriginStep {
+    Index(u32),
+    Key(String),
+}
+
 /// An entity's place in one build of a prefab: the entity the build began
-/// at, and the position among its siblings at each level down from there.
+/// at, and the key or unkeyed-sibling position at each level down from there.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Origin {
     pub root: EntityId,
-    pub path: Vec<u32>,
+    pub path: Vec<OriginStep>,
 }
 
 /// One input action of one player, as it was last set.
@@ -1602,7 +1611,7 @@ impl State {
         })
     }
 
-    fn has_live_persistent_unnamed(&self, prefab: Option<&str>, path: &[u32]) -> bool {
+    fn has_live_persistent_unnamed(&self, prefab: Option<&str>, path: &[OriginStep]) -> bool {
         self.entities.values().any(|entity| {
             !entity.removing
                 && entity.persistent
@@ -1642,11 +1651,11 @@ impl State {
                 }
             }
         }
-        for (index, child) in authored.children.iter().enumerate() {
+        for (step, child) in child_steps(&authored.children) {
+            let child_path = origin.child(step);
             if child.persistent
                 && let Some(persist_parent) = hoist_persistent_to
             {
-                let child_path = origin.child(index);
                 if let Some(ref name) = child.name {
                     if self.has_live_persistent(name) {
                         continue;
@@ -1671,13 +1680,7 @@ impl State {
                 let child_id = self.allocate();
                 self.insert(child_id, Some(id));
                 created.push(child_id);
-                self.instantiate(
-                    child_id,
-                    child,
-                    &origin.child(index),
-                    created,
-                    hoist_persistent_to,
-                );
+                self.instantiate(child_id, child, &child_path, created, hoist_persistent_to);
             }
         }
     }
@@ -1736,10 +1739,10 @@ fn local_transform3d(entity: &Entity) -> Option<Transform3d> {
 }
 
 impl Origin {
-    /// The place of this entity's child at `index`.
-    pub(crate) fn child(&self, index: usize) -> Origin {
+    /// The place of this entity's child at `step`.
+    pub(crate) fn child(&self, step: OriginStep) -> Origin {
         let mut path = self.path.clone();
-        path.push(index as u32);
+        path.push(step);
         Origin {
             root: self.root,
             path,
@@ -1747,10 +1750,36 @@ impl Origin {
     }
 }
 
+/// Pair each child in `children` with its [`OriginStep`], in authored order.
+///
+/// Keyed children use [`OriginStep::Key`]. Unkeyed children use
+/// [`OriginStep::Index`] counting `0, 1, 2, ...` among unkeyed siblings only,
+/// so adding, removing, or reordering keyed siblings does not shift unkeyed
+/// siblings, and prefabs without keys match by array index identically.
+pub(crate) fn child_steps(children: &[Authored]) -> Vec<(OriginStep, &Authored)> {
+    let mut out = Vec::with_capacity(children.len());
+    let mut seen_keys = BTreeSet::new();
+    let mut unkeyed = 0u32;
+    for child in children {
+        let step = match &child.key {
+            Some(key) if seen_keys.insert(key.as_str()) => OriginStep::Key(key.clone()),
+            _ => {
+                let index = unkeyed;
+                unkeyed += 1;
+                OriginStep::Index(index)
+            }
+        };
+        out.push((step, child));
+    }
+    out
+}
+
 /// The entity a prefab describes once every prefab it names has been
 /// applied: what its files say it is, before the game changes anything.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Authored {
+    /// Optional sibling key for stable hot-reload matching.
+    pub key: Option<String>,
     /// The outermost prefab applied to this entity.
     pub prefab: Option<String>,
     pub name: Option<String>,
@@ -1767,6 +1796,7 @@ pub(crate) struct Authored {
 impl Default for Authored {
     fn default() -> Self {
         Self {
+            key: None,
             prefab: None,
             name: None,
             visible: true,
@@ -1845,6 +1875,9 @@ impl<'a> Expander<'a> {
         }
         if let Some(prefab) = &node.prefab {
             self.apply_prefab(out, prefab, depth + 1);
+        }
+        if let Some(key) = &node.key {
+            out.key = Some(key.clone());
         }
         if let Some(name) = &node.name {
             out.name = Some(name.clone());

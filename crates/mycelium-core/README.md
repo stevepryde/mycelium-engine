@@ -185,8 +185,11 @@ A prefab describes one entity and its children. A scene is a prefab.
 )
 ```
 
-Every field is optional. A child takes `prefab`, `components`, `behaviours`
-and `children`, with the same meaning. One entity is built in this order:
+Every field is optional. A child takes `key`, `prefab`, `name`, `visible`,
+`enabled`, `persistent`, `components`, `behaviours` and `children`. `key` is
+an optional non-empty string, unique among siblings (including children
+inherited through `prefab`), used for stable hot-reload matching when
+siblings are added, removed or reordered. One entity is built in this order:
 
 1. If `prefab` is given, everything that prefab describes.
 2. `components`: each named component is added if absent, then each field
@@ -683,11 +686,15 @@ of another prefab or the loaded scene, is brought to the edit:
 - A component the prefab gained is added; one it lost is removed, with its
   values. This includes the components a behaviour declares.
 - The entity's behaviours become the prefab's.
-- Children are matched by position in `children`. A child the prefab
-  gained is built and receives `spawned`. A child the prefab lost is
-  removed and receives `removed`; if a later edit gives the prefab that
+- Children with a `key` are matched by that key across insertions, removals
+  and reorders, keeping their existing entity ids and live state attached to
+  the right actors. Children without a `key` are matched by their position
+  among unkeyed siblings, so existing prefabs match by index and adding,
+  removing or reordering keyed siblings does not shift unkeyed ones. A child
+  the prefab gained is built and receives `spawned`. A child the prefab lost
+  is removed and receives `removed`; if a later edit gives the prefab that
   child again, a new one is built. A child the game removed is not built
-  again. Add new children at the end to leave the others matched.
+  again.
 - Values given to `spawn` as overrides count as changes by the game.
 
 An entity made in code is not accounted for by any prefab: rule 2 and the

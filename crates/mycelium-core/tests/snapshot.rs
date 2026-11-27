@@ -521,3 +521,96 @@ fn a_snapshot_that_does_not_hold_together_is_refused() {
         assert_eq!(world.snapshot(), before, "case {index}");
     }
 }
+
+/// Issue #52: keyed child origins round-trip through snapshots as string steps
+/// (alongside numeric index steps for unkeyed siblings) and continue matching
+/// on hot reload after restore; empty key steps in corrupted snapshots are refused.
+#[test]
+fn keyed_origins_round_trip_through_snapshot_and_survive_reload() {
+    let files = source(&[
+        ("game.ron", r#"(start_scene: "plaza")"#),
+        (
+            "actor.component.ron",
+            r#"(fields: (talks: (type: Int), role: (type: Str, default: "guest")))"#,
+        ),
+        (
+            "plaza.prefab.ron",
+            r#"(
+                children: [
+                    (name: "deco", components: (actor: (role: "prop"))),
+                    (key: "ada", name: "Ada", components: (actor: (role: "keeper"))),
+                    (key: "ben", name: "Ben", components: (actor: (role: "courier"))),
+                ],
+            )"#,
+        ),
+    ]);
+    let mut original = game(1, &files);
+    let scene = original.scene().unwrap();
+    let deco = original.child_named(scene, "deco").unwrap();
+    let ada = original.child_named(scene, "Ada").unwrap();
+    let ben = original.child_named(scene, "Ben").unwrap();
+    original
+        .set_field(ada, "actor", "talks", Value::Int(5))
+        .unwrap();
+    original
+        .set_field(ben, "actor", "talks", Value::Int(9))
+        .unwrap();
+
+    let snapshot = original.snapshot();
+    // Verify serialized origin paths stay JSON-compatible: numeric for unkeyed,
+    // string for keyed.
+    let parsed: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let origin_path = |id: EntityId| {
+        parsed["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id.0)
+            .unwrap()["origin"]["path"]
+            .clone()
+    };
+    assert_eq!(origin_path(deco), serde_json::json!([0]));
+    assert_eq!(origin_path(ada), serde_json::json!(["ada"]));
+    assert_eq!(origin_path(ben), serde_json::json!(["ben"]));
+
+    // Restore into a fresh world, then remove the decoration and reorder Ben
+    // before Ada via hot reload.
+    let mut restored = game(99, &files);
+    restored.restore(&snapshot).unwrap();
+    let edited = files.with(
+        "plaza.prefab.ron",
+        r#"(
+            children: [
+                (key: "ben", name: "Ben", components: (actor: (role: "head courier"))),
+                (key: "ada", name: "Ada", components: (actor: (role: "head keeper"))),
+            ],
+        )"#,
+    );
+    let report = restored.reload(&edited, &["plaza.prefab.ron".to_string()]);
+    assert_eq!(report.failed, []);
+    restored.step();
+
+    assert!(!restored.contains(deco));
+    assert_eq!(restored.child_named(scene, "Ada"), Some(ada));
+    assert_eq!(restored.child_named(scene, "Ben"), Some(ben));
+    assert_eq!(int(&restored, ada, "actor", "talks"), 5);
+    assert_eq!(int(&restored, ben, "actor", "talks"), 9);
+    assert_eq!(
+        restored.field(ada, "actor", "role"),
+        Some(&Value::Str("head keeper".into()))
+    );
+    assert_eq!(
+        restored.field(ben, "actor", "role"),
+        Some(&Value::Str("head courier".into()))
+    );
+
+    // A corrupted snapshot with an empty string key in origin.path is refused.
+    let mut bad = parsed;
+    for entity in bad["entities"].as_array_mut().unwrap() {
+        if entity["id"] == ada.0 {
+            entity["origin"]["path"] = serde_json::json!([""]);
+        }
+    }
+    let err = restored.restore(&bad.to_string()).unwrap_err();
+    assert!(err.contains("empty key"), "{err}");
+}

@@ -254,10 +254,16 @@ A prefab describes one entity and its children.
 ```
 
 Fields, all optional: `description`, `prefab` (start as this other prefab),
-`components` (component name to the fields to set; `()` adds the component
-with its defaults), `behaviours` (names), `children` (a list of nodes). A
-child node takes `prefab`, `components`, `behaviours` and `children` with the
-same meaning. One entity is built in this order:
+`name`, `visible`, `enabled`, `persistent`, `components` (component name to
+the fields to set; `()` adds the component with its defaults), `behaviours`
+(names), `children` (a list of nodes). A child node takes the same fields
+(except `description`), plus an optional `key`: a non-empty string, unique
+among siblings (including children inherited from `prefab`). Giving a scene
+or prefab child a `key` pins its hot-reload identity to that key, so
+removing, inserting, or reordering siblings during a live edit keeps
+existing entity IDs and scripted state attached to the right children;
+children without a `key` continue matching by position among unkeyed
+siblings. One entity is built in this order:
 
 1. If `prefab` is given, everything that prefab describes.
 2. `components`: each named component is added if absent, then each field
