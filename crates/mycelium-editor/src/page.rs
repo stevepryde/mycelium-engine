@@ -244,6 +244,7 @@ fn receive(state: &RefCell<State>, socket: &WebSocket, text: &str) {
         (_, Stage::Hello) | (HostMessage::Welcome, _) => return,
         (HostMessage::Content { files }, _) => Event::Content(files),
         (HostMessage::FilesChanged { paths }, _) => Event::FilesChanged(paths),
+        (HostMessage::Shutdown, _) => Event::Shutdown,
         (HostMessage::Request { id, tool, args }, _) => Event::Request(Request {
             tool,
             args,

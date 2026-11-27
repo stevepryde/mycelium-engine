@@ -18,6 +18,9 @@ use crate::value::PlayerId;
 /// A client and a server of different versions do not talk.
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Maximum number of action entries accepted in one [`ClientMessage::Input`].
+pub const MAX_INPUT_ACTIONS: usize = 256;
+
 /// One input action of a client's player, as it now is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionInput {
@@ -100,8 +103,14 @@ impl ClientMessage {
                 }
             }
             INPUT => {
-                let mut actions = Vec::new();
-                for _ in 0..reader.count()? {
+                let count = reader.count()?;
+                if count > MAX_INPUT_ACTIONS {
+                    return Err(format!(
+                        "input message has {count} actions (max {MAX_INPUT_ACTIONS})"
+                    ));
+                }
+                let mut actions = Vec::with_capacity(count);
+                for _ in 0..count {
                     actions.push(ActionInput {
                         action: reader.str()?.to_string(),
                         held: reader.bool()?,

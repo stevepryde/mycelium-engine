@@ -465,3 +465,25 @@ fn the_port_comes_from_the_arguments() {
         assert!(refused.contains("--port"), "{bad:?}: {refused}");
     }
 }
+
+#[test]
+fn shutdown_event_ends_server_loop_cleanly() {
+    let (mut app, mut driver) = score_server();
+    assert!(driver.advance(&mut app, driver.tick()).is_some());
+
+    // Queue a long step and then Shutdown: Shutdown must interrupt immediately.
+    let (step_req, _step_ans) = Request::local("step", json!({ "ticks": 5000 }));
+    app.server
+        .process
+        .tools
+        .inbox
+        .push_back(Event::Request(step_req));
+    assert!(driver.advance(&mut app, Duration::ZERO).is_some());
+    assert!(app.server.process.tools.stepping.is_some());
+
+    app.server.process.tools.inbox.push_back(Event::Shutdown);
+    assert!(
+        driver.advance(&mut app, Duration::ZERO).is_none(),
+        "Event::Shutdown should end the server loop cleanly"
+    );
+}

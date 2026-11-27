@@ -773,3 +773,45 @@ fn what_builds_up_behind_a_slow_snapshot_is_sent_not_replaced() {
     assert_eq!(deltas, waited - 1 + 200);
     assert_eq!(game.joins(), 1, "{:?}", game.events);
 }
+
+#[test]
+fn oversized_input_message_disconnects_peer_with_violation() {
+    use mycelium_core::wire::MAX_INPUT_ACTIONS;
+
+    let mut game = Game::new(RELIABLE);
+    let (mut io, player) = joined(&mut game);
+    let before = game.server.snapshot();
+    let actions = (0..=MAX_INPUT_ACTIONS)
+        .map(|i| ActionInput {
+            action: format!("a{i}"),
+            held: true,
+            value: 1.0,
+        })
+        .collect();
+    let (_, ended) = raw_turn(
+        &mut game,
+        &mut io,
+        Some(ClientMessage::Input(actions).encode()),
+    );
+    assert!(ended, "oversized input peer must be disconnected");
+    assert_eq!(game.session.players(), 0);
+    assert_eq!(game.server.players().count(), 0);
+    assert!(
+        game.events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Violation {
+                player: Some(p),
+                reason,
+                ..
+            } if *p == player && reason.contains(&MAX_INPUT_ACTIONS.to_string())
+        )),
+        "{:?}",
+        game.events
+    );
+    let mut twin = world(Role::Server, &game.content);
+    assert_eq!(twin.join_player(), Ok(player));
+    twin.restore(&before).unwrap();
+    assert!(twin.leave_player(player));
+    twin.step();
+    assert_eq!(game.server.snapshot(), twin.snapshot());
+}

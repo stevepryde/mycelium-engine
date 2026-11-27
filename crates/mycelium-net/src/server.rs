@@ -193,7 +193,7 @@ impl Peer {
 /// then [`ServerSession::send`].
 pub struct ServerSession {
     io: Box<dyn ServerIo>,
-    content: [u8; 32],
+    content: Result<[u8; 32], String>,
     peers: BTreeMap<ConnectionId, Peer>,
     /// The length of the last snapshot sent: one is not made for a lane
     /// with less room.
@@ -208,6 +208,14 @@ impl ServerSession {
     /// ([`mycelium_core::content_hash`]).
     #[must_use]
     pub fn new(io: Box<dyn ServerIo>, content: [u8; 32]) -> Self {
+        Self::with_content(io, Ok(content))
+    }
+
+    /// A session over `io` whose content hash may have failed to compute.
+    /// When `content` is `Err(reason)`, new hellos are refused with that
+    /// reason rather than compared against a sentinel hash.
+    #[must_use]
+    pub fn with_content(io: Box<dyn ServerIo>, content: Result<[u8; 32], String>) -> Self {
         Self {
             io,
             content,
@@ -227,6 +235,12 @@ impl ServerSession {
     /// The content hash hellos are compared with, after a reload. Players
     /// that joined stay.
     pub fn set_content(&mut self, content: [u8; 32]) {
+        self.content = Ok(content);
+    }
+
+    /// Update the content hash after a reload, or record the error that
+    /// prevented computing it so new hellos are refused with that reason.
+    pub fn set_content_result(&mut self, content: Result<[u8; 32], String>) {
         self.content = content;
     }
 
@@ -454,12 +468,16 @@ impl ServerSession {
     ) {
         let joined = if protocol != PROTOCOL_VERSION {
             Err(other_protocol(protocol))
-        } else if content != self.content {
-            Err("This game's files differ from the server's. \
-                 Play with the same version of the game as the server."
-                .to_string())
         } else {
-            world.join_player()
+            match &self.content {
+                Err(reason) => Err(format!(
+                    "The server cannot verify its game files: {reason}"
+                )),
+                Ok(expected) if content != *expected => Err("This game's files differ from the server's. \
+                     Play with the same version of the game as the server."
+                    .to_string()),
+                Ok(_) => world.join_player(),
+            }
         };
         match joined {
             Ok(player) => {

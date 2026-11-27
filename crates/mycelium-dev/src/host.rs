@@ -32,6 +32,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a forwarded tool call may take. A long `step` call, and the
 /// calls queued behind it, take as long as its steps.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long `run_tests` may take: a full game test suite can easily exceed
+/// [`CALL_TIMEOUT`].
+const RUN_TESTS_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long `stop` / `stop_all` waits for a native process to exit cleanly
+/// after [`HostMessage::Shutdown`] before force-killing it.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(crate) fn call_timeout(tool: &str) -> Duration {
+    if tool == "run_tests" {
+        RUN_TESTS_TIMEOUT
+    } else {
+        CALL_TIMEOUT
+    }
+}
 
 /// What a page address percent-encodes: all but the characters URLs never reserve.
 const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
@@ -428,31 +442,166 @@ impl Host {
         });
     }
 
-    /// Kill a native process, or stop a page: mark it exited and close its tab's channel.
+    /// Gracefully stop a native process (falling back to force-kill after
+    /// [`GRACEFUL_SHUTDOWN_TIMEOUT`]), or stop a page: mark it exited and close
+    /// its tab's channel.
     pub async fn stop(&self, id: &str) -> Result<Value, String> {
-        let kill = {
+        let (is_page, sent_shutdown, has_kill) = {
             let mut procs = self.lock();
             let p = procs
                 .by_id
                 .get_mut(id)
                 .ok_or_else(|| format!("no process `{id}`"))?;
-            if p.url.is_some() && p.exit.is_none() {
-                p.exit = Some("stopped".into());
-                p.link = None;
-                p.push_log(true, "[host] page stopped".into());
+            if p.url.is_some() {
+                if p.exit.is_none() {
+                    p.exit = Some("stopped".into());
+                    p.link = None;
+                    p.push_log(true, "[host] page stopped".into());
+                }
+                (true, false, false)
+            } else {
+                let sent = p.exit.is_none()
+                    && p.link
+                        .as_ref()
+                        .is_some_and(|link| link.tx.send(HostMessage::Shutdown).is_ok());
+                (false, sent, p.kill.is_some())
             }
-            p.kill.take()
         };
-        if let Some(kill) = kill {
-            let _ = kill.send(());
+        if !is_page {
+            if sent_shutdown {
+                let deadline = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+                while tokio::time::Instant::now() < deadline {
+                    let exited = self.lock().by_id.get(id).is_none_or(|p| {
+                        p.exit.is_some() || (!has_kill && p.link.is_none())
+                    });
+                    if exited {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            let kill = {
+                let mut procs = self.lock();
+                if let Some(p) = procs.by_id.get_mut(id) {
+                    if p.exit.is_some() {
+                        p.kill.take();
+                        None
+                    } else if let Some(kill) = p.kill.take() {
+                        Some(kill)
+                    } else {
+                        // Adopted native process without a Child handle.
+                        p.exit = Some("stopped".into());
+                        p.link = None;
+                        p.push_log(true, "[host] process stopped".into());
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(kill) = kill {
+                let _ = kill.send(());
+                for _ in 0..100 {
+                    if self.lock().by_id.get(id).is_some_and(|p| p.exit.is_some()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        Ok(self.status(id))
+    }
+
+    /// Gracefully stop every running native child process, force-killing any
+    /// that do not exit within [`GRACEFUL_SHUTDOWN_TIMEOUT`].
+    pub async fn stop_all(&self) {
+        let targets: Vec<(String, bool, bool)> = {
+            let procs = self.lock();
+            procs
+                .by_id
+                .iter()
+                .filter(|(_, p)| p.url.is_none() && p.exit.is_none())
+                .map(|(id, p)| {
+                    let sent = p
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| link.tx.send(HostMessage::Shutdown).is_ok());
+                    (id.clone(), sent, p.kill.is_some())
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        if targets.iter().any(|(_, sent, _)| *sent) {
+            let deadline = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                let all_done = {
+                    let procs = self.lock();
+                    targets.iter().all(|(id, _, has_kill)| {
+                        procs.by_id.get(id).is_none_or(|p| {
+                            p.exit.is_some() || (!*has_kill && p.link.is_none())
+                        })
+                    })
+                };
+                if all_done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let mut killed = Vec::new();
+        {
+            let mut procs = self.lock();
+            for (id, _, _) in &targets {
+                let Some(p) = procs.by_id.get_mut(id) else {
+                    continue;
+                };
+                if p.exit.is_some() {
+                    p.kill.take();
+                    continue;
+                }
+                if let Some(kill) = p.kill.take() {
+                    let _ = kill.send(());
+                    killed.push(id.clone());
+                } else {
+                    p.exit = Some("stopped".into());
+                    p.link = None;
+                    p.push_log(true, "[host] process stopped".into());
+                }
+            }
+        }
+        if !killed.is_empty() {
             for _ in 0..100 {
-                if self.lock().by_id.get(id).is_some_and(|p| p.exit.is_some()) {
+                let all_exited = {
+                    let procs = self.lock();
+                    killed
+                        .iter()
+                        .all(|id| procs.by_id.get(id).is_none_or(|p| p.exit.is_some()))
+                };
+                if all_exited {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
-        Ok(self.status(id))
+    }
+
+    /// Synchronously trigger shutdown/kill for all tracked processes when
+    /// [`crate::DevHost`] is dropped.
+    pub(crate) fn kill_all_now(&self) {
+        let mut procs = self.lock();
+        for p in procs.by_id.values_mut() {
+            // Drop every control link so connected peers see the channel close.
+            if let Some(link) = p.link.take()
+                && p.kill.is_some()
+            {
+                let _ = link.tx.send(HostMessage::Shutdown);
+            }
+            if let Some(kill) = p.kill.take() {
+                let _ = kill.send(());
+            }
+        }
     }
 
     /// Stop, rebuild and start a process again under the same id. A page is rebuilt and its
@@ -645,9 +794,17 @@ impl Host {
     }
 
     /// Attach a control link to a running process and send it `welcome`. A native process's
-    /// `pid` must match the process the host spawned under `id`; a page has none, is sent
-    /// every file under `game/` next, and replaces any tab attached before it.
-    pub fn attach(&self, id: &str, pid: Option<u32>, link: Link) -> Result<(), String> {
+    /// `pid` must match the process the host spawned under `id` if `id` is already tracked;
+    /// if a native process reconnects after a dev host restart with an `id` not yet present,
+    /// it is adopted as a running attached process. A page has no `pid`, is sent every file
+    /// under `game/` next, and replaces any tab attached before it.
+    pub fn attach(
+        &self,
+        id: &str,
+        role: &str,
+        pid: Option<u32>,
+        link: Link,
+    ) -> Result<(), String> {
         // Held until the link is in place, so that no change falls between a page's files
         // and the notices that follow them.
         let _files = self.lock_files();
@@ -655,15 +812,51 @@ impl Host {
             .is_none()
             .then(|| self.content(watch::scan(&self.root).into_keys()));
         let mut procs = self.lock();
-        let p = procs
-            .by_id
-            .get_mut(id)
-            .filter(|p| p.exit.is_none() && p.url.is_some() == pid.is_none())
-            .filter(|p| p.url.is_some() || p.pid == pid)
-            .ok_or_else(|| match pid {
-                Some(pid) => format!("no running process `{id}` with pid {pid}"),
-                None => format!("no running page `{id}`"),
-            })?;
+        let p = if procs.by_id.contains_key(id) {
+            procs
+                .by_id
+                .get_mut(id)
+                .filter(|p| p.exit.is_none() && p.url.is_some() == pid.is_none())
+                .filter(|p| p.url.is_some() || p.pid == pid)
+                .ok_or_else(|| match pid {
+                    Some(pid) => format!("no running process `{id}` with pid {pid}"),
+                    None => format!("no running page `{id}`"),
+                })?
+        } else if let Some(pid) = pid {
+            validate_process_name(id)?;
+            procs.next_run += 1;
+            let run = procs.next_run;
+            let candidate = self.root.join(".mycelium").join("data").join(id);
+            let data_dir = candidate.is_dir().then_some(candidate);
+            let adopted_role = if self.config.roles.contains_key(role) {
+                role.to_string()
+            } else {
+                self.config
+                    .roles
+                    .keys()
+                    .find(|known| id.starts_with(&format!("{known}-")))
+                    .cloned()
+                    .unwrap_or_else(|| role.to_string())
+            };
+            let mut process = Process {
+                role: adopted_role,
+                run,
+                pid: Some(pid),
+                url: None,
+                data_dir,
+                exit: None,
+                kill: None,
+                log: VecDeque::new(),
+                link: None,
+            };
+            process.push_log(
+                false,
+                format!("[host] adopted reconnecting process (pid {pid})"),
+            );
+            procs.by_id.entry(id.to_string()).or_insert(process)
+        } else {
+            return Err(format!("no running page `{id}`"));
+        };
         let _ = link.tx.send(HostMessage::Welcome);
         if let Some((files, unreadable)) = files {
             let _ = link.tx.send(HostMessage::Content { files });
@@ -776,16 +969,15 @@ impl Host {
                 .map_err(|_| format!("process `{id}` disconnected"))?;
             link.pending.insert(request, tx);
         }
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        let timeout = call_timeout(tool);
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(_)) => Err(format!("process `{id}` disconnected before answering")),
             Err(_) => {
                 if let Some(link) = self.lock().by_id.get_mut(id).and_then(|p| p.link.as_mut()) {
                     link.pending.remove(&request);
                 }
-                Err(format!(
-                    "process `{id}` did not answer within {CALL_TIMEOUT:?}"
-                ))
+                Err(format!("process `{id}` did not answer within {timeout:?}"))
             }
         }
     }

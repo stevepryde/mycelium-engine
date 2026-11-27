@@ -57,17 +57,17 @@ impl Process {
     }
 
     /// The hash a session tells the other end which content this process
-    /// runs with. Content that cannot be read is reported, and hashes like
-    /// no other.
-    pub(crate) fn content_hash(&mut self) -> [u8; 32] {
-        mycelium_core::content_hash(self.source.as_ref()).unwrap_or_else(|problem| {
+    /// runs with. Content that cannot be read is reported and returned as
+    /// `Err` rather than falling back to a sentinel hash.
+    pub(crate) fn content_hash(&mut self) -> Result<[u8; 32], String> {
+        mycelium_core::content_hash(self.source.as_ref()).map_err(|problem| {
             self.reports.push(Diagnostic {
                 kind: mycelium_core::DiagnosticKind::Content,
                 file: String::new(),
                 line: None,
                 message: format!("the content cannot be compared with the other end's: {problem}"),
             });
-            [0; 32]
+            problem
         })
     }
 

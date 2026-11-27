@@ -38,6 +38,8 @@ pub enum Event {
     Request(Request),
     /// Files changed; paths are relative to the project root, e.g. `game/ball/ball.ron`.
     FilesChanged(Vec<String>),
+    /// The dev host asked this process to shut down cleanly.
+    Shutdown,
     /// A page only: the new bytes of these files (`None` for a file that is gone), which the
     /// page holds in place of a disk. The [`Event::FilesChanged`] naming them follows.
     #[cfg(target_arch = "wasm32")]

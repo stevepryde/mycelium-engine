@@ -219,7 +219,7 @@ async fn version_mismatched_hello_is_refused() {
     );
 
     let other_engine = Hello {
-        engine_version: "0.0.0-other".into(),
+        engine_version: format!("{}+000000000000", env!("CARGO_PKG_VERSION")),
         ..hello
     };
     let reply = hello_reply(&host, other_engine).await;
@@ -444,4 +444,48 @@ async fn read_guide_lists_and_returns_audio_guide() {
     assert!(body.contains("audio_source3d"), "{body}");
     assert!(body.contains("play_sound("), "{body}");
     assert!(body.contains("play_sound_at("), "{body}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_sends_graceful_shutdown_and_dropping_dev_host_kills_children() {
+    let project = fixture();
+    let host = mycelium_dev::start(project.path()).await.unwrap();
+    let client = connect(&host).await;
+
+    // 1. stop_process sends HostMessage::Shutdown so the process exits cleanly.
+    let started = call(&client, "start_process", json!({ "role": "standalone" })).await;
+    assert!(!is_error(&started), "{}", text(&started));
+    let started: Value = serde_json::from_str(&text(&started)).unwrap();
+    let id1 = started["id"].as_str().unwrap().to_string();
+
+    let stopped = call(&client, "stop_process", json!({ "process": id1 })).await;
+    assert!(!is_error(&stopped), "{}", text(&stopped));
+    let stopped: Value = serde_json::from_str(&text(&stopped)).unwrap();
+    assert_eq!(stopped["state"], "exited", "{stopped}");
+    let logs = text(&call(&client, "read_logs", json!({ "process": id1 })).await);
+    assert!(
+        logs.contains("fake game shutting down"),
+        "expected graceful shutdown log:\n{logs}"
+    );
+
+    // 2. Start another child process, then drop DevHost without calling stop_process:
+    //    Drop for DevHost must kill the child process.
+    let started2 = call(&client, "start_process", json!({ "role": "standalone" })).await;
+    assert!(!is_error(&started2), "{}", text(&started2));
+    let started2: Value = serde_json::from_str(&text(&started2)).unwrap();
+    let pid2 = started2["pid"].as_u64().unwrap();
+    let alive = |pid: u64| {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(alive(pid2), "child {pid2} should be running");
+
+    drop(client);
+    drop(host);
+
+    let gone = eventually(|| async { !alive(pid2) }).await;
+    assert!(gone, "dropping DevHost must stop spawned child {pid2}");
 }

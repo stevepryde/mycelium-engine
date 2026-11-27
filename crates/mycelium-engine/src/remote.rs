@@ -33,9 +33,9 @@ pub(crate) struct Remote {
 impl Remote {
     /// A session with the server at `address`, for a client whose content
     /// hashes to `content` and steps `tick_rate` times a second.
-    pub(crate) fn new(address: &str, content: [u8; 32], tick_rate: u32) -> Self {
+    pub(crate) fn new(address: &str, content: Result<[u8; 32], String>, tick_rate: u32) -> Self {
         Self {
-            session: ClientSession::new(address, content),
+            session: ClientSession::with_content(address, content),
             address: address.to_string(),
             reported: None,
             started: Instant::now(),
@@ -75,8 +75,8 @@ impl Remote {
 
     /// After a reload: the hash of the content now loaded.
     #[cfg(feature = "editor")]
-    pub(crate) fn set_content(&mut self, content: [u8; 32]) {
-        self.session.set_content(content);
+    pub(crate) fn set_content(&mut self, content: Result<[u8; 32], String>) {
+        self.session.set_content_result(content);
     }
 
     /// How far what is drawn has moved from where it was when the server's

@@ -58,6 +58,13 @@ impl Game {
             match event {
                 Event::FilesChanged(paths) => self.files_changed(&paths, ctx),
                 Event::Request(request) => self.answer(request, ctx),
+                Event::Shutdown => {
+                    // Disconnect cleanly so a server drops this player immediately
+                    // instead of waiting for UDP timeout.
+                    self.remote = None;
+                    ctx.quit();
+                    return Stepping::Pause;
+                }
                 #[cfg(target_arch = "wasm32")]
                 Event::Content(files) => self.process.take_content(files),
             }

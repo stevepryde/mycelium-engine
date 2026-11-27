@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use mycelium_protocol::{
@@ -18,12 +18,19 @@ use crate::{Event, Reply, Request};
 
 /// How long the I/O thread blocks on a read before sending queued messages.
 const READ_TIMEOUT: Duration = Duration::from_millis(10);
+/// Initial delay before trying to reconnect to the dev host.
+const INITIAL_BACKOFF: Duration = Duration::from_millis(150);
+/// Maximum delay between reconnect attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// The game's connection to the dev host.
 pub struct EditorLink {
     outgoing: Sender<GameMessage>,
     incoming: Receiver<Event>,
     connected: Arc<AtomicBool>,
+    /// Dropped when `EditorLink` is dropped, waking the I/O thread out of any
+    /// reconnect backoff so it exits promptly.
+    _stop: Sender<()>,
 }
 
 impl EditorLink {
@@ -32,25 +39,42 @@ impl EditorLink {
     /// the background thread.
     pub fn connect(role: &str, name: &str) -> Option<EditorLink> {
         let url = std::env::var(ENV_CONTROL_URL).ok()?;
+        let process_id = std::env::var(ENV_PROCESS_ID).ok();
+        Self::connect_with(url, process_id, role, name)
+    }
+
+    fn connect_with(
+        url: String,
+        process_id: Option<String>,
+        role: &str,
+        name: &str,
+    ) -> Option<EditorLink> {
         let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
             engine_version: ENGINE_VERSION.to_string(),
-            process_id: std::env::var(ENV_PROCESS_ID).ok(),
+            process_id,
             role: role.to_string(),
             pid: Some(std::process::id()),
             name: name.to_string(),
         };
         let (out_tx, out_rx) = mpsc::channel();
         let (in_tx, in_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
         let thread_connected = connected.clone();
         let reply = out_tx.clone();
         std::thread::Builder::new()
             .name("mycelium-editor-link".into())
             .spawn(move || {
-                if let Err(err) = run(&url, hello, &out_rx, &in_tx, reply, &thread_connected) {
-                    eprintln!("mycelium-editor: control channel closed: {err}");
-                }
+                run_loop(
+                    &url,
+                    &hello,
+                    &out_rx,
+                    &in_tx,
+                    &stop_rx,
+                    &reply,
+                    &thread_connected,
+                );
                 thread_connected.store(false, Ordering::Relaxed);
             })
             .ok()?;
@@ -58,6 +82,7 @@ impl EditorLink {
             outgoing: out_tx,
             incoming: in_rx,
             connected,
+            _stop: stop_tx,
         })
     }
 
@@ -83,54 +108,163 @@ impl EditorLink {
     }
 }
 
-fn run(
+enum AttemptOutcome {
+    /// Stop trying (EditorLink dropped or host requested Shutdown).
+    Stop,
+    /// Permanent refusal (version/policy mismatch or invalid control URL).
+    Refused(String),
+    /// Transient disconnect or connection failure; retry after backoff.
+    Retry { err: String, welcomed: bool },
+}
+
+fn run_loop(
     url: &str,
-    hello: Hello,
+    hello: &Hello,
     out_rx: &Receiver<GameMessage>,
     in_tx: &Sender<Event>,
-    reply: Sender<GameMessage>,
+    stop_rx: &Receiver<()>,
+    reply: &Sender<GameMessage>,
     connected: &AtomicBool,
-) -> Result<(), String> {
-    let authority = url
-        .strip_prefix("ws://")
-        .ok_or_else(|| format!("unsupported control URL {url}"))?
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    let stream = TcpStream::connect(authority).map_err(|e| e.to_string())?;
-    let (mut socket, _) = tungstenite::client(url, stream).map_err(|e| e.to_string())?;
-    socket
-        .get_ref()
-        .set_read_timeout(Some(READ_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    send(&mut socket, &GameMessage::Hello(hello))?;
-
+) {
+    let mut backoff = INITIAL_BACKOFF;
+    let mut logged_disconnected = false;
     loop {
+        if matches!(stop_rx.try_recv(), Err(TryRecvError::Disconnected)) {
+            return;
+        }
+        connected.store(false, Ordering::Relaxed);
+        match run_once(url, hello, out_rx, in_tx, stop_rx, reply, connected) {
+            AttemptOutcome::Stop => return,
+            AttemptOutcome::Refused(reason) => {
+                eprintln!("mycelium-editor: control channel closed: {reason}");
+                return;
+            }
+            AttemptOutcome::Retry { err, welcomed } => {
+                connected.store(false, Ordering::Relaxed);
+                if welcomed {
+                    backoff = INITIAL_BACKOFF;
+                    logged_disconnected = false;
+                }
+                if !logged_disconnected {
+                    eprintln!("mycelium-editor: control channel closed: {err}; reconnecting");
+                    logged_disconnected = true;
+                }
+                match stop_rx.recv_timeout(backoff) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+    }
+}
+
+fn run_once(
+    url: &str,
+    hello: &Hello,
+    out_rx: &Receiver<GameMessage>,
+    in_tx: &Sender<Event>,
+    stop_rx: &Receiver<()>,
+    reply: &Sender<GameMessage>,
+    connected: &AtomicBool,
+) -> AttemptOutcome {
+    let Some(authority) = url
+        .strip_prefix("ws://")
+        .and_then(|rest| rest.split('/').next())
+    else {
+        return AttemptOutcome::Refused(format!("unsupported control URL {url}"));
+    };
+    let stream = match TcpStream::connect(authority) {
+        Ok(stream) => stream,
+        Err(e) => {
+            return AttemptOutcome::Retry {
+                err: e.to_string(),
+                welcomed: false,
+            };
+        }
+    };
+    let (mut socket, _) = match tungstenite::client(url, stream) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return AttemptOutcome::Retry {
+                err: e.to_string(),
+                welcomed: false,
+            };
+        }
+    };
+    if let Err(e) = socket.get_ref().set_read_timeout(Some(READ_TIMEOUT)) {
+        return AttemptOutcome::Retry {
+            err: e.to_string(),
+            welcomed: false,
+        };
+    }
+    if let Err(err) = send(&mut socket, &GameMessage::Hello(hello.clone())) {
+        return AttemptOutcome::Retry {
+            err,
+            welcomed: false,
+        };
+    }
+
+    let mut welcomed = false;
+    loop {
+        if matches!(stop_rx.try_recv(), Err(TryRecvError::Disconnected)) {
+            return AttemptOutcome::Stop;
+        }
         loop {
             match out_rx.try_recv() {
-                Ok(message) => send(&mut socket, &message)?,
+                Ok(message) => {
+                    if let Err(err) = send(&mut socket, &message) {
+                        return AttemptOutcome::Retry { err, welcomed };
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return AttemptOutcome::Stop,
             }
         }
         let text = match socket.read() {
             Ok(Message::Text(text)) => text,
-            Ok(Message::Close(_)) => return Err("dev host closed the connection".into()),
+            Ok(Message::Close(_)) => {
+                return AttemptOutcome::Retry {
+                    err: "dev host closed the connection".into(),
+                    welcomed,
+                };
+            }
             Ok(_) => continue,
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
                 continue;
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                return AttemptOutcome::Retry {
+                    err: e.to_string(),
+                    welcomed,
+                };
+            }
         };
-        let message: HostMessage = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let message: HostMessage = match serde_json::from_str(&text) {
+            Ok(message) => message,
+            Err(e) => {
+                return AttemptOutcome::Retry {
+                    err: e.to_string(),
+                    welcomed,
+                };
+            }
+        };
         let event = match message {
             HostMessage::Welcome => {
+                welcomed = true;
                 connected.store(true, Ordering::Relaxed);
                 continue;
             }
-            HostMessage::Refused { reason } => return Err(format!("refused: {reason}")),
+            HostMessage::Refused { reason } => {
+                return AttemptOutcome::Refused(format!("refused: {reason}"));
+            }
+            HostMessage::Shutdown => {
+                let _ = in_tx.send(Event::Shutdown);
+                return AttemptOutcome::Stop;
+            }
             HostMessage::Request { id, tool, args } => Event::Request(Request {
                 tool,
                 args,
@@ -142,7 +276,7 @@ fn run(
             HostMessage::Content { .. } | HostMessage::Restart => continue,
         };
         if in_tx.send(event).is_err() {
-            return Ok(());
+            return AttemptOutcome::Stop;
         }
     }
 }
@@ -150,4 +284,133 @@ fn run(
 fn send(socket: &mut WebSocket<TcpStream>, message: &GameMessage) -> Result<(), String> {
     let text = serde_json::to_string(message).map_err(|e| e.to_string())?;
     socket.send(Message::text(text)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn accept_one(listener: &TcpListener) -> WebSocket<TcpStream> {
+        let (stream, _) = listener.accept().unwrap();
+        tungstenite::accept(stream).unwrap()
+    }
+
+    fn read_hello(ws: &mut WebSocket<TcpStream>) -> Hello {
+        let Message::Text(text) = ws.read().unwrap() else {
+            panic!("expected hello text frame");
+        };
+        match serde_json::from_str(&text).unwrap() {
+            GameMessage::Hello(hello) => hello,
+            other => panic!("expected hello, got {other:?}"),
+        }
+    }
+
+    fn send_host(ws: &mut WebSocket<TcpStream>, msg: &HostMessage) {
+        let text = serde_json::to_string(msg).unwrap();
+        ws.send(Message::text(text)).unwrap();
+    }
+
+    #[test]
+    fn reconnects_after_control_listener_restarts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+
+        let link = EditorLink::connect_with(url, Some("game-1".into()), "standalone", "Pong")
+            .expect("spawned link");
+
+        // First connection succeeds and receives Welcome.
+        let mut ws1 = accept_one(&listener);
+        let h1 = read_hello(&mut ws1);
+        assert_eq!(h1.process_id.as_deref(), Some("game-1"));
+        send_host(&mut ws1, &HostMessage::Welcome);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !link.is_connected() {
+            assert!(Instant::now() < deadline, "did not connect initially");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Drop both the connection and the listener to simulate a dev host restart.
+        let _ = ws1.close(None);
+        drop(ws1);
+        drop(listener);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while link.is_connected() {
+            assert!(Instant::now() < deadline, "did not notice disconnect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Rebind the same address and expect the game to reconnect and re-send Hello.
+        let listener2 = TcpListener::bind(addr).unwrap();
+        let mut ws2 = accept_one(&listener2);
+        let h2 = read_hello(&mut ws2);
+        assert_eq!(h2.process_id.as_deref(), Some("game-1"));
+        assert_eq!(h2.pid, h1.pid);
+        send_host(&mut ws2, &HostMessage::Welcome);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !link.is_connected() {
+            assert!(Instant::now() < deadline, "did not reconnect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Shutdown arrives as Event::Shutdown and stops the reconnect loop.
+        send_host(&mut ws2, &HostMessage::Shutdown);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_shutdown = false;
+        while !got_shutdown {
+            assert!(Instant::now() < deadline, "did not receive Event::Shutdown");
+            if link.poll().any(|e| matches!(e, Event::Shutdown)) {
+                got_shutdown = true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn refused_hello_does_not_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut ws = tungstenite::accept(stream).unwrap();
+                        let _ = read_hello(&mut ws);
+                        count.fetch_add(1, Ordering::SeqCst);
+                        send_host(
+                            &mut ws,
+                            &HostMessage::Refused {
+                                reason: "version mismatch".into(),
+                            },
+                        );
+                        let _ = ws.close(None);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+
+        let link = EditorLink::connect_with(url, Some("game-1".into()), "standalone", "Pong")
+            .expect("spawned link");
+        server.join().unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert!(!link.is_connected());
+    }
 }

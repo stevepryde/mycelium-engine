@@ -21,7 +21,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Engine version compiled into this build. The dev host refuses a game built from a
 /// different engine version (AUTH-5).
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_VERSION: &str = env!("MYCELIUM_ENGINE_VERSION");
 
 /// Set by the dev host on every process it spawns: the `ws://` URL of its control channel.
 pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
@@ -111,6 +111,9 @@ pub enum HostMessage {
     /// Sent to a browser page only: its shell was rebuilt, so it loads itself again. The
     /// host kills a native process and starts it again instead.
     Restart,
+    /// Ask the process to exit cleanly (disconnecting network sessions first). The dev
+    /// host waits briefly before force-killing a native process.
+    Shutdown,
 }
 
 /// One project file as [`HostMessage::Content`] carries it.
@@ -196,5 +199,47 @@ impl std::fmt::Display for Diagnostic {
             }
         }
         write!(f, ": {}", self.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_version_includes_git_revision_and_refuses_different_revision() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        let rev = ENGINE_VERSION
+            .strip_prefix(&format!("{pkg}+"))
+            .unwrap_or_else(|| panic!("expected `{pkg}+<rev>`, got `{ENGINE_VERSION}`"));
+        assert_eq!(rev.len(), 12, "expected 12-char short git hash: `{rev}`");
+        assert!(
+            rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected hex git hash: `{rev}`"
+        );
+
+        let matching = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            engine_version: ENGINE_VERSION.to_string(),
+            process_id: Some("game-1".into()),
+            role: "standalone".into(),
+            pid: Some(1),
+            name: "test".into(),
+        };
+        assert_eq!(matching.incompatibility(), None);
+
+        let other_rev = if rev == "000000000000" {
+            "111111111111"
+        } else {
+            "000000000000"
+        };
+        let mismatched = Hello {
+            engine_version: format!("{pkg}+{other_rev}"),
+            ..matching
+        };
+        let reason = mismatched
+            .incompatibility()
+            .expect("different revision must be refused");
+        assert!(reason.contains("engine version"), "{reason}");
     }
 }

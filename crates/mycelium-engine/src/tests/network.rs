@@ -876,3 +876,128 @@ pub fn on_action_pressed(me, event) {
     stop.store(true, Ordering::Relaxed);
     server_thread.join().expect("server stopped cleanly");
 }
+
+#[test]
+fn shutdown_event_on_udp_client_quits_and_leaves_server_immediately() {
+    let server = Running::start();
+    let address = format!("127.0.0.1:{}", server.port);
+    let mut players = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut players, "the client to join", |all| {
+        all[0].message().is_none()
+    });
+    let joined = |server: &Running| {
+        let info: Json = serde_json::from_str(&text(server.call("scene_info", json!({})))).unwrap();
+        info["players"].as_array().unwrap().len()
+    };
+    assert_eq!(joined(&server), 1);
+
+    players[0]
+        .game
+        .process
+        .tools
+        .inbox
+        .push_back(Event::Shutdown);
+    players[0].turn();
+    assert!(
+        players[0].client.quit_requested(),
+        "Event::Shutdown should request quit"
+    );
+    assert!(
+        players[0].game.remote.is_none(),
+        "Event::Shutdown should drop the remote session cleanly"
+    );
+
+    let ended = Instant::now();
+    while joined(&server) == 1 {
+        assert!(
+            ended.elapsed() < Duration::from_secs(2),
+            "the server still has the player after Event::Shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A content source whose files fail to read, simulating permission or I/O errors.
+struct UnreadableSource {
+    error: String,
+}
+
+impl mycelium_core::ContentSource for UnreadableSource {
+    fn list(&self) -> Result<Vec<String>, String> {
+        Ok(vec!["game.ron".to_string()])
+    }
+
+    fn read(&self, _path: &str) -> Result<Vec<u8>, String> {
+        Err(self.error.clone())
+    }
+}
+
+#[test]
+fn unreadable_content_does_not_hash_as_zeroes_and_surfaces_real_error() {
+    // 1. Process::content_hash returns Err (never [0; 32]) on read errors.
+    let bad_source: crate::process::Source = Arc::new(UnreadableSource {
+        error: "permission denied on game.ron".to_string(),
+    });
+    let mut process =
+        crate::process::Process::new(bad_source.clone(), "game/".to_string(), 7, mycelium_core::Role::Server);
+    let err = process
+        .content_hash()
+        .expect_err("unreadable content must return Err");
+    assert!(err.contains("permission denied on game.ron"), "{err}");
+
+    // 2. A server with unreadable content refuses clients with the real error,
+    //    not "files differ" and never matching [0; 32].
+    let (port_tx, port_rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let server_source = bad_source.clone();
+    let server_thread = std::thread::spawn(move || {
+        let listener = mycelium_net::listen(0).unwrap();
+        port_tx.send(listener.port()).unwrap();
+        let mut server = Server::new(server_source, "game/".to_string(), 7, listener);
+        server.process.collected = Some(Vec::new());
+        let (_req_tx, req_rx) = mpsc::channel();
+        let mut hosted = Hosted {
+            server,
+            requests: req_rx,
+            stop: stopped,
+        };
+        mycelium_server::run(60.0, &mut hosted);
+    });
+    let port = port_rx.recv().unwrap();
+    let address = format!("127.0.0.1:{port}");
+
+    // A normal readable client connecting to the unreadable server sees the server's real error.
+    let mut readable_client = [Player::connect(COURT, &address, without_gpu)];
+    until(&mut readable_client, "refusal from unreadable server", |all| {
+        all[0]
+            .message()
+            .is_some_and(|m| !m.starts_with("Connecting"))
+    });
+    let server_reason = readable_client[0].message().unwrap();
+    assert!(
+        server_reason.contains("permission denied on game.ron"),
+        "expected real server content error, got: {server_reason}"
+    );
+    assert!(
+        !server_reason.contains("files differ"),
+        "must not misreport as files differ: {server_reason}"
+    );
+
+    // 3. A client whose own content is unreadable surfaces its own real error
+    //    and never connects (even when the server ALSO has unreadable content).
+    let mut bad_game = Game::new(bad_source, "game/".to_string(), 7, Some(&address));
+    bad_game.process.collected = Some(Vec::new());
+    let mut headless = without_gpu(&bad_game);
+    for _ in 0..10 {
+        headless.advance(&mut bad_game, Duration::from_millis(16));
+    }
+    let client_msg = bad_game.remote.as_ref().unwrap().message().unwrap();
+    assert!(
+        client_msg.contains("permission denied on game.ron"),
+        "expected real client content error, got: {client_msg}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server_thread.join().unwrap();
+}

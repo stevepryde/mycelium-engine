@@ -76,7 +76,7 @@ impl Server {
     /// join.
     pub(crate) fn new(source: Source, label: String, seed: u64, listener: Listener) -> Self {
         let mut process = Process::new(source, label, seed, Role::Server);
-        let session = ServerSession::new(Box::new(listener), process.content_hash());
+        let session = ServerSession::with_content(Box::new(listener), process.content_hash());
         let tick_rate = u64::from(process.world.definitions().settings.tick_rate);
         Self {
             process,
@@ -117,7 +117,10 @@ impl Host for Server {
         log(self.session.receive(&mut self.process.world, now_ms));
         #[cfg(feature = "editor")]
         let stepping = {
-            let stepping = self.editor_wake();
+            let Some(stepping) = self.editor_wake() else {
+                self.process.flush();
+                return None;
+            };
             self.session
                 .set_accept_input(self.process.tools.playing.is_none());
             stepping
@@ -143,8 +146,9 @@ impl Host for Server {
 #[cfg(feature = "editor")]
 impl Server {
     /// Per wake, stepping or not: answer the dev host, apply file changes
-    /// and decide whether the simulation runs.
-    fn editor_wake(&mut self) -> Stepping {
+    /// and decide whether the simulation runs. Returns `None` on graceful
+    /// shutdown.
+    fn editor_wake(&mut self) -> Option<Stepping> {
         use crate::tools::Pace;
         use mycelium_editor::{Event, ToolOutcome};
 
@@ -155,7 +159,7 @@ impl Server {
                     if let Some(reload) = self.process.reload(&paths) {
                         // Hellos are compared with what is loaded now.
                         let content = self.process.content_hash();
-                        self.session.set_content(content);
+                        self.session.set_content_result(content);
                         self.process.reloaded(reload, Vec::new());
                     }
                 }
@@ -168,6 +172,7 @@ impl Server {
                     }
                     _ => self.process.answer(request),
                 },
+                Event::Shutdown => return None,
             }
         }
         if self.process.tools.playing.is_some() {
@@ -183,12 +188,12 @@ impl Server {
                     *sent_ms = now_ms;
                 },
             );
-            return Stepping::Steps(0);
+            return Some(Stepping::Steps(0));
         }
-        match self.process.pace() {
+        Some(match self.process.pace() {
             Pace::Steps(left) => Stepping::Steps(u32::try_from(left).unwrap_or(u32::MAX)),
             Pace::Pause => Stepping::Pause,
             Pace::Run => Stepping::Run,
-        }
+        })
     }
 }

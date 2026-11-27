@@ -66,13 +66,17 @@ impl Link {
     fn handle(
         &mut self,
         world: &mut World,
-        content: [u8; 32],
+        content: &Result<[u8; 32], String>,
         event: ClientEvent,
         now_ms: u64,
     ) -> Result<(), String> {
         match event {
             ClientEvent::Connected => {
                 if !self.connected {
+                    let content = match content {
+                        Ok(hash) => *hash,
+                        Err(problem) => return Err(content_error_reason(problem)),
+                    };
                     self.connected = true;
                     let hello = ClientMessage::Hello {
                         protocol: PROTOCOL_VERSION,
@@ -165,10 +169,12 @@ impl Link {
 /// [`ClientSession::input`] with the input actions the world is given.
 pub struct ClientSession {
     connect: Connector,
-    content: [u8; 32],
+    content: Result<[u8; 32], String>,
+    valid_address: bool,
     link: Option<Link>,
     status: ClientStatus,
-    /// When to connect next; `None` for an address that cannot be used.
+    /// When to connect next; `None` for an address that cannot be used or
+    /// unreadable content.
     retry_ms: Option<u64>,
     reloaded: bool,
 }
@@ -181,11 +187,23 @@ impl ClientSession {
     /// reported in the status and never tried.
     #[must_use]
     pub fn new(address: &str, content: [u8; 32]) -> Self {
+        Self::with_content(address, Ok(content))
+    }
+
+    /// A session with the server at `address` whose content hash may have
+    /// failed to compute. When `content` is `Err(problem)`, the real error
+    /// is surfaced in [`ClientSession::status`] and no hello is sent until
+    /// readable content is supplied via [`ClientSession::set_content_result`].
+    #[must_use]
+    pub fn with_content(address: &str, content: Result<[u8; 32], String>) -> Self {
         let parsed = parse_address(address);
         let address = address.to_owned();
-        let mut session =
-            Self::with_connector(move |now_ms| crate::connect(&address, now_ms), content);
+        let mut session = Self::with_connector_content(
+            move |now_ms| crate::connect(&address, now_ms),
+            content,
+        );
         if let Err(reason) = parsed {
+            session.valid_address = false;
             session.status = ClientStatus::NotConnected { reason };
             session.retry_ms = None;
         }
@@ -199,12 +217,31 @@ impl ClientSession {
         connect: impl FnMut(u64) -> Result<Connection, String> + 'static,
         content: [u8; 32],
     ) -> Self {
+        Self::with_connector_content(connect, Ok(content))
+    }
+
+    /// [`ClientSession::with_connector`], accepting a fallible content hash.
+    #[must_use]
+    pub fn with_connector_content(
+        connect: impl FnMut(u64) -> Result<Connection, String> + 'static,
+        content: Result<[u8; 32], String>,
+    ) -> Self {
+        let (status, retry_ms) = match &content {
+            Ok(_) => (ClientStatus::Connecting, Some(0)),
+            Err(problem) => (
+                ClientStatus::NotConnected {
+                    reason: truncate_reason(content_error_reason(problem)),
+                },
+                None,
+            ),
+        };
         Self {
             connect: Box::new(connect),
             content,
+            valid_address: true,
             link: None,
-            status: ClientStatus::Connecting,
-            retry_ms: Some(0),
+            status,
+            retry_ms,
             reloaded: false,
         }
     }
@@ -213,8 +250,30 @@ impl ClientSession {
     /// next hello. A world that then waits for a snapshot asks for one at
     /// the next [`ClientSession::receive`].
     pub fn set_content(&mut self, content: [u8; 32]) {
+        self.set_content_result(Ok(content));
+    }
+
+    /// After a reload: update the content hash, or record the error that
+    /// prevented computing it.
+    pub fn set_content_result(&mut self, content: Result<[u8; 32], String>) {
         self.content = content;
         self.reloaded = true;
+        if self.link.is_none() && self.valid_address {
+            match &self.content {
+                Ok(_) => {
+                    if self.retry_ms.is_none() {
+                        self.status = ClientStatus::Connecting;
+                        self.retry_ms = Some(0);
+                    }
+                }
+                Err(problem) => {
+                    self.status = ClientStatus::NotConnected {
+                        reason: truncate_reason(content_error_reason(problem)),
+                    };
+                    self.retry_ms = None;
+                }
+            }
+        }
     }
 
     #[must_use]
@@ -226,7 +285,10 @@ impl ClientSession {
     /// and apply it to `world`, a client world, and flush.
     pub fn receive(&mut self, world: &mut World, now_ms: u64) {
         let reloaded = std::mem::take(&mut self.reloaded);
-        if self.link.is_none() && self.retry_ms.is_some_and(|at| now_ms >= at) {
+        if self.link.is_none()
+            && self.content.is_ok()
+            && self.retry_ms.is_some_and(|at| now_ms >= at)
+        {
             match (self.connect)(now_ms) {
                 Ok(io) => self.link = Some(Link::new(io)),
                 Err(reason) => return self.fail(reason, now_ms),
@@ -237,7 +299,7 @@ impl ClientSession {
         };
         let mut failure = None;
         for event in link.io.poll(now_ms) {
-            if let Err(reason) = link.handle(world, self.content, event, now_ms) {
+            if let Err(reason) = link.handle(world, &self.content, event, now_ms) {
                 failure = Some(reason);
                 break;
             }
@@ -284,17 +346,34 @@ impl ClientSession {
     }
 
     /// End the connection, say why, and try again later.
-    fn fail(&mut self, mut reason: String, now_ms: u64) {
+    fn fail(&mut self, reason: String, now_ms: u64) {
         if let Some(mut link) = self.link.take() {
             link.io.disconnect(now_ms);
         }
-        if let Some((cut, _)) = reason.char_indices().nth(REASON_CHARS) {
-            reason.truncate(cut);
-            reason.push('…');
+        if let Err(problem) = &self.content {
+            self.status = ClientStatus::NotConnected {
+                reason: truncate_reason(content_error_reason(problem)),
+            };
+            self.retry_ms = None;
+            return;
         }
-        self.status = ClientStatus::NotConnected { reason };
+        self.status = ClientStatus::NotConnected {
+            reason: truncate_reason(reason),
+        };
         self.retry_ms = Some(now_ms + RETRY_MS);
     }
+}
+
+fn content_error_reason(problem: &str) -> String {
+    format!("Cannot read this game's files: {problem}")
+}
+
+fn truncate_reason(mut reason: String) -> String {
+    if let Some((cut, _)) = reason.char_indices().nth(REASON_CHARS) {
+        reason.truncate(cut);
+        reason.push('…');
+    }
+    reason
 }
 
 fn denied(reason: DenyReason) -> &'static str {

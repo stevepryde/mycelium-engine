@@ -3,7 +3,7 @@
 mod common;
 
 use common::fixture;
-use mycelium_core::wire::{ActionInput, ClientMessage, ServerMessage};
+use mycelium_core::wire::{ActionInput, ClientMessage, MAX_INPUT_ACTIONS, ServerMessage};
 use mycelium_core::{
     ContentSource, DiskSource, MemorySource, PlayerId, content_hash, pack_bundle, unpack_bundle,
 };
@@ -141,6 +141,31 @@ fn bytes_that_are_not_a_message_are_refused() {
     assert!(ServerMessage::decode(&[1, 0xff, 0xff, 0xff, 0xff, 0x1f]).is_err());
     assert!(ClientMessage::decode(&[2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]).is_err());
     assert!(ServerMessage::decode(&[2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]).is_err());
+}
+
+#[test]
+fn input_messages_exceeding_max_actions_are_rejected() {
+    let make = |n: usize| {
+        ClientMessage::Input(
+            (0..n)
+                .map(|i| ActionInput {
+                    action: format!("a{i}"),
+                    held: true,
+                    value: 1.0,
+                })
+                .collect(),
+        )
+    };
+
+    let at_limit = make(MAX_INPUT_ACTIONS);
+    assert_eq!(ClientMessage::decode(&at_limit.encode()), Ok(at_limit));
+
+    let over_limit = make(MAX_INPUT_ACTIONS + 1);
+    let err = ClientMessage::decode(&over_limit.encode()).expect_err("oversized input refused");
+    assert!(
+        err.contains(&MAX_INPUT_ACTIONS.to_string()),
+        "expected bound in error: {err}"
+    );
 }
 
 /// D-40: the content hash is of what a bundle ships. A content directory,

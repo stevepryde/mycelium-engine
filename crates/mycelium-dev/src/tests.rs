@@ -400,3 +400,183 @@ fn validate_process_name_enforces_safe_identifier_rules() {
         assert!(validate_process_name(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn watch_detects_same_size_rewrite_with_identical_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("game/same.ron");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "aaaa").unwrap();
+    let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    let before = crate::watch::scan(dir.path());
+    // Rewrite with the exact same byte length and restore the identical mtime.
+    std::fs::write(&file, "bbbb").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), 4);
+    assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+
+    let after = crate::watch::scan(dir.path());
+    assert_eq!(
+        crate::watch::changed(&before, &after),
+        vec!["game/same.ron".to_string()]
+    );
+}
+
+#[test]
+fn run_tests_gets_dedicated_longer_timeout() {
+    use crate::host::call_timeout;
+    assert_eq!(call_timeout("step"), Duration::from_secs(120));
+    assert_eq!(call_timeout("run_tests"), Duration::from_secs(600));
+    assert!(call_timeout("run_tests") > call_timeout("describe_game"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_listener_uses_deterministic_port_and_adopts_reconnecting_native_process() {
+    // Pick a free consecutive pair outside the OS ephemeral port range so
+    // parallel tests binding port 0 cannot steal `mcp_port + 1`.
+    let (mcp_port, control_port) = {
+        let mut found = None;
+        for port in (28_100u16..29_900u16).step_by(2) {
+            let Ok(a) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await else {
+                continue;
+            };
+            let Ok(b) = tokio::net::TcpListener::bind(("127.0.0.1", port + 1)).await else {
+                continue;
+            };
+            drop(b);
+            drop(a);
+            found = Some((port, port + 1));
+            break;
+        }
+        found.expect("a free consecutive port pair")
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("myce.ron"),
+        format!(
+            r#"(mcp_port: {mcp_port}, roles: {{ "standalone": (package: "game") }})"#,
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("game")).unwrap();
+    let expected_data_dir = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".mycelium/data/standalone-1");
+    std::fs::create_dir_all(&expected_data_dir).unwrap();
+
+    // First host binds mcp_port and mcp_port + 1 deterministically.
+    let (dev, host) = crate::serve(dir.path()).await.unwrap();
+    assert_eq!(dev.mcp_addr.port(), mcp_port);
+    assert_eq!(dev.control_addr.port(), control_port);
+
+    // A surviving native process reconnects with an id not yet in procs.by_id:
+    // host adopts it with role, pid, data_dir, and forwards tools to it.
+    let url = format!("ws://{}", dev.control_addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let my_pid = std::process::id();
+    let hello = GameMessage::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        engine_version: ENGINE_VERSION.into(),
+        process_id: Some("standalone-1".into()),
+        role: "standalone".into(),
+        pid: Some(my_pid),
+        name: "Survivor".into(),
+    });
+    ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut ws).await, Some(HostMessage::Welcome));
+
+    let listed = host.list();
+    let proc_info = &listed["processes"][0];
+    assert_eq!(proc_info["id"], "standalone-1", "{proc_info}");
+    assert_eq!(proc_info["role"], "standalone", "{proc_info}");
+    assert_eq!(proc_info["state"], "running", "{proc_info}");
+    assert_eq!(proc_info["pid"], my_pid, "{proc_info}");
+    assert_eq!(proc_info["connected"], true, "{proc_info}");
+    assert_eq!(
+        proc_info["data_dir"],
+        expected_data_dir.to_string_lossy().as_ref(),
+        "{proc_info}"
+    );
+
+    // An impostor with a different pid for the same already-tracked id is still refused!
+    let (mut impostor, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let bad_hello = GameMessage::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        engine_version: ENGINE_VERSION.into(),
+        process_id: Some("standalone-1".into()),
+        role: "standalone".into(),
+        pid: Some(my_pid.wrapping_add(1)),
+        name: "Impostor".into(),
+    });
+    impostor
+        .send(Message::text(serde_json::to_string(&bad_hello).unwrap()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut impostor).await,
+        Some(HostMessage::Refused { .. })
+    ));
+
+    // Tools forward to the adopted process cleanly.
+    let call = tokio::spawn({
+        let host = host.clone();
+        async move { host.forward("standalone-1", "describe_game", json!({})).await }
+    });
+    let Some(HostMessage::Request { id, tool, .. }) = next(&mut ws).await else {
+        panic!("expected request on adopted process");
+    };
+    assert_eq!(tool, "describe_game");
+    let content = vec![Content::Text {
+        text: "survived restart".into(),
+    }];
+    let resp = GameMessage::Response {
+        id,
+        outcome: ToolOutcome::Ok {
+            content: content.clone(),
+        },
+    };
+    ws.send(Message::text(serde_json::to_string(&resp).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(call.await.unwrap(), Ok(ToolOutcome::Ok { content }));
+
+    // Stopping the adopted process sends HostMessage::Shutdown and marks it exited.
+    let stop_task = tokio::spawn({
+        let host = host.clone();
+        async move { host.stop("standalone-1").await.unwrap() }
+    });
+    assert_eq!(next(&mut ws).await, Some(HostMessage::Shutdown));
+    drop(ws);
+    let stopped = stop_task.await.unwrap();
+    assert_eq!(stopped["state"], "exited", "{stopped}");
+
+    // Fallback when control_port (mcp_port + 1) is occupied: binds an ephemeral port.
+    drop(dev);
+    // Allow aborted listener task a brief moment to release sockets.
+    let blocker = loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", control_port)).await {
+            Ok(listener) => break listener,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    let (dev2, _host2) = loop {
+        match crate::serve(dir.path()).await {
+            Ok(pair) => break pair,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    assert_eq!(dev2.mcp_addr.port(), mcp_port);
+    assert_ne!(dev2.control_addr.port(), control_port);
+    drop(blocker);
+}

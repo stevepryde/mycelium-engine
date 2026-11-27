@@ -110,7 +110,7 @@ async fn connection(mut ws: WebSocketStream<TcpStream>, host: Arc<Host>, conn: u
         pending: HashMap::new(),
     };
     // Queues the welcome, and a page's files, ahead of anything else.
-    if let Err(reason) = host.attach(&id, hello.pid, link) {
+    if let Err(reason) = host.attach(&id, &hello.role, hello.pid, link) {
         send(&mut ws, &HostMessage::Refused { reason }).await;
         return;
     }

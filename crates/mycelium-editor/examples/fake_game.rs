@@ -50,6 +50,10 @@ fn main() {
                         format!("files_changed: {}", paths.join(", ")),
                     );
                 }
+                Event::Shutdown => {
+                    println!("fake game shutting down");
+                    return;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(16));

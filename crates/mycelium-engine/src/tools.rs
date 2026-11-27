@@ -359,6 +359,18 @@ impl Process {
     /// tools that follow it are answered.
     pub(crate) fn next_event(&mut self) -> Option<Event> {
         if self.tools.stepping.is_some() || self.tools.playing.is_some() {
+            if let Some(index) = self
+                .tools
+                .inbox
+                .iter()
+                .position(|event| matches!(event, Event::Shutdown))
+            {
+                self.tools.stepping = None;
+                if let Some(mut run) = self.tools.playing.take() {
+                    run.script.release_actions(&mut self.world);
+                }
+                return self.tools.inbox.remove(index);
+            }
             return None;
         }
         self.tools.inbox.pop_front()
