@@ -103,6 +103,7 @@ impl World {
     /// state applied since the last step, the local player's action events
     /// and `tick`. It advances nothing: the tick is the server's.
     pub fn step(&mut self) {
+        self.sound_cues.clear();
         let authority = self.role.is_authority();
         if authority {
             self.state.tick += 1;
@@ -427,12 +428,15 @@ impl World {
                         }
                     }
                     for (name, values) in returned.components {
-                        if name == TRANSFORM {
-                            dirty_2d = true;
-                        } else if name == TRANSFORM3D {
-                            dirty_3d = true;
-                        } else if name == COLLIDER3D || name == WALK_SURFACE {
-                            dirty_spatial3d = true;
+                        let changed = entity.components.get(&name) != Some(&values);
+                        if changed {
+                            if name == TRANSFORM {
+                                dirty_2d = true;
+                            } else if name == TRANSFORM3D {
+                                dirty_3d = true;
+                            } else if name == COLLIDER3D || name == WALK_SURFACE {
+                                dirty_spatial3d = true;
+                            }
                         }
                         if entity.components.insert(name, values).is_none() {
                             added_component = true;

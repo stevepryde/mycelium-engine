@@ -647,4 +647,77 @@ pub fn answer_math_check(me, params) {
     ] {
         assert!(world.eval(bad).is_err(), "`{bad}` should have failed");
     }
+
+    // Floating-point drift slightly outside [-1, 1] is clamped cleanly for acos/asin.
+    let clamped = world
+        .eval("[acos(1.0000000000000002), asin(-1.0000000000000002)]")
+        .unwrap()
+        .value;
+    assert!((clamped[0].as_f64().unwrap() - 0.0).abs() < 1e-12);
+    assert!((clamped[1].as_f64().unwrap() + std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+}
+
+#[test]
+fn persistent_runtime_spawned_and_unnamed_scene_children_survive_without_duplication() {
+    let files = source(&[
+        ("game.ron", r#"(start_scene: "room")"#),
+        ("tag.component.ron", "(fields: (val: (type: Int, default: 0)))"),
+        (
+            "keeper.prefab.ron",
+            r#"(name: "keeper", persistent: true, components: (tag: (val: 42)))"#,
+        ),
+        (
+            "room.prefab.ron",
+            r#"(
+                children: [
+                    (persistent: true, components: (tag: (val: 7))),
+                ],
+            )"#,
+        ),
+    ]);
+    let mut world = World::new(1);
+    assert!(world.load_project(&files));
+    assert_eq!(world.drain_diagnostics(), []);
+
+    let scene = world.scene().unwrap();
+    let keeper = world.spawn("keeper", Some(scene)).unwrap();
+    assert_eq!(world.parent(keeper), Some(world.root()));
+
+    // Reloading the scene twice must keep the runtime-spawned keeper AND avoid duplicating the unnamed persistent child.
+    world.load_scene("room").unwrap();
+    world.load_scene("room").unwrap();
+
+    assert_eq!(world.singleton("keeper"), Some(keeper));
+    assert_eq!(world.field(keeper, "tag", "val"), Some(&Value::Int(42)));
+    let unnamed_count = world
+        .entities_with(&["tag"])
+        .filter(|&id| world.entity_name(id).is_empty())
+        .count();
+    assert_eq!(unnamed_count, 1, "unnamed persistent child must not duplicate on load_scene");
+}
+
+#[test]
+fn shadowing_a_host_function_reports_a_load_time_diagnostic() {
+    let files = source(&[
+        ("game.ron", r#"(start_scene: "room")"#),
+        ("room.prefab.ron", r#"(children: [(behaviours: ["bad"])])"#),
+        (
+            "bad.behaviour.nybl",
+            r#"
+fn distance(ax, az, bx, bz) {
+    return ((bx - ax) * (bx - ax) + (bz - az) * (bz - az)).sqrt()
+}
+pub fn on_tick(me, event) { return me }
+"#,
+        ),
+    ]);
+    let mut world = World::new(1);
+    assert!(!world.load_project(&files));
+    let diags = world.drain_diagnostics();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message.contains("distance") && d.message.contains("host function")),
+        "expected host shadowing diagnostic, got {diags:?}"
+    );
 }

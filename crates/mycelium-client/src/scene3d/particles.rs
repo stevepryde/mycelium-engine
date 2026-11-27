@@ -119,11 +119,12 @@ impl ParticleSystem3d {
                         visible: emitter.visible,
                         seen_this_frame: true,
                     });
-                    (state, emitter.burst > 0)
+                    (state, emitter.active && emitter.burst > 0)
                 }
                 Entry::Occupied(entry) => {
                     let state = entry.into_mut();
-                    let burst_retriggered = emitter.burst > 0
+                    let burst_retriggered = emitter.active
+                        && emitter.burst > 0
                         && (emitter.burst != state.last_burst
                             || (!state.was_active && emitter.active));
                     state.last_burst = emitter.burst;

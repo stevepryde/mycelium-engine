@@ -777,3 +777,35 @@ fn broadphase_handles_200_colliders_and_surfaces_deterministically() {
         assert_eq!(moved.blocker, Some(pillars[i]));
     }
 }
+
+#[test]
+fn ground_height_matches_raycast3d_on_pitched_box_and_ramp() {
+    let pitch = 20.0_f64.to_radians();
+    let mut world = load_clean(&[(
+        "slope.prefab.ron",
+        &format!(
+            r#"(
+                children: [
+                    (name: "pitched_box", components: (
+                        transform3d: (position: (0.0, 0.0, 0.0), rotation: ({pitch}, 0.0, 0.0)),
+                        walk_surface: (shape: "box", size: (6.0, 0.2, 12.0)),
+                    )),
+                ],
+            )"#
+        ),
+    )]);
+    world.load_scene("slope").unwrap();
+
+    for z in [-4.5_f64, -2.0, 0.0, 2.0, 4.5] {
+        let ray = world.raycast3d((0.0, 10.0, z), (0.0, -1.0, 0.0), 20.0, 1);
+        assert!(ray.hit, "ray should hit pitched box at z={z}");
+        let ground = world.ground_height(0.0, 10.0, z, 0.1, 1.0);
+        assert!(ground.supported, "ground_height should support z={z}");
+        assert!(
+            approx(ground.y, ray.point.1, 1e-4),
+            "at z={z}: ground_height y={} != raycast3d y={}",
+            ground.y,
+            ray.point.1
+        );
+    }
+}

@@ -367,6 +367,22 @@ impl TransformCache {
     }
 }
 
+fn subtree_has_spatial3d(state: &State, id: EntityId) -> bool {
+    let mut stack = vec![id];
+    while let Some(curr) = stack.pop() {
+        let Some(entity) = state.entities.get(&curr) else {
+            continue;
+        };
+        if entity.components.contains_key(COLLIDER3D)
+            || entity.components.contains_key(WALK_SURFACE)
+        {
+            return true;
+        }
+        stack.extend(entity.children.iter().copied());
+    }
+    false
+}
+
 impl WorldCaches {
     pub(crate) fn invalidate_all(&mut self) {
         self.names_dirty = true;
@@ -388,7 +404,9 @@ impl WorldCaches {
 
     pub(crate) fn mark_transform_3d_dirty(&mut self, state: &State, id: EntityId) {
         self.transforms.mark_3d_dirty(state, id);
-        self.spatial3d.mark_dirty();
+        if subtree_has_spatial3d(state, id) {
+            self.spatial3d.mark_dirty();
+        }
     }
 
     pub(crate) fn mark_spatial3d_dirty(&mut self) {
@@ -1077,7 +1095,11 @@ impl World {
             .components
             .get_mut(component)
             .ok_or_else(|| format!("entity {id} has no `{component}`"))?;
+        let changed = values[index] != value;
         values[index] = value;
+        if !changed {
+            return Ok(());
+        }
         if component == TRANSFORM {
             self.caches
                 .borrow_mut()
@@ -1377,8 +1399,20 @@ impl World {
         overrides: &Overrides,
         cause: Option<Cause<'_>>,
     ) {
-        self.state.insert(id, parent);
-        self.build_onto(id, prefab, overrides, cause);
+        let effective_parent = if self
+            .defs
+            .prefabs
+            .get(prefab)
+            .and_then(|def| expand(&self.defs, &def.name))
+            .is_some_and(|(authored, _)| authored.persistent)
+        {
+            Some(self.state.root)
+        } else {
+            parent
+        };
+        self.state.insert(id, effective_parent);
+        let root = self.state.root;
+        self.build_onto_inner(id, prefab, overrides, cause, Some(root));
     }
 
     /// As [`Self::build`], for an entity that already exists.
@@ -1555,6 +1589,19 @@ impl State {
         })
     }
 
+    fn has_live_persistent_unnamed(&self, prefab: Option<&str>, path: &[u32]) -> bool {
+        self.entities.values().any(|entity| {
+            !entity.removing
+                && entity.persistent
+                && entity.name.is_none()
+                && entity.prefab.as_deref() == prefab
+                && entity
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.path.as_slice() == path)
+        })
+    }
+
     /// Make `id` the entity `authored` describes, creating its children
     /// below it. Every entity created is added to `created`, parent before
     /// child. When `hoist_persistent_to` is `Some(root)`, `persistent: true`
@@ -1586,8 +1633,12 @@ impl State {
             if child.persistent
                 && let Some(persist_parent) = hoist_persistent_to
             {
-                if let Some(ref name) = child.name
-                    && self.has_live_persistent(name)
+                let child_path = origin.child(index);
+                if let Some(ref name) = child.name {
+                    if self.has_live_persistent(name) {
+                        continue;
+                    }
+                } else if self.has_live_persistent_unnamed(child.prefab.as_deref(), &child_path.path)
                 {
                     continue;
                 }
@@ -1597,10 +1648,10 @@ impl State {
                 let child_origin = if child.prefab.is_some() {
                     Origin {
                         root: child_id,
-                        path: Vec::new(),
+                        path: child_path.path,
                     }
                 } else {
-                    origin.child(index)
+                    child_path
                 };
                 self.instantiate(child_id, child, &child_origin, created, None);
             } else {

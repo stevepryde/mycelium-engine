@@ -400,3 +400,30 @@ pub fn on_tick(me, event) {
     assert!(world.eval(r#"play_sound_at("a.wav", vec2(1, 2), 10.0, 1.0)"#).is_err());
     assert!(world.drain_sound_cues().is_empty());
 }
+
+#[test]
+fn sound_cues_do_not_accumulate_unbounded_across_headless_steps() {
+    let files = source(&[
+        ("game.ron", r#"(start_scene: "stage")"#),
+        (
+            "stage.prefab.ron",
+            r#"(children: [(name: "tick_sfx", behaviours: ["tick_sfx"])])"#,
+        ),
+        (
+            "tick_sfx.behaviour.nybl",
+            r#"
+pub fn on_tick(me, event) {
+    play_sound("audio/ping.wav", 0.5)
+    return me
+}
+"#,
+        ),
+    ]);
+    let mut world = World::new(1);
+    assert!(world.load_project(&files));
+    for _ in 0..200 {
+        world.step();
+    }
+    let cues = world.drain_sound_cues();
+    assert_eq!(cues.len(), 1, "only the most recent step's cues should remain");
+}

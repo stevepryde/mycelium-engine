@@ -660,6 +660,15 @@ impl Script {
                         "top-level `let {name}` is not allowed in a behaviour: use components for entity state or `export_var` for state shared by this behaviour. Use `const` for a constant"
                     ),
                 ));
+            } else if let StmtKind::FnDecl { name: fn_name, .. } = &statement.kind
+                && HOST_API.iter().any(|host_fn| host_fn.name == fn_name)
+            {
+                problems.push(at(
+                    Some(statement.line),
+                    format!(
+                        "`fn {fn_name}` conflicts with the engine host function `{fn_name}` (host functions take precedence over script functions); rename this helper"
+                    ),
+                ));
             }
         }
         let lines = wiring::public_functions(&statements);
@@ -2328,18 +2337,18 @@ fn dispatch_pure_math(
         "asin" => {
             arity(1)?;
             let x = finite(0)?;
-            if !(-1.0..=1.0).contains(&x) {
+            if !(-1.0 - 1e-6..=1.0 + 1e-6).contains(&x) {
                 return Err(format!("asin: input {x} is outside [-1, 1]"));
             }
-            Nv::Number(check_finite(x.asin(), name)?)
+            Nv::Number(check_finite(x.clamp(-1.0, 1.0).asin(), name)?)
         }
         "acos" => {
             arity(1)?;
             let x = finite(0)?;
-            if !(-1.0..=1.0).contains(&x) {
+            if !(-1.0 - 1e-6..=1.0 + 1e-6).contains(&x) {
                 return Err(format!("acos: input {x} is outside [-1, 1]"));
             }
-            Nv::Number(check_finite(x.acos(), name)?)
+            Nv::Number(check_finite(x.clamp(-1.0, 1.0).acos(), name)?)
         }
         "atan" => {
             arity(1)?;

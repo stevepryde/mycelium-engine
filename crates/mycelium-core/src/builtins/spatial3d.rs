@@ -235,7 +235,6 @@ enum WalkSurfaceKind {
         inv_mat: Mat4,
         normal_mat: Mat4,
         local_half: Vec3,
-        scale_xz: (f32, f32),
         world_normal: Vec3,
     },
     /// Horizontal circular disc / cylindrical pad.
@@ -252,7 +251,6 @@ enum WalkSurfaceKind {
         local_half_x: f32,
         local_half_z: f32,
         local_thickness: f32,
-        scale_xz: (f32, f32),
         local_normal: Vec3,
         world_normal: Vec3,
     },
@@ -286,25 +284,29 @@ impl WalkSurfaceEntry {
                 box_mat,
                 inv_mat,
                 local_half,
-                scale_xz: (sx, sz),
                 world_normal,
                 ..
             } => {
-                let center = box_mat.w_axis.truncate();
-                let rel = Vec3::new((x - f64::from(center.x)) as f32, 0.0, (z - f64::from(center.z)) as f32);
-                let local = inv_mat.transform_vector3(rel);
-                let hx = local_half.x * sx;
-                let hz = local_half.z * sz;
-                let ux = local.x * sx;
-                let uz = local.z * sz;
-                let dx = (f64::from(ux.abs()) - f64::from(hx)).max(0.0);
-                let dz = (f64::from(uz.abs()) - f64::from(hz)).max(0.0);
-                if dx * dx + dz * dz > r * r {
+                // Solve the exact intersection of the world vertical line (x, t, z)
+                // with the box's local top face plane y = local_half.y.
+                let o = inv_mat.transform_point3(Vec3::new(x as f32, 0.0, z as f32));
+                let d = inv_mat.transform_vector3(Vec3::Y);
+                if world_normal.y <= 1e-4 || d.y.abs() <= 1e-6 {
                     return None;
                 }
-                let cx = if sx > 1e-6 { ux.clamp(-hx, hx) / sx } else { 0.0 };
-                let cz = if sz > 1e-6 { uz.clamp(-hz, hz) / sz } else { 0.0 };
+                let t = (local_half.y - o.y) / d.y;
+                let p = o + d * t;
+                let cx = p.x.clamp(-local_half.x, local_half.x);
+                let cz = p.z.clamp(-local_half.z, local_half.z);
                 let wp = box_mat.transform_point3(Vec3::new(cx, local_half.y, cz));
+                let inside = p.x.abs() <= local_half.x + 1e-5 && p.z.abs() <= local_half.z + 1e-5;
+                if !inside {
+                    let dx = x - f64::from(wp.x);
+                    let dz = z - f64::from(wp.z);
+                    if dx * dx + dz * dz > r * r {
+                        return None;
+                    }
+                }
                 Some((f64::from(wp.y), world_normal))
             }
             WalkSurfaceKind::Circle {
@@ -326,27 +328,33 @@ impl WalkSurfaceEntry {
                 inv_mat,
                 local_half_x,
                 local_half_z,
-                scale_xz: (sx, sz),
                 local_normal,
                 world_normal,
                 ..
             } => {
-                let center = box_mat.w_axis.truncate();
-                let rel = Vec3::new((x - f64::from(center.x)) as f32, 0.0, (z - f64::from(center.z)) as f32);
-                let local = inv_mat.transform_vector3(rel);
-                let hx = local_half_x * sx;
-                let hz = local_half_z * sz;
-                let ux = local.x * sx;
-                let uz = local.z * sz;
-                let dx = (f64::from(ux.abs()) - f64::from(hx)).max(0.0);
-                let dz = (f64::from(uz.abs()) - f64::from(hz)).max(0.0);
-                if dx * dx + dz * dz > r * r {
+                // Solve the exact intersection of the world vertical line (x, t, z)
+                // with the ramp's local plane dot(local_normal, L(t)) = 0.
+                let o = inv_mat.transform_point3(Vec3::new(x as f32, 0.0, z as f32));
+                let d = inv_mat.transform_vector3(Vec3::Y);
+                let denom = local_normal.dot(d);
+                if world_normal.y <= 1e-4 || denom.abs() <= 1e-6 || local_normal.y.abs() <= 1e-6 {
                     return None;
                 }
-                let cx = if sx > 1e-6 { ux.clamp(-hx, hx) / sx } else { 0.0 };
-                let cz = if sz > 1e-6 { uz.clamp(-hz, hz) / sz } else { 0.0 };
+                let t = -local_normal.dot(o) / denom;
+                let p = o + d * t;
+                let cx = p.x.clamp(-local_half_x, local_half_x);
+                let cz = p.z.clamp(-local_half_z, local_half_z);
                 let cy = -(local_normal.x * cx + local_normal.z * cz) / local_normal.y;
                 let wp = box_mat.transform_point3(Vec3::new(cx, cy, cz));
+                let inside =
+                    p.x.abs() <= local_half_x + 1e-5 && p.z.abs() <= local_half_z + 1e-5;
+                if !inside {
+                    let dx = x - f64::from(wp.x);
+                    let dz = z - f64::from(wp.z);
+                    if dx * dx + dz * dz > r * r {
+                        return None;
+                    }
+                }
                 Some((f64::from(wp.y), world_normal))
             }
         }
@@ -1142,7 +1150,6 @@ fn build_walk_surface(
                         inv_mat,
                         normal_mat,
                         local_half: Vec3::new(lhx, lhy, lhz),
-                        scale_xz: (sx, sz),
                         world_normal,
                     },
                     Shape::Convex(Convex::hull(&corners, Quat::IDENTITY)),
@@ -1214,7 +1221,6 @@ fn build_walk_surface(
                     local_half_x: lhx,
                     local_half_z: lhz,
                     local_thickness,
-                    scale_xz: (sx, sz),
                     local_normal,
                     world_normal,
                 },
