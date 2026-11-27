@@ -43,6 +43,7 @@ pub mod wire;
 mod wiring;
 mod world;
 
+pub use builtins::motion::Contact2d;
 pub use builtins::spatial3d::{
     COLLIDER3D, GroundHit, MoveCapsuleResult, Raycast3dHit, WALK_SURFACE,
 };

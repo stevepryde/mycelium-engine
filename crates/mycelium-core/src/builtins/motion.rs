@@ -4,8 +4,22 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::shapes::{self, Body, Shape, V};
 use crate::{EntityId, FieldType, RecordDef, System, Target, Value, World};
+
+/// One current 2D contact after the latest movement step.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Contact2d {
+    /// The other entity in contact.
+    pub other: EntityId,
+    /// Unit normal pointing from `other` towards this entity (e.g. `(0.0, -1.0)` when standing on a floor).
+    pub normal: (f64, f64),
+    /// Whether `other`'s collider is a trigger.
+    pub trigger: bool,
+}
 
 pub(crate) const MOTION: &str = "motion";
 pub(crate) const COLLIDER: &str = "collider";
@@ -96,7 +110,59 @@ impl System for Movement {
             move_entity(world, id, dt, &mut contacts);
         }
         update_touching(world, &contacts);
+        update_resting_contacts(world);
     }
+}
+
+fn clean_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+/// Recompute current post-movement 2D contacts for every enabled collider pair
+/// where at least one entity has `motion`.
+fn update_resting_contacts(world: &mut World) {
+    let all: Vec<(EntityId, Collider, bool)> = world
+        .entities_with(&[COLLIDER, "transform"])
+        .filter(|id| world.effective_enabled(*id))
+        .filter_map(|id| {
+            let col = collider(world, id)?;
+            let has_motion = world.component(id, MOTION).is_some();
+            Some((id, col, has_motion))
+        })
+        .collect();
+
+    let mut resting: BTreeMap<EntityId, Vec<Contact2d>> = BTreeMap::new();
+    for &(id_a, col_a, has_motion_a) in &all {
+        if !has_motion_a {
+            continue;
+        }
+        for &(id_b, col_b, has_motion_b) in &all {
+            if id_b == id_a || (has_motion_b && id_b < id_a) {
+                continue;
+            }
+            let (low, low_col, high, high_col) = if id_a < id_b {
+                (id_a, col_a, id_b, col_b)
+            } else {
+                (id_b, col_b, id_a, col_a)
+            };
+            if let Some(normal) = shapes::resting_contact(&low_col.body, &high_col.body, TOUCH) {
+                resting.entry(low).or_default().push(Contact2d {
+                    other: high,
+                    normal: (clean_zero(normal.x), clean_zero(normal.y)),
+                    trigger: high_col.trigger,
+                });
+                resting.entry(high).or_default().push(Contact2d {
+                    other: low,
+                    normal: (clean_zero(-normal.x), clean_zero(-normal.y)),
+                    trigger: low_col.trigger,
+                });
+            }
+        }
+    }
+    for list in resting.values_mut() {
+        list.sort_by_key(|contact| contact.other);
+    }
+    world.state.contacts = resting;
 }
 
 fn move_entity(world: &mut World, id: EntityId, dt: f64, contacts: &mut Contacts) {

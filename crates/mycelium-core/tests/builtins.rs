@@ -5,7 +5,7 @@
 
 mod common;
 
-use mycelium_core::{DiskSource, EntityId, EntityInfo, Target, Value, World};
+use mycelium_core::{Contact2d, DiskSource, EntityId, EntityInfo, Target, Value, World, run_tests};
 
 const DT: f64 = 1.0 / 60.0;
 const CLOSE: f64 = 1e-9;
@@ -604,4 +604,429 @@ fn drawing_visibility_material_override_and_particles3d_schemas_snapshot_reload_
         .apply_snapshot(&server.replication_snapshot())
         .unwrap();
     assert_eq!(common::replicated(&client), common::replicated(&server));
+}
+
+/// Issue #49: Headless platformer acceptance test.
+/// A courier lands on a floor, walks horizontally along it, walks off the ledge
+/// (losing support on the very step its feet clear the floor), slides against a
+/// vertical wall while falling, rests in a floor+wall corner alongside a trigger
+/// and a diagonal corner tile, and queries `contacts(id)` from a Nybl behaviour,
+/// an ask handler, `eval`, and a game test.
+#[test]
+fn platformer_contact_normals_distinguish_floor_ledge_wall_corner_and_triggers() {
+    let files = common::source(&[
+        (
+            "courier.component.ron",
+            r#"(fields: (
+                grounded: (type: Bool),
+                wall_dir: (type: Float),
+                contact_count: (type: Int),
+                trigger_hits: (type: Int),
+            ))"#,
+        ),
+        (
+            "support_state.ask.ron",
+            r#"(answer: (type: Str, default: "none"))"#,
+        ),
+        (
+            "courier.behaviour.nybl",
+            r#"components("transform", "motion", "courier")
+
+pub fn on_tick(me, event) {
+    let cs = contacts(me.id)
+    let grounded = false
+    let wall_dir = 0.0
+    let triggers = 0
+    for c in cs {
+        if c.trigger {
+            triggers += 1
+        } else {
+            if c.normal.y < -0.5 {
+                grounded = true
+            }
+            if c.normal.x < -0.5 || c.normal.x > 0.5 {
+                wall_dir = c.normal.x
+            }
+        }
+    }
+    me.courier.grounded = grounded
+    me.courier.wall_dir = wall_dir
+    me.courier.contact_count = cs.len()
+    me.courier.trigger_hits = triggers
+    return me
+}
+
+pub fn answer_support_state(me, params) {
+    let has_floor = false
+    let has_wall = false
+    for c in contacts(me.id) {
+        if !c.trigger {
+            if c.normal.y < -0.5 {
+                has_floor = true
+            }
+            if c.normal.x < -0.5 || c.normal.x > 0.5 {
+                has_wall = true
+            }
+        }
+    }
+    if has_floor && has_wall {
+        return "corner"
+    }
+    if has_floor {
+        return "grounded"
+    }
+    if has_wall {
+        return "wall"
+    }
+    return "air"
+}
+"#,
+        ),
+        (
+            "courier.prefab.ron",
+            r#"(
+                components: (
+                    transform: (position: (0.0, 60.0)),
+                    motion: (velocity: (0.0, 300.0)),
+                    collider: (size: (16.0, 24.0)),
+                    courier: (),
+                ),
+                behaviours: ["courier"],
+            )"#,
+        ),
+        (
+            "solid.prefab.ron",
+            r#"(components: (transform: (), collider: (size: (200.0, 16.0))))"#,
+        ),
+        (
+            "zone.prefab.ron",
+            r#"(components: (transform: (), collider: (size: (24.0, 24.0), trigger: true)))"#,
+        ),
+        (
+            "platformer.test.nybl",
+            r#"pub fn test_contacts_in_game_test() {
+    let floor = spawn("solid", {"transform": {"position": vec2(0.0, 100.0)}})
+    let courier = spawn("courier", {"transform": {"position": vec2(0.0, 60.0)}})
+    step(5)
+    assert_eq(contacts(courier), [{"other": floor, "normal": vec2(0.0, -1.0), "trigger": false}])
+    assert_eq(ask(courier, "support_state"), "grounded")
+}
+"#,
+        ),
+    ]);
+
+    // Verify `contacts(id)` works inside game tests (`.test.nybl`).
+    let report = run_tests(&files, None);
+    assert_eq!(report.problems, []);
+    assert_eq!(report.content, []);
+    assert_eq!(report.tests.len(), 1);
+    assert!(report.tests[0].passed, "{:?}", report.tests[0].failure);
+
+    let mut world = World::new(1);
+    assert!(world.load_project(&files));
+    assert_eq!(world.drain_diagnostics(), []);
+
+    // Floor spans x in [-100, 100], top at y = 92.
+    let floor = world.spawn("solid", None).unwrap();
+    world
+        .set_field(floor, "transform", "position", Value::Vec2(0.0, 100.0))
+        .unwrap();
+
+    // Vertical wall past the ledge: left face at x = 124, spans y in [40, 240].
+    let wall = world.spawn("solid", None).unwrap();
+    world
+        .set_field(wall, "transform", "position", Value::Vec2(132.0, 140.0))
+        .unwrap();
+    world
+        .set_field(wall, "collider", "size", Value::Vec2(16.0, 200.0))
+        .unwrap();
+
+    let courier = world.spawn("courier", None).unwrap();
+
+    // 1. Falling in mid-air (3 steps = 15 units down, still 5 units above floor).
+    for _ in 0..3 {
+        step(&mut world);
+        assert_eq!(world.contacts(courier), &[]);
+    }
+    assert_eq!(
+        world
+            .eval(&format!("ask({}, \"support_state\")", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!("air")
+    );
+
+    // 2. Step 4 lands on the horizontal floor.
+    step(&mut world);
+    assert_eq!(
+        world.contacts(courier),
+        &[Contact2d {
+            other: floor,
+            normal: (0.0, -1.0),
+            trigger: false,
+        }]
+    );
+    assert_eq!(
+        world.contacts(floor),
+        &[Contact2d {
+            other: courier,
+            normal: (0.0, 1.0),
+            trigger: false,
+        }]
+    );
+
+    // Step 5 runs `on_tick` and sees the grounded floor contact.
+    step(&mut world);
+    assert_eq!(
+        world.field(courier, "courier", "grounded"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        world.field(courier, "courier", "wall_dir"),
+        Some(&Value::Float(0.0))
+    );
+    assert_eq!(
+        world.field(courier, "courier", "contact_count"),
+        Some(&Value::Int(1))
+    );
+    assert_eq!(
+        world
+            .eval(&format!("ask({}, \"support_state\")", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!("grounded")
+    );
+    assert_eq!(
+        world
+            .eval(&format!("contacts({})", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!([{
+            "other": floor.0,
+            "normal": {"x": 0.0, "y": -1.0},
+            "trigger": false,
+        }])
+    );
+
+    // 3. Walk horizontally right along the floor while gravity keeps pressing down.
+    world
+        .set_field(courier, "motion", "velocity", Value::Vec2(600.0, 300.0))
+        .unwrap();
+    let mut stepped_off = false;
+    for _ in 0..20 {
+        let was_on_floor = position(&world, courier).0 - 8.0 < 100.0;
+        step(&mut world);
+        let (x, _) = position(&world, courier);
+        if x - 8.0 < 100.0 {
+            assert_eq!(
+                world.contacts(courier),
+                &[Contact2d {
+                    other: floor,
+                    normal: (0.0, -1.0),
+                    trigger: false,
+                }],
+                "still on floor at x={x}"
+            );
+        } else {
+            assert!(was_on_floor, "should cross the ledge in one step");
+            // On the very step the courier's feet clear the ledge, floor support
+            // stops immediately (even though the sweep touched the floor at t=0).
+            assert!(
+                !world.contacts(courier).iter().any(|c| c.other == floor),
+                "floor should no longer be reported after walking off ledge at x={x}: {:?}",
+                world.contacts(courier)
+            );
+            stepped_off = true;
+            break;
+        }
+    }
+    assert!(stepped_off, "courier should have walked off the floor ledge");
+
+    // On the step after clearing the ledge, the script observes airborne state
+    // (not grounded) before reaching the wall.
+    step(&mut world);
+    assert_eq!(
+        world.field(courier, "courier", "grounded"),
+        Some(&Value::Bool(false))
+    );
+
+    // 4. Continue pushing right & falling into the vertical wall at x = 124.
+    let mut hit_wall = false;
+    for _ in 0..10 {
+        step(&mut world);
+        if world
+            .contacts(courier)
+            .iter()
+            .any(|c| c.other == wall && c.normal == (-1.0, 0.0) && !c.trigger)
+        {
+            hit_wall = true;
+            break;
+        }
+    }
+    assert!(hit_wall, "courier should slide against the vertical wall");
+    let y_on_wall = position(&world, courier).1;
+    step(&mut world);
+    assert!(
+        position(&world, courier).1 > y_on_wall,
+        "courier should slide downward along the wall"
+    );
+    assert_eq!(
+        world.contacts(courier),
+        &[Contact2d {
+            other: wall,
+            normal: (-1.0, 0.0),
+            trigger: false,
+        }]
+    );
+    assert_eq!(
+        world.field(courier, "courier", "grounded"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        world.field(courier, "courier", "wall_dir"),
+        Some(&Value::Float(-1.0))
+    );
+    assert_eq!(
+        world
+            .eval(&format!("ask({}, \"support_state\")", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!("wall")
+    );
+
+    // 5. Transition from top of a block onto its side: normal updates to side normal.
+    world
+        .set_field(courier, "transform", "position", Value::Vec2(99.0, 79.99))
+        .unwrap();
+    world
+        .set_field(courier, "motion", "velocity", Value::Vec2(600.0, 300.0))
+        .unwrap();
+    step(&mut world); // Clears right edge of `floor` (x = 109.0 > 108.0).
+    assert!(!world.contacts(courier).iter().any(|c| c.other == floor));
+    world
+        .set_field(courier, "motion", "velocity", Value::Vec2(-300.0, 600.0))
+        .unwrap();
+    step(&mut world); // Falls alongside and presses left into `floor`'s right face.
+    assert_eq!(
+        world.contacts(courier),
+        &[Contact2d {
+            other: floor,
+            normal: (1.0, 0.0),
+            trigger: false,
+        }]
+    );
+
+    // 6. Corner contact (floor + wall simultaneously), diagonal tile ignored,
+    //    and trigger overlap reported with `trigger == true`.
+    let corner_wall = world.spawn("solid", None).unwrap();
+    world
+        .set_field(corner_wall, "transform", "position", Value::Vec2(108.0, 42.0))
+        .unwrap();
+    world
+        .set_field(corner_wall, "collider", "size", Value::Vec2(16.0, 100.0))
+        .unwrap();
+
+    // Diagonal tile sitting right at the inner corner (left=100, top=92).
+    let diag_tile = world.spawn("solid", None).unwrap();
+    world
+        .set_field(diag_tile, "transform", "position", Value::Vec2(108.0, 100.0))
+        .unwrap();
+    world
+        .set_field(diag_tile, "collider", "size", Value::Vec2(16.0, 16.0))
+        .unwrap();
+
+    let zone = world.spawn("zone", None).unwrap();
+    world
+        .set_field(zone, "transform", "position", Value::Vec2(92.0, 80.0))
+        .unwrap();
+
+    world
+        .set_field(courier, "transform", "position", Value::Vec2(85.0, 75.0))
+        .unwrap();
+    world
+        .set_field(courier, "motion", "velocity", Value::Vec2(300.0, 300.0))
+        .unwrap();
+    step(&mut world);
+    step(&mut world);
+
+    let corner_contacts = world.contacts(courier);
+    assert_eq!(corner_contacts.len(), 3, "{corner_contacts:?}");
+    assert_eq!(
+        corner_contacts[0],
+        Contact2d {
+            other: floor,
+            normal: (0.0, -1.0),
+            trigger: false,
+        }
+    );
+    assert_eq!(
+        corner_contacts[1],
+        Contact2d {
+            other: corner_wall,
+            normal: (-1.0, 0.0),
+            trigger: false,
+        }
+    );
+    assert_eq!(corner_contacts[2].other, zone);
+    assert!(corner_contacts[2].trigger);
+    // Diagonal tile must NOT produce a phantom corner contact.
+    assert!(
+        !corner_contacts.iter().any(|c| c.other == diag_tile),
+        "diagonal corner tile should not appear: {corner_contacts:?}"
+    );
+    // Ascending `other` order.
+    assert!(corner_contacts.windows(2).all(|w| w[0].other < w[1].other));
+
+    step(&mut world);
+    assert_eq!(
+        world.field(courier, "courier", "grounded"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        world.field(courier, "courier", "wall_dir"),
+        Some(&Value::Float(-1.0))
+    );
+    assert_eq!(
+        world.field(courier, "courier", "trigger_hits"),
+        Some(&Value::Int(1))
+    );
+    assert_eq!(
+        world
+            .eval(&format!("ask({}, \"support_state\")", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!("corner")
+    );
+
+    // 7. Disabled, removing, and missing entities return empty contacts.
+    world.set_enabled(corner_wall, false).unwrap();
+    assert!(
+        !world
+            .contacts(courier)
+            .iter()
+            .any(|c| c.other == corner_wall)
+    );
+    assert_eq!(world.contacts(corner_wall), &[]);
+
+    world.set_enabled(courier, false).unwrap();
+    assert_eq!(world.contacts(courier), &[]);
+    assert_eq!(
+        world
+            .eval(&format!("contacts({})", courier.0))
+            .unwrap()
+            .value,
+        serde_json::json!([])
+    );
+
+    world.set_enabled(courier, true).unwrap();
+    step(&mut world);
+    assert!(world.contacts(courier).iter().any(|c| c.other == floor));
+    assert!(world.remove(floor));
+    assert!(!world.contacts(courier).iter().any(|c| c.other == floor));
+    assert_eq!(world.contacts(floor), &[]);
+    assert_eq!(world.contacts(EntityId(99999)), &[]);
+    assert_eq!(
+        world.eval("contacts(99999)").unwrap().value,
+        serde_json::json!([])
+    );
 }

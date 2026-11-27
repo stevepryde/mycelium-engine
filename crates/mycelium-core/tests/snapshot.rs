@@ -3,7 +3,7 @@
 mod common;
 
 use common::{int, only, source};
-use mycelium_core::{EntityId, EntityInfo, MemorySource, Target, Value, World};
+use mycelium_core::{Contact2d, EntityId, EntityInfo, MemorySource, Target, Value, World};
 
 /// A game whose every step depends on state a snapshot must carry: drifters
 /// move by random amounts, count the events they are sent, follow an input
@@ -613,4 +613,57 @@ fn keyed_origins_round_trip_through_snapshot_and_survive_reload() {
     }
     let err = restored.restore(&bad.to_string()).unwrap_err();
     assert!(err.contains("empty key"), "{err}");
+}
+
+/// Issue #49: current post-movement 2D contacts persist across snapshot and
+/// restore, while older snapshots without a `contacts` field still restore
+/// cleanly.
+#[test]
+fn current_contacts_survive_snapshot_and_restore() {
+    let files = source(&[
+        (
+            "floor.prefab.ron",
+            r#"(components: (transform: (position: (0.0, 100.0)), collider: (size: (200.0, 16.0))))"#,
+        ),
+        (
+            "courier.prefab.ron",
+            r#"(components: (transform: (position: (0.0, 80.0)), motion: (velocity: (0.0, 300.0)), collider: (size: (16.0, 24.0))))"#,
+        ),
+    ]);
+    let mut original = game(1, &files);
+    let floor = original.spawn("floor", None).unwrap();
+    let courier = original.spawn("courier", None).unwrap();
+    original.step();
+
+    let expected_courier = vec![Contact2d {
+        other: floor,
+        normal: (0.0, -1.0),
+        trigger: false,
+    }];
+    let expected_floor = vec![Contact2d {
+        other: courier,
+        normal: (0.0, 1.0),
+        trigger: false,
+    }];
+    assert_eq!(original.contacts(courier), expected_courier.as_slice());
+    assert_eq!(original.contacts(floor), expected_floor.as_slice());
+
+    let snap = original.snapshot();
+    let mut restored = game(99, &files);
+    restored.restore(&snap).unwrap();
+
+    assert_eq!(restored.contacts(courier), expected_courier.as_slice());
+    assert_eq!(restored.contacts(floor), expected_floor.as_slice());
+    assert_eq!(
+        restored.eval(&format!("contacts({})", courier.0)).unwrap().value,
+        original.eval(&format!("contacts({})", courier.0)).unwrap().value
+    );
+    assert_eq!(restored.snapshot(), snap);
+
+    // Backwards compatibility: a snapshot omitting `contacts` restores cleanly.
+    let mut legacy: serde_json::Value = serde_json::from_str(&snap).unwrap();
+    legacy.as_object_mut().unwrap().remove("contacts");
+    let mut from_legacy = game(42, &files);
+    from_legacy.restore(&legacy.to_string()).unwrap();
+    assert_eq!(from_legacy.contacts(courier), &[]);
 }

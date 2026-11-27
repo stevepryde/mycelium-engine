@@ -4,7 +4,7 @@
 mod animation;
 mod audio;
 mod drawing;
-mod motion;
+pub(crate) mod motion;
 mod shapes;
 pub(crate) mod spatial3d;
 mod timer;

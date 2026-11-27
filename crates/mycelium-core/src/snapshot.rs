@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
+use crate::builtins::motion::Contact2d;
 use crate::defs::{ACTION_PRESSED, ACTION_RELEASED, RecordDef, Role};
 use crate::step::{Queued, Target};
 use crate::value::{EntityId, PlayerId, Value};
@@ -47,6 +48,8 @@ struct Snapshot {
     entities: Vec<SavedEntity>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exports: BTreeMap<String, BTreeMap<String, Json>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contacts: BTreeMap<EntityId, Vec<Contact2d>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -178,6 +181,7 @@ impl World {
                 .collect(),
             queue,
             entities,
+            contacts: state.contacts.clone(),
         };
         serde_json::to_string(&snapshot).expect("a snapshot is plain data with string keys")
     }
@@ -390,6 +394,28 @@ impl World {
             players = joined;
         }
 
+        let mut contacts = BTreeMap::new();
+        for (id, mut list) in snapshot.contacts {
+            if !entities.contains_key(&id) {
+                return Err(format!("contacts: entity {id} is not in the snapshot"));
+            }
+            for contact in &list {
+                if !entities.contains_key(&contact.other) {
+                    return Err(format!(
+                        "contacts for entity {id}: other entity {} is not in the snapshot",
+                        contact.other
+                    ));
+                }
+                if !contact.normal.0.is_finite() || !contact.normal.1.is_finite() {
+                    return Err(format!("contacts for entity {id}: normal must be finite"));
+                }
+            }
+            if !list.is_empty() {
+                list.sort_by_key(|contact| contact.other);
+                contacts.insert(id, list);
+            }
+        }
+
         // Everything fits. From here on nothing can fail.
         self.state = State {
             exports,
@@ -403,6 +429,7 @@ impl World {
             rng: snapshot.rng,
             queue,
             players,
+            contacts,
         };
         self.chain.clear();
         self.delivered = 0;

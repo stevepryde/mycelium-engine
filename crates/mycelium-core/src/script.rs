@@ -361,6 +361,11 @@ pub const HOST_API: &[HostFunction] = &[
         description: "Linear interpolation `a + (b - a) * t` for two Float, Vec2, or Vec3 values.",
     },
     HostFunction {
+        name: "contacts",
+        signature: "contacts(id) -> [{other, normal, trigger}]",
+        description: "Current 2D contacts for `id` after the latest movement step, sorted by ascending `other` entity id. Each entry has `other` (entity id), `normal` (unit Vec2 from `other` towards `id`, e.g. `(0, -1)` when standing on a floor), and `trigger` (whether `other` is a trigger collider).",
+    },
+    HostFunction {
         name: "raycast3d",
         signature: "raycast3d(origin, dir, max_dist, mask) -> {hit, entity, point, normal, distance}",
         description: "Cast a 3D ray from `origin` along `dir` up to `max_dist` against active solid `collider3d` and `walk_surface` entities matching `mask` (`mask <= 0` matches all layers).",
@@ -1864,6 +1869,30 @@ impl<'a> Host<'a> {
                 count(1, 1)?;
                 let target = entity(0)?;
                 Nv::Bool(caches.borrow_mut().effective_enabled(state, target))
+            }
+            "contacts" => {
+                count(1, 1)?;
+                let target = entity(0)?;
+                let mut items = Vec::new();
+                if caches.borrow_mut().effective_enabled(state, target)
+                    && let Some(contacts) = state.contacts.get(&target)
+                {
+                    items.reserve(contacts.len());
+                    for contact in contacts {
+                        let normal = vec2_to_script(contact.normal.0, contact.normal.1)
+                            .map_err(|error| error.message)?;
+                        items.push(
+                            engine_struct(
+                                "contact",
+                                &["other", "normal", "trigger"],
+                                vec![id(contact.other), normal, Nv::Bool(contact.trigger)],
+                                line,
+                            )
+                            .map_err(|error| error.message)?,
+                        );
+                    }
+                }
+                Nv::try_new_array(items, line).map_err(|error| error.message)?
             }
             "raycast3d" => {
                 count(4, 4)?;

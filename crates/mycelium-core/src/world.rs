@@ -7,6 +7,7 @@ use glam::{EulerRot, Quat};
 use serde::{Deserialize, Serialize};
 use sgl_core::math::{Mat4, Vec2, Vec3};
 
+use crate::builtins::motion::Contact2d;
 use crate::builtins::spatial3d::{
     COLLIDER3D, GroundHit, MoveCapsuleResult, Raycast3dHit, Spatial3dCache, WALK_SURFACE,
 };
@@ -110,6 +111,9 @@ pub(crate) struct State {
     pub queue: VecDeque<Queued>,
     /// The players, each with its input actions.
     pub players: BTreeMap<PlayerId, Player>,
+    /// Current post-movement 2D contacts per entity, sorted by ascending `other` id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contacts: BTreeMap<EntityId, Vec<Contact2d>>,
 }
 
 impl State {
@@ -782,6 +786,7 @@ impl World {
                 .into_iter()
                 .map(|player| (player, Player::default()))
                 .collect(),
+            contacts: BTreeMap::new(),
         };
         if role.is_authority() {
             state.entities.insert(root, Entity::new(None));
@@ -1046,6 +1051,17 @@ impl World {
             .ok_or_else(|| format!("no entity {id}"))?;
         if entity.enabled != enabled {
             entity.enabled = enabled;
+            if !enabled {
+                let mut disabled = Vec::new();
+                let mut stack = vec![id];
+                while let Some(curr) = stack.pop() {
+                    disabled.push(curr);
+                    if let Some(node) = self.state.entities.get(&curr) {
+                        stack.extend(node.children.iter().copied());
+                    }
+                }
+                self.state.prune_contacts(&disabled);
+            }
             let mut caches = self.caches.borrow_mut();
             caches.mark_flags_dirty(&self.state, id);
             caches.mark_spatial3d_dirty();
@@ -1169,6 +1185,16 @@ impl World {
     /// world orientation for 3D entities, or `(0.0, 0.0, rot)` for 2D entities.
     pub fn world_rotation(&self, id: EntityId) -> (f64, f64, f64) {
         self.caches.borrow_mut().world_rotation(&self.state, id)
+    }
+
+    /// Current 2D contacts for `id` after the latest movement step, sorted by
+    /// ascending `other` entity id. Returns an empty slice when `id` does not
+    /// exist, is being removed, is disabled, or has no current contacts.
+    pub fn contacts(&self, id: EntityId) -> &[Contact2d] {
+        if !self.effective_enabled(id) {
+            return &[];
+        }
+        self.state.contacts.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// Cast a 3D ray from `origin` along `dir` up to `max_dist` against active
@@ -1503,6 +1529,7 @@ impl World {
     pub(crate) fn remove_tree(&mut self, id: EntityId, cause: Option<Cause<'_>>) {
         let mut order = Vec::new();
         self.state.mark_removing(id, &mut order);
+        self.state.prune_contacts(&order);
         {
             let mut caches = self.caches.borrow_mut();
             caches.mark_names_dirty();
@@ -1554,6 +1581,7 @@ impl World {
             }
         }
         if !removed.is_empty() {
+            self.state.prune_contacts(&removed);
             let mut caches = self.caches.borrow_mut();
             caches.mark_names_dirty();
             for id in removed {
@@ -1708,6 +1736,20 @@ impl State {
                 stack.extend(entity.children.iter().rev().map(|child| (*child, false)));
             }
         }
+    }
+
+    /// Remove any stored 2D contacts belonging to or pointing at an entity in `ids`.
+    pub(crate) fn prune_contacts(&mut self, ids: &[EntityId]) {
+        if ids.is_empty() || self.contacts.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.contacts.remove(id);
+        }
+        self.contacts.retain(|_, list| {
+            list.retain(|contact| !ids.contains(&contact.other));
+            !list.is_empty()
+        });
     }
 }
 

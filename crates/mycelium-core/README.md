@@ -338,6 +338,7 @@ line.
 | `children(id) -> [Int]` | An entity's children, in the order they were added, without any that have been removed. |
 | `get(id, component) -> component or none` | Another entity's component as it is now; `none` if the entity is gone or lacks it. A copy. |
 | `find(component, ...) -> [Int]` | Ids of entities that have all the named components, ascending. |
+| `contacts(id) -> [{other, normal, trigger}]` | Current 2D contacts for `id` after the latest movement step, sorted by ascending `other` id, with unit `normal` from `other` towards `id` and whether `other` is a `trigger`. Read-only. |
 | `spawn(prefab, overrides?) -> Int` | Requests a new entity as a child of the scene. Returns its id at once. |
 | `spawn_child(parent_id, prefab, overrides?) -> Int` | As `spawn`, under the given entity, which may be one this call has just spawned. |
 | `remove(id)` | Requests removal of an entity and its children. |
@@ -723,6 +724,7 @@ A snapshot holds everything that persists from one step to the next:
 | `players` | Each player: `id` and `actions`, each input action that has been set for it with `held` and `value`, and for a tap that is waiting for its step `fresh` and `release`. |
 | `queue` | The events waiting for the next step, in order: `name`, `target` (an entity id, or `null` for a broadcast) and `payload`. |
 | `entities` | Each entity: `id`, `parent`, `children`, `prefab`, `origin`, `behaviours`, `components` and, if it was removed since the last step, `removing`. A removed entity keeps its `parent`, which no longer lists it. |
+| `contacts` | Optional map of entity id to current post-movement 2D contacts (`other`, `normal`, `trigger`), omitted when empty. |
 
 Component and payload values are written by field name, as
 `{"component": {"field": value}}`: a vector as an object with `x`, `y`,

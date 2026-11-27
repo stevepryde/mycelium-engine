@@ -226,6 +226,14 @@ world has authority. The client samples and blends the clips. The
   entity; `normal` is the unit direction from the other entity towards this
   one at the contact, so the two entities receive opposite normals. A ball
   hitting a wall on its right gets `(-1, 0)`; the wall gets `(1, 0)`.
+- **Current contacts.** Call `contacts(id)` (or `World::contacts(id)` from
+  Rust) to query the colliders still in contact with `id` at the end of the
+  latest movement step, sorted by ascending `other` id. Each entry has
+  `other` (entity id), `normal` (current unit `Vec2` from `other` towards
+  `id`, e.g. `(0, -1)` on a floor), and `trigger` (whether `other` is a
+  trigger). Unlike `collider.touching` and `collision`, transient sweep
+  hits that cleared before the end of the step (such as walking off a
+  ledge) are omitted, and normals reflect the post-movement surface.
 - **Order.** Entities move one at a time in ascending id, each against
   where the others are at that moment. Pairs' events are sent in ascending
   order of their lower id, then higher id.

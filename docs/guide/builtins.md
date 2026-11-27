@@ -122,6 +122,17 @@ entity.
   entity. `normal` is the unit direction from the other entity towards this
   one, so the two get opposite normals: a ball hitting a wall on its right
   gets `(-1, 0)`; the wall gets `(1, 0)`.
+- **Current contacts (`contacts(id)`).** `collider.touching` lists only
+  entity ids and includes transient sweep hits from the step. To inspect
+  the surfaces an entity is actually touching at its post-movement
+  position—for example, to tell standing on a floor from sliding against a
+  wall or walking off a ledge—call `contacts(id)`. It returns a list of
+  `{other, normal, trigger}` structs sorted by ascending `other` id, where
+  `normal` is the current unit `Vec2` from `other` towards `id` (e.g.
+  `(0, -1)` when standing on a floor, `(-1, 0)` against a right wall) and
+  `trigger` is whether `other` is a trigger collider. It is read-only and
+  returns `[]` when `id` is missing, removing, disabled or touching
+  nothing.
 - **Order.** Entities move one at a time in ascending id, each against
   where the others are at that moment.
 

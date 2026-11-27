@@ -137,6 +137,27 @@ pub(super) fn normal(a: &Body, b: &Body) -> V {
     }
 }
 
+/// If `a` and `b` are currently in contact (within `touch`), return the unit
+/// normal pointing from `b` towards `a`. For two boxes, requires positive
+/// overlap along at least one axis so diagonally separated corner neighbours
+/// (or a ledge a box has walked past) do not report phantom contacts.
+pub(super) fn resting_contact(a: &Body, b: &Body, touch: f64) -> Option<V> {
+    match (a.shape, b.shape) {
+        (Shape::Box { half: ha }, Shape::Box { half: hb }) => {
+            let d = a.center - b.center;
+            let reach = V::new(ha.x + hb.x, ha.y + hb.y);
+            let gx = d.x.abs() - reach.x;
+            let gy = d.y.abs() - reach.y;
+            if gx <= touch && gy <= touch && (gx < 0.0 || gy < 0.0) {
+                Some(least_penetration(d, reach))
+            } else {
+                None
+            }
+        }
+        _ => (gap(a, b) <= touch).then(|| normal(a, b)),
+    }
+}
+
 /// The first contact as `a` moves by `delta` past a still `b`: the fraction
 /// of `delta` travelled before contact, in `[0, 1]`, and the normal. `None`
 /// when `a` never reaches `b`, moves away from it, or starts inside it, and
