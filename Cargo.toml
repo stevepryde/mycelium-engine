@@ -16,12 +16,12 @@ mycelium-editor = { path = "crates/mycelium-editor" }
 mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
-nybl-lang = { path = "/Users/steve/.t3/worktrees/nybl/t3-sgl-mycelium-issues/nybl" }
-sgl-core = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-core" }
-sgl-2d = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-2d" }
-sgl-3d = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-3d" }
-sgl-audio = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-audio" }
-sgl-input = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-input" }
-sgl-net = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-net" }
-sgl-physics = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-physics" }
-sgl-webgpu = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-webgpu" }
+nybl-lang = { git = "ssh://git@github.com/stevepryde/nybl-lang.git", rev = "78880f02b1819aba5c165cda2b39de86a6c1aca7" }
+sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-2d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-audio = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-input = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-net = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }
+sgl-webgpu = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "929de47afed02388253c66c907694cff08cafde0" }

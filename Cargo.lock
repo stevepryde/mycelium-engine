@@ -2144,6 +2144,7 @@ dependencies = [
 [[package]]
 name = "nybl-lang"
 version = "0.5.0"
+source = "git+ssh://git@github.com/stevepryde/nybl-lang.git?rev=78880f02b1819aba5c165cda2b39de86a6c1aca7#78880f02b1819aba5c165cda2b39de86a6c1aca7"
 
 [[package]]
 name = "objc-sys"
@@ -3159,6 +3160,7 @@ dependencies = [
 [[package]]
 name = "sgl-2d"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3182,6 +3184,7 @@ dependencies = [
 [[package]]
 name = "sgl-3d"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3209,6 +3212,7 @@ dependencies = [
 [[package]]
 name = "sgl-audio"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "glam",
  "rodio",
@@ -3217,6 +3221,7 @@ dependencies = [
 [[package]]
 name = "sgl-core"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3226,6 +3231,7 @@ dependencies = [
 [[package]]
 name = "sgl-input"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -3236,6 +3242,7 @@ dependencies = [
 [[package]]
 name = "sgl-net"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "blake3",
  "getrandom 0.4.3",
@@ -3249,6 +3256,7 @@ dependencies = [
 [[package]]
 name = "sgl-physics"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "sgl-core",
 ]
@@ -3256,6 +3264,7 @@ dependencies = [
 [[package]]
 name = "sgl-post-fx"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3264,6 +3273,7 @@ dependencies = [
 [[package]]
 name = "sgl-webgpu"
 version = "0.12.1"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=929de47afed02388253c66c907694cff08cafde0#929de47afed02388253c66c907694cff08cafde0"
 dependencies = [
  "js-sys",
  "log",

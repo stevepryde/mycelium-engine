@@ -1097,10 +1097,10 @@ pub(crate) fn member<'a>(value: &'a Nv, name: &str) -> Option<&'a Nv> {
 }
 
 /// The named members of a struct or dict.
-pub(crate) fn members(value: &Nv) -> Option<&[(String, Nv)]> {
+pub(crate) fn members(value: &Nv) -> Option<Vec<(&str, &Nv)>> {
     match value {
-        Nv::Struct(record) => Some(record.fields()),
-        Nv::Dict(entries) => Some(entries),
+        Nv::Struct(record) => Some(record.fields().collect()),
+        Nv::Dict(entries) => Some(entries.iter().map(|(k, v)| (k.as_str(), v)).collect()),
         _ => None,
     }
 }
@@ -1368,7 +1368,7 @@ pub(crate) fn to_json(value: &Nv) -> Json {
             members(value)
                 .unwrap_or_default()
                 .iter()
-                .map(|(name, value)| (name.clone(), to_json(value)))
+                .map(|(name, value)| ((*name).to_string(), to_json(value)))
                 .collect(),
         ),
         other => Json::String(other.inspect()),
@@ -1654,9 +1654,9 @@ impl<'a> Host<'a> {
                 .map(|(name, fields)| {
                     let def = defs
                         .components
-                        .get(name)
+                        .get(*name)
                         .ok_or_else(|| format!("unknown component `{name}`"))?;
-                    Ok((name.clone(), partial_record(def, fields)?))
+                    Ok(((*name).to_string(), partial_record(def, fields)?))
                 })
                 .collect()
         };
