@@ -76,6 +76,7 @@ impl GroundHit {
 pub struct MoveCapsuleResult {
     pub position: (f64, f64, f64),
     pub hit_wall: bool,
+    pub hit_floor: bool,
     pub hit_ceiling: bool,
     pub blocker: Option<EntityId>,
 }
@@ -85,7 +86,7 @@ pub(crate) fn declare(world: &mut World) {
     let defs = [
         RecordDef::builtin(
             COLLIDER3D,
-            "A 3D collision volume placed by the entity's world `transform3d`. `shape` is \"box\", \"sphere\", or \"capsule\". A `trigger` reports overlaps without blocking movement or raycasts.",
+            "A 3D collision volume placed by the entity's world `transform3d`. `shape` is \"box\", \"sphere\", \"capsule\", or \"convex\" (1..=16 local `Vec3` vertices in `points`). A `trigger` reports overlaps without blocking movement or raycasts.",
             vec![
                 ("shape", FieldType::Str, Value::Str("box".into())),
                 ("size", FieldType::Vec3, Value::Vec3(1.0, 1.0, 1.0)),
@@ -95,6 +96,11 @@ pub(crate) fn declare(world: &mut World) {
                 ("layer", FieldType::Int, Value::Int(1)),
                 ("trigger", FieldType::Bool, Value::Bool(false)),
                 ("active", FieldType::Bool, Value::Bool(true)),
+                (
+                    "points",
+                    FieldType::List(Box::new(FieldType::Vec3)),
+                    Value::List(Vec::new()),
+                ),
             ],
         ),
         RecordDef::builtin(
@@ -723,6 +729,7 @@ impl Spatial3dCache {
             return MoveCapsuleResult {
                 position: pos,
                 hit_wall: false,
+                hit_floor: false,
                 hit_ceiling: false,
                 blocker: None,
             };
@@ -757,12 +764,17 @@ impl Spatial3dCache {
             pos.2 + f64::from(moved.z),
         );
         let hit_wall = contacts.wall && contacts.last_wall_normal.y.abs() < 0.7;
+        let hit_floor = contacts.floor;
         let mut hit_ceiling =
             contacts.ceiling || (contacts.wall && contacts.last_wall_normal.y < -0.5);
         let mut blocker = contacts
             .last_wall_id
             .or(contacts.last_ceiling_id)
-            .or_else(|| contacts.down_blocked.then_some(contacts.last_floor_id).flatten())
+            .or_else(|| {
+                (contacts.floor || contacts.down_blocked)
+                    .then_some(contacts.last_floor_id)
+                    .flatten()
+            })
             .map(EntityId);
 
         // Enforce crouch ceiling clearances from active `walk_surface` entries with `ceiling_y > 0.0`.
@@ -781,6 +793,7 @@ impl Spatial3dCache {
         MoveCapsuleResult {
             position: dest,
             hit_wall,
+            hit_floor,
             hit_ceiling,
             blocker,
         }
@@ -992,7 +1005,7 @@ impl Spatial3dCache {
 /// Build an `sgl_physics::Collider<Vec3>` (and optional `OrientedBox` for exact OBB raycasts)
 /// from an entity's `collider3d` field values and world matrix.
 /// Field order matches `declare`:
-/// 0: shape, 1: size, 2: radius, 3: height, 4: offset, 5: layer, 6: trigger, 7: active.
+/// 0: shape, 1: size, 2: radius, 3: height, 4: offset, 5: layer, 6: trigger, 7: active, 8: points.
 fn build_collider3d(
     id: EntityId,
     values: &[Value],
@@ -1011,7 +1024,7 @@ fn build_collider3d(
     let trigger = values.get(6)?.as_bool()?;
 
     let local_offset = Vec3::new(offset.0 as f32, offset.1 as f32, offset.2 as f32);
-    let center = mat.transform_point3(local_offset);
+    let mut center = mat.transform_point3(local_offset);
     if !center.is_finite() {
         return None;
     }
@@ -1065,6 +1078,46 @@ fn build_collider3d(
                     half_axis,
                     radius: r,
                 },
+                None,
+            )
+        }
+        "convex" => {
+            let Value::List(raw_points) = values.get(8)? else {
+                return None;
+            };
+            if raw_points.is_empty() || raw_points.len() > Convex::<Vec3>::MAX_POINTS {
+                return None;
+            }
+            let mut world_points = Vec::with_capacity(raw_points.len());
+            let mut min_p = Vec3::splat(f32::INFINITY);
+            let mut max_p = Vec3::splat(f32::NEG_INFINITY);
+            for item in raw_points {
+                let (px, py, pz) = item.as_vec3()?;
+                let local_p = Vec3::new(px as f32, py as f32, pz as f32);
+                let world_rel = mat.transform_vector3(local_p);
+                if !world_rel.is_finite() {
+                    return None;
+                }
+                min_p = min_p.min(world_rel);
+                max_p = max_p.max(world_rel);
+                world_points.push(world_rel);
+            }
+            // Re-center the hull around its AABB midpoint so the broadphase stays
+            // tight and GJK operates near the local origin while preserving exact
+            // world vertex positions (`center + p`).
+            let mid = (min_p + max_p) * 0.5;
+            if !mid.is_finite() {
+                return None;
+            }
+            for point in &mut world_points {
+                *point -= mid;
+            }
+            center += mid;
+            if !center.is_finite() {
+                return None;
+            }
+            (
+                Shape::Convex(Convex::hull(&world_points, Quat::IDENTITY)),
                 None,
             )
         }

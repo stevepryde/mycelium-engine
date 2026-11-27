@@ -374,7 +374,7 @@ pub const HOST_API: &[HostFunction] = &[
     },
     HostFunction {
         name: "move_capsule",
-        signature: "move_capsule(pos, delta, radius, height, mask) -> {position, hit_wall, hit_ceiling, blocker}",
+        signature: "move_capsule(pos, delta, radius, height, mask) -> {position, hit_wall, hit_floor, hit_ceiling, blocker}",
         description: "Sweep and slide a vertical capsule (foot at `pos`, `radius`, total `height`) by `delta` against active solid `collider3d` entities and `walk_surface` ceiling clearances matching `mask` (`mask <= 0` matches all layers).",
     },
     HostFunction {
@@ -2002,10 +2002,11 @@ impl<'a> Host<'a> {
                     .map_err(|error| error.message)?;
                 engine_struct(
                     "move_capsule_result",
-                    &["position", "hit_wall", "hit_ceiling", "blocker"],
+                    &["position", "hit_wall", "hit_floor", "hit_ceiling", "blocker"],
                     vec![
                         position,
                         Nv::Bool(moved.hit_wall),
+                        Nv::Bool(moved.hit_floor),
                         Nv::Bool(moved.hit_ceiling),
                         moved.blocker.map_or(Nv::None, id),
                     ],

@@ -809,3 +809,174 @@ fn ground_height_matches_raycast3d_on_pitched_box_and_ramp() {
         );
     }
 }
+
+#[test]
+fn convex_collider3d_supports_faceted_shapes_slopes_transforms_and_validation() {
+    // Faceted rock wedge:
+    // - Bottom base: x in [-2.0, 2.0], y = 0.0, z in [-1.5, 1.5]
+    // - Flat top cap: x in [-2.0, 0.5], y = 2.0, z in [-1.5, 1.5]
+    // - Steep +X face slopes from (0.5, 2.0) down to (2.0, 0.0): rise=2.0, run=1.5 (~53.1 deg,
+    //   normal = (0.8, 0.6, 0.0), so normal.y = 0.6 < 0.7 -> NOT a walkable floor!)
+    let mut world = load_clean(&[(
+        "rocks.prefab.ron",
+        r#"(
+            children: [
+                (
+                    name: "faceted_rock",
+                    components: (
+                        transform3d: (position: (0.0, 0.0, 0.0)),
+                        collider3d: (
+                            shape: "convex",
+                            layer: 1,
+                            points: [
+                                (-2.0, 0.0, -1.5),
+                                ( 2.0, 0.0, -1.5),
+                                ( 2.0, 0.0,  1.5),
+                                (-2.0, 0.0,  1.5),
+                                (-2.0, 2.0, -1.5),
+                                ( 0.5, 2.0, -1.5),
+                                ( 0.5, 2.0,  1.5),
+                                (-2.0, 2.0,  1.5),
+                            ],
+                        ),
+                    ),
+                ),
+                (
+                    name: "rotated_scaled_prism",
+                    components: (
+                        transform3d: (
+                            position: (12.0, 0.0, 0.0),
+                            rotation: (0.0, 1.5707963267948966, 0.0),
+                            scale: (2.0, 1.5, 1.0),
+                        ),
+                        collider3d: (
+                            shape: "convex",
+                            offset: (0.0, 0.0, 0.0),
+                            layer: 2,
+                            points: [
+                                (-1.0, 0.0, -1.0),
+                                ( 1.0, 0.0, -1.0),
+                                ( 0.0, 0.0,  1.0),
+                                (-1.0, 2.0, -1.0),
+                                ( 1.0, 2.0, -1.0),
+                                ( 0.0, 2.0,  1.0),
+                            ],
+                        ),
+                    ),
+                ),
+                (
+                    name: "empty_convex_ignored",
+                    components: (
+                        transform3d: (position: (-10.0, 0.0, 0.0)),
+                        collider3d: (shape: "convex", points: []),
+                    ),
+                ),
+                (
+                    name: "oversized_convex_ignored",
+                    components: (
+                        transform3d: (position: (-15.0, 0.0, 0.0)),
+                        collider3d: (
+                            shape: "convex",
+                            points: [
+                                (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0),
+                                (1.0, 1.0, 0.0), (1.0, 0.0, 1.0), (0.0, 1.0, 1.0), (1.0, 1.0, 1.0),
+                                (2.0, 0.0, 0.0), (0.0, 2.0, 0.0), (0.0, 0.0, 2.0), (2.0, 2.0, 0.0),
+                                (2.0, 0.0, 2.0), (0.0, 2.0, 2.0), (2.0, 2.0, 2.0), (3.0, 0.0, 0.0),
+                                (0.0, 3.0, 0.0),
+                            ],
+                        ),
+                    ),
+                ),
+            ],
+        )"#,
+    )]);
+
+    world.load_scene("rocks").unwrap();
+    let scene = world.scene().unwrap();
+    let rock = world.find_descendant(scene, "faceted_rock").unwrap();
+    let prism = world.find_descendant(scene, "rotated_scaled_prism").unwrap();
+
+    // 1. Falling onto the flat top cap (x = -0.8) lands solidly with `hit_floor == true`.
+    let flat_land = world.move_capsule((-0.8, 2.5, 0.0), (0.0, -1.0, 0.0), 0.35, 1.7, 1);
+    assert!(flat_land.hit_floor, "flat convex top must report hit_floor");
+    assert_eq!(flat_land.blocker, Some(rock));
+    assert!(
+        approx(flat_land.position.1, 2.0, 0.02),
+        "expected foot at y≈2.0, got {:?}",
+        flat_land.position
+    );
+
+    // 2. Falling onto the steep +X sloped face (x = 1.45, where slope height is ~0.73 m)
+    //    slides diagonally down and outward (+X) with `hit_floor == false`!
+    let slope_slide = world.move_capsule((1.45, 1.35, 0.0), (0.0, -0.8, 0.0), 0.3, 1.7, 1);
+    assert!(
+        !slope_slide.hit_floor,
+        "steep convex face (~53 deg) must NOT report hit_floor: {:?}",
+        slope_slide
+    );
+    assert!(
+        slope_slide.position.0 > 1.55,
+        "capsule should slide outward (+X) down the steep rock face: {:?}",
+        slope_slide.position
+    );
+    assert!(
+        slope_slide.position.1 < 1.0,
+        "capsule should continue descending along the steep slope: {:?}",
+        slope_slide.position
+    );
+
+    // 3. Raycast against the sloped +X face hits the angled plane with normal ≈ (0.8, 0.6, 0.0).
+    // At y = 1.0, the slope line x(y) = 2.0 - 0.75 * y gives x = 1.25 (sgl_physics GJK ray slop ~0.025).
+    let slope_ray = world.raycast3d((5.0, 1.0, 0.0), (-1.0, 0.0, 0.0), 10.0, 1);
+    assert!(slope_ray.hit);
+    assert_eq!(slope_ray.entity, Some(rock));
+    assert!(
+        approx(slope_ray.point.0, 1.25, 0.04),
+        "expected ray hit at x≈1.25, got {:?}",
+        slope_ray.point
+    );
+    assert!(
+        approx(slope_ray.normal.0, 0.8, 0.05) && approx(slope_ray.normal.1, 0.6, 0.05),
+        "expected sloped normal ≈ (0.8, 0.6, 0.0), got {:?}",
+        slope_ray.normal
+    );
+
+    // 4. Empty upper-right corner of the rock's AABB (x=1.8, y=1.8) does NOT overlap the hull!
+    assert!(
+        world.overlap_sphere((1.8, 1.8, 0.0), 0.15, 1).is_empty(),
+        "empty corner outside faceted convex rock must not overlap"
+    );
+    // Inside/touching the rock at (0.0, 1.0, 0.0) DOES overlap.
+    assert_eq!(world.overlap_sphere((0.0, 1.0, 0.0), 0.2, 1), vec![rock]);
+
+    // 5. Rotated (+90 deg Y) & scaled (2, 1.5, 1) triangular prism at (12, 0, 0):
+    // Local +Z apex (0, y, 1) rotates +90 deg Y -> (+1, y*1.5, 0) => world x = 13.0, y in [0, 3.0].
+    let prism_ray = world.raycast3d((16.0, 2.5, 0.0), (-1.0, 0.0, 0.0), 10.0, 2);
+    assert!(prism_ray.hit);
+    assert_eq!(prism_ray.entity, Some(prism));
+    assert!(
+        approx(prism_ray.point.0, 13.0, 0.05),
+        "expected rotated+scaled prism apex at x≈13.0, got {:?}",
+        prism_ray.point
+    );
+    // Above scaled height 3.0 (y = 3.5) misses.
+    assert!(!world.raycast3d((16.0, 3.5, 0.0), (-1.0, 0.0, 0.0), 10.0, 2).hit);
+
+    // 6. Invalid empty and >16-vertex convex colliders are safely skipped without panicking.
+    assert!(!world.raycast3d((-10.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0).hit);
+    assert!(!world.raycast3d((-15.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0).hit);
+
+    // 7. Verify Nybl `move_capsule` exposes `hit_floor` cleanly.
+    let nybl_land = world
+        .eval("move_capsule(vec3(-0.8, 2.5, 0.0), vec3(0.0, -1.0, 0.0), 0.35, 1.7, 1)")
+        .unwrap()
+        .value;
+    assert_eq!(nybl_land["hit_floor"], serde_json::json!(true));
+    assert_eq!(nybl_land["blocker"], serde_json::json!(rock.0));
+
+    let nybl_slide = world
+        .eval("move_capsule(vec3(1.45, 1.35, 0.0), vec3(0.0, -0.8, 0.0), 0.3, 1.7, 1)")
+        .unwrap()
+        .value;
+    assert_eq!(nybl_slide["hit_floor"], serde_json::json!(false));
+}
