@@ -11,11 +11,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-use nybl::error_messages::STEP_LIMIT_MESSAGE;
 use nybl::parser::StmtKind;
 use nybl::{
-    NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt, StructShape,
-    Value as Nv,
+    InstanceGroup, NyblError, NyblHost, NyblInstance, NyblLimits, PreparedEntry, ReplSession, Stmt,
+    StructShape, Value as Nv,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -36,38 +35,31 @@ use crate::world::{SoundCue, State, WorldCaches, find_descendant_in};
 /// that a running script can put an ask that another script answers.
 pub(crate) type Scripts = BTreeMap<String, RefCell<Script>>;
 
-/// Tracked memory one script instance may hold. Nybl keeps this account per
-/// instance and a host cannot share one between instances, so a call and
-/// the answers nested in it may hold `MAX_ASK_DEPTH` times this at once.
+/// Tracked memory a world's scripts may hold together: what they keep
+/// between calls, and what the running call and the answers nested in it
+/// hold.
 const MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// Bytes of printed text, requests and reports one top-level call may
 /// queue. The host holds these as copies, outside Nybl's memory account.
 pub(crate) const MAX_QUEUED: usize = MAX_MEMORY;
 
-/// Nybl's budget for nested code in one script. Each active function call
-/// charges the nesting depth of its body, so this is what bounds how deep
-/// calls may go, and with it the native stack a script can use. Nybl also
-/// stops at 64 active calls, whatever the budget.
+/// Nybl's budget for nested code, shared by a handler and the answers
+/// nested in it. Each active function call charges the nesting depth of its
+/// body, so this is what bounds how deep calls and asks may go, and with
+/// them the native stack the scripts use. Nybl also stops at 64 active
+/// calls across them, whatever the budget.
 ///
-/// The walker used up to 13.6 KiB of stack per unit in an unoptimised build
-/// and 1.2 KiB in an optimised one, over eight shapes of recursion. At 96,
-/// `MAX_ASK_DEPTH` scripts each at their deepest when they ask took 4.7 MiB
-/// of a stepping world's stack unoptimised and 0.5 MiB optimised, which
-/// leaves a main thread's 8 MiB room for the app below them and for shapes
-/// that were not measured. A larger budget does not: it is the four
-/// scripts together that set it, and Nybl gives a host no way to share one
-/// budget between instances.
-const MAX_NESTING: u32 = 96;
+/// The costliest code measured was a chain of answers that each only ask
+/// the next, about 15 KiB of stack per answer in an unoptimised build. At
+/// 192 that took 0.5 MiB of a stepping world's stack unoptimised and
+/// 0.2 MiB optimised, and a single script recursing through the shapes
+/// Nybl finds costliest took 0.35 and 0.17 MiB (arm64 macOS). That leaves
+/// half of a 1 MiB thread, the Windows main thread, to the app below.
+const MAX_NESTING: u32 = 192;
 
 /// The module path Nybl records for structs the engine makes.
 const ENGINE_MODULE: &str = "mycelium";
-
-/// Most scripts that may be running at once: a handler and the answerers
-/// of the asks nested inside it. Each running script may use the native
-/// stack `MAX_NESTING` allows on top of the scripts that are waiting for
-/// it.
-const MAX_ASK_DEPTH: usize = 4;
 
 /// Stands in `Host::running` for a caller that is not a behaviour: an eval
 /// snippet or a game test.
@@ -404,14 +396,13 @@ pub const HOST_API: &[HostFunction] = &[
 
 /// What one top-level script call may use, with everything it runs: a
 /// handler, an eval snippet or a test function, and the answers to the asks
-/// it puts. Nybl counts steps per instance, so the host counts them again
-/// here, across instances.
+/// it puts. Steps are counted here and not by Nybl, so that a test
+/// function, which is not in the world's group, shares them with the
+/// answers to its asks, and so that a changed `max_script_steps` holds from
+/// the next call without loading any script again.
 ///
-/// The top-level script is stopped at the step that goes over. An answer
-/// that is running then is not: it is left to end, or to reach Nybl's own
-/// limit for one instance, which is the same number and says where the
-/// script loops. It gets nothing more from the host, and the call fails
-/// when it returns. So a call takes at most twice its steps.
+/// Whichever script is running is stopped at the step that goes over, at
+/// the loop it is in, and every script that asked fails at its `ask`.
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
     /// Interpreter steps taken so far by every script the call has run.
@@ -453,11 +444,6 @@ impl Budget {
         self.steps > self.max_steps
     }
 
-    /// Mark every step as taken.
-    fn spend(&mut self) {
-        self.steps = self.steps.max(self.max_steps.saturating_add(1));
-    }
-
     /// Why the call must end now, if it has used more than it may.
     pub(crate) fn exceeded(&self) -> Option<String> {
         if self.spent() {
@@ -476,18 +462,33 @@ impl Budget {
     }
 }
 
-/// The limits every script instance runs under.
+/// The limits of a script instance outside a world's group: a test file
+/// or a play script. `Budget` counts its steps too; Nybl also stops it at
+/// the same number of its own.
 fn limits(settings: &Settings) -> NyblLimits {
     NyblLimits {
-        // One instance may take the whole call's steps. `Budget` holds the
-        // call to them across instances.
         max_steps: settings.max_script_steps,
+        ..group_limits()
+    }
+}
+
+/// The limits a world's scripts share. `Budget` counts the steps.
+fn group_limits() -> NyblLimits {
+    NyblLimits {
+        max_steps: u64::MAX,
         max_memory: MAX_MEMORY,
         // Randomness comes from the world's seeded stream, not from the
         // instance's own generator.
         disabled_builtins: BTreeSet::from(["rand".to_string()]),
         max_nesting: MAX_NESTING,
     }
+}
+
+/// A new group for a world's scripts: its behaviours and its eval
+/// snippets. A handler and the answers nested in it then share one nesting
+/// budget, one limit on active calls and one memory account.
+pub(crate) fn group() -> InstanceGroup {
+    InstanceGroup::new(&group_limits())
 }
 
 /// Draw the next word of the stream whose position is `state`.
@@ -639,6 +640,7 @@ impl Script {
         source: &str,
         defs: &Definitions,
         files: &Files,
+        group: &InstanceGroup,
     ) -> Result<(Script, BehaviourDef), Vec<Diagnostic>> {
         let at = |line: Option<u32>, message: String| Diagnostic::content(file, line, message);
         let problem = |error: &NyblError| {
@@ -693,8 +695,8 @@ impl Script {
         }
 
         let mut host = Host::new(defs, None, None, Role::Standalone);
-        let instance = NyblInstance::load(source, &mut host, &limits(&defs.settings))
-            .map_err(|error| problem(&error))?;
+        let instance =
+            NyblInstance::load_in(source, &mut host, group).map_err(|error| problem(&error))?;
 
         let mut side = Side::default();
         for (index, (name, line)) in host.sides.iter().enumerate() {
@@ -900,14 +902,7 @@ impl Script {
         let returned = me_value(host.defs, state, behaviour, entity)
             .and_then(|me| Ok([me, record_to_script(&ask.params, params)?]))
             .and_then(|arguments| self.instance.call_prepared(entry, &arguments, host))
-            .map_err(|error| {
-                // Nybl stopped this script at its own count of steps, which
-                // is the whole call's allowance.
-                if error.is_fatal && error.message == STEP_LIMIT_MESSAGE {
-                    host.budget.spend();
-                }
-                Failure::from_nybl(&error)
-            })?;
+            .map_err(|error| Failure::from_nybl(&error))?;
         from_script(&returned, &ask.answer).map_err(|problem| Failure {
             module: String::new(),
             line: Some(*line),
@@ -1349,11 +1344,12 @@ pub(crate) fn evaluate(
     caches: &RefCell<WorldCaches>,
     scripts: &Scripts,
     role: Role,
+    group: &InstanceGroup,
     source: &str,
 ) -> (Result<Json, Failure>, Requests) {
     let mut host = Host::outside(defs, state, caches, scripts, role, 0);
     let result = ReplSession::new()
-        .eval(source, &mut host, &limits(&defs.settings))
+        .eval_in(source, &mut host, group)
         .map(|value| value.as_ref().map_or(Json::Null, to_json))
         .map_err(|error| Failure::from_nybl(&error));
     (result, host.into_requests())
@@ -1518,10 +1514,6 @@ impl<'a> Host<'a> {
         let Some(script) = scripts.get(&answerer.name) else {
             return answer(&ask.default);
         };
-        if self.running.len() >= MAX_ASK_DEPTH {
-            let why = format!("asks are nested more than {MAX_ASK_DEPTH} scripts deep");
-            return self.refuse(ask, target, line, why);
-        }
         // A script that is running stays borrowed for as long as it runs.
         let Ok(mut script) = script.try_borrow_mut() else {
             let why = format!(
@@ -1534,12 +1526,9 @@ impl<'a> Host<'a> {
         let result = script.answer(self, state, answerer, target, ask, params);
         self.running.pop();
         // The call's steps ran out while this script answered, so the
-        // asker ends here whatever came back. The answerer is reported
-        // where Nybl found it looping.
+        // asker ends here. The answerer is reported where it was stopped.
         if self.budget.spent() {
-            if let Err(failure) = result
-                && failure.message.starts_with(STEP_LIMIT_MESSAGE)
-            {
+            if let Err(failure) = result {
                 self.report(Report {
                     behaviour: answerer.name.clone(),
                     module: failure.module,
@@ -1567,6 +1556,40 @@ impl<'a> Host<'a> {
                 answer(&ask.default)
             }
         }
+    }
+
+    /// Serve `ask(id, name, params?)`. It is kept out of `dispatch`, whose
+    /// frame is large in an unoptimised build, because every nested answer
+    /// adds one of these to the native stack.
+    fn ask(&mut self, args: &[Nv], line: u32) -> Result<Nv, String> {
+        if self.world.is_none() {
+            return Err(
+                "`ask` can only be called from a handler, not while the script loads".to_string(),
+            );
+        }
+        let usage = || "usage: ask(id, ask, params?) -> answer".to_string();
+        let target = match args {
+            [Nv::Int(id), _] | [Nv::Int(id), _, _] if *id > 0 => EntityId(*id as u64),
+            [Nv::None, _] | [Nv::None, _, _] => {
+                return Err("ask: the entity id is none".to_string());
+            }
+            _ => return Err(usage()),
+        };
+        let Nv::Str(name) = &args[1] else {
+            return Err(usage());
+        };
+        let ask = self
+            .defs
+            .asks
+            .get(name.as_str())
+            .ok_or_else(|| format!("unknown ask `{name}`"))?;
+        let mut params = ask.params.defaults();
+        if let Some(given) = args.get(2) {
+            for (field, value) in partial_record(&ask.params, given)? {
+                params[field] = value;
+            }
+        }
+        self.put(target, ask, &params, line)
     }
 
     /// Report an ask that was not put, and return its default answer.
@@ -2203,22 +2226,6 @@ impl<'a> Host<'a> {
                 );
                 Nv::None
             }
-            "ask" => {
-                count(2, 3)?;
-                let target = entity(0)?;
-                let name = text(1)?;
-                let ask = defs
-                    .asks
-                    .get(name)
-                    .ok_or_else(|| format!("unknown ask `{name}`"))?;
-                let mut params = ask.params.defaults();
-                if let Some(given) = args.get(2) {
-                    for (field, value) in partial_record(&ask.params, given)? {
-                        params[field] = value;
-                    }
-                }
-                self.put(target, ask, &params, line)?
-            }
             "players" => Nv::try_new_array(
                 state
                     .players
@@ -2561,7 +2568,10 @@ impl NyblHost for Host<'_> {
         if let Some(why) = self.budget.exceeded() {
             return Some(Err(NyblError::fatal(why, line)));
         }
-        let result = self.dispatch(name, args, line);
+        let result = match name {
+            "ask" => self.ask(args, line).map(Some),
+            _ => self.dispatch(name, args, line),
+        };
         if let Some(why) = self.budget.exceeded() {
             return Some(Err(NyblError::fatal(result.err().unwrap_or(why), line)));
         }
@@ -2586,10 +2596,6 @@ impl NyblHost for Host<'_> {
 
     fn on_tick(&mut self) -> Result<(), NyblError> {
         self.budget.tick();
-        // An answer is left to run: see `Budget`.
-        if self.running.len() > 1 {
-            return Ok(());
-        }
         // Line 0: Nybl reports it where its own step limit would be.
         match self.budget.exceeded() {
             Some(why) => Err(NyblError::fatal(why, 0)),

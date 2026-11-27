@@ -270,30 +270,27 @@ answers to the asks it puts and the answers nested in those.
 | Limit | Is |
 | --- | --- |
 | Steps | `max_script_steps` (100,000) interpreter steps for the whole call, answers included. |
-| Memory | 16 MiB of values for each script that is running. |
+| Memory | 16 MiB of values for all of the world's scripts together. |
 | Queued | 16 MiB of printed text and requests for the whole call. |
-| Nesting | 96 for each script that is running, which lets a simple function recurse about 15 deep. |
+| Nesting | 192 for the whole call, answers included, which lets a simple function recurse 30 deep. |
 
 - **Steps.** A statement or a turn of a loop is one step. A handler that
   loops on `ask` spends the same steps as the answers do, so one call is
   bounded however it is split between scripts. The script that takes the
   step too many fails at its loop, or where that is not known at the last
-  host function it called. An answer that is running when the steps run out
-  is not stopped at once: it runs on until it ends or has taken
-  `max_script_steps` itself, which reports a loop in it at the loop's line;
-  it gets nothing more from the host, and the handler that asked fails at
-  its `ask` either way. A call therefore takes at most twice
-  `max_script_steps`.
-- **Memory** is counted by Nybl for each script separately and cannot be
-  shared, so a handler and three nested answers may hold 64 MiB between
-  them. An answer's values are freed when it returns.
+  host function it called. If that script is an answer, it is reported,
+  and every script that asked fails at its `ask`.
+- **Memory** is one account, counted by Nybl, for every script of the
+  world: what the scripts keep between calls, such as their constants, and
+  what the running call and the answers nested in it hold. An answer's
+  values are freed when it returns.
 - **Queued** is what the engine holds for the call outside that memory:
   what it prints, its requests with their values, and its reports.
 - **Nesting** bounds how deep calls go, recursive or not. Each function
   that is running counts the nesting depth of its body: how many
   statements and expressions sit one inside another at its deepest point,
-  the body included. The functions running in one script may count 96
-  together.
+  the body included. The functions running in a call, in the handler and
+  in every answer nested in it, may count 192 together.
 
   ```nybl
   fn count(n) {
@@ -305,14 +302,14 @@ answers to the asks it puts and the answers nested in those.
   }
   ```
 
-  Called from a handler as `me.tally.n = count(14)` it works, and
-  `count(15)` fails: the handler's body counts too. A call past the budget
+  Called from a handler as `me.tally.n = count(30)` it works, and
+  `count(31)` fails: the handler's body counts too. A call past the budget
   fails with `Too much nested code across active function calls`, an
   ordinary error at the line of the call. A body that nests more goes less
-  deep: a function whose recursive call sits in a list, in an `if`, in a
-  `for` reaches 8. Walk long lists, grids and paths with loops.
-- An answer has a nesting budget and memory of its own, and shares the
-  steps and the queue of the call that asked.
+  deep, and so does code in an answer, which has only what its askers
+  left. Walk long lists, grids and paths with loops.
+- An answer shares every limit of the call that asked: its steps, memory,
+  queue and nesting.
 
 ### Host API
 
@@ -428,9 +425,9 @@ pub fn on_swing(me, event) {
   re-enter a script that is already running is refused: it is reported at
   the `ask` and returns the default. One script serves every entity its
   behaviour is attached to, so a behaviour cannot ask another entity for
-  something that same behaviour answers. At most 4 scripts run at once: a
-  handler and three answers nested inside it. A deeper ask is refused the
-  same way.
+  something that same behaviour answers. How deep asks may nest is
+  bounded by the nesting budget the call shares: an answer that would go
+  past it fails, and its asker receives the default.
 - The world an answer reads is the world as the asking handler found it.
   The asker's own changes are not visible until it returns.
 
@@ -616,7 +613,7 @@ What is loaded again is what derives from the change, and nothing else:
 | A component | The component and the prefabs that give it values. Behaviours are not. |
 | An event or ask | The declaration. Behaviours are not. |
 | A prefab | The prefab. |
-| `game.ron` | The settings but `tick_rate`, and every behaviour if `max_script_steps` changed. |
+| `game.ron` | The settings but `tick_rate`. A new `max_script_steps` holds from the next call. |
 
 Entities keep their state. A behaviour that is loaded again starts with no
 memory of what it has reported.
@@ -829,8 +826,10 @@ pub fn test_holding_up_climbs() {
 - The limits per call apply to a test as to a handler: `max_script_steps`
   interpreter steps for the test function and the answers to the asks it
   puts, not counting the handlers that run inside `step`, each of which is
-  a call of its own. What a test prints counts towards its 16 MiB queued;
-  its requests are carried out at once and do not.
+  a call of its own. The test function has a nesting budget of its own,
+  and the answers to its asks share another. What a test prints counts
+  towards its 16 MiB queued; its requests are carried out at once and do
+  not.
 
 ### Test host API
 
@@ -1216,13 +1215,15 @@ for report in world.drain_diagnostics() { /* show it */ }
   `MemorySource` for files held in memory.
 - A `World` is not `Send`: Nybl values are reference counted.
 - Scripts run on the native stack of the thread that calls `step`, `eval`
-  or `run_tests`. The most that can be running is a handler and three
-  nested answers, under a test function in `run_tests`, each as deep as
-  its nesting budget allows. Measured so, with code that nests deeply: in
-  an unoptimised build 4.7 MiB for `step` and 5.8 MiB for `run_tests`; in
-  an optimised build 0.5 and 0.6 MiB. Call them on a thread with 8 MiB of
-  stack, which a main thread has on Linux and macOS; other threads, and
-  the main thread on Windows, are given less unless asked.
+  or `run_tests`. The scripts running at once share one nesting budget,
+  which bounds that stack. With the costliest code measured, a long chain
+  of asks, `step` took 0.5 MiB in an unoptimised build and 0.2 MiB in an
+  optimised one, so a 1 MiB thread, the main thread on Windows, leaves
+  half to the app. `run_tests` adds a test function's own budget on top:
+  call it on a thread with at least 2 MiB. Parsing is not bounded so: in
+  an unoptimised build, Nybl's parser takes about 31 KiB per level of
+  nested expression, so loading or evaluating code nested more than about
+  30 levels deep can overflow a 1 MiB thread (Nybl issue 205).
 
 ## RON
 

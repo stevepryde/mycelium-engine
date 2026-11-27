@@ -3,6 +3,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nybl::InstanceGroup;
+
 use crate::defs::{
     AskDef, BehaviourDef, Definitions, FileKind, ModuleDef, PrefabDef, RecordDef, Settings,
     check_name, check_prefab_references,
@@ -120,6 +122,7 @@ pub(crate) fn read(
     kind: FileKind,
     name: &str,
     path: &str,
+    group: &InstanceGroup,
 ) -> Result<(Loaded, Problems), Problems> {
     let fail = |line: Option<u32>, message: String| vec![Diagnostic::content(path, line, message)];
     let at = |error: ron::Error| fail(Some(error.line), error.message);
@@ -172,7 +175,7 @@ pub(crate) fn read(
         FileKind::Ask => Loaded::Ask(AskDef::from_ron(name, path, &node()?).map_err(at)?),
         FileKind::Module => Loaded::Module(load_module(name, path, &text()?, files)?),
         FileKind::Behaviour => {
-            let (script, def) = Script::load(name, path, &text()?, defs, files)?;
+            let (script, def) = Script::load(name, path, &text()?, defs, files, group)?;
             Loaded::Behaviour(Box::new(script), def)
         }
         FileKind::Prefab => {
@@ -269,7 +272,8 @@ impl World {
         }
         for kind in LOAD_ORDER {
             for (name, path) in files.of(kind) {
-                let problems = match read(source, &files, &self.defs, kind, name, path) {
+                let problems = match read(source, &files, &self.defs, kind, name, path, &self.group)
+                {
                     Ok((loaded, doubts)) => {
                         if let Some(script) = loaded.install(&mut self.defs, name) {
                             self.adopt_exports(name);

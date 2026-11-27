@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use glam::{EulerRot, Quat};
+use nybl::InstanceGroup;
 use serde::{Deserialize, Serialize};
 use sgl_core::math::{Mat4, Vec2, Vec3};
 
@@ -17,7 +18,7 @@ use crate::defs::{
 };
 use crate::diagnostics::{Diagnostic, Diagnostics};
 use crate::replication::{Baseline, Replica};
-use crate::script::Scripts;
+use crate::script::{self, Scripts};
 use crate::step::{Link, Queued, Target};
 use crate::trace::Trace;
 use crate::value::{EntityId, PlayerId, Value};
@@ -716,6 +717,9 @@ pub trait System {
 pub struct World {
     pub(crate) defs: Definitions,
     pub(crate) scripts: Scripts,
+    /// What every script of `scripts` and every eval snippet shares: see
+    /// [`script::group`].
+    pub(crate) group: InstanceGroup,
     pub(crate) state: State,
     pub(crate) caches: RefCell<WorldCaches>,
     pub(crate) role: Role,
@@ -801,6 +805,7 @@ impl World {
         let mut world = Self {
             defs: Definitions::engine(),
             scripts: BTreeMap::new(),
+            group: script::group(),
             state,
             caches: RefCell::new(WorldCaches::default()),
             role,

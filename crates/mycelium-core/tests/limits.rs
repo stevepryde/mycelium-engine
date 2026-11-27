@@ -79,8 +79,9 @@ fn failures(diagnostics: &[Diagnostic]) -> Vec<(&str, Option<u32>)> {
 /// A handler and the answers to its asks share one budget of steps. Each
 /// answer here takes at least 100 and starts only while steps are left, so
 /// 2,000 steps let at most 21 of them start however long the handler goes
-/// on asking, and the handler then fails like any other: at its line,
-/// changing nothing.
+/// on asking. The answer running when they run out is stopped at its loop,
+/// and the handler then fails like any other: at its line, changing
+/// nothing.
 #[test]
 fn a_handler_and_the_answers_to_its_asks_share_one_step_budget() {
     let mut world = load_clean(&[
@@ -103,7 +104,13 @@ fn a_handler_and_the_answers_to_its_asks_share_one_step_budget() {
         (1..=MOST_ANSWERS).contains(&answered),
         "2,000 steps cover {MOST_ANSWERS} answers of 100 steps at most, and {answered} ran"
     );
-    assert_eq!(failures(&diagnostics), [("asker.behaviour.nybl", Some(6))]);
+    assert_eq!(
+        failures(&diagnostics),
+        [
+            ("worker.behaviour.nybl", Some(3)),
+            ("asker.behaviour.nybl", Some(6))
+        ]
+    );
     assert_eq!(
         int(&world, asker, "link", "n"),
         0,
@@ -185,7 +192,8 @@ fn a_call_that_runs_out_between_engine_calls_fails_where_it_loops() {
 }
 
 /// The budget is one for the whole nest: an answer that asks in a loop
-/// spends its asker's steps too.
+/// spends its asker's steps too. Every script running when they run out
+/// fails: the innermost at its loop, the others at their `ask`.
 #[test]
 fn nested_answers_spend_the_same_budget() {
     let mut world = load_clean(&[
@@ -226,7 +234,14 @@ fn nested_answers_spend_the_same_budget() {
         (1..=MOST_ANSWERS).contains(&answered),
         "{answered} answers ran"
     );
-    assert_eq!(failures(&diagnostics), [("asker.behaviour.nybl", Some(4))]);
+    assert_eq!(
+        failures(&diagnostics),
+        [
+            ("worker.behaviour.nybl", Some(3)),
+            ("relay.behaviour.nybl", Some(6)),
+            ("asker.behaviour.nybl", Some(4))
+        ]
+    );
     assert_eq!(int(&world, asker, "link", "n"), 0);
 }
 
@@ -353,76 +368,48 @@ fn a_handler_may_recurse_ten_calls_deep() {
     assert_eq!(int(&world, maths, "number", "n"), 55);
 }
 
-/// The stack a main thread has, less 2 MiB kept for the app's own frames
-/// below the world.
-const SCRIPT_STACK: usize = 6 << 20;
+/// The stack a Windows main thread has, 1 MiB, less 256 KiB kept for the
+/// app's own frames below the world.
+const SCRIPT_STACK: usize = 768 << 10;
 
-/// The nesting budget is what keeps scripts within the native stack. The
-/// most that can be running is a handler and three answers nested inside
-/// it. Here each recurses until Nybl stops it, through the hungriest shape
-/// of code measured, and puts its ask from the deepest call. The innermost
-/// answer comes back, on the stack a game has.
+/// Scripts in a world.
+const CHAIN: usize = 64;
+
+/// The scripts running at once share one nesting budget, and that is what
+/// keeps them within the native stack. The costliest code measured is a
+/// chain of answers that each only ask the next. Here 64 scripts are lined
+/// up so: the budget stops the chain well past four scripts and before the
+/// 64 calls Nybl allows, on the stack a game has, and the failing answer
+/// returns the default all the way back.
 #[test]
-fn four_scripts_at_their_deepest_fit_a_main_threads_stack() {
-    fn script(top: &str, deepest: &str) -> String {
-        format!(
-            r#"components("link")
-
-fn dive(n, to) {{
-    if n >= 0 {{
-        for i in range(1) {{
-            if true {{
-                let deeper = [1, [2, [3, {{"a": try_call(fn() {{ return dive(n + 1, to) }})}}]]]
-                let found = deeper[1][1][1]["a"]
-                if found.is_ok() {{
-                    return found.unwrap()
-                }}
-                return {deepest}
-            }}
-        }}
-    }}
-    return 0
-}}
-
-{top}
-"#
-        )
-    }
-    let handler = script(
-        "pub fn on_poke(me, event) {\n    me.link.n = dive(0, me.link.to)\n    return me\n}",
-        "ask(to, \"depth1\")",
-    );
-    let answer = |level: u32, deepest: &str| {
-        script(
-            &format!(
-                "pub fn answer_depth{level}(me, params) {{\n    return dive(0, me.link.to)\n}}"
+fn a_chain_of_asks_is_stopped_by_the_shared_nesting_budget() {
+    let mut files = vec![
+        ("link.component.ron".to_string(), LINK.1.to_string()),
+        ("poke.event.ron".to_string(), "()".to_string()),
+    ];
+    for level in 0..CHAIN {
+        let next = format!("ask(me.link.to, \"d{}\")", level + 1);
+        let script = match level {
+            0 => format!(
+                "components(\"link\")\n\npub fn on_poke(me, event) {{\n    me.link.n = {next}\n    return me\n}}\n"
             ),
-            deepest,
-        )
-    };
-    let (first, second, third) = (
-        answer(1, "ask(to, \"depth2\")"),
-        answer(2, "ask(to, \"depth3\")"),
-        answer(3, "7"),
-    );
-    let files: Vec<(String, String)> = [
-        ("link.component.ron", LINK.1),
-        ("poke.event.ron", "()"),
-        ("depth1.ask.ron", "(answer: (type: Int, default: -1))"),
-        ("depth2.ask.ron", "(answer: (type: Int, default: -1))"),
-        ("depth3.ask.ron", "(answer: (type: Int, default: -1))"),
-        ("diver.behaviour.nybl", handler.as_str()),
-        ("diver.prefab.ron", "(behaviours: [\"diver\"])"),
-        ("first.behaviour.nybl", first.as_str()),
-        ("first.prefab.ron", "(behaviours: [\"first\"])"),
-        ("second.behaviour.nybl", second.as_str()),
-        ("second.prefab.ron", "(behaviours: [\"second\"])"),
-        ("third.behaviour.nybl", third.as_str()),
-        ("third.prefab.ron", "(behaviours: [\"third\"])"),
-    ]
-    .iter()
-    .map(|(path, text)| (path.to_string(), text.to_string()))
-    .collect();
+            _ => {
+                files.push((
+                    format!("d{level}.ask.ron"),
+                    "(answer: (type: Int, default: -1))".to_string(),
+                ));
+                let answer = if level + 1 == CHAIN { "7" } else { &next };
+                format!(
+                    "components(\"link\")\n\npub fn answer_d{level}(me, params) {{\n    return {answer}\n}}\n"
+                )
+            }
+        };
+        files.push((format!("s{level}.behaviour.nybl"), script));
+        files.push((
+            format!("s{level}.prefab.ron"),
+            format!("(behaviours: [\"s{level}\"])"),
+        ));
+    }
 
     let run = move || {
         let files: Vec<(&str, &str)> = files
@@ -430,10 +417,9 @@ fn dive(n, to) {{
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
         let mut world = load_clean(&files);
-        let mut chain = Vec::new();
-        for prefab in ["diver", "first", "second", "third"] {
-            chain.push(world.spawn(prefab, None).unwrap());
-        }
+        let chain: Vec<EntityId> = (0..CHAIN)
+            .map(|level| world.spawn(&format!("s{level}"), None).unwrap())
+            .collect();
         for pair in chain.windows(2) {
             world
                 .set_field(pair[0], "link", "to", Value::Entity(Some(pair[1])))
@@ -452,6 +438,25 @@ fn dive(n, to) {{
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(diagnostics, []);
-    assert_eq!(answer, 7);
+    let [failure] = diagnostics.as_slice() else {
+        panic!("one answer fails, and only it is reported: {diagnostics:?}");
+    };
+    assert!(
+        failure
+            .message
+            .starts_with("Too much nested code across active function calls"),
+        "{}",
+        failure.message
+    );
+    let level: usize = failure
+        .file
+        .trim_start_matches('s')
+        .trim_end_matches(".behaviour.nybl")
+        .parse()
+        .unwrap();
+    assert!(
+        (5..CHAIN - 1).contains(&level),
+        "the chain stopped at script {level}"
+    );
+    assert_eq!(answer, -1);
 }

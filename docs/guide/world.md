@@ -368,9 +368,11 @@ fn show(me) {
 - `use std.math`, `std.iter`, `std.collections`, `std.string` and
   `std.json` are available, and `use <name>` imports game module `<name>`.
   Nybl's own `rand` is disabled; use `random()` and its kin.
-- Limits per call: `max_script_steps` interpreter steps, 16 MiB of memory,
-  and shallow recursion: a simple function may recurse about 15 calls deep,
-  fewer when the recursive call sits inside nested blocks. Exceeding one
+- Limits per call, shared with the answers to its asks: `max_script_steps`
+  interpreter steps, 16 MiB of memory for all of the world's scripts, and
+  shallow recursion: a simple function may recurse 30 calls deep, fewer
+  when the recursive call sits inside nested blocks or in an answer that
+  was asked from deep code. Exceeding one
   fails the call (`Too much nested code across active
   function calls`). Use loops, not recursion.
 
@@ -647,8 +649,9 @@ fn steer(me) {
 - An answer may ask other entities. An ask that would re-enter a script
   already running is refused, reported, and returns the default. One script
   serves every entity of its behaviour, so a behaviour cannot ask another
-  entity something that same behaviour answers. At most 4 scripts run at
-  once: a handler and three nested answers.
+  entity something that same behaviour answers. Nested answers share the
+  call's nesting budget: an ask past it fails the answer, and the asker
+  receives the default.
 - An answer sees the world as the asking handler found it, without the
   asker's own pending changes.
 

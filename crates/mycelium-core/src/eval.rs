@@ -45,6 +45,7 @@ impl World {
             &self.caches,
             &self.scripts,
             self.role,
+            &self.group,
             source,
         );
         match result {

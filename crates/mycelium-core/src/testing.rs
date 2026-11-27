@@ -8,10 +8,11 @@
 //! has, with every request carried out at once, plus booting, stepping,
 //! input, the seed and assertions.
 //!
-//! A test that calls `step` is one more script on the native stack than a
-//! game ever has: the test, a handler and the answers nested inside it. All
-//! five at their deepest measured 5.8 MiB in an unoptimised build, so run
-//! tests on a thread with at least a main thread's 8 MiB of stack.
+//! A test function is not in its world's group of scripts, so that a
+//! handler it runs with `step` starts with limits of its own. Its nesting
+//! budget therefore comes on top of the one a game's scripts share, and
+//! tests need about twice a game's native stack: run them on a thread with
+//! at least 2 MiB.
 
 use std::collections::BTreeMap;
 

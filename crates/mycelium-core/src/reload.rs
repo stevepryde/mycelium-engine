@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nybl::InstanceGroup;
 use serde::Serialize;
 
 use crate::defs::{
@@ -87,6 +88,7 @@ impl World {
             files: &files,
             old: &self.defs,
             state: &self.state,
+            group: &self.group,
             defs: self.defs.clone(),
             scripts: BTreeMap::new(),
             reloaded: Vec::new(),
@@ -472,6 +474,8 @@ struct Round<'a> {
     old: &'a Definitions,
     /// The live world, which uses definitions too.
     state: &'a State,
+    /// The group the world's scripts run in.
+    group: &'a InstanceGroup,
     /// What will be running.
     defs: Definitions,
     /// The scripts loaded this round, by behaviour.
@@ -527,7 +531,15 @@ impl Round<'_> {
             }
             return false;
         };
-        match read(self.source, self.files, &self.defs, kind, name, path) {
+        match read(
+            self.source,
+            self.files,
+            &self.defs,
+            kind,
+            name,
+            path,
+            self.group,
+        ) {
             Ok((mut loaded, doubts)) if doubts.is_empty() => {
                 if let Loaded::Settings(settings) = &mut loaded {
                     self.hold_back(settings);
@@ -577,14 +589,6 @@ impl Round<'_> {
     fn mark_dependents(&mut self, kind: FileKind, name: &str) {
         let behaviours = self.defs.behaviours.values();
         let dependents: Vec<(FileKind, String)> = match kind {
-            // A script's step limit is fixed when it loads.
-            FileKind::Settings
-                if self.old.settings.max_script_steps != self.defs.settings.max_script_steps =>
-            {
-                behaviours
-                    .map(|behaviour| (FileKind::Behaviour, behaviour.name.clone()))
-                    .collect()
-            }
             // A behaviour's script instance holds its own copy of every
             // module it imports.
             FileKind::Module => behaviours
