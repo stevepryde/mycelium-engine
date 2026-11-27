@@ -12,7 +12,7 @@ unsafe_code = "forbid"
 [features]
 # The window or canvas, rendering and input: `run`, standalone or connected
 # to a server.
-client = ["dep:mycelium-client", "dep:mycelium-net", "dep:web-time"]
+client = ["dep:mycelium-client", "dep:mycelium-net", "dep:sgl-audio", "dep:web-time"]
 # Opt in to SGL 3D on shells with the client role.
 render-3d = ["mycelium-client?/render-3d"]
 # The headless fixed-step loop and the listener: `serve`.
@@ -27,6 +27,7 @@ mycelium-client = { workspace = true, optional = true }
 mycelium-server = { workspace = true, optional = true }
 mycelium-net = { workspace = true, optional = true }
 mycelium-editor = { workspace = true, optional = true }
+sgl-audio = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.23", optional = true }
 # The client's clock and the editor's timings, which are the browser's on a

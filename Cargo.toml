@@ -16,11 +16,12 @@ mycelium-editor = { path = "crates/mycelium-editor" }
 mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
-nybl-lang = "0.5.0"
-sgl-core = "0.12.0"
-sgl-2d = "0.12.0"
-sgl-3d = "0.12.0"
-sgl-input = "0.12.0"
-sgl-net = "0.12.0"
-sgl-physics = "0.12.0"
-sgl-webgpu = "0.12.0"
+nybl-lang = { path = "/Users/steve/.t3/worktrees/nybl/t3-sgl-mycelium-issues/nybl" }
+sgl-core = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-core" }
+sgl-2d = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-2d" }
+sgl-3d = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-3d" }
+sgl-audio = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-audio" }
+sgl-input = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-input" }
+sgl-net = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-net" }
+sgl-physics = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-physics" }
+sgl-webgpu = { path = "/Users/steve/.t3/worktrees/sgl/t3-sgl-mycelium-issues/crates/sgl-webgpu" }
