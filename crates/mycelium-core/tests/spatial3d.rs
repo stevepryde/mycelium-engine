@@ -4,7 +4,7 @@
 mod common;
 
 use common::{load_clean, source, world_in};
-use mycelium_core::{COLLIDER3D, EntityId, Role, Update, Value, WALK_SURFACE};
+use mycelium_core::{COLLIDER3D, EntityId, Role, Update, Value, WALK_SURFACE, World};
 
 fn approx(a: f64, b: f64, eps: f64) -> bool {
     (a - b).abs() <= eps
@@ -131,7 +131,11 @@ fn raycast3d_hits_shapes_rotated_scaled_surfaces_and_filters_layers_triggers_ena
     assert!(approx(hit.normal.2, 1.0, 1e-4));
 
     // Layer mask mismatch misses sphere_target; mask <= 0 hits all layers.
-    assert!(!world.raycast3d((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), 10.0, 1).hit);
+    assert!(
+        !world
+            .raycast3d((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), 10.0, 1)
+            .hit
+    );
     assert_eq!(
         world
             .raycast3d((0.0, 1.0, 0.0), (0.0, 0.0, -1.0), 10.0, 0)
@@ -178,13 +182,21 @@ fn raycast3d_hits_shapes_rotated_scaled_surfaces_and_filters_layers_triggers_ena
     assert_eq!(hit.entity, Some(circle_pad));
     assert!(approx(hit.distance, 2.0, 1e-4));
     // Outside circle radius 2.0 (at x=21.9, z=1.9 -> dist = sqrt(1.9^2+1.9^2) > 2.0) misses!
-    assert!(!world.raycast3d((21.9, 2.0, 1.9), (0.0, -1.0, 0.0), 10.0, 8).hit);
+    assert!(
+        !world
+            .raycast3d((21.9, 2.0, 1.9), (0.0, -1.0, 0.0), 10.0, 8)
+            .hit
+    );
 
     // Toggling `collider3d.active = false` disables collision immediately.
     world
         .set_field(box_wall, COLLIDER3D, "active", Value::Bool(false))
         .unwrap();
-    assert!(!world.raycast3d((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), 10.0, 1).hit);
+    assert!(
+        !world
+            .raycast3d((0.0, 1.0, 0.0), (1.0, 0.0, 0.0), 10.0, 1)
+            .hit
+    );
     world
         .set_field(box_wall, COLLIDER3D, "active", Value::Bool(true))
         .unwrap();
@@ -598,8 +610,10 @@ fn overlap_sphere_returns_sorted_deduplicated_triggers_solids_and_surfaces() {
         .eval("overlap_sphere(vec3(0.0, 0.0, 0.0), 1.6, 1)")
         .unwrap()
         .value;
-    let expected_json: Vec<serde_json::Value> =
-        expected_l1.iter().map(|id| serde_json::json!(id.0)).collect();
+    let expected_json: Vec<serde_json::Value> = expected_l1
+        .iter()
+        .map(|id| serde_json::json!(id.0))
+        .collect();
     assert_eq!(nybl_ids, serde_json::Value::Array(expected_json));
 }
 
@@ -689,7 +703,11 @@ fn snapshot_restore_hot_reload_and_replication_invalidate_spatial_cache() {
         )"#,
     );
     let report = server.reload(&files, &["gate.prefab.ron".to_string()]);
-    assert!(report.failed.is_empty(), "reload failed: {:?}", report.failed);
+    assert!(
+        report.failed.is_empty(),
+        "reload failed: {:?}",
+        report.failed
+    );
     let reloaded = server.raycast3d((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), 10.0, 0);
     assert!(reloaded.hit);
     assert_eq!(reloaded.entity, Some(gate));
@@ -894,7 +912,9 @@ fn convex_collider3d_supports_faceted_shapes_slopes_transforms_and_validation() 
     world.load_scene("rocks").unwrap();
     let scene = world.scene().unwrap();
     let rock = world.find_descendant(scene, "faceted_rock").unwrap();
-    let prism = world.find_descendant(scene, "rotated_scaled_prism").unwrap();
+    let prism = world
+        .find_descendant(scene, "rotated_scaled_prism")
+        .unwrap();
 
     // 1. Falling onto the flat top cap (x = -0.8) lands solidly with `hit_floor == true`.
     let flat_land = world.move_capsule((-0.8, 2.5, 0.0), (0.0, -1.0, 0.0), 0.35, 1.7, 1);
@@ -960,11 +980,23 @@ fn convex_collider3d_supports_faceted_shapes_slopes_transforms_and_validation() 
         prism_ray.point
     );
     // Above scaled height 3.0 (y = 3.5) misses.
-    assert!(!world.raycast3d((16.0, 3.5, 0.0), (-1.0, 0.0, 0.0), 10.0, 2).hit);
+    assert!(
+        !world
+            .raycast3d((16.0, 3.5, 0.0), (-1.0, 0.0, 0.0), 10.0, 2)
+            .hit
+    );
 
     // 6. Invalid empty and >16-vertex convex colliders are safely skipped without panicking.
-    assert!(!world.raycast3d((-10.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0).hit);
-    assert!(!world.raycast3d((-15.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0).hit);
+    assert!(
+        !world
+            .raycast3d((-10.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0)
+            .hit
+    );
+    assert!(
+        !world
+            .raycast3d((-15.0, 5.0, 0.0), (0.0, -1.0, 0.0), 10.0, 0)
+            .hit
+    );
 
     // 7. Verify Nybl `move_capsule` exposes `hit_floor` cleanly.
     let nybl_land = world
@@ -979,4 +1011,410 @@ fn convex_collider3d_supports_faceted_shapes_slopes_transforms_and_validation() 
         .unwrap()
         .value;
     assert_eq!(nybl_slide["hit_floor"], serde_json::json!(false));
+}
+
+// ---------------------------------------------------------------------------
+// Mesh colliders: `collider3d(shape: "mesh")` against a `.glb`'s triangles.
+// ---------------------------------------------------------------------------
+
+/// A `.glb` holding one triangle mesh (`positions`, `indices`) on a child
+/// node under a parent node, with `parent` and `child` the two nodes' glTF
+/// transform properties (`translation`, `rotation`, `scale`) as JSON.
+fn glb(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    parent: serde_json::Value,
+    child: serde_json::Value,
+) -> Vec<u8> {
+    let mut bin: Vec<u8> = Vec::new();
+    for p in positions {
+        for c in p {
+            bin.extend(c.to_le_bytes());
+        }
+    }
+    let position_bytes = bin.len();
+    for i in indices {
+        bin.extend(i.to_le_bytes());
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
+    }
+    let mut parent = parent;
+    parent["children"] = serde_json::json!([1]);
+    let mut child = child;
+    child["mesh"] = serde_json::json!(0);
+    let json = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [parent, child],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": position_bytes},
+            {"buffer": 0, "byteOffset": position_bytes, "byteLength": indices.len() * 4},
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": positions.len(), "type": "VEC3", "min": min, "max": max},
+            {"bufferView": 1, "componentType": 5125, "count": indices.len(), "type": "SCALAR"},
+        ],
+    });
+    let mut json = serde_json::to_vec(&json).unwrap();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let total = 12 + 8 + json.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend(b"glTF");
+    out.extend(2u32.to_le_bytes());
+    out.extend(u32::try_from(total).unwrap().to_le_bytes());
+    out.extend(u32::try_from(json.len()).unwrap().to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(&json);
+    out.extend(u32::try_from(bin.len()).unwrap().to_le_bytes());
+    out.extend(b"BIN\0");
+    out.extend(&bin);
+    out
+}
+
+/// Triangles for `glb`: quads cut into two triangles each.
+#[derive(Default)]
+struct Sheets {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+impl Sheets {
+    /// A grid of `cells` quads from `origin` along `u` and `v`, each that
+    /// long, alternating diagonals, with every inner vertex moved within
+    /// its plane by up to a fifth of a cell (from a fixed sequence), so
+    /// triangles of many shapes meet at the seams as an exporter leaves
+    /// them.
+    fn sheet(&mut self, origin: [f32; 3], u: [f32; 3], v: [f32; 3], cells: (u32, u32)) {
+        let base = u32::try_from(self.positions.len()).unwrap();
+        let mut wobble = 0.37f32;
+        for j in 0..=cells.1 {
+            for i in 0..=cells.0 {
+                let inner = i > 0 && j > 0 && i < cells.0 && j < cells.1;
+                let (du, dv) = if inner {
+                    wobble = (wobble * 7.13 + 0.31).fract();
+                    let a = wobble - 0.5;
+                    wobble = (wobble * 5.71 + 0.17).fract();
+                    (a * 0.4, (wobble - 0.5) * 0.4)
+                } else {
+                    (0.0, 0.0)
+                };
+                let (fi, fj) = (i as f32 + du, j as f32 + dv);
+                self.positions.push(std::array::from_fn(|axis| {
+                    origin[axis] + u[axis] * fi + v[axis] * fj
+                }));
+            }
+        }
+        let row = cells.0 + 1;
+        for j in 0..cells.1 {
+            for i in 0..cells.0 {
+                let a = base + j * row + i;
+                let quad = [a, a + 1, a + row + 1, a + row];
+                if (i + j) % 2 == 0 {
+                    self.indices
+                        .extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+                } else {
+                    self.indices
+                        .extend([quad[0], quad[1], quad[3], quad[1], quad[2], quad[3]]);
+                }
+            }
+        }
+    }
+}
+
+/// The level model, in its own space: under a parent node moved (0.5,
+/// `raise`, 0) and a child node scaled (2, 1, 2), a floor at y = 0 over x
+/// and z in [-3, 3], a wall at x = 2.5 and a tunnel roof 1.3 above the
+/// floor over x in [-3, -1]. glTF places a node by its parent's transform
+/// times its own, so in the world (the level's entity at the origin,
+/// `raise` 0.5): the floor at y = 0.5 over x in [-5.5, 6.5] and z in [-6,
+/// 6], the wall at x = 5.5, the roof at y = 1.8 over x in [-5.5, -1.5].
+fn level_glb(raise: f32) -> Vec<u8> {
+    let mut mesh = Sheets::default();
+    mesh.sheet(
+        [-3.0, 0.0, -3.0],
+        [0.25, 0.0, 0.0],
+        [0.0, 0.0, 0.25],
+        (24, 24),
+    );
+    mesh.sheet([2.5, 0.0, -3.0], [0.0, 0.0, 0.5], [0.0, 0.5, 0.0], (12, 6));
+    mesh.sheet([-3.0, 1.3, -3.0], [0.0, 0.0, 0.5], [0.5, 0.0, 0.0], (12, 4));
+    glb(
+        &mesh.positions,
+        &mesh.indices,
+        serde_json::json!({"translation": [0.5, raise, 0.0]}),
+        serde_json::json!({"scale": [2.0, 1.0, 2.0]}),
+    )
+}
+
+/// tan 25 degrees: the ramp's slope.
+const RAMP_SLOPE: f64 = 0.466_307_658_154_998_8;
+
+/// A ramp rising 25 degrees along +x from x = 0 to 4, z in [-1, 1], with no
+/// node transform.
+fn ramp_glb() -> Vec<u8> {
+    let mut mesh = Sheets::default();
+    let rise = RAMP_SLOPE as f32 * 0.5;
+    mesh.sheet([0.0, 0.0, -1.0], [0.5, rise, 0.0], [0.0, 0.0, 0.5], (8, 4));
+    glb(
+        &mesh.positions,
+        &mesh.indices,
+        serde_json::json!({}),
+        serde_json::json!({}),
+    )
+}
+
+fn mesh_files() -> mycelium_core::MemorySource {
+    source(&[(
+        "scene.prefab.ron",
+        r#"(
+            children: [
+                (
+                    name: "level",
+                    components: (
+                        transform3d: (),
+                        collider3d: (shape: "mesh", model: "models/level.glb", material: "wood"),
+                    ),
+                ),
+                (
+                    name: "ramp",
+                    components: (
+                        transform3d: (position: (0.0, 0.5, 10.0), rotation: (0.0, 3.141592653589793, 0.0)),
+                        mesh3d: (model: "models/ramp.glb"),
+                        collider3d: (shape: "mesh", layer: 4),
+                    ),
+                ),
+                (
+                    name: "crate",
+                    components: (
+                        transform3d: (position: (2.0, 1.0, -4.0)),
+                        collider3d: (shape: "box", size: (1.0, 1.0, 1.0)),
+                    ),
+                ),
+            ],
+        )"#,
+    )])
+    .with("models/level.glb", level_glb(0.5))
+    .with("models/ramp.glb", ramp_glb())
+}
+
+/// Defect: a mesh collider's model is not read, read in the wrong place
+/// (node transforms composed in the wrong order, the entity's transform not
+/// applied), or its triangles do not back the four queries as the
+/// primitive colliders do. Oracle: the geometry the two models describe
+/// (`level_glb`, `ramp_glb`) placed by glTF's node rule (parent times
+/// child) and the entities' transforms, and the motions asked for.
+#[test]
+fn mesh_collider3d_backs_every_spatial_query_with_a_glb_s_triangles() {
+    let files = mesh_files();
+    let mut world = World::new(1);
+    world.load_project(&files);
+    assert_eq!(world.drain_diagnostics(), []);
+    // The scene loads after the project, as a game loads its regions.
+    world.load_scene("scene").unwrap();
+    let scene = world.scene().unwrap();
+    let level = world.find_descendant(scene, "level").unwrap();
+    let ramp = world.find_descendant(scene, "ramp").unwrap();
+    let crate_box = world.find_descendant(scene, "crate").unwrap();
+
+    // ground_height: the floor's own height and normal, the level's material.
+    let ground = world.ground_height(1.3, 0.5, 0.7, 0.3, 0.5);
+    assert!(ground.supported);
+    assert!(approx(ground.y, 0.5, 1e-5), "{ground:?}");
+    assert!(approx(ground.normal.1, 1.0, 1e-5));
+    assert_eq!(ground.entity, Some(level));
+    assert_eq!(ground.material, "wood");
+    assert_eq!(ground.ceiling_y, 0.0, "nothing over the open floor");
+    // Under the tunnel's roof, the roof is the ceiling.
+    let under_roof = world.ground_height(-4.0, 0.5, 0.3, 0.3, 0.5);
+    assert!(approx(under_roof.y, 0.5, 1e-5));
+    assert!(approx(under_roof.ceiling_y, 1.8, 1e-4), "{under_roof:?}");
+    // Reaching only 0.5 up from below the floor finds nothing above it.
+    assert!(!world.ground_height(1.3, -0.2, 0.7, 0.0, 0.5).supported);
+    assert!(!world.ground_height(50.0, 0.5, 50.0, 0.3, 0.5).supported);
+    // The ramp, turned half a turn about y: it rises toward -x in the world.
+    let on_ramp = world.ground_height(-2.0, 2.0, 10.3, 0.0, 0.5);
+    assert!(on_ramp.supported);
+    assert_eq!(on_ramp.entity, Some(ramp));
+    assert!(
+        approx(on_ramp.y, 0.5 + 2.0 * RAMP_SLOPE, 1e-4),
+        "{on_ramp:?}"
+    );
+    let cos25 = 1.0 / (1.0 + RAMP_SLOPE * RAMP_SLOPE).sqrt();
+    assert!(approx(on_ramp.normal.1, cos25, 1e-4));
+    assert!(on_ramp.normal.0 > 0.0, "the ramp faces +x: {on_ramp:?}");
+    // Just off the ramp's footprint, its rim within the radius still holds.
+    let rim = world.ground_height(-2.0, 2.0, 11.2, 0.3, 0.5);
+    assert!(rim.supported && rim.entity == Some(ramp));
+
+    // move_capsule: with its feet exactly on the floor's height, as a game
+    // snaps them, a capsule walks across the floor's seams in every
+    // direction, all of the way, at that height.
+    for k in 0..32 {
+        let turn = std::f64::consts::TAU * f64::from(k) / 32.0;
+        let from = (
+            0.5 + 0.1 * f64::from(k % 5),
+            0.5,
+            1.0 - 0.1 * f64::from(k % 7),
+        );
+        let delta = (0.6 * turn.cos(), 0.0, 0.6 * turn.sin());
+        let moved = world.move_capsule(from, delta, 0.26, 1.65, 1);
+        assert!(
+            !moved.hit_wall && !moved.hit_ceiling,
+            "heading {k} caught: {moved:?}"
+        );
+        let to = (from.0 + delta.0, from.1, from.2 + delta.2);
+        assert!(
+            approx(moved.position.0, to.0, 1e-4)
+                && approx(moved.position.1, to.1, 1e-4)
+                && approx(moved.position.2, to.2, 1e-4),
+            "heading {k}: {moved:?}, asked to reach {to:?}"
+        );
+    }
+    // The wall stops a capsule a radius and the skin short of it, keeping
+    // the run along it.
+    let walled = world.move_capsule((3.5, 0.5, 0.0), (3.0, 0.0, 1.0), 0.35, 1.65, 1);
+    assert!(walled.hit_wall);
+    assert_eq!(walled.blocker, Some(level));
+    assert!(approx(walled.position.0 + 0.35, 5.5, 0.01), "{walled:?}");
+    assert!(approx(walled.position.2, 1.0, 1e-3), "{walled:?}");
+    // A box collider on the floor still blocks: both worlds are asked.
+    let crated = world.move_capsule((0.0, 0.5, -4.0), (3.0, 0.0, 0.0), 0.35, 1.65, 1);
+    assert!(crated.hit_wall);
+    assert_eq!(crated.blocker, Some(crate_box));
+    // The tunnel's roof stops a standing capsule at its mouth and lets a
+    // crouched one through.
+    let standing = world.move_capsule((-0.5, 0.5, 0.0), (-3.0, 0.0, 0.0), 0.35, 1.65, 1);
+    assert!(standing.hit_wall || standing.hit_ceiling, "{standing:?}");
+    assert!(
+        standing.position.0 > -1.5 + 0.3,
+        "walked under the roof: {standing:?}"
+    );
+    let crouched = world.move_capsule((-0.5, 0.5, 0.0), (-3.0, 0.0, 0.0), 0.35, 0.95, 1);
+    assert!(!crouched.hit_wall && !crouched.hit_ceiling, "{crouched:?}");
+    assert!(approx(crouched.position.0, -3.5, 1e-4));
+    // A crouched capsule rising under the roof bumps its head on it.
+    let bump = world.move_capsule((-4.0, 0.5, 0.0), (0.0, 1.0, 0.0), 0.35, 0.95, 1);
+    assert!(bump.hit_ceiling, "{bump:?}");
+    assert!(
+        bump.position.1 + 0.95 <= 1.8 && bump.position.1 + 0.95 > 1.79,
+        "{bump:?}"
+    );
+    // A walk up the ramp follows its slope.
+    let foot = 0.5 + 0.3 * RAMP_SLOPE;
+    let climb = world.move_capsule((-0.3, foot, 10.0), (-2.0, 0.0, 0.0), 0.26, 1.65, 4);
+    assert!(climb.hit_floor && !climb.hit_wall, "{climb:?}");
+    assert!(approx(climb.position.0, -2.3, 0.02), "{climb:?}");
+    assert!(
+        approx(climb.position.1, 0.5 + 2.3 * RAMP_SLOPE, 0.02),
+        "{climb:?}"
+    );
+    // The ramp is on layer 4 only.
+    let missed = world.move_capsule((-0.3, foot, 10.0), (-2.0, 0.0, 0.0), 0.26, 1.65, 1);
+    assert!(approx(missed.position.0, -2.3, 1e-4) && approx(missed.position.1, foot, 1e-4));
+
+    // raycast3d meets the wall and the floor where they are.
+    let hit = world.raycast3d((0.0, 1.5, 0.0), (1.0, 0.0, 0.0), 10.0, 1);
+    assert!(hit.hit && hit.entity == Some(level));
+    assert!(
+        approx(hit.distance, 5.5, 1e-4) && approx(hit.normal.0, -1.0, 1e-4),
+        "{hit:?}"
+    );
+    let down = world.raycast3d((1.0, 3.0, 1.0), (0.0, -1.0, 0.0), 10.0, 0);
+    assert!(
+        approx(down.distance, 2.5, 1e-4) && approx(down.normal.1, 1.0, 1e-4),
+        "{down:?}"
+    );
+    assert!(
+        !world
+            .raycast3d((-2.0, 3.0, 10.0), (0.0, -1.0, 0.0), 10.0, 1)
+            .hit
+    );
+    assert_eq!(
+        world
+            .raycast3d((-2.0, 3.0, 10.0), (0.0, -1.0, 0.0), 10.0, 4)
+            .entity,
+        Some(ramp)
+    );
+
+    // overlap_sphere finds the mesh it touches.
+    assert!(
+        world
+            .overlap_sphere((1.0, 0.6, 1.0), 0.3, 0)
+            .contains(&level)
+    );
+    assert!(
+        !world
+            .overlap_sphere((1.0, 1.5, 1.0), 0.3, 0)
+            .contains(&level)
+    );
+
+    // Inactive, the mesh is gone; moved, its triangles move with it.
+    world
+        .set_field(level, COLLIDER3D, "active", Value::Bool(false))
+        .unwrap();
+    assert!(!world.ground_height(1.3, 0.5, 0.7, 0.3, 0.5).supported);
+    assert!(
+        !world
+            .raycast3d((0.0, 1.5, 0.0), (1.0, 0.0, 0.0), 10.0, 1)
+            .hit
+    );
+    world
+        .set_field(level, COLLIDER3D, "active", Value::Bool(true))
+        .unwrap();
+    world
+        .set_field(level, "transform3d", "position", Value::Vec3(0.0, 1.0, 0.0))
+        .unwrap();
+    assert!(approx(
+        world.ground_height(1.3, 1.5, 0.7, 0.3, 0.5).y,
+        1.5,
+        1e-5
+    ));
+}
+
+/// Defect: a changed model keeps its old triangles after a reload, or a
+/// model that cannot be read fails silently. Oracle: the files: the level
+/// raised to 1.0 in its model is ground at 1.0 after the reload names it;
+/// a prefab naming a missing model reports that model's path.
+#[test]
+fn mesh_collider3d_reloads_its_model_and_reports_one_it_cannot_read() {
+    let files = mesh_files();
+    let mut world = World::new(1);
+    world.load_project(&files);
+    world.load_scene("scene").unwrap();
+    assert!(approx(
+        world.ground_height(1.3, 0.5, 0.7, 0.3, 0.5).y,
+        0.5,
+        1e-5
+    ));
+    let files = files.with("models/level.glb", level_glb(1.0));
+    world.reload(&files, &["models/level.glb".to_string()]);
+    let raised = world.ground_height(1.3, 1.0, 0.7, 0.3, 0.5);
+    assert!(approx(raised.y, 1.0, 1e-5), "{raised:?}");
+
+    let files = files.with(
+        "rock.prefab.ron",
+        r#"(components: (transform3d: (), collider3d: (shape: "mesh", model: "models/rock.glb")))"#,
+    );
+    let mut world = World::new(1);
+    world.load_project(&files);
+    let reports = world.drain_diagnostics();
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.file == "models/rock.glb"),
+        "{reports:?}"
+    );
 }

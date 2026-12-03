@@ -1,23 +1,52 @@
 //! Built-in 3D spatial collision (`collider3d`) and walkable floor
 //! (`walk_surface`) components, plus the derived Rust spatial broadphase
 //! backing `raycast3d`, `ground_height`, `move_capsule` and `overlap_sphere`.
+//!
+//! A `collider3d` of shape `"mesh"` collides with the triangles of a `.glb`
+//! model. Core reads each model a prefab or a live entity names when content
+//! loads or reloads ([`World::load_collision_models`]), keeps its triangles
+//! in the model's own space, and builds one `sgl_physics::TriangleSet` of
+//! every mesh collider in world space, rebuilt only when a mesh collider
+//! changes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use sgl_core::math::{Mat4, Quat, Vec3};
 use sgl_physics::{
     ALL_LAYERS, Collider, ColliderKind, ColliderSet, Convex, MoverConfig, MoverSettings, Shape,
-    World as PhysicsWorld, overlaps, ray, slide,
+    TriangleSet, Unanswered, World as PhysicsWorld, ground_under, overlaps, ray, slide,
 };
 
+use crate::RecordDef;
+use crate::defs::{Definitions, PrefabNode};
+use crate::diagnostics::DiagnosticKind;
+use crate::source::ContentSource;
 use crate::value::{EntityId, FieldType, Value};
 use crate::world::{State, TransformCache, World};
-use crate::RecordDef;
 
 /// Built-in 3D collision shape component name.
 pub const COLLIDER3D: &str = "collider3d";
 /// Built-in 3D walkable surface component name.
 pub const WALK_SURFACE: &str = "walk_surface";
+
+/// `collider3d` fields, in `declare`'s order.
+const COLLIDER_SHAPE: usize = 0;
+const COLLIDER_OFFSET: usize = 4;
+const COLLIDER_LAYER: usize = 5;
+const COLLIDER_TRIGGER: usize = 6;
+const COLLIDER_ACTIVE: usize = 7;
+const COLLIDER_MODEL: usize = 9;
+const COLLIDER_MATERIAL: usize = 10;
+/// The `mesh3d` component and its `model` field (`drawing.rs`), which a
+/// mesh collider with no `model` of its own collides with.
+const MESH3D: &str = "mesh3d";
+const MESH3D_MODEL: usize = 1;
+/// `normal.y` a mesh triangle needs to be ground for `ground_height`: the
+/// floor threshold `move_capsule` slides by (about 45 degrees).
+const WALKABLE_NORMAL_Y: f32 = 0.7;
+/// Points around a footprint's rim `ground_height` tries when no mesh
+/// triangle lies right under its centre.
+const RIM_SAMPLES: usize = 8;
 
 /// Spatial hash cell size in metres for the 3D broadphase grids.
 const BROADPHASE_CELL_SIZE: f32 = 4.0;
@@ -86,7 +115,7 @@ pub(crate) fn declare(world: &mut World) {
     let defs = [
         RecordDef::builtin(
             COLLIDER3D,
-            "A 3D collision volume placed by the entity's world `transform3d`. `shape` is \"box\", \"sphere\", \"capsule\", or \"convex\" (1..=16 local `Vec3` vertices in `points`). A `trigger` reports overlaps without blocking movement or raycasts.",
+            "A 3D collision volume placed by the entity's world `transform3d`. `shape` is \"box\", \"sphere\", \"capsule\", \"convex\" (1..=16 local `Vec3` vertices in `points`), or \"mesh\": the triangles of the `.glb` at `model` (a content path; empty uses the entity's `mesh3d.model`), placed as `mesh3d` draws it. A mesh is solid to `move_capsule`, `raycast3d` and `overlap_sphere`, and its faces no steeper than 45 degrees are ground to `ground_height`, which reports `material`. Core reads a mesh's model when content loads, so name it in a prefab. A `trigger` reports overlaps without blocking movement or raycasts.",
             vec![
                 ("shape", FieldType::Str, Value::Str("box".into())),
                 ("size", FieldType::Vec3, Value::Vec3(1.0, 1.0, 1.0)),
@@ -101,6 +130,8 @@ pub(crate) fn declare(world: &mut World) {
                     FieldType::List(Box::new(FieldType::Vec3)),
                     Value::List(Vec::new()),
                 ),
+                ("model", FieldType::Str, Value::Str(String::new())),
+                ("material", FieldType::Str, Value::Str("stone".into())),
             ],
         ),
         RecordDef::builtin(
@@ -447,6 +478,17 @@ pub(crate) struct Spatial3dCache {
     surfaces: Vec<WalkSurfaceEntry>,
     surfaces_min_y: f32,
     surfaces_max_y: f32,
+    /// Each model a mesh collider names, by content path, in its own space.
+    /// Only [`World::load_collision_models`] changes it; a clear keeps it.
+    models: HashMap<String, ModelTriangles>,
+    /// The active mesh colliders the mesh sets were built from, in ascending
+    /// `EntityId` order: a rebuild that finds the same ones keeps the sets.
+    mesh_instances: Vec<MeshInstance>,
+    /// Every mesh collider's triangles in world space, one set per layer
+    /// mask and kind; each triangle's id is its entity's.
+    mesh_groups: Vec<MeshGroup>,
+    mesh_min_y: f32,
+    mesh_max_y: f32,
 }
 
 impl Default for Spatial3dCache {
@@ -459,7 +501,84 @@ impl Default for Spatial3dCache {
             surfaces: Vec::new(),
             surfaces_min_y: 0.0,
             surfaces_max_y: 0.0,
+            models: HashMap::new(),
+            mesh_instances: Vec::new(),
+            mesh_groups: Vec::new(),
+            mesh_min_y: 0.0,
+            mesh_max_y: 0.0,
         }
+    }
+}
+
+/// A model's triangles in its own space: every mesh node of its scene
+/// placed by its node's transform, as sgl-3d places it.
+#[derive(Debug, Default)]
+pub(crate) struct ModelTriangles {
+    positions: Vec<Vec3>,
+    indices: Vec<u32>,
+}
+
+/// One active mesh collider, as the mesh sets were built from it.
+#[derive(Clone, Debug, PartialEq)]
+struct MeshInstance {
+    entity: EntityId,
+    model: String,
+    /// The entity's world matrix with the collider's `offset`.
+    matrix: Mat4,
+    layers: u32,
+    kind: ColliderKind,
+    material: String,
+}
+
+/// The triangles of every mesh collider sharing a layer mask and kind.
+struct MeshGroup {
+    layers: u32,
+    kind: ColliderKind,
+    set: TriangleSet,
+}
+
+/// The mesh sets as one physics world: each set's triangles carry its
+/// group's layers and kind.
+struct MeshWorld<'a>(&'a [MeshGroup]);
+
+impl PhysicsWorld<Vec3> for MeshWorld<'_> {
+    fn colliders_near(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        visit: &mut dyn FnMut(&Collider<Vec3>),
+    ) -> Result<(), Unanswered> {
+        for group in self.0 {
+            group.set.colliders_near(min, max, &mut |triangle| {
+                visit(&Collider {
+                    layers: group.layers,
+                    kind: group.kind,
+                    ..*triangle
+                });
+            })?;
+        }
+        Ok(())
+    }
+
+    fn colliders_along(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        motion: Vec3,
+        visit: &mut dyn FnMut(&Collider<Vec3>),
+    ) -> Result<(), Unanswered> {
+        for group in self.0 {
+            group
+                .set
+                .colliders_along(min, max, motion, &mut |triangle| {
+                    visit(&Collider {
+                        layers: group.layers,
+                        kind: group.kind,
+                        ..*triangle
+                    });
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -476,6 +595,105 @@ impl Spatial3dCache {
         self.surfaces.clear();
         self.surfaces_min_y = 0.0;
         self.surfaces_max_y = 0.0;
+        self.forget_meshes();
+    }
+
+    /// Drop the mesh sets, so the next rebuild makes them again.
+    fn forget_meshes(&mut self) {
+        self.dirty = true;
+        self.mesh_instances.clear();
+        self.mesh_groups.clear();
+        self.mesh_min_y = 0.0;
+        self.mesh_max_y = 0.0;
+    }
+
+    fn mesh_world(&self) -> MeshWorld<'_> {
+        MeshWorld(&self.mesh_groups)
+    }
+
+    /// Rebuild the mesh sets from `instances`, unless they are the ones the
+    /// sets were built from.
+    fn rebuild_meshes(&mut self, instances: Vec<MeshInstance>) {
+        if instances == self.mesh_instances {
+            return;
+        }
+        /// One group's triangles as they are gathered.
+        struct Gathered {
+            layers: u32,
+            kind: ColliderKind,
+            positions: Vec<Vec3>,
+            indices: Vec<u32>,
+            ids: Vec<u64>,
+        }
+        let mut groups: Vec<Gathered> = Vec::new();
+        for instance in &instances {
+            let Some(model) = self.models.get(&instance.model) else {
+                continue;
+            };
+            let at = match groups
+                .iter()
+                .position(|g| g.layers == instance.layers && g.kind == instance.kind)
+            {
+                Some(at) => at,
+                None => {
+                    groups.push(Gathered {
+                        layers: instance.layers,
+                        kind: instance.kind,
+                        positions: Vec::new(),
+                        indices: Vec::new(),
+                        ids: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            let Gathered {
+                positions,
+                indices,
+                ids,
+                ..
+            } = &mut groups[at];
+            let Ok(base) = u32::try_from(positions.len()) else {
+                continue;
+            };
+            positions.extend(
+                model
+                    .positions
+                    .iter()
+                    .map(|&p| instance.matrix.transform_point3(p)),
+            );
+            indices.extend(model.indices.iter().map(|&i| base + i));
+            ids.extend(std::iter::repeat_n(
+                instance.entity.0,
+                model.indices.len() / 3,
+            ));
+        }
+        self.mesh_groups.clear();
+        self.mesh_min_y = f32::INFINITY;
+        self.mesh_max_y = f32::NEG_INFINITY;
+        for Gathered {
+            layers,
+            kind,
+            positions,
+            indices,
+            ids,
+        } in groups
+        {
+            // A model too large for one set, or placed where its corners
+            // are not finite, collides with nothing.
+            let Ok(set) = TriangleSet::new(&positions, &indices, &ids) else {
+                continue;
+            };
+            for p in &positions {
+                self.mesh_min_y = self.mesh_min_y.min(p.y);
+                self.mesh_max_y = self.mesh_max_y.max(p.y);
+            }
+            self.mesh_groups.push(MeshGroup { layers, kind, set });
+        }
+        if self.mesh_groups.is_empty() {
+            self.mesh_min_y = 0.0;
+            self.mesh_max_y = 0.0;
+        }
+        self.mesh_instances = instances;
     }
 
     /// Rebuild the derived broadphase indices if marked dirty.
@@ -495,6 +713,7 @@ impl Spatial3dCache {
         self.surfaces_min_y = f32::INFINITY;
         self.surfaces_max_y = f32::NEG_INFINITY;
 
+        let mut mesh_instances = Vec::new();
         // `state.entities` is a `BTreeMap<EntityId, Entity>`, so iteration is
         // strictly deterministic in ascending `EntityId` order.
         for (&id, entity) in &state.entities {
@@ -512,6 +731,15 @@ impl Spatial3dCache {
             let (mat, _) = transforms.world_3d(state, id);
 
             if has_col
+                && let Some(values) = entity.components.get(COLLIDER3D)
+                && is_mesh(values)
+            {
+                if let Some(instance) = mesh_instance(id, entity, values, mat)
+                    && self.models.contains_key(&instance.model)
+                {
+                    mesh_instances.push(instance);
+                }
+            } else if has_col
                 && let Some(values) = entity.components.get(COLLIDER3D)
                 && let Some((collider, obb)) = build_collider3d(id, values, mat)
             {
@@ -541,6 +769,7 @@ impl Spatial3dCache {
             self.surfaces_min_y = 0.0;
             self.surfaces_max_y = 0.0;
         }
+        self.rebuild_meshes(mesh_instances);
         self.dirty = false;
     }
 
@@ -619,6 +848,11 @@ impl Spatial3dCache {
             },
         );
 
+        // 3. Mesh `collider3d` triangles along the ray (triggers pass).
+        if let Ok(Some(hit)) = ray(origin_f, motion_f, &self.mesh_world(), mask_bits) {
+            consider(hit.t, EntityId(hit.id), hit.normal);
+        }
+
         let Some((t, entity, normal)) = best else {
             return Raycast3dHit::MISS;
         };
@@ -649,8 +883,129 @@ impl Spatial3dCache {
         radius: f64,
         max_step_up: f64,
     ) -> GroundHit {
+        let surfaces = self.surface_ground(x, y, z, radius, max_step_up);
+        let mesh = self.mesh_ground(x, y, z, radius, max_step_up);
+        let mut ground = match (surfaces, mesh) {
+            (Some(surface), Some((height, normal, entity)))
+                if height > surface.y || (height == surface.y && Some(entity) < surface.entity) =>
+            {
+                self.mesh_hit(height, normal, entity)
+            }
+            (Some(surface), _) => surface,
+            (None, Some((height, normal, entity))) => self.mesh_hit(height, normal, entity),
+            (None, None) => return GroundHit::unsupported(),
+        };
+        // The lowest mesh triangle over the ground point, if lower than a
+        // surface's own `ceiling_y`.
+        if let Some(ceiling) = self.mesh_ceiling(x, ground.y, z)
+            && (ground.ceiling_y <= 0.0 || ceiling < ground.ceiling_y)
+        {
+            ground.ceiling_y = ceiling;
+        }
+        ground
+    }
+
+    /// The ground a mesh collider gives at `height`.
+    fn mesh_hit(&self, height: f64, normal: Vec3, entity: EntityId) -> GroundHit {
+        let material = self
+            .mesh_instances
+            .binary_search_by_key(&entity, |instance| instance.entity)
+            .map(|at| self.mesh_instances[at].material.clone())
+            .unwrap_or_default();
+        GroundHit {
+            supported: true,
+            y: height,
+            normal: (
+                f64::from(normal.x),
+                f64::from(normal.y),
+                f64::from(normal.z),
+            ),
+            material,
+            entity: Some(entity),
+            ceiling_y: 0.0,
+        }
+    }
+
+    /// The highest walkable mesh triangle straight down through `(x, z)`
+    /// from `y + max_step_up`, or, when there is none, through the point
+    /// of the footprint's rim `radius` out that stands highest: its height,
+    /// normal and entity. A face steeper than [`WALKABLE_NORMAL_Y`] met
+    /// first is no ground, and hides what lies below it.
+    fn mesh_ground(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        radius: f64,
+        max_step_up: f64,
+    ) -> Option<(f64, Vec3, EntityId)> {
+        if self.mesh_groups.is_empty() {
+            return None;
+        }
+        let world = self.mesh_world();
+        let top = y + max_step_up;
+        let depth = (top - f64::from(self.mesh_min_y) + 1.0).max(0.0) as f32;
+        // A hundredth of a millimetre above the reach, so a floor exactly at
+        // it is met.
+        let start = (top + 1e-5) as f32;
+        let under = |px: f64, pz: f64| {
+            let point = Vec3::new(px as f32, start, pz as f32);
+            let ground = ground_under(point, 0.0, depth, &world, ALL_LAYERS).ok()??;
+            (ground.normal.y >= WALKABLE_NORMAL_Y)
+                .then(|| (f64::from(ground.height), ground.normal, EntityId(ground.id)))
+        };
+        if let Some(found) = under(x, z) {
+            return Some(found);
+        }
+        let r = radius.max(0.0);
+        if r == 0.0 {
+            return None;
+        }
+        let mut best: Option<(f64, Vec3, EntityId)> = None;
+        for k in 0..RIM_SAMPLES {
+            let turn = std::f64::consts::TAU * k as f64 / RIM_SAMPLES as f64;
+            let Some(found) = under(x + r * turn.cos(), z + r * turn.sin()) else {
+                continue;
+            };
+            if best.is_none_or(|b| found.0 > b.0 || (found.0 == b.0 && found.2 < b.2)) {
+                best = Some(found);
+            }
+        }
+        best
+    }
+
+    /// The height of the lowest mesh triangle straight above `(x, y, z)`.
+    fn mesh_ceiling(&self, x: f64, y: f64, z: f64) -> Option<f64> {
+        if self.mesh_groups.is_empty() {
+            return None;
+        }
+        let from = Vec3::new(x as f32, (y + 1e-3) as f32, z as f32);
+        let reach = (f64::from(self.mesh_max_y) - y + 1.0) as f32;
+        if reach.is_nan() || reach <= 0.0 {
+            return None;
+        }
+        let hit = ray(
+            from,
+            Vec3::new(0.0, reach, 0.0),
+            &self.mesh_world(),
+            ALL_LAYERS,
+        )
+        .ok()??;
+        Some(f64::from(from.y) + f64::from(reach) * f64::from(hit.t))
+    }
+
+    /// The highest `walk_surface` under `(x, z)` within `radius`, at or
+    /// below `y + max_step_up`.
+    fn surface_ground(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        radius: f64,
+        max_step_up: f64,
+    ) -> Option<GroundHit> {
         if self.surfaces.is_empty() {
-            return GroundHit::unsupported();
+            return None;
         }
         let r = radius.max(0.0);
         let max_y = y + max_step_up;
@@ -665,7 +1020,7 @@ impl Spatial3dCache {
             (z + r) as f32,
         );
         if query_min.y > query_max.y || !query_min.is_finite() || !query_max.is_finite() {
-            return GroundHit::unsupported();
+            return None;
         }
 
         let mut best: Option<(f64, EntityId, Vec3, usize)> = None;
@@ -693,11 +1048,9 @@ impl Spatial3dCache {
                 }
             });
 
-        let Some((surf_y, entity, normal, idx)) = best else {
-            return GroundHit::unsupported();
-        };
+        let (surf_y, entity, normal, idx) = best?;
         let entry = &self.surfaces[idx];
-        GroundHit {
+        Some(GroundHit {
             supported: true,
             y: surf_y,
             normal: (
@@ -708,7 +1061,7 @@ impl Spatial3dCache {
             material: entry.material.clone(),
             entity: Some(entity),
             ceiling_y: entry.ceiling_y,
-        }
+        })
     }
 
     pub(crate) fn move_capsule(
@@ -752,7 +1105,7 @@ impl Spatial3dCache {
             &body,
             start_center,
             delta_v,
-            &self.colliders,
+            &(&self.colliders, self.mesh_world()),
             mask_bits,
             &config,
         )
@@ -980,7 +1333,12 @@ impl Spatial3dCache {
             ids.extend(found.into_iter().map(|c| EntityId(c.id)));
         }
 
-        // 2. Active `walk_surface` entities.
+        // 2. Mesh `collider3d` triangles (both solid and trigger).
+        if let Ok(found) = overlaps(&ball, center_v, &self.mesh_world(), mask_bits) {
+            ids.extend(found.into_iter().map(|c| EntityId(c.id)));
+        }
+
+        // 3. Active `walk_surface` entities.
         if let Ok(found) = overlaps(&ball, center_v, &self.surfaces_broadphase, mask_bits) {
             for col in found {
                 let Some(entry) = self.surfaces.get(col.id as usize) else {
@@ -1128,6 +1486,247 @@ fn build_collider3d(
         .with_kind(kind)
         .with_layers(layer);
     Some((collider, obb))
+}
+
+/// Whether a `collider3d`'s shape is `"mesh"`.
+fn is_mesh(values: &[Value]) -> bool {
+    values.get(COLLIDER_SHAPE).and_then(Value::as_str) == Some("mesh")
+}
+
+/// The model a mesh `collider3d` collides with: its own `model`, else its
+/// entity's `mesh3d.model`. `None` when neither names one.
+fn mesh_model<'a>(values: &'a [Value], mesh3d: Option<&'a [Value]>) -> Option<&'a str> {
+    let own = values.get(COLLIDER_MODEL).and_then(Value::as_str);
+    let drawn = || mesh3d?.get(MESH3D_MODEL).and_then(Value::as_str);
+    own.filter(|model| !model.is_empty())
+        .or_else(drawn)
+        .filter(|model| !model.is_empty())
+}
+
+/// An active mesh collider placed by its entity's world matrix `mat`, or
+/// `None` when it is inactive, names no model or cannot be placed.
+fn mesh_instance(
+    id: EntityId,
+    entity: &crate::world::Entity,
+    values: &[Value],
+    mat: Mat4,
+) -> Option<MeshInstance> {
+    if !values.get(COLLIDER_ACTIVE)?.as_bool()? {
+        return None;
+    }
+    let mesh3d = entity.components.get(MESH3D).map(Vec::as_slice);
+    let model = mesh_model(values, mesh3d)?.to_string();
+    let offset = values.get(COLLIDER_OFFSET)?.as_vec3()?;
+    let offset = Vec3::new(offset.0 as f32, offset.1 as f32, offset.2 as f32);
+    let matrix = mat * Mat4::from_translation(offset);
+    if !matrix.is_finite() {
+        return None;
+    }
+    let kind = if values.get(COLLIDER_TRIGGER)?.as_bool()? {
+        ColliderKind::Sensor
+    } else {
+        ColliderKind::Solid
+    };
+    Some(MeshInstance {
+        entity: id,
+        model,
+        matrix,
+        layers: entity_layer(values.get(COLLIDER_LAYER)?.as_i64()?),
+        kind,
+        material: values
+            .get(COLLIDER_MATERIAL)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// The triangles of the `.glb` `bytes` in the model's own space: every mesh
+/// node of its default scene (else its first), each placed by its node's
+/// transform composed from the root as sgl-3d composes it. Triangle lists,
+/// strips and fans are read; points and lines are not surfaces.
+pub(crate) fn read_model_triangles(bytes: &[u8]) -> Result<ModelTriangles, String> {
+    use gltf::mesh::Mode;
+
+    let gltf = gltf::Gltf::from_slice(bytes).map_err(|error| error.to_string())?;
+    let blob = gltf.blob.as_deref();
+    let document = &gltf.document;
+    let scene = document
+        .default_scene()
+        .or_else(|| document.scenes().next())
+        .ok_or("the model has no scene")?;
+    let mut out = ModelTriangles::default();
+    let mut pending: Vec<(gltf::Node<'_>, Mat4)> =
+        scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
+    while let Some((node, parent)) = pending.pop() {
+        let global = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+        if let Some(mesh) = node.mesh() {
+            for primitive in mesh.primitives() {
+                let mode = primitive.mode();
+                if !matches!(
+                    mode,
+                    Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan
+                ) {
+                    continue;
+                }
+                let reader = primitive.reader(|buffer| match buffer.source() {
+                    gltf::buffer::Source::Bin => blob,
+                    gltf::buffer::Source::Uri(_) => None,
+                });
+                let where_ = || format!("mesh {} primitive {}", mesh.index(), primitive.index());
+                let positions = reader.read_positions().ok_or_else(|| {
+                    format!(
+                        "{}: no readable POSITION; a mesh collider reads a .glb with its buffer inside",
+                        where_()
+                    )
+                })?;
+                let base = out.positions.len();
+                out.positions
+                    .extend(positions.map(|p| global.transform_point3(Vec3::from(p))));
+                let count = out.positions.len() - base;
+                let order: Vec<u32> = match reader.read_indices() {
+                    Some(indices) => indices.into_u32().collect(),
+                    None => (0..u32::try_from(count).map_err(|_| where_())?).collect(),
+                };
+                if order.iter().any(|&i| i as usize >= count) {
+                    return Err(format!("{}: an index names no vertex", where_()));
+                }
+                let base = u32::try_from(base)
+                    .ok()
+                    .filter(|base| {
+                        base.checked_add(u32::try_from(count).unwrap_or(u32::MAX))
+                            .is_some()
+                    })
+                    .ok_or_else(|| format!("{}: too many vertices", where_()))?;
+                let mut triangle = |a: u32, b: u32, c: u32| {
+                    out.indices.extend([base + a, base + b, base + c]);
+                };
+                match mode {
+                    Mode::Triangles => {
+                        for &[a, b, c] in order.as_chunks::<3>().0 {
+                            triangle(a, b, c);
+                        }
+                    }
+                    Mode::TriangleStrip => {
+                        for (k, three) in order.windows(3).enumerate() {
+                            if k % 2 == 0 {
+                                triangle(three[0], three[1], three[2]);
+                            } else {
+                                triangle(three[1], three[0], three[2]);
+                            }
+                        }
+                    }
+                    _ => {
+                        for pair in order.get(1..).unwrap_or_default().windows(2) {
+                            triangle(order[0], pair[0], pair[1]);
+                        }
+                    }
+                }
+            }
+        }
+        pending.extend(node.children().map(|child| (child, global)));
+    }
+    if out.indices.is_empty() {
+        return Err("the model has no triangles".to_string());
+    }
+    Ok(out)
+}
+
+/// Every model a mesh `collider3d` names: in any prefab (its own fields or
+/// those of the prefabs it starts as) or on a live entity.
+fn collision_models(defs: &Definitions, state: &State) -> BTreeSet<String> {
+    let mut models = BTreeSet::new();
+    for prefab in defs.prefabs.values() {
+        let mut pending = vec![&prefab.root];
+        while let Some(node) = pending.pop() {
+            let field = |component: &str, index: usize| prefab_field(defs, node, component, index);
+            if field(COLLIDER3D, COLLIDER_SHAPE)
+                .as_ref()
+                .and_then(Value::as_str)
+                == Some("mesh")
+            {
+                let own = field(COLLIDER3D, COLLIDER_MODEL);
+                let drawn = field(MESH3D, MESH3D_MODEL);
+                let model = [own, drawn]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|value| value.as_str().filter(|m| !m.is_empty()).map(str::to_string));
+                models.extend(model);
+            }
+            pending.extend(&node.children);
+        }
+    }
+    for entity in state.entities.values() {
+        if let Some(values) = entity.components.get(COLLIDER3D)
+            && is_mesh(values)
+        {
+            let mesh3d = entity.components.get(MESH3D).map(Vec::as_slice);
+            models.extend(mesh_model(values, mesh3d).map(str::to_string));
+        }
+    }
+    models
+}
+
+/// A prefab node's value for `component`'s field `index`: its own, else
+/// that of the prefab it starts as, and so on.
+fn prefab_field(
+    defs: &Definitions,
+    node: &PrefabNode,
+    component: &str,
+    index: usize,
+) -> Option<Value> {
+    let mut node = node;
+    // A cycle of prefabs is reported where prefabs load; stop on one here.
+    for _ in 0..64 {
+        let own = node
+            .components
+            .iter()
+            .filter(|(name, _)| name == component)
+            .flat_map(|(_, fields)| fields)
+            .rfind(|(at, _)| *at == index);
+        if let Some((_, value)) = own {
+            return Some(value.clone());
+        }
+        node = &defs.prefabs.get(node.prefab.as_deref()?)?.root;
+    }
+    None
+}
+
+impl World {
+    /// Read the triangles of every model a mesh `collider3d` names that is
+    /// not yet read, or is in `changed` (content paths that changed), from
+    /// `source`. A model that cannot be read is reported and, if it was
+    /// read before, keeps its last good triangles. Called when content
+    /// loads and reloads, the only times core holds its source.
+    pub(crate) fn load_collision_models(&mut self, source: &dyn ContentSource, changed: &[String]) {
+        let wanted = collision_models(&self.defs, &self.state);
+        let spatial = self.caches.get_mut().spatial3d_mut();
+        let mut read_any = false;
+        for path in wanted {
+            let stale = changed.contains(&path);
+            if spatial.models.contains_key(&path) && !stale {
+                continue;
+            }
+            match source
+                .read(&path)
+                .and_then(|bytes| read_model_triangles(&bytes))
+            {
+                Ok(model) => {
+                    spatial.models.insert(path, model);
+                    read_any = true;
+                }
+                Err(problem) => self.diagnostics.push(
+                    DiagnosticKind::Content,
+                    &path,
+                    None,
+                    format!("mesh collider3d: {problem}"),
+                ),
+            }
+        }
+        if read_any {
+            spatial.forget_meshes();
+        }
+    }
 }
 
 /// Build a `WalkSurfaceEntry` and its broadphase shape/center from an entity's

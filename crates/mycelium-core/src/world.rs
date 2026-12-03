@@ -428,6 +428,10 @@ impl WorldCaches {
         self.spatial3d.mark_dirty();
     }
 
+    pub(crate) fn spatial3d_mut(&mut self) -> &mut Spatial3dCache {
+        &mut self.spatial3d
+    }
+
     pub(crate) fn mark_flags_dirty(&mut self, state: &State, id: EntityId) {
         let mut stack = vec![id];
         while let Some(curr) = stack.pop() {
@@ -1225,8 +1229,10 @@ impl World {
             .raycast3d(&self.state, origin, dir, max_dist, mask)
     }
 
-    /// Query active `walk_surface` entities overlapping `(x, z)` within `radius`
-    /// for the highest walkable surface at or below `y + max_step_up`.
+    /// Query active `walk_surface` entities overlapping `(x, z)` within `radius`,
+    /// and the walkable faces of mesh `collider3d`s under `(x, z)` (else under
+    /// the rim `radius` out), for the highest walkable surface at or below
+    /// `y + max_step_up`.
     pub fn ground_height(
         &self,
         x: f64,

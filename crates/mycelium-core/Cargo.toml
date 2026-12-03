@@ -13,6 +13,10 @@ unsafe_code = "forbid"
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 # Quaternion and Euler conversions for SGL's glam matrices.
 glam = "0.33"
+# Triangle positions of `.glb` models for mesh `collider3d`s. No importer
+# (it reads files and decodes images): core reads bytes through its content
+# source, so it still builds for wasm32.
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
 nybl-lang.workspace = true
 sgl-core.workspace = true
 sgl-physics.workspace = true
