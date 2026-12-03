@@ -637,11 +637,12 @@ impl WorldCaches {
         radius: f64,
         height: f64,
         mask: i64,
+        step_up: f64,
     ) -> MoveCapsuleResult {
         self.spatial3d
             .ensure_fresh(state, &mut self.transforms, &mut self.effective_flags);
         self.spatial3d
-            .move_capsule(pos, delta, radius, height, mask)
+            .move_capsule(pos, delta, radius, height, mask, step_up)
     }
 
     pub(crate) fn overlap_sphere(
@@ -1257,9 +1258,24 @@ impl World {
         height: f64,
         mask: i64,
     ) -> MoveCapsuleResult {
+        self.move_capsule_with_step_up(pos, delta, radius, height, mask, 0.0)
+    }
+
+    /// Like [`World::move_capsule`], also climbing vertical steps up to
+    /// `step_up` when moving horizontally along a floor (`step_up <= 0.0`
+    /// disables step-up).
+    pub fn move_capsule_with_step_up(
+        &self,
+        pos: (f64, f64, f64),
+        delta: (f64, f64, f64),
+        radius: f64,
+        height: f64,
+        mask: i64,
+        step_up: f64,
+    ) -> MoveCapsuleResult {
         self.caches
             .borrow_mut()
-            .move_capsule(&self.state, pos, delta, radius, height, mask)
+            .move_capsule(&self.state, pos, delta, radius, height, mask, step_up)
     }
 
     /// Return deterministically sorted entity ids of active `collider3d`

@@ -1418,3 +1418,100 @@ fn mesh_collider3d_reloads_its_model_and_reports_one_it_cannot_read() {
         "{reports:?}"
     );
 }
+
+#[test]
+fn move_capsule_step_up_climbs_mesh_stairs_and_stops_at_wall() {
+    let mut mesh = Sheets::default();
+    // Base floor at y = 0 over x in [-2, 1], z in [-2, 2].
+    mesh.sheet([-2.0, 0.0, -2.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.5], (6, 8));
+    // Step 1: riser at x = 1.0 (y in [0, 0.25]), tread at y = 0.25 (x in [1, 2.5]).
+    mesh.sheet([1.0, 0.0, -2.0], [0.0, 0.0, 0.5], [0.0, 0.25, 0.0], (8, 1));
+    mesh.sheet([1.0, 0.25, -2.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.5], (3, 8));
+    // Step 2: riser at x = 2.5 (y in [0.25, 0.50]), tread at y = 0.50 (x in [2.5, 4.5]).
+    mesh.sheet([2.5, 0.25, -2.0], [0.0, 0.0, 0.5], [0.0, 0.25, 0.0], (8, 1));
+    mesh.sheet([2.5, 0.50, -2.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.5], (4, 8));
+    // Tall wall at x = 4.5 (y in [0.5, 2.5]): must block even with step_up = 0.42.
+    mesh.sheet([4.5, 0.5, -2.0], [0.0, 0.0, 0.5], [0.0, 0.5, 0.0], (8, 4));
+    let stairs_glb = glb(
+        &mesh.positions,
+        &mesh.indices,
+        serde_json::json!({}),
+        serde_json::json!({}),
+    );
+
+    let files = source(&[
+        (
+            "stairs.prefab.ron",
+            r#"(
+                children: [
+                    (
+                        name: "stairs",
+                        components: (
+                            transform3d: (),
+                            collider3d: (shape: "mesh", model: "models/stairs.glb", material: "stone"),
+                        ),
+                    ),
+                ],
+            )"#,
+        ),
+        (
+            "step_up.test.nybl",
+            r#"pub fn test_nybl_6_arg_move_capsule_climbs_mesh_stairs() {
+    load_scene("stairs")
+    let p = vec3(0.5, 0.0, 0.0)
+    for i in range(40) {
+        let r = move_capsule(p, vec3(0.08, 0.0, 0.0), 0.26, 1.65, 1, 0.42)
+        p = r.position
+    }
+    assert(p.x > 3.2)
+    assert(p.y > 0.48 && p.y < 0.55)
+}
+"#,
+        ),
+    ])
+    .with("models/stairs.glb", stairs_glb);
+
+    let mut world = World::new(1);
+    world.load_project(&files);
+    assert_eq!(world.drain_diagnostics(), []);
+    world.load_scene("stairs").unwrap();
+
+    // Without step_up (0.0), walking into the 0.25m riser stops before x = 1.0 - radius.
+    let mut blocked_pos = (0.5, 0.0, 0.0);
+    let mut hit_riser = false;
+    for _ in 0..20 {
+        let r = world.move_capsule(blocked_pos, (0.08, 0.0, 0.0), 0.26, 1.65, 1);
+        blocked_pos = r.position;
+        if r.hit_wall {
+            hit_riser = true;
+        }
+    }
+    assert!(hit_riser, "zero step_up should block on riser");
+    assert!(
+        blocked_pos.0 < 0.80 && approx(blocked_pos.1, 0.0, 1e-3),
+        "blocked_pos={blocked_pos:?}"
+    );
+
+    // With step_up = 0.42, capsule climbs both 0.25m steps and stops at the 2.0m wall at x = 4.5.
+    let mut climb_pos = (0.5, 0.0, 0.0);
+    let mut hit_tall_wall = false;
+    for _ in 0..80 {
+        let r = world.move_capsule_with_step_up(climb_pos, (0.08, 0.0, 0.0), 0.26, 1.65, 1, 0.42);
+        climb_pos = r.position;
+        if climb_pos.0 > 4.0 && r.hit_wall {
+            hit_tall_wall = true;
+        }
+    }
+    assert!(
+        approx(climb_pos.1, 0.50, 0.02) && climb_pos.0 > 4.1 && climb_pos.0 < 4.30,
+        "climb_pos={climb_pos:?}"
+    );
+    assert!(hit_tall_wall, "tall wall at x = 4.5 must still block");
+
+    // Verify Nybl 6-arg call works end-to-end.
+    let report = mycelium_core::run_tests(&files, None);
+    assert_eq!(report.problems, []);
+    assert_eq!(report.content, []);
+    assert_eq!(report.tests.len(), 1);
+    assert_eq!(report.tests[0].failure, None, "{report:?}");
+}

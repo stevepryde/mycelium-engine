@@ -13,8 +13,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use sgl_core::math::{Mat4, Quat, Vec3};
 use sgl_physics::{
-    ALL_LAYERS, Collider, ColliderKind, ColliderSet, Convex, MoverConfig, MoverSettings, Shape,
-    TriangleSet, Unanswered, World as PhysicsWorld, ground_under, overlaps, ray, slide,
+    ALL_LAYERS, Collider, ColliderKind, ColliderSet, Convex, Floor, MoverConfig, MoverOptions,
+    MoverSettings, MoverState, Shape, TriangleSet, Unanswered, World as PhysicsWorld, ground_under,
+    move_and_slide, overlaps, ray, slide,
 };
 
 use crate::RecordDef;
@@ -1071,6 +1072,7 @@ impl Spatial3dCache {
         radius: f64,
         height: f64,
         mask: i64,
+        step_up: f64,
     ) -> MoveCapsuleResult {
         let mask_bits = query_mask(mask);
         let r = radius.max(0.0) as f32;
@@ -1101,15 +1103,29 @@ impl Spatial3dCache {
             block_epsilon: 1e-4,
         });
 
-        let (moved, contacts) = slide(
-            &body,
-            start_center,
-            delta_v,
-            &(&self.colliders, self.mesh_world()),
-            mask_bits,
-            &config,
-        )
-        .unwrap_or_default();
+        let world = (&self.colliders, self.mesh_world());
+        let (moved, contacts) = if step_up > 0.0 && (delta_v.x != 0.0 || delta_v.z != 0.0) {
+            let mut mover_state = MoverState {
+                position: start_center,
+                velocity: delta_v,
+                floor: Some(Floor {
+                    normal: Vec3::Y,
+                    id: u64::MAX,
+                }),
+            };
+            let options = MoverOptions {
+                step_height: step_up as f32,
+                ledge_drop: None,
+                drop_through: false,
+                mask: mask_bits,
+            };
+            let contacts =
+                move_and_slide(&mut mover_state, &body, 1.0, &world, &config, &options)
+                    .unwrap_or_default();
+            (mover_state.position - start_center, contacts)
+        } else {
+            slide(&body, start_center, delta_v, &world, mask_bits, &config).unwrap_or_default()
+        };
 
         let mut dest = (
             pos.0 + f64::from(moved.x),

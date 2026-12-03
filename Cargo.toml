@@ -27,8 +27,8 @@ sgl-physics = "0.14.0"
 sgl-webgpu = "0.14.0"
 
 # Mesh-accurate `collider3d` (shape: "mesh") needs sgl-physics' walkable
-# TriangleSet (sgl branch `feat/trimesh-walk`). Drop this once that change
-# is released and the sgl versions above are bumped.
+# TriangleSet (landed on sgl `main` at d9f66561). Drop this once 0.14.1/0.15.0
+# is released to crates.io and the sgl versions above are bumped.
 [patch.crates-io]
-sgl-core = { path = "../../sgl/trimesh-walk/crates/sgl-core" }
-sgl-physics = { path = "../../sgl/trimesh-walk/crates/sgl-physics" }
+sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d9f66561e1f22e5a5d61323888d0761bb128c06d" }
+sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d9f66561e1f22e5a5d61323888d0761bb128c06d" }

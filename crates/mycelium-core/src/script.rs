@@ -374,8 +374,8 @@ pub const HOST_API: &[HostFunction] = &[
     },
     HostFunction {
         name: "move_capsule",
-        signature: "move_capsule(pos, delta, radius, height, mask) -> {position, hit_wall, hit_floor, hit_ceiling, blocker}",
-        description: "Sweep and slide a vertical capsule (foot at `pos`, `radius`, total `height`) by `delta` against active solid `collider3d` entities and `walk_surface` ceiling clearances matching `mask` (`mask <= 0` matches all layers).",
+        signature: "move_capsule(pos, delta, radius, height, mask[, step_up]) -> {position, hit_wall, hit_floor, hit_ceiling, blocker}",
+        description: "Sweep and slide a vertical capsule (foot at `pos`, `radius`, total `height`) by `delta` against active solid `collider3d` entities and `walk_surface` ceiling clearances matching `mask` (`mask <= 0` matches all layers). Optional `step_up` (> 0) lets a walking capsule climb risers up to that height.",
     },
     HostFunction {
         name: "overlap_sphere",
@@ -1984,7 +1984,7 @@ impl<'a> Host<'a> {
                 .map_err(|error| error.message)?
             }
             "move_capsule" => {
-                count(5, 5)?;
+                count(5, 6)?;
                 let pos = read_vec3_arg(&args[0], name, &usage)?;
                 let delta = read_vec3_arg(&args[1], name, &usage)?;
                 let radius = read_finite_number(&args[2], name, &usage)?;
@@ -1995,9 +1995,18 @@ impl<'a> Host<'a> {
                     );
                 }
                 let mask = integer(4)?;
+                let step_up = if args.len() == 6 {
+                    let s = read_finite_number(&args[5], name, &usage)?;
+                    if s < 0.0 {
+                        return Err("move_capsule: `step_up` must be non-negative".to_string());
+                    }
+                    s
+                } else {
+                    0.0
+                };
                 let moved = caches
                     .borrow_mut()
-                    .move_capsule(state, pos, delta, radius, height, mask);
+                    .move_capsule(state, pos, delta, radius, height, mask, step_up);
                 let position = vec3_to_script(moved.position.0, moved.position.1, moved.position.2)
                     .map_err(|error| error.message)?;
                 engine_struct(
