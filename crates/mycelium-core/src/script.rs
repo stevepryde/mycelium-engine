@@ -370,7 +370,7 @@ pub const HOST_API: &[HostFunction] = &[
     HostFunction {
         name: "ground_height",
         signature: "ground_height(x, y, z, radius, max_step_up) -> {supported, y, normal, material, entity, ceiling_y}",
-        description: "Query active `walk_surface` entities overlapping `(x, z)` within `radius` for the highest walkable surface at or below `y + max_step_up`.",
+        description: "Query active `walk_surface` entities overlapping `(x, z)` within `radius`, and the walkable faces of mesh `collider3d`s under `(x, z)` (else under the rim `radius` out), for the highest walkable surface at or below `y + max_step_up`. `ceiling_y` is the lower of a surface's own and the lowest mesh face above the ground point, or 0 for none.",
     },
     HostFunction {
         name: "move_capsule",

@@ -304,6 +304,7 @@ impl World {
             }
         }
 
+        self.load_collision_models(source, &[]);
         self.report_failures(&failed, |_| true);
         self.report_cycles(&BTreeSet::new(), &BTreeSet::new());
         let clean = failed.is_empty();

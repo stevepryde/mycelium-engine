@@ -164,6 +164,7 @@ impl World {
             .map(|(_, name)| name.clone())
             .collect();
         self.pending_deletions = pending_deletions;
+        self.load_collision_models(source, changed);
         report
     }
 

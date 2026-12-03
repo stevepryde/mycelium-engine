@@ -1890,6 +1890,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "glam",
+ "gltf",
  "nybl-lang",
  "serde",
  "serde_json",
@@ -3244,8 +3245,6 @@ dependencies = [
 [[package]]
 name = "sgl-core"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8afb295d5bb14ff68b89c61eb9e454f02feb1c0f42f01960404796e047ac9405"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3282,8 +3281,6 @@ dependencies = [
 [[package]]
 name = "sgl-physics"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31c4bcee82b848f58bf6d934031c303b726ece70d16aca81ede1cb771cca87fc"
 dependencies = [
  "sgl-core",
 ]
