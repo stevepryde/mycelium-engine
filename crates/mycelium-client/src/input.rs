@@ -363,6 +363,11 @@ impl Input {
         self.capture_pointer && self.accepts_real()
     }
 
+    /// The app's request alone, whether or not the window can take input.
+    pub(crate) fn capture_requested(&self) -> bool {
+        self.capture_pointer
+    }
+
     pub(crate) fn set_pointer_captured(&mut self, captured: bool) {
         self.pointer_captured = captured;
         self.pointer_motion = Vec2::ZERO;
@@ -385,7 +390,7 @@ impl Input {
         }
     }
 
-    fn accepts_real(&self) -> bool {
+    pub(crate) fn accepts_real(&self) -> bool {
         !self.real_blocked && !self.window_unfocused
     }
 

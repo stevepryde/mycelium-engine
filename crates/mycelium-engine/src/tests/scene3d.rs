@@ -1490,3 +1490,161 @@ fn rectangle_light_illuminates_mesh_and_advanced_sgl_pipeline_renders_cleanly() 
     let reports = game.process.collected.take().unwrap_or_default();
     assert!(reports.is_empty(), "unexpected reports: {reports:?}");
 }
+
+/// The drawn camera's yaw and the column's tip bend, in radians.
+fn yaw_and_bend(frame: &mycelium_client::Frame) -> (f32, f32) {
+    let camera = frame.scene3d.camera.expect("a camera is drawn");
+    let forward = camera.world.transform_vector3(mycelium_client::Vec3::NEG_Z);
+    let yaw = (-forward.x).atan2(-forward.z);
+    let column = frame
+        .scene3d
+        .meshes
+        .iter()
+        .find_map(|mesh| mesh.deformation.as_ref())
+        .expect("the column is posed");
+    let (_, tip, _) = column.joints[1].to_scale_rotation_translation();
+    let tip = if tip.w < 0.0 { -tip } else { tip };
+    (yaw, 2.0 * tip.z.atan2(tip.w))
+}
+
+/// The shortest signed turn from `a` to `b`.
+fn turn(a: f32, b: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (b - a + PI).rem_euclid(TAU) - PI
+}
+
+#[test]
+fn a_120hz_display_shows_each_60hz_step_in_even_halves_for_transforms_and_skinned_poses() {
+    use mycelium_client::{ActionState, App, Ctx, Frame, Stepping};
+
+    /// The game, keeping what each drawn frame showed.
+    struct Recorder {
+        game: Game,
+        shown: Vec<(f32, f32)>,
+    }
+    impl App for Recorder {
+        fn init(&mut self, ctx: &mut Ctx<'_>) {
+            self.game.init(ctx);
+        }
+        fn frame(&mut self, ctx: &mut Ctx<'_>) -> Stepping {
+            self.game.frame(ctx)
+        }
+        fn step(&mut self, actions: &ActionState, dt: f32) {
+            self.game.step(actions, dt);
+        }
+        fn draw(&mut self, frame: &mut Frame, alpha: f32) {
+            self.game.draw(frame, alpha);
+            self.shown.push(yaw_and_bend(frame));
+        }
+    }
+
+    let files = MemorySource::new()
+        .with(
+            "game.ron",
+            r#"(start_scene:"room", canvas:(64,64), tick_rate:60)"#,
+        )
+        .with(
+            "room.prefab.ron",
+            r##"(children:[
+            (components:(transform3d:()), children:[
+                (components:(camera3d:(), transform3d:(position:(0,1,5)))),
+            ]),
+            (components:(directional_light3d:(illuminance:6.0))),
+            (components:(mesh3d:(model:"art/column.glb"), transform3d:()), children:[
+                (components:(animation3d:(clip:"bend", normalized:true, loop:false, speed:0.0))),
+            ]),
+        ])"##,
+        )
+        .with("art/column.glb", bending_column());
+    let mut game = Game::new(Arc::new(files), "game/".into(), 7, None);
+    game.process.collected = Some(Vec::new());
+    let world = &game.process.world;
+    let camera = world.entities_with(&["camera3d"]).next().unwrap();
+    let orbit = world.parent(camera).unwrap();
+    let clip = world.entities_with(&["animation3d"]).next().unwrap();
+
+    // Each step, as scripts do: turn the camera rig 0.1 rad, wrapping at
+    // ±π like a yaw, and set the clip's progress (its `speed` is 0).
+    const YAW_STEP: f32 = 0.1;
+    const PROGRESS_STEP: f64 = 0.08;
+    let mut k = 0u32;
+    game.set_observer(Some(Box::new(move |world| {
+        k += 1;
+        let yaw = (2.75 + YAW_STEP * k as f32 + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        world
+            .set_field(
+                orbit,
+                "transform3d",
+                "rotation",
+                Value::Vec3(0., f64::from(yaw), 0.),
+            )
+            .unwrap();
+        world
+            .set_field(
+                clip,
+                "animation3d",
+                "time",
+                Value::Float((PROGRESS_STEP * f64::from(k)).min(1.0)),
+            )
+            .unwrap();
+    })));
+    let mut app = Recorder {
+        game,
+        shown: Vec::new(),
+    };
+    let mut client =
+        Headless::new(&app.game.config).expect("3D GPU integration needs a headless adapter");
+
+    // 120 Hz frames: every other one runs a step, the rest only draw.
+    let display_frame = Duration::from_nanos(8_333_333);
+    client.advance(&mut app, Duration::ZERO);
+    for _ in 0..16 {
+        client.advance(&mut app, display_frame);
+    }
+    // After the first steps have given every pose a predecessor.
+    let shown = &app.shown[5..];
+    let bend_step = -(PROGRESS_STEP as f32) * std::f32::consts::FRAC_PI_2;
+    let mut crossed = false;
+    for pair in shown.windows(2) {
+        let ((yaw0, bend0), (yaw1, bend1)) = (pair[0], pair[1]);
+        crossed |= yaw0 > 3.0 && yaw1 < -3.0;
+        let yaw_turn = turn(yaw0, yaw1);
+        assert!(
+            (yaw_turn - YAW_STEP / 2.0).abs() < 0.004,
+            "the camera turned {yaw_turn} in one display frame: {shown:?}"
+        );
+        let bend_turn = bend1 - bend0;
+        assert!(
+            (bend_turn - bend_step / 2.0).abs() < 0.004,
+            "the bone bent {bend_turn} in one display frame: {shown:?}"
+        );
+    }
+    assert!(crossed, "the yaw wrapped from +π to −π: {shown:?}");
+
+    // Drawn directly at chosen points through the latest step.
+    let alphas = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let at: Vec<(f32, f32)> = alphas
+        .iter()
+        .map(|&alpha| {
+            let mut frame = Frame::new(app.game.config.canvas);
+            app.game.draw(&mut frame, alpha);
+            yaw_and_bend(&frame)
+        })
+        .collect();
+    for (i, &alpha) in alphas.iter().enumerate() {
+        let yaw = turn(at[0].0, at[i].0);
+        let bend = at[i].1 - at[0].1;
+        assert!(
+            (yaw - YAW_STEP * alpha).abs() < 0.002,
+            "yaw at {alpha}: {at:?}"
+        );
+        assert!(
+            (bend - bend_step * alpha).abs() < 0.002,
+            "bend at {alpha}: {at:?}"
+        );
+    }
+    let reports = app.game.process.collected.take().unwrap_or_default();
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
+}

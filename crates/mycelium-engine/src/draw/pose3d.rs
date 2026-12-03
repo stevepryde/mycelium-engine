@@ -72,7 +72,7 @@ impl ModelRig {
     /// or bone is an error.
     pub fn pose(&self, world: &World, entity: EntityId) -> Result<HashMap<String, Mat4>, String> {
         let mut problems = Vec::new();
-        let pose = pose(world, entity, &self.0, 1.0, &mut problems);
+        let pose = pose(world, entity, &self.0, &mut problems);
         if !problems.is_empty() {
             let messages: Vec<String> = problems.into_iter().map(|(_, message)| message).collect();
             return Err(messages.join("; "));
@@ -93,6 +93,12 @@ pub(crate) struct Posed {
     pub(crate) globals: Vec<Mat4>,
 }
 
+/// A model's pose as it was shown, to interpolate the next ones from.
+pub(crate) struct ShownPose {
+    info: Arc<RigInfo>,
+    pose: Pose,
+}
+
 struct Layer {
     clip: usize,
     time: f32,
@@ -104,6 +110,41 @@ struct Layer {
 }
 
 impl Drawing {
+    /// `id`'s pose `alpha` of the way from where the previous step left it
+    /// to where the latest one did. Blending whole poses, rather than
+    /// winding clip times back, also smooths what scripts set each step:
+    /// clip times, fades, swapped clips and turned bones.
+    fn pose_at(
+        &self,
+        world: &World,
+        id: EntityId,
+        info: &Arc<RigInfo>,
+        alpha: f32,
+        problems: &mut Problems,
+    ) -> Pose {
+        let mut now = pose(world, id, info, problems);
+        if alpha < 1.0
+            && let Some(before) = self.previous.poses.get(&id)
+            && Arc::ptr_eq(&before.info, info)
+        {
+            blend(&before.pose, &mut now, alpha);
+        }
+        now
+    }
+
+    /// Every rigged model's pose as shown `alpha` through the latest step.
+    pub(super) fn shown_poses(&self, world: &World, alpha: f32) -> HashMap<EntityId, ShownPose> {
+        world
+            .entities_with(&["mesh3d"])
+            .filter_map(|id| {
+                let path = world.field(id, "mesh3d", "model").and_then(Value::as_str)?;
+                let info = self.models.rig(path)?;
+                let pose = self.pose_at(world, id, &info, alpha, &mut Vec::new());
+                Some((id, ShownPose { info, pose }))
+            })
+            .collect()
+    }
+
     /// Pose every drawn model that has a rig. Bone attachments read the
     /// globals; the deformations go to the client with each mesh.
     pub(super) fn pose_models(
@@ -122,7 +163,7 @@ impl Drawing {
                 continue;
             };
             let mut problems = Vec::new();
-            let pose = pose(world, id, &info, alpha, &mut problems);
+            let pose = self.pose_at(world, id, &info, alpha, &mut problems);
             for (key, message) in problems {
                 self.once(reports, &key, || message);
             }
@@ -149,17 +190,10 @@ impl Drawing {
 /// A problem with an authored name, keyed so it is reported once.
 type Problems = Vec<(String, String)>;
 
-/// `id`'s pose from its `animation3d` and `bone_rotation3d` children, shown
-/// `alpha` of the way through the latest step.
-pub(crate) fn pose(
-    world: &World,
-    id: EntityId,
-    info: &RigInfo,
-    alpha: f32,
-    problems: &mut Problems,
-) -> Pose {
+/// `id`'s pose from its `animation3d` and `bone_rotation3d` children at the
+/// end of the latest step.
+pub(crate) fn pose(world: &World, id: EntityId, info: &RigInfo, problems: &mut Problems) -> Pose {
     let rig = &info.rig;
-    let dt = world.dt() as f32;
     let mut layers = Vec::new();
     for &child in world.children(id) {
         let Some(c) = world.component(child, "animation3d") else {
@@ -189,8 +223,7 @@ pub(crate) fn pose(
             continue;
         };
         let looping = flag("loop");
-        // Show the clip where it was `alpha` of the way through the step.
-        let mut time = float("time") - (1.0 - alpha) * float("speed") * dt;
+        let mut time = float("time");
         if flag("normalized") {
             time = if looping {
                 time.rem_euclid(1.0)
@@ -366,6 +399,22 @@ fn turn_bones(
         };
         let turned = shortest_slerp(current, target, weight);
         node.rotation = (parent.inverse() * turned).normalize();
+    }
+}
+
+/// Move `now` back towards `before`: `now` at `t` = 1. Poses of another
+/// shape (a reloaded model) are left as they are.
+fn blend(before: &Pose, now: &mut Pose, t: f32) {
+    if before.nodes.len() != now.nodes.len()
+        || before.morph_weights.len() != now.morph_weights.len()
+    {
+        return;
+    }
+    for (node, &was) in now.nodes.iter_mut().zip(&before.nodes) {
+        *node = mix(was, *node, t);
+    }
+    for (weight, &was) in now.morph_weights.iter_mut().zip(&before.morph_weights) {
+        *weight = was + (*weight - was) * t;
     }
 }
 

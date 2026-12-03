@@ -224,6 +224,8 @@ pub(crate) struct Placements {
     flat: HashMap<EntityId, Transform>,
     #[cfg(feature = "render-3d")]
     locals: HashMap<EntityId, scene3d::Local>,
+    #[cfg(feature = "render-3d")]
+    poses: HashMap<EntityId, pose3d::ShownPose>,
 }
 
 impl Drawing {
@@ -294,6 +296,7 @@ impl Drawing {
             // A prefab edit takes effect between ticks. A pose from the old
             // definition is no starting point for this frame's interpolation.
             self.previous.locals.clear();
+            self.previous.poses.clear();
         }
         for path in &reload.changed {
             self.textures.remove(path);
@@ -319,6 +322,8 @@ impl Drawing {
                 .entities_with(&["transform3d"])
                 .filter_map(|id| self.local3d(world, id, alpha).map(|local| (id, local)))
                 .collect(),
+            #[cfg(feature = "render-3d")]
+            poses: self.shown_poses(world, alpha),
         }
     }
 
