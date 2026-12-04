@@ -3202,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "sgl-3d"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b#69a186dc962a1f876506f7e12885396bdf62124b"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3218,7 +3218,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sgl-post-fx",
- "sgl-webgpu 0.14.0 (git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9)",
+ "sgl-webgpu 0.14.0 (git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b)",
  "sp-fidelity",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -3244,7 +3244,7 @@ dependencies = [
 [[package]]
 name = "sgl-core"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b#69a186dc962a1f876506f7e12885396bdf62124b"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3281,7 +3281,7 @@ dependencies = [
 [[package]]
 name = "sgl-physics"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b#69a186dc962a1f876506f7e12885396bdf62124b"
 dependencies = [
  "sgl-core",
 ]
@@ -3289,7 +3289,7 @@ dependencies = [
 [[package]]
 name = "sgl-post-fx"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b#69a186dc962a1f876506f7e12885396bdf62124b"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3313,7 +3313,7 @@ dependencies = [
 [[package]]
 name = "sgl-webgpu"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=69a186dc962a1f876506f7e12885396bdf62124b#69a186dc962a1f876506f7e12885396bdf62124b"
 dependencies = [
  "js-sys",
  "log",

@@ -26,9 +26,9 @@ sgl-net = "0.14.0"
 sgl-physics = "0.14.0"
 sgl-webgpu = "0.14.0"
 
-# Walkable TriangleSet (sgl-physics) + FrameInput::shadow_softness (sgl-3d),
-# landed on sgl `main` at 82af0283. Drop once 0.14.1/0.15.0 is released.
+# Walkable TriangleSet (sgl-physics) + FrameInput::shadow_softness + SSIL/RT shadow fixes (sgl-3d),
+# landed on sgl `main` at 69a186dc. Drop once 0.14.1/0.15.0 is released.
 [patch.crates-io]
-sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }
-sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }
-sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }
+sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "69a186dc962a1f876506f7e12885396bdf62124b" }
+sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "69a186dc962a1f876506f7e12885396bdf62124b" }
+sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "69a186dc962a1f876506f7e12885396bdf62124b" }
