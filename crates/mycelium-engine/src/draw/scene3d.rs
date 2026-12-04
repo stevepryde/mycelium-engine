@@ -1024,6 +1024,7 @@ impl Drawing {
                     .clamp(0.01, 10000.0),
                 screen_space_indirect_radius: finite_or(number(&env, "ssgi_radius"), 5.0)
                     .clamp(1.0, 25.0),
+                shadow_softness: finite_or(number(&env, "shadow_softness"), 1.0).max(0.0),
                 outline_width: nonneg_finite(number(&env, "outline_width")),
                 outline_visible_color,
                 outline_hidden_color,

@@ -1876,7 +1876,7 @@ dependencies = [
  "sgl-3d",
  "sgl-core",
  "sgl-input",
- "sgl-webgpu",
+ "sgl-webgpu 0.14.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "wasm-bindgen-futures",
  "web-sys",
  "web-time",
@@ -3190,7 +3190,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sgl-core",
- "sgl-webgpu",
+ "sgl-webgpu 0.14.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -3202,8 +3202,7 @@ dependencies = [
 [[package]]
 name = "sgl-3d"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35a56b160be4df07ed4c65051e247def335d648eed848944215580eee5378bb5"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3219,7 +3218,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sgl-post-fx",
- "sgl-webgpu",
+ "sgl-webgpu 0.14.0 (git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9)",
  "sp-fidelity",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -3245,7 +3244,7 @@ dependencies = [
 [[package]]
 name = "sgl-core"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=d9f66561e1f22e5a5d61323888d0761bb128c06d#d9f66561e1f22e5a5d61323888d0761bb128c06d"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3282,7 +3281,7 @@ dependencies = [
 [[package]]
 name = "sgl-physics"
 version = "0.14.0"
-source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=d9f66561e1f22e5a5d61323888d0761bb128c06d#d9f66561e1f22e5a5d61323888d0761bb128c06d"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
 dependencies = [
  "sgl-core",
 ]
@@ -3290,8 +3289,7 @@ dependencies = [
 [[package]]
 name = "sgl-post-fx"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1041e3386d93e77772855aad0a14f0d38e394ee64ca06aa00800052b2504eaa7"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3302,6 +3300,20 @@ name = "sgl-webgpu"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd0a918c2dd490017f09515ca907e5002d9d69ca04968fed815afe4b63a4c451"
+dependencies = [
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+ "wgpu-types",
+]
+
+[[package]]
+name = "sgl-webgpu"
+version = "0.14.0"
+source = "git+ssh://git@github.com/stevepryde/sgl.git?rev=82af028311b45ab655701c150f38c705ad467cc9#82af028311b45ab655701c150f38c705ad467cc9"
 dependencies = [
  "js-sys",
  "log",

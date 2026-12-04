@@ -26,9 +26,9 @@ sgl-net = "0.14.0"
 sgl-physics = "0.14.0"
 sgl-webgpu = "0.14.0"
 
-# Mesh-accurate `collider3d` (shape: "mesh") needs sgl-physics' walkable
-# TriangleSet (landed on sgl `main` at d9f66561). Drop this once 0.14.1/0.15.0
-# is released to crates.io and the sgl versions above are bumped.
+# Walkable TriangleSet (sgl-physics) + FrameInput::shadow_softness (sgl-3d),
+# landed on sgl `main` at 82af0283. Drop once 0.14.1/0.15.0 is released.
 [patch.crates-io]
-sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d9f66561e1f22e5a5d61323888d0761bb128c06d" }
-sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d9f66561e1f22e5a5d61323888d0761bb128c06d" }
+sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }
+sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }
+sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "82af028311b45ab655701c150f38c705ad467cc9" }

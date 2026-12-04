@@ -324,6 +324,7 @@ pub struct Environment3d {
     pub color_grading: ColorGrading,
     pub ambient_occlusion_radius: f32,
     pub screen_space_indirect_radius: f32,
+    pub shadow_softness: f32,
     pub outline_width: f32,
     pub outline_visible_color: [f32; 4],
     pub outline_hidden_color: [f32; 4],
@@ -359,6 +360,7 @@ impl Default for Environment3d {
             color_grading: ColorGrading::default(),
             ambient_occlusion_radius: 0.5,
             screen_space_indirect_radius: 5.0,
+            shadow_softness: 1.0,
             outline_width: 0.0,
             outline_visible_color: [1.0, 1.0, 1.0, 1.0],
             outline_hidden_color: [1.0, 1.0, 1.0, 0.4],
@@ -553,6 +555,7 @@ impl SceneFrame3d {
             input.color_grading = environment.color_grading;
             input.ambient_occlusion_radius = environment.ambient_occlusion_radius;
             input.screen_space_indirect_radius = environment.screen_space_indirect_radius;
+            input.shadow_softness = environment.shadow_softness;
             if environment.outline_width > 0.0
                 && let Some(selection) = outline_selection
             {

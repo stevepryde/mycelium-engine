@@ -259,6 +259,7 @@ pub(crate) fn declare(world: &mut World) {
                 ),
                 ("ao_radius", FieldType::Float, Value::Float(0.5)),
                 ("ssgi_radius", FieldType::Float, Value::Float(5.0)),
+                ("shadow_softness", FieldType::Float, Value::Float(1.0)),
                 ("agx_look", FieldType::Str, Value::Str("none".into())),
                 ("grade_temperature", FieldType::Float, Value::Float(0.0)),
                 ("grade_tint", FieldType::Float, Value::Float(0.0)),
