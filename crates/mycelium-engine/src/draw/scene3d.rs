@@ -203,7 +203,8 @@ impl Drawing {
                 "off" => Antialiasing::Off,
                 "smaa" => Antialiasing::Smaa,
                 "taa" => Antialiasing::Taa,
-                "fsr2" | "fsr3" => Antialiasing::Fsr3,
+                "fsr2" => Antialiasing::Fsr2,
+                "fsr3" => Antialiasing::Fsr3,
                 unknown => {
                     self.once(reports, &format!("graphics3d.antialiasing={unknown}"), || {
                     format!(

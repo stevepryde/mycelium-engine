@@ -17,11 +17,11 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
 nybl-lang = "0.6.0"
-sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-2d = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-audio = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-input = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-net = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
-sgl-webgpu = { git = "ssh://git@github.com/stevepryde/sgl.git", branch = "main" }
+sgl-core = "0.15.0"
+sgl-2d = "0.15.0"
+sgl-3d = "0.15.0"
+sgl-audio = "0.15.0"
+sgl-input = "0.15.0"
+sgl-net = "0.15.0"
+sgl-physics = "0.15.0"
+sgl-webgpu = "0.15.0"
