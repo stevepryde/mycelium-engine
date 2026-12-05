@@ -1225,12 +1225,8 @@ impl World3d {
             .filter(|ov| !ov.is_identity());
         let override_changed = placed.material_override != desired_override;
         if override_changed {
-            self.scene.set_instance_material_override(
-                &gpu.device,
-                &gpu.queue,
-                id,
-                desired_override,
-            )?;
+            self.scene
+                .set_instance_material_override(&gpu.queue, id, desired_override)?;
         }
         let parts = parts.unwrap_or_default();
         let wanted = parts.instanced.iter().flat_map(|(model, transforms)| {
@@ -1250,7 +1246,6 @@ impl World3d {
                     }
                     if override_changed {
                         self.scene.set_instance_material_override(
-                            &gpu.device,
                             &gpu.queue,
                             extra,
                             desired_override,
@@ -1264,7 +1259,6 @@ impl World3d {
                     placed.extras.push(extra);
                     if desired_override.is_some() {
                         self.scene.set_instance_material_override(
-                            &gpu.device,
                             &gpu.queue,
                             extra,
                             desired_override,

@@ -17,18 +17,11 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
 nybl-lang = "0.6.0"
-sgl-core = "0.14.0"
-sgl-2d = "0.14.0"
-sgl-3d = "0.14.0"
-sgl-audio = "0.14.0"
-sgl-input = "0.14.0"
-sgl-net = "0.14.0"
-sgl-physics = "0.14.0"
-sgl-webgpu = "0.14.0"
-
-# Walkable TriangleSet (sgl-physics) + FrameInput::shadow_softness + SSIL/RT shadow fixes (sgl-3d),
-# landed on sgl `main` at d66db0cc. Drop once 0.14.1/0.15.0 is released.
-[patch.crates-io]
-sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d66db0cc1faddbb9f95dce82535a431efde07f2c" }
-sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d66db0cc1faddbb9f95dce82535a431efde07f2c" }
-sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "d66db0cc1faddbb9f95dce82535a431efde07f2c" }
+sgl-core = "0.15.0"
+sgl-2d = "0.15.0"
+sgl-3d = "0.15.0"
+sgl-audio = "0.15.0"
+sgl-input = "0.15.0"
+sgl-net = "0.15.0"
+sgl-physics = "0.15.0"
+sgl-webgpu = "0.15.0"

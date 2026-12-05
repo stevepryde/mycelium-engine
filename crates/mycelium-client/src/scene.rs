@@ -301,7 +301,7 @@ impl Scene {
                 }
             }
         }
-        for page in self.text.end_frame(&mut self.textures, &mut self.list) {
+        for &page in self.text.end_frame(&mut self.textures, &mut self.list) {
             let Some(pixels) = self.textures.get(page) else {
                 continue;
             };
