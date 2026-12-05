@@ -110,7 +110,7 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | `graphics3d` | `preset` | `Str` | `"low"` | Quality preset (`"low"`, `"high"`). The lowest settings entity ID wins. |
 | | `resolution` | `Str` | `"canvas"` | `"canvas"`, `"preset"`, `"720p"`, `"1080p"`, `"native"`, `"three_quarter"`, or `"half"`. |
 | | `upscaling` | `Str` | `"off"` | Spatial reconstruction (`"off"`, `"on"`). |
-| | `antialiasing` | `Str` | `""` | `""` (falls back to `smaa`), `"preset"`, `"off"`, `"smaa"`, `"taa"`, `"fsr2"`, `"fsr3"`. |
+| | `antialiasing` | `Str` | `""` | `""` (falls back to `smaa`), `"preset"`, `"off"`, `"smaa"`, `"taa"`, `"fsr3"` (also accepts legacy `"fsr2"`). |
 | | `smaa` / `smaa_quality` | `Str` | `"off"` / `""` | SMAA quality (`"off"`, `"low"`, `"medium"`, `"high"`, `"ultra"`). |
 | | `fsr_quality` | `Str` | `"quality"` | `"native_aa"`, `"quality"`, `"balanced"`, `"performance"`, `"ultra_performance"`. |
 | | `sharpening` / `sharpness` | `Str` / `Float` | `"preset"` / `0.8` | RCAS sharpening (`"preset"`, `"off"`, `"on"`) and strength (`0.0..=1.0`). |

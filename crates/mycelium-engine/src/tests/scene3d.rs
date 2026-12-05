@@ -1239,13 +1239,13 @@ fn graphics3d_parses_every_sgl_setting_and_preserves_legacy_defaults() {
     assert_eq!(s.motion_blur, MotionBlur::Reduced);
     assert_eq!(frame.scene3d.frame_rate, FrameRate::Fps144);
 
-    // 4. Verify all remaining enum variants across AA, resolution, tone mapping, frame rate.
+    // 4. Verify enum variants and the legacy FSR2 setting.
     for (aa_str, aa_exp) in [
         ("preset", Antialiasing::Preset),
         ("off", Antialiasing::Off),
         ("smaa", Antialiasing::Smaa),
         ("taa", Antialiasing::Taa),
-        ("fsr2", Antialiasing::Fsr2),
+        ("fsr2", Antialiasing::Fsr3),
         ("fsr3", Antialiasing::Fsr3),
     ] {
         game.process
@@ -1446,7 +1446,7 @@ fn rectangle_light_illuminates_mesh_and_advanced_sgl_pipeline_renders_cleanly() 
         "rectangle light should strongly illuminate the box red: {r},{g},{b}"
     );
 
-    // Switch live to FSR2, FSR3, orthographic camera, and hardware ray tracing without errors.
+    // Switch live to FSR3 (including the legacy FSR2 setting), orthographic camera, and hardware ray tracing.
     let gfx = game.process.world.singleton("gfx").unwrap();
     let cam = game.process.world.singleton("cam").unwrap();
     for (aa, rt) in [("fsr2", false), ("fsr3", true)] {
