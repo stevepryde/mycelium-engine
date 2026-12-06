@@ -17,11 +17,11 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-net = { path = "crates/mycelium-net" }
 nybl-lang = "0.6.0"
-sgl-core = "0.16.0"
-sgl-2d = "0.16.0"
-sgl-3d = "0.16.0"
-sgl-audio = "0.16.0"
-sgl-input = "0.16.0"
-sgl-net = "0.16.0"
-sgl-physics = "0.16.0"
-sgl-webgpu = "0.16.0"
+sgl-core = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-2d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-3d = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-audio = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-input = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-net = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-physics = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }
+sgl-webgpu = { git = "ssh://git@github.com/stevepryde/sgl.git", rev = "3dd13f2ac671d908f74d7776c3be1d0144dec056" }

@@ -258,7 +258,6 @@ pub(crate) fn declare(world: &mut World) {
                     Value::Float(1.0),
                 ),
                 ("ao_radius", FieldType::Float, Value::Float(0.5)),
-                ("ssgi_radius", FieldType::Float, Value::Float(5.0)),
                 ("shadow_softness", FieldType::Float, Value::Float(1.0)),
                 ("agx_look", FieldType::Str, Value::Str("none".into())),
                 ("grade_temperature", FieldType::Float, Value::Float(0.0)),
@@ -404,11 +403,6 @@ pub(crate) fn declare(world: &mut World) {
                 ("soft_shadows", FieldType::Str, Value::Str("preset".into())),
                 (
                     "ambient_occlusion",
-                    FieldType::Str,
-                    Value::Str("off".into()),
-                ),
-                (
-                    "screen_space_indirect",
                     FieldType::Str,
                     Value::Str("off".into()),
                 ),

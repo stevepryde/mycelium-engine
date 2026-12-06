@@ -36,7 +36,7 @@ pub use scene3d::{
     ParticleEmitter3d, PlanarReflections, PlanarReflector, PlanarReflector3d, ProbeRefreshPace,
     Projection3d, RayTracedShadowQuality, ReflectionMethod, ReflectionProbe3d,
     ReflectionProbeRefresh, RenderPreset, Resolution3d, SceneFrame3d, SceneResolution,
-    ScreenSpaceIndirect, ScreenSpaceReflections, Settings as GraphicsSettings3d, ShadowQuality,
+    ScreenSpaceReflections, Settings as GraphicsSettings3d, ShadowQuality,
     Sharpening, Sky, SkyMode3d, SmaaQuality, SoftShadows, SpecularProbeBox, Sun3d, ToneMapping,
     Upscaling, WorldSpaceReflections, default_graphics_settings,
 };

@@ -18,7 +18,7 @@ pub use sgl_3d::settings::{
     AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, ContactShadows,
     DepthOfField, DynamicGiQuality, FogQuality, FrameRate, FsrQuality, MotionBlur,
     PlanarReflections, RayTracedShadowQuality, ReflectionMethod, RenderPreset, SceneResolution,
-    ScreenSpaceIndirect, ScreenSpaceReflections, Settings, ShadowQuality, Sharpening, SmaaQuality,
+    ScreenSpaceReflections, Settings, ShadowQuality, Sharpening, SmaaQuality,
     SoftShadows, ToneMapping, Upscaling, WorldSpaceReflections,
 };
 pub use sgl_3d::{
@@ -323,7 +323,6 @@ pub struct Environment3d {
     pub local_exposure: LocalExposure,
     pub color_grading: ColorGrading,
     pub ambient_occlusion_radius: f32,
-    pub screen_space_indirect_radius: f32,
     pub shadow_softness: f32,
     pub outline_width: f32,
     pub outline_visible_color: [f32; 4],
@@ -359,7 +358,6 @@ impl Default for Environment3d {
             local_exposure: LocalExposure::default(),
             color_grading: ColorGrading::default(),
             ambient_occlusion_radius: 0.5,
-            screen_space_indirect_radius: 5.0,
             shadow_softness: 1.0,
             outline_width: 0.0,
             outline_visible_color: [1.0, 1.0, 1.0, 1.0],
@@ -554,7 +552,6 @@ impl SceneFrame3d {
             input.bloom.intensity = environment.bloom;
             input.color_grading = environment.color_grading;
             input.ambient_occlusion_radius = environment.ambient_occlusion_radius;
-            input.screen_space_indirect_radius = environment.screen_space_indirect_radius;
             input.shadow_softness = environment.shadow_softness;
             if environment.outline_width > 0.0
                 && let Some(selection) = outline_selection

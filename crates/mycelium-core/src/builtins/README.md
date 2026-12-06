@@ -119,7 +119,6 @@ space with metres as units and +Y up. Cameras and lights face local −Z.
 | | `tone_mapping` | `Str` | `"khronos_pbr_neutral"` | `"khronos_pbr_neutral"`, `"aces_filmic"`, `"agx"`. |
 | | `shadow_quality` / `soft_shadows` | `Str` | `"high"` / `"preset"` | Shadow map quality (`"low"`, `"high"`) and contact-hardening (`"preset"`, `"off"`, `"on"`). |
 | | `ambient_occlusion` | `Str` | `"off"` | XeGTAO quality (`"off"`, `"low"`, `"medium"`, `"high"`, `"ultra"`). |
-| | `screen_space_indirect` | `Str` | `"off"` | SSGI quality (`"off"`, `"low"`, `"high"`). |
 | | `screen_space_reflections` / `reflection_method` | `Str` | `"off"` / `"crystal"` | SSR (`"off"`, `"half"`, `"full"`) and method (`"crystal"`, `"velvet"`). |
 | | `world_space_reflections` / `planar_reflections` | `Str` | `"off"` / `"half"` | WSR (`"off"`, `"moving"`, `"all"`) and planar reflections (`"off"`, `"quarter"`, `"half"`, `"full"`). |
 | | `hardware_ray_tracing` / `ray_traced_shadows` / `ray_traced_shadow_quality` | `Bool` / `Bool` / `Str` | `false` / `false` / `"preset"` | Hardware ray tracing and ray-traced shadows (`"preset"`, `"low"`, `"high"`). |

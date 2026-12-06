@@ -13,7 +13,7 @@ use mycelium_client::{
     MeshInstance3d, Mist, Mobility, MotionBlur, MotionBlurParameters, ParticleEmitter3d,
     PlanarReflections, PlanarReflector, PlanarReflector3d, Projection3d, Quat,
     RayTracedShadowQuality, ReflectionMethod, ReflectionProbe3d, ReflectionProbeRefresh,
-    RenderPreset, Resolution3d, ScreenSpaceIndirect, ScreenSpaceReflections, ShadowQuality,
+    RenderPreset, Resolution3d, ScreenSpaceReflections, ShadowQuality,
     Sharpening, Sky, SkyMode3d, SmaaQuality, SoftShadows, SpecularProbeBox, Sun3d, ToneMapping,
     Upscaling, Vec3, WorldSpaceReflections, default_graphics_settings, srgb_to_linear,
 };
@@ -345,24 +345,6 @@ impl Drawing {
                     },
                 );
                 AmbientOcclusionQuality::Off
-            }
-        };
-
-        settings.screen_space_indirect = match text(&g, "screen_space_indirect") {
-            "off" => ScreenSpaceIndirect::Off,
-            "low" => ScreenSpaceIndirect::Low,
-            "high" => ScreenSpaceIndirect::High,
-            unknown => {
-                self.once(
-                    reports,
-                    &format!("graphics3d.screen_space_indirect={unknown}"),
-                    || {
-                        format!(
-                            "entity {id}: unknown graphics3d.screen_space_indirect `{unknown}`; using off"
-                        )
-                    },
-                );
-                ScreenSpaceIndirect::Off
             }
         };
 
@@ -1021,8 +1003,6 @@ impl Drawing {
                 },
                 ambient_occlusion_radius: finite_or(number(&env, "ao_radius"), 0.5)
                     .clamp(0.01, 10000.0),
-                screen_space_indirect_radius: finite_or(number(&env, "ssgi_radius"), 5.0)
-                    .clamp(1.0, 25.0),
                 shadow_softness: finite_or(number(&env, "shadow_softness"), 1.0).max(0.0),
                 outline_width: nonneg_finite(number(&env, "outline_width")),
                 outline_visible_color,

@@ -1115,7 +1115,7 @@ fn graphics3d_parses_every_sgl_setting_and_preserves_legacy_defaults() {
         AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, ContactShadows,
         DepthOfField, DynamicGiQuality, FogQuality, Frame, FrameRate, FsrQuality, MotionBlur,
         PlanarReflections, RayTracedShadowQuality, ReflectionMethod, RenderPreset, Resolution3d,
-        ScreenSpaceIndirect, ScreenSpaceReflections, ShadowQuality, Sharpening, SmaaQuality,
+        ScreenSpaceReflections, ShadowQuality, Sharpening, SmaaQuality,
         SoftShadows, ToneMapping, Upscaling, WorldSpaceReflections,
     };
 
@@ -1176,7 +1176,6 @@ fn graphics3d_parses_every_sgl_setting_and_preserves_legacy_defaults() {
         ("shadow_quality", Value::Str("low".into())),
         ("soft_shadows", Value::Str("on".into())),
         ("ambient_occlusion", Value::Str("ultra".into())),
-        ("screen_space_indirect", Value::Str("high".into())),
         ("screen_space_reflections", Value::Str("full".into())),
         ("reflection_method", Value::Str("velvet".into())),
         ("world_space_reflections", Value::Str("all".into())),
@@ -1219,7 +1218,6 @@ fn graphics3d_parses_every_sgl_setting_and_preserves_legacy_defaults() {
     assert_eq!(s.shadow_quality, ShadowQuality::Low);
     assert_eq!(s.soft_shadows, SoftShadows::On);
     assert_eq!(s.ambient_occlusion, AmbientOcclusionQuality::Ultra);
-    assert_eq!(s.screen_space_indirect, ScreenSpaceIndirect::High);
     assert_eq!(s.screen_space_reflections, ScreenSpaceReflections::Full);
     assert_eq!(s.reflection_method, ReflectionMethod::Velvet);
     assert_eq!(s.world_space_reflections, WorldSpaceReflections::All);
@@ -1322,7 +1320,6 @@ fn rectangle_light_illuminates_mesh_and_advanced_sgl_pipeline_renders_cleanly() 
                         shadow_quality: "high",
                         soft_shadows: "on",
                         ambient_occlusion: "medium",
-                        screen_space_indirect: "low",
                         screen_space_reflections: "half",
                         reflection_method: "velvet",
                         world_space_reflections: "moving",
@@ -1360,7 +1357,6 @@ fn rectangle_light_illuminates_mesh_and_advanced_sgl_pipeline_renders_cleanly() 
                         local_exposure_highlights: 0.9,
                         local_exposure_shadows: 0.9,
                         ao_radius: 0.6,
-                        ssgi_radius: 4.0,
                         grade_temperature: 0.02,
                         grade_post_saturation: 1.05,
                         mist_thin_color: "#445566",
