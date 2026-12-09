@@ -1,0 +1,254 @@
+//! `DevHost` WebSocket message handlers (`DEV-2`, `DIR-4`, `HOT-4`).
+
+use std::time::Instant;
+
+use mycelium_protocol::{GameMessage, HostMessage, LogLevel, Severity, WireDiagnostic};
+
+use crate::compiler::RuntimePanicRecord;
+use crate::control::ControlLink;
+use crate::host::DevHost;
+
+impl DevHost {
+    pub(crate) fn attach_connection(
+        &self,
+        id: &str,
+        role: &str,
+        pid: Option<u32>,
+        link: ControlLink,
+    ) -> Result<(), String> {
+        let is_browser = {
+            let mut procs = self
+                .inner
+                .processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = procs.get_mut(id) else {
+                return Err(format!(
+                    "unknown process id `{id}`; start it via DevHost first"
+                ));
+            };
+            if rec.role != role {
+                return Err(format!(
+                    "process `{id}` expected role `{}`, got `{role}`",
+                    rec.role
+                ));
+            }
+            if pid.is_some() {
+                rec.pid = pid;
+            }
+            rec.running = true;
+            rec.last_pong_at = Some(Instant::now());
+            let _ = link.tx.send(HostMessage::Welcome);
+            if !rec.browser
+                && let Some((gen_num, path)) = self.inner.compiler.current_dylib()
+            {
+                let _ = link.tx.send(HostMessage::SwapLogic {
+                    generation: gen_num,
+                    dylib_path: path.display().to_string(),
+                });
+            }
+            let browser = rec.browser;
+            rec.link = Some(link);
+            browser
+        };
+
+        if is_browser {
+            let files = self.inner.compiler.all_content_files();
+            let procs = self
+                .inner
+                .processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = procs.get(id)
+                && let Some(link) = &rec.link
+            {
+                let _ = link.tx.send(HostMessage::Content { files });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle_game_message(&self, id: &str, conn_id: u64, msg: GameMessage) {
+        match msg {
+            GameMessage::Hello(_) => {}
+            GameMessage::Response {
+                id: req_id,
+                outcome,
+            } => {
+                let sender = {
+                    let procs = self
+                        .inner
+                        .processes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    procs
+                        .get(id)
+                        .and_then(|r| r.link.as_ref())
+                        .filter(|l| l.conn_id == conn_id)
+                        .and_then(|l| {
+                            l.pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&req_id)
+                        })
+                };
+                if let Some(tx) = sender {
+                    let _ = tx.send(outcome);
+                }
+            }
+            GameMessage::Log { level, message } => {
+                let is_err = matches!(level, LogLevel::Error);
+                let tag = match level {
+                    LogLevel::Info => "info",
+                    LogLevel::Warn => "warn",
+                    LogLevel::Error => "error",
+                };
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.push_log(is_err, format!("[{tag}] {message}"));
+                }
+            }
+            GameMessage::Diagnostic(diag) => {
+                let is_err = matches!(diag.severity, Severity::Error);
+                let loc = match (&diag.file, diag.line, diag.column) {
+                    (Some(f), Some(l), Some(c)) => format!("{f}:{l}:{c}: "),
+                    (Some(f), Some(l), None) => format!("{f}:{l}: "),
+                    (Some(f), None, _) => format!("{f}: "),
+                    _ => String::new(),
+                };
+                let formatted = format!("[diag] {loc}{}", diag.message);
+                self.inner.compiler.record_runtime_diagnostic(diag);
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.push_log(is_err, formatted);
+                }
+            }
+            GameMessage::LogicSwapped {
+                generation,
+                tick,
+                migrated_components,
+                notices,
+            } => {
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.last_tick = tick;
+                    rec.push_log(
+                        false,
+                        format!(
+                            "[hot] swapped logic gen={generation} at tick={tick} migrated={:?} notices={:?}",
+                            migrated_components, notices
+                        ),
+                    );
+                }
+            }
+            GameMessage::SystemPanicked {
+                tick,
+                system_slug,
+                message,
+                rolled_back,
+            } => {
+                self.inner
+                    .compiler
+                    .record_runtime_panic(RuntimePanicRecord {
+                        process_id: id.to_string(),
+                        tick,
+                        system_slug: system_slug.clone(),
+                        message: message.clone(),
+                        rolled_back,
+                    });
+                self.inner.compiler.record_runtime_diagnostic(WireDiagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "system `{system_slug}` panicked at tick {tick} (rolled_back={rolled_back}): {message}"
+                    ),
+                    file: None,
+                    line: None,
+                    column: None,
+                });
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.last_tick = tick;
+                    rec.push_log(
+                        true,
+                        format!("[panic] `{system_slug}` @ tick {tick}: {message}"),
+                    );
+                }
+            }
+            GameMessage::DirectorFocus(focus) => {
+                *self
+                    .inner
+                    .latest_focus
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(focus.clone());
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.last_tick = focus.tick;
+                    rec.director_focus = Some(focus);
+                }
+            }
+            GameMessage::HeartbeatPong { seq: _, tick } => {
+                let mut procs = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = procs.get_mut(id) {
+                    rec.last_pong_at = Some(Instant::now());
+                    rec.last_tick = tick;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_protocol_error(&self, id: &str, err: &str) {
+        let mut procs = self
+            .inner
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = procs.get_mut(id) {
+            rec.push_log(true, format!("[protocol-error] {err}"));
+        }
+    }
+
+    pub(crate) fn detach_connection(&self, id: &str, conn_id: u64, reason: Option<&str>) {
+        let mut procs = self
+            .inner
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = procs.get_mut(id)
+            && rec.link.as_ref().is_some_and(|l| l.conn_id == conn_id)
+        {
+            if let Some(link) = rec.link.take() {
+                link.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            if let Some(r) = reason {
+                rec.push_log(false, format!("[control] disconnected: {r}"));
+            }
+        }
+    }
+}

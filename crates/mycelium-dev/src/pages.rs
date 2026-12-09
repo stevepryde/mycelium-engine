@@ -1,0 +1,52 @@
+//! Static HTTP server for browser role builds (`/<role>/`) with `Cache-Control: no-store`.
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+
+use crate::host::DevHost;
+
+pub fn router(host: DevHost) -> axum::Router {
+    axum::Router::new()
+        .route("/{role}/", get(index))
+        .route("/{role}/{*file}", get(file))
+        .with_state(host)
+}
+
+async fn index(State(host): State<DevHost>, Path(role): Path<String>) -> Response {
+    serve(&host, &role, "index.html").await
+}
+
+async fn file(State(host): State<DevHost>, Path((role, file)): Path<(String, String)>) -> Response {
+    serve(&host, &role, &file).await
+}
+
+async fn serve(host: &DevHost, role: &str, file: &str) -> Response {
+    let not_found = || StatusCode::NOT_FOUND.into_response();
+    let Some(dir) = host.page_dir(role) else {
+        return not_found();
+    };
+    let unsafe_segment =
+        |part: &str| matches!(part, "" | "." | "..") || part.contains('\\') || part.contains(':');
+    if file.split('/').any(unsafe_segment) {
+        return not_found();
+    }
+    let content_type = match file.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => return not_found(),
+    };
+    match tokio::fs::read(dir.join(file)).await {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => not_found(),
+    }
+}

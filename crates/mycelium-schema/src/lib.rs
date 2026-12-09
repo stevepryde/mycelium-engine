@@ -1,0 +1,198 @@
+//! Value-only `#[repr(C)]` component schemas, layout hashes, JSON reflection codecs,
+//! and 3-way live reload field migration (`mycelium-schema`).
+
+pub mod codec;
+pub mod descriptor;
+pub mod ids;
+
+pub use codec::{
+    CodecError, FieldMigrationOp, MigrationPlan, RawSymbolResolver, SymbolResolver,
+    decode_component_json_patch, decode_field_json, encode_component_json, encode_field_json,
+    validate_finite_bytes,
+};
+pub use descriptor::{
+    FieldDescriptor, FieldInfo, FieldKind, SchemaDescriptor, SchemaInfo, TuneRange, TuneRangeInfo,
+    VariantDescriptor,
+};
+pub use ids::{
+    AssetId, BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId,
+    PodEntityId, SymbolId, fnv1a_64,
+};
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sgl_core::StateHasher;
+
+    use super::*;
+
+    fn health_v1_default(buf: &mut [u8]) {
+        buf.fill(0);
+        buf[0..4].copy_from_slice(&100_i32.to_le_bytes());
+        buf[4] = 1; // alive = true (bytes 5..8 are padding!)
+    }
+
+    static HEALTH_V1_FIELDS: &[FieldDescriptor] = &[
+        FieldDescriptor {
+            name: "hp",
+            kind: FieldKind::I32,
+            offset: 0,
+            size: 4,
+            tune: None,
+        },
+        FieldDescriptor {
+            name: "alive",
+            kind: FieldKind::Bool,
+            offset: 4,
+            size: 1,
+            tune: None,
+        },
+    ];
+
+    static HEALTH_V1: SchemaDescriptor = SchemaDescriptor::new(
+        "health",
+        8,
+        4,
+        ComponentFlags::REPLICATED,
+        HEALTH_V1_FIELDS,
+        health_v1_default,
+        false,
+    );
+
+    fn health_v2_default(buf: &mut [u8]) {
+        buf.fill(0);
+        buf[0..8].copy_from_slice(&150_i64.to_le_bytes()); // widened hp default 150
+        buf[8..12].copy_from_slice(&25.0_f32.to_le_bytes()); // added armor default 25.0
+        buf[12] = 1;
+    }
+
+    static HEALTH_V2_FIELDS: &[FieldDescriptor] = &[
+        FieldDescriptor {
+            name: "hp",
+            kind: FieldKind::I64,
+            offset: 0,
+            size: 8,
+            tune: None,
+        },
+        FieldDescriptor {
+            name: "armor",
+            kind: FieldKind::F32,
+            offset: 8,
+            size: 4,
+            tune: Some(TuneRange {
+                min: 0.0,
+                max: 200.0,
+                step: 1.0,
+                unit: "",
+            }),
+        },
+        FieldDescriptor {
+            name: "alive",
+            kind: FieldKind::Bool,
+            offset: 12,
+            size: 1,
+            tune: None,
+        },
+    ];
+
+    static HEALTH_V2: SchemaDescriptor = SchemaDescriptor::new(
+        "health",
+        16,
+        8,
+        ComponentFlags::REPLICATED,
+        HEALTH_V2_FIELDS,
+        health_v2_default,
+        false,
+    );
+
+    #[test]
+    fn entity_id_generational_encoding() {
+        assert!(EntityId::new(0, 0).is_none());
+        let id = EntityId::new(42, 7).expect("non-zero generation");
+        assert_eq!(id.slot(), 42);
+        assert_eq!(id.generation(), 7);
+        assert_eq!(EntityId::from_raw(id.raw()), Some(id));
+
+        let pod = PodEntityId::some(id);
+        assert_eq!(pod.get(), Some(id));
+        assert!(PodEntityId::NONE.is_none());
+    }
+
+    #[test]
+    fn canonical_digest_skips_padding_and_normalizes_neg_zero() {
+        let mut a = HEALTH_V1.default_bytes();
+        let mut b = HEALTH_V1.default_bytes();
+        // Dirty uninitialized padding bytes 5..8 in `b`.
+        b[5] = 0xAA;
+        b[6] = 0xBB;
+        b[7] = 0xCC;
+
+        let mut ha = StateHasher::new();
+        let mut hb = StateHasher::new();
+        HEALTH_V1.hash_canonical_bytes(&a, &mut ha);
+        HEALTH_V1.hash_canonical_bytes(&b, &mut hb);
+        let da = ha.finish();
+        assert_eq!(da, hb.finish());
+
+        // Mutating an actual declared field changes the digest.
+        a[0..4].copy_from_slice(&99_i32.to_le_bytes());
+        let mut hc = StateHasher::new();
+        HEALTH_V1.hash_canonical_bytes(&a, &mut hc);
+        assert_ne!(da, hc.finish());
+    }
+
+    #[test]
+    fn json_codec_roundtrip_and_nan_rejection() {
+        let mut raw = HEALTH_V2.default_bytes();
+        let mut syms = RawSymbolResolver;
+        decode_component_json_patch(
+            &HEALTH_V2,
+            &json!({ "hp": 80, "armor": 12.5, "alive": false }),
+            &mut raw,
+            &mut syms,
+        )
+        .expect("valid patch");
+        let encoded = encode_component_json(&HEALTH_V2, &raw, &syms);
+        assert_eq!(encoded, json!({ "hp": 80, "armor": 12.5, "alive": false }));
+
+        // Corrupt armor with NaN bytes and verify `validate_finite_bytes` traps it.
+        raw[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(validate_finite_bytes(&HEALTH_V2, &raw).is_err());
+    }
+
+    #[test]
+    fn three_way_migration_preserves_mutated_and_updates_untouched() {
+        let plan = MigrationPlan::compute(&HEALTH_V1, &HEALTH_V2);
+        let old_authored = HEALTH_V1.default_bytes(); // hp = 100, alive = true
+        let new_authored = HEALTH_V2.default_bytes(); // hp = 150, armor = 25.0, alive = true
+
+        // Entity A never took damage (still holds old_authored hp = 100): moves to new authored 150!
+        let mut out_a = vec![0u8; HEALTH_V2.size];
+        plan.migrate_row(
+            &old_authored,
+            Some(&old_authored),
+            Some(&new_authored),
+            &mut out_a,
+        );
+        let syms = RawSymbolResolver;
+        assert_eq!(
+            encode_component_json(&HEALTH_V2, &out_a, &syms),
+            json!({ "hp": 150, "armor": 25.0, "alive": true })
+        );
+
+        // Entity B took damage during gameplay (hp = 37): keeps widened 37_i64 and gains armor = 25.0!
+        let mut live_b = old_authored.clone();
+        live_b[0..4].copy_from_slice(&37_i32.to_le_bytes());
+        let mut out_b = vec![0u8; HEALTH_V2.size];
+        plan.migrate_row(
+            &live_b,
+            Some(&old_authored),
+            Some(&new_authored),
+            &mut out_b,
+        );
+        assert_eq!(
+            encode_component_json(&HEALTH_V2, &out_b, &syms),
+            json!({ "hp": 37, "armor": 25.0, "alive": true })
+        );
+    }
+}

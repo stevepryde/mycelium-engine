@@ -1,0 +1,850 @@
+//! Dual-linkage `LogicVTable`, `LogicModuleHeader`, system descriptors, procedural chunk
+//! generation contracts, playtest probe hooks, and zero-allocation `SystemCtx` (`HOT-1`, `ECS-10`, `PG-1`).
+
+use bytemuck::Pod;
+use glam::{Quat, Vec3};
+use mycelium_schema::{
+    BlobId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId, SchemaDescriptor, SymbolId,
+    fnv1a_64,
+};
+use serde::{Deserialize, Serialize};
+use sgl_core::SplitMix64;
+
+/// Magic word `"MYCELOGI"` identifying a valid Mycelium `LogicModuleHeader` (`HOT-1`).
+pub const LOGIC_MODULE_MAGIC: u64 = 0x4D59_4345_4C4F_4749;
+/// Current binary ABI version of `LogicModuleHeader` + `LogicVTable`.
+pub const LOGIC_ABI_VERSION: u32 = 1;
+
+/// Exact `rustc --version --verbose` FNV-1a 64-bit hash baked when compiling `mycelium-api`.
+pub const fn rustc_version_hash() -> u64 {
+    parse_u64_const(env!("MYCELIUM_RUSTC_VERSION_HASH"))
+}
+
+/// Engine API contract hash ensuring host and hot-loaded `cdylib` share identical `mycelium-api` definitions.
+pub const fn engine_api_hash() -> [u8; 32] {
+    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v1").as_bytes());
+    let mut out = [0u8; 32];
+    let b = seed.to_le_bytes();
+    let mut i = 0;
+    while i < 32 {
+        out[i] = b[i % 8] ^ ((i as u8).wrapping_mul(31));
+        i += 1;
+    }
+    out
+}
+
+const fn parse_u64_const(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut val = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        let d = (bytes[i] - b'0') as u64;
+        val = val * 10 + d;
+        i += 1;
+    }
+    val
+}
+
+/// Strict `#[repr(C)]` 48-byte C-ABI handshake header checked by `mycelium-loader`
+/// *before* dereferencing any Rust `&'static LogicVTable` symbol (`HOT-1`, `HOT-3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct LogicModuleHeader {
+    pub magic: u64,
+    pub abi_version: u32,
+    pub reserved: u32,
+    pub rustc_version_hash: u64,
+    pub engine_api_hash: [u8; 32],
+}
+
+impl LogicModuleHeader {
+    #[must_use]
+    pub const fn current() -> Self {
+        Self {
+            magic: LOGIC_MODULE_MAGIC,
+            abi_version: LOGIC_ABI_VERSION,
+            reserved: 0,
+            rustc_version_hash: rustc_version_hash(),
+            engine_api_hash: engine_api_hash(),
+        }
+    }
+
+    /// Validate a candidate module header against the host's expected header.
+    pub fn verify_compatible(&self, host: &Self) -> Result<(), String> {
+        if self.magic != LOGIC_MODULE_MAGIC {
+            return Err(format!(
+                "invalid logic module magic: expected {LOGIC_MODULE_MAGIC:#x}, got {:#x}",
+                self.magic
+            ));
+        }
+        if self.abi_version != host.abi_version {
+            return Err(format!(
+                "ABI version mismatch: host={}, dylib={}",
+                host.abi_version, self.abi_version
+            ));
+        }
+        if self.rustc_version_hash != host.rustc_version_hash {
+            return Err(format!(
+                "rustc compiler version mismatch: host={:#x}, dylib={:#x}",
+                host.rustc_version_hash, self.rustc_version_hash
+            ));
+        }
+        if self.engine_api_hash != host.engine_api_hash {
+            return Err("engine_api_hash mismatch; rebuild host and game-logic together".into());
+        }
+        Ok(())
+    }
+}
+
+/// Trait implemented by `#[derive(Component)]` (`ECS-3`, `ECS-4`, `ECS-5`).
+pub trait Component: Copy + Send + Sync + Default + 'static {
+    const SCHEMA: SchemaDescriptor;
+
+    fn cached_id() -> ComponentId;
+    fn bind_id(id: ComponentId);
+    fn read_component_bytes(bytes: &[u8]) -> Self;
+    fn write_component_bytes(&self, bytes: &mut [u8]);
+}
+
+/// Trait implemented by `#[derive(Event)]` (`ECS-11`).
+pub trait Event: Copy + Send + Sync + Default + 'static {
+    const SCHEMA: SchemaDescriptor;
+
+    fn read_event_bytes(bytes: &[u8]) -> Self;
+    fn write_event_bytes(&self, bytes: &mut [u8]);
+}
+
+/// Trait implemented by `#[derive(Tune)]` (`DIR-6`).
+pub trait Tune: Copy + Send + Sync + Default + 'static {
+    const SCHEMA: SchemaDescriptor;
+
+    fn read_tune_bytes(bytes: &[u8]) -> Self;
+    fn write_tune_bytes(&self, bytes: &mut [u8]);
+}
+
+/// Pairs a component's static `SchemaDescriptor` with its `AtomicU16` ID binder (`ECS-5`).
+#[derive(Clone, Copy, Debug)]
+pub struct ComponentBinding {
+    pub schema: SchemaDescriptor,
+    pub bind_id: fn(ComponentId),
+}
+
+impl ComponentBinding {
+    #[must_use]
+    pub const fn of<C: Component>() -> Self {
+        Self {
+            schema: C::SCHEMA,
+            bind_id: C::bind_id,
+        }
+    }
+}
+
+/// Process runtime role (`NET-1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimRole {
+    #[default]
+    Standalone,
+    Server,
+    Client,
+}
+
+impl SimRole {
+    #[must_use]
+    pub const fn is_authority(self) -> bool {
+        matches!(self, Self::Standalone | Self::Server)
+    }
+
+    #[must_use]
+    pub const fn has_presentation(self) -> bool {
+        matches!(self, Self::Standalone | Self::Client)
+    }
+}
+
+/// Fixed simulation step phase (`ECS-10`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPhase {
+    PreSim = 0,
+    #[default]
+    Gameplay = 1,
+    Physics = 2,
+    PostSim = 3,
+}
+
+/// Network execution domain of a system (`NET-1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemDomain {
+    /// Runs on `Standalone` and `Server` (default).
+    #[default]
+    Authority,
+    /// Runs on `Standalone`, `Server`, and inside `Client` `Predictor` local step/replay.
+    Predicted,
+    /// Runs on `Standalone` and `Client` presentation frames.
+    Presentation,
+}
+
+impl SystemDomain {
+    #[must_use]
+    pub const fn runs_in_role(self, role: SimRole, is_prediction_step: bool) -> bool {
+        if is_prediction_step {
+            return matches!(self, Self::Predicted);
+        }
+        match (self, role) {
+            (Self::Authority | Self::Predicted | Self::Presentation, SimRole::Standalone) => true,
+            (Self::Authority | Self::Predicted, SimRole::Server) => true,
+            (Self::Predicted | Self::Presentation, SimRole::Client) => true,
+            (Self::Presentation, SimRole::Server) | (Self::Authority, SimRole::Client) => false,
+        }
+    }
+}
+
+/// Descriptor for one registered gameplay system (`ECS-10`, `HOT-1`).
+#[derive(Clone, Copy, Debug)]
+pub struct SystemDescriptor {
+    pub slug: &'static str,
+    pub phase: SystemPhase,
+    pub domain: SystemDomain,
+    pub before: &'static [&'static str],
+    pub after: &'static [&'static str],
+    pub run: fn(&mut SystemCtx<'_>),
+}
+
+impl SystemDescriptor {
+    #[must_use]
+    pub const fn new(slug: &'static str, run: fn(&mut SystemCtx<'_>)) -> Self {
+        Self {
+            slug,
+            phase: SystemPhase::Gameplay,
+            domain: SystemDomain::Authority,
+            before: &[],
+            after: &[],
+            run,
+        }
+    }
+
+    #[must_use]
+    pub const fn in_phase(mut self, phase: SystemPhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    #[must_use]
+    pub const fn in_domain(mut self, domain: SystemDomain) -> Self {
+        self.domain = domain;
+        self
+    }
+
+    #[must_use]
+    pub const fn before(mut self, deps: &'static [&'static str]) -> Self {
+        self.before = deps;
+        self
+    }
+
+    #[must_use]
+    pub const fn after(mut self, deps: &'static [&'static str]) -> Self {
+        self.after = deps;
+        self
+    }
+}
+
+/// Terrain height/material grid sample emitted by a `ProcGenStage` (`PG-1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TerrainSample {
+    pub height: f32,
+    pub material_id: u16,
+}
+
+/// Seeded procedural prop/foliage placement emitted by a `ProcGenStage` (`PG-1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScatterPlacement {
+    pub tag: &'static str,
+    pub prefab_or_asset: &'static str,
+    pub local_position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub instance_seed: u64,
+}
+
+/// Procedural triangle mesh buffer emitted by a `ProcGenStage` (`PG-1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcMeshData {
+    pub tag: &'static str,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[u8; 4]>,
+    pub indices: Vec<u32>,
+    pub walkable_collider: bool,
+}
+
+/// Collected deterministic output of one `ProcGenStage` for a single chunk (`PG-1`).
+#[derive(Clone, Debug, Default)]
+pub struct ChunkGenOutput {
+    pub height_grid_resolution: u32,
+    pub height_samples: Vec<TerrainSample>,
+    pub scatter: Vec<ScatterPlacement>,
+    pub meshes: Vec<ProcMeshData>,
+}
+
+/// Context passed to a background worker thread running a `ProcGenStage` (`PG-1`).
+pub struct ChunkGenCtx {
+    pub world_seed: u64,
+    pub chunk: ChunkCoord,
+    pub chunk_size: f32,
+    pub rng: SplitMix64,
+}
+
+/// Descriptor for one deterministic procedural world generation stage (`PG-1`).
+#[derive(Clone, Copy, Debug)]
+pub struct ProcGenDescriptor {
+    pub slug: &'static str,
+    pub priority: i32,
+    pub generate: fn(&mut ChunkGenCtx, &mut ChunkGenOutput),
+}
+
+/// Result of a compiled Rust playtest/audit probe (`AGT-11`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    pub passed: bool,
+    pub ticks_run: u64,
+    pub message: String,
+    pub metrics: serde_json::Value,
+}
+
+/// Descriptor for a hot-loadable Rust playtest bot or Monte Carlo scenario (`AGT-11`).
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeDescriptor {
+    pub slug: &'static str,
+    pub description: &'static str,
+    pub step_bot: fn(&mut SystemCtx<'_>, u64) -> Option<ProbeOutcome>,
+}
+
+/// Complete gameplay module table shared between static `rlib` linkage and `dev-hot` `cdylib` swaps (`HOT-1`).
+#[derive(Clone, Copy, Debug)]
+pub struct LogicVTable {
+    pub header: LogicModuleHeader,
+    pub components: &'static [ComponentBinding],
+    pub events: &'static [SchemaDescriptor],
+    pub tuners: &'static [SchemaDescriptor],
+    pub systems: &'static [SystemDescriptor],
+    pub procgen_stages: &'static [ProcGenDescriptor],
+    pub probes: &'static [ProbeDescriptor],
+}
+
+/// 3D raycast result returned across `WorldHost` (`PHYS-5`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayHit3d {
+    pub entity: Option<EntityId>,
+    pub distance: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub lineage: LineageId,
+}
+
+/// Host ECS & simulation callbacks backing `SystemCtx` without exposing internal storage crates (`ARCH-2`).
+#[allow(clippy::type_complexity)]
+pub trait WorldHost {
+    fn tick(&self) -> u64;
+    fn dt_f64(&self) -> f64;
+    fn fixed_dt(&self) -> f32;
+    fn role(&self) -> SimRole;
+    fn random_u64(&mut self) -> u64;
+
+    // Entity & component immediate inspection
+    fn is_alive(&self, entity: EntityId) -> bool;
+    fn entity_flags(&self, entity: EntityId) -> Option<EntityFlags>;
+    fn component_id_by_slug(&self, slug: &str) -> Option<ComponentId>;
+    fn read_component_raw(&self, entity: EntityId, comp: ComponentId, out: &mut [u8]) -> bool;
+
+    // Zero-steady-state-allocation page iteration (`ECS-6`, `ARCH-4`)
+    fn for_each_read_pages(
+        &self,
+        required: &[ComponentId],
+        without: &[ComponentId],
+        visit: &mut dyn FnMut(&[EntityId], &[&[u8]]),
+    );
+
+    fn for_each_write_single_pages(
+        &mut self,
+        write_comp: ComponentId,
+        read_comps: &[ComponentId],
+        without: &[ComponentId],
+        visit: &mut dyn FnMut(&[EntityId], &mut [u8], &[&[u8]]),
+    );
+
+    // Deferred deterministic structural & component commands (`ECS-10`)
+    fn reserve_entity(&mut self) -> EntityId;
+    fn queue_spawn(
+        &mut self,
+        entity: EntityId,
+        parent: Option<EntityId>,
+        flags: EntityFlags,
+        name: SymbolId,
+    );
+    fn queue_despawn(&mut self, entity: EntityId);
+    fn queue_insert_raw(&mut self, entity: EntityId, comp: ComponentId, bytes: &[u8]);
+    fn queue_remove(&mut self, entity: EntityId, comp: ComponentId);
+
+    // Typed double-buffered events (`ECS-11`)
+    fn emit_event_raw(&mut self, event_slug_hash: u64, bytes: &[u8]);
+    fn read_events_raw(&self, event_slug_hash: u64, visit: &mut dyn FnMut(&[u8]));
+
+    // Tuneable singleton resources
+    fn read_tuner_raw(&self, slug_hash: u64, out: &mut [u8]) -> bool;
+    fn write_tuner_raw(&mut self, slug_hash: u64, bytes: &[u8]) -> bool;
+
+    // CoW Host Arena (`ECS-7`)
+    fn intern_symbol(&mut self, text: &str) -> SymbolId;
+    fn resolve_symbol(&self, id: SymbolId) -> Option<&str>;
+    fn alloc_blob(&mut self, bytes: &[u8]) -> BlobId;
+    fn read_blob(&self, id: BlobId) -> Option<&[u8]>;
+
+    // Player inputs (`NET-4`)
+    fn players(&self) -> &[u32];
+    fn action_held(&self, player: u32, action_hash: u64) -> bool;
+    fn action_value(&self, player: u32, action_hash: u64) -> f32;
+    fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32);
+
+    // Spatial & NavMesh queries populated by `mycelium-world` (`PHYS-3`, `NAV-3`)
+    fn raycast3d(
+        &self,
+        origin_chunk: ChunkCoord,
+        origin_local: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+    ) -> Option<RayHit3d> {
+        let _ = (origin_chunk, origin_local, dir, max_dist, mask);
+        None
+    }
+}
+
+/// Ergonomic, zero-allocation typed execution context handed to every `game-logic` system (`ECS-10`).
+pub struct SystemCtx<'w> {
+    host: &'w mut dyn WorldHost,
+}
+
+impl<'w> SystemCtx<'w> {
+    pub fn new(host: &'w mut dyn WorldHost) -> Self {
+        Self { host }
+    }
+
+    #[inline]
+    pub fn tick(&self) -> u64 {
+        self.host.tick()
+    }
+
+    #[inline]
+    pub fn dt(&self) -> f32 {
+        self.host.fixed_dt()
+    }
+
+    #[inline]
+    pub fn dt_f64(&self) -> f64 {
+        self.host.dt_f64()
+    }
+
+    #[inline]
+    pub fn role(&self) -> SimRole {
+        self.host.role()
+    }
+
+    #[inline]
+    pub fn random_u64(&mut self) -> u64 {
+        self.host.random_u64()
+    }
+
+    #[inline]
+    pub fn random_f32(&mut self) -> f32 {
+        ((self.host.random_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    #[inline]
+    pub fn is_alive(&self, entity: EntityId) -> bool {
+        self.host.is_alive(entity)
+    }
+
+    /// Resolve a component's bound `ComponentId` (falling back to slug lookup if uninitialized).
+    #[inline]
+    pub fn resolve_id<C: Component>(&self) -> Option<ComponentId> {
+        let cached = C::cached_id();
+        if cached != ComponentId::UNBOUND {
+            Some(cached)
+        } else {
+            let found = self.host.component_id_by_slug(C::SCHEMA.slug)?;
+            C::bind_id(found);
+            Some(found)
+        }
+    }
+
+    /// Read a copy of component `C` on `entity`.
+    pub fn get<C: Component>(&self, entity: EntityId) -> Option<C> {
+        let cid = self.resolve_id::<C>()?;
+        let mut buf = [0u8; 256];
+        let sz = core::mem::size_of::<C>();
+        if sz <= buf.len() {
+            if self.host.read_component_raw(entity, cid, &mut buf[..sz]) {
+                Some(C::read_component_bytes(&buf[..sz]))
+            } else {
+                None
+            }
+        } else {
+            let mut heap = vec![0u8; sz];
+            if self.host.read_component_raw(entity, cid, &mut heap) {
+                Some(C::read_component_bytes(&heap))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Zero-allocation read-only iteration over all entities carrying `C1`.
+    pub fn for_each1<C1: Component>(&self, mut f: impl FnMut(EntityId, C1)) {
+        let Some(id1) = self.resolve_id::<C1>() else {
+            return;
+        };
+        let sz1 = core::mem::size_of::<C1>();
+        self.host
+            .for_each_read_pages(&[id1], &[], &mut |ids, cols| {
+                let c1 = cols[0];
+                for (i, &eid) in ids.iter().enumerate() {
+                    let v1 = C1::read_component_bytes(&c1[i * sz1..(i + 1) * sz1]);
+                    f(eid, v1);
+                }
+            });
+    }
+
+    /// Zero-allocation read-only iteration over all entities carrying `(C1, C2)`.
+    pub fn for_each2<C1: Component, C2: Component>(&self, mut f: impl FnMut(EntityId, C1, C2)) {
+        let (Some(id1), Some(id2)) = (self.resolve_id::<C1>(), self.resolve_id::<C2>()) else {
+            return;
+        };
+        let sz1 = core::mem::size_of::<C1>();
+        let sz2 = core::mem::size_of::<C2>();
+        self.host
+            .for_each_read_pages(&[id1, id2], &[], &mut |ids, cols| {
+                let (c1, c2) = (cols[0], cols[1]);
+                for (i, &eid) in ids.iter().enumerate() {
+                    let v1 = C1::read_component_bytes(&c1[i * sz1..(i + 1) * sz1]);
+                    let v2 = C2::read_component_bytes(&c2[i * sz2..(i + 1) * sz2]);
+                    f(eid, v1, v2);
+                }
+            });
+    }
+
+    /// Zero-copy, zero-allocation mutable SIMD slice iteration over a `Pod` component column (`D-6`, `ARCH-4`).
+    pub fn for_each_pod_slice_mut<W: Component + Pod>(
+        &mut self,
+        mut f: impl FnMut(&[EntityId], &mut [W]),
+    ) {
+        let Some(wid) = self.resolve_id::<W>() else {
+            return;
+        };
+        self.host
+            .for_each_write_single_pages(wid, &[], &[], &mut |ids, wbytes, _| {
+                let slice: &mut [W] = bytemuck::cast_slice_mut(wbytes);
+                f(ids, slice);
+            });
+    }
+
+    /// Zero-allocation mutable iteration over `W`, optionally reading `R1`.
+    pub fn for_each_mut_with1<W: Component, R1: Component>(
+        &mut self,
+        mut f: impl FnMut(EntityId, &mut W, R1),
+    ) {
+        let (Some(wid), Some(r1id)) = (self.resolve_id::<W>(), self.resolve_id::<R1>()) else {
+            return;
+        };
+        let wsz = core::mem::size_of::<W>();
+        let r1sz = core::mem::size_of::<R1>();
+        self.host
+            .for_each_write_single_pages(wid, &[r1id], &[], &mut |ids, wbytes, rcols| {
+                let r1bytes = rcols[0];
+                for (i, &eid) in ids.iter().enumerate() {
+                    let wslice = &mut wbytes[i * wsz..(i + 1) * wsz];
+                    let mut wval = W::read_component_bytes(wslice);
+                    let r1val = R1::read_component_bytes(&r1bytes[i * r1sz..(i + 1) * r1sz]);
+                    f(eid, &mut wval, r1val);
+                    wval.write_component_bytes(wslice);
+                }
+            });
+    }
+
+    /// Zero-allocation mutable iteration over `W` alone.
+    pub fn for_each_mut<W: Component>(&mut self, mut f: impl FnMut(EntityId, &mut W)) {
+        let Some(wid) = self.resolve_id::<W>() else {
+            return;
+        };
+        let wsz = core::mem::size_of::<W>();
+        self.host
+            .for_each_write_single_pages(wid, &[], &[], &mut |ids, wbytes, _| {
+                for (i, &eid) in ids.iter().enumerate() {
+                    let wslice = &mut wbytes[i * wsz..(i + 1) * wsz];
+                    let mut wval = W::read_component_bytes(wslice);
+                    f(eid, &mut wval);
+                    wval.write_component_bytes(wslice);
+                }
+            });
+    }
+
+    /// Reserve a new entity ID and queue its creation at the phase command flush (`ECS-10`).
+    pub fn spawn(&mut self) -> EntityBuilder<'_, 'w> {
+        let id = self.host.reserve_entity();
+        self.host
+            .queue_spawn(id, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+        EntityBuilder { ctx: self, id }
+    }
+
+    /// Queue creation of a static prop/architecture entity (`EntityFlags::DEFAULT_STATIC`, `D-20`).
+    pub fn spawn_static(&mut self) -> EntityBuilder<'_, 'w> {
+        let id = self.host.reserve_entity();
+        self.host
+            .queue_spawn(id, None, EntityFlags::DEFAULT_STATIC, SymbolId::EMPTY);
+        EntityBuilder { ctx: self, id }
+    }
+
+    /// Queue creation of a child entity under `parent`.
+    pub fn spawn_child(&mut self, parent: EntityId) -> EntityBuilder<'_, 'w> {
+        let id = self.host.reserve_entity();
+        self.host.queue_spawn(
+            id,
+            Some(parent),
+            EntityFlags::DEFAULT_ACTOR,
+            SymbolId::EMPTY,
+        );
+        EntityBuilder { ctx: self, id }
+    }
+
+    /// Queue entity removal (and recursive descendant removal) at phase flush.
+    pub fn despawn(&mut self, entity: EntityId) {
+        self.host.queue_despawn(entity);
+    }
+
+    /// Queue component insertion/overwrite on `entity` at phase flush.
+    pub fn insert<C: Component>(&mut self, entity: EntityId, component: C) {
+        let Some(cid) = self.resolve_id::<C>() else {
+            return;
+        };
+        let sz = core::mem::size_of::<C>();
+        let mut stack_buf = [0u8; 256];
+        if sz <= stack_buf.len() {
+            component.write_component_bytes(&mut stack_buf[..sz]);
+            self.host.queue_insert_raw(entity, cid, &stack_buf[..sz]);
+        } else {
+            let mut heap_buf = vec![0u8; sz];
+            component.write_component_bytes(&mut heap_buf);
+            self.host.queue_insert_raw(entity, cid, &heap_buf);
+        }
+    }
+
+    /// Queue removal of component `C` from `entity`.
+    pub fn remove<C: Component>(&mut self, entity: EntityId) {
+        if let Some(cid) = self.resolve_id::<C>() {
+            self.host.queue_remove(entity, cid);
+        }
+    }
+
+    /// Emit a typed gameplay event into the double-buffered event ring (`ECS-11`).
+    pub fn emit<E: Event>(&mut self, event: E) {
+        let sz = core::mem::size_of::<E>();
+        let mut stack_buf = [0u8; 256];
+        if sz <= stack_buf.len() {
+            event.write_event_bytes(&mut stack_buf[..sz]);
+            self.host
+                .emit_event_raw(E::SCHEMA.slug_hash, &stack_buf[..sz]);
+        } else {
+            let mut heap_buf = vec![0u8; sz];
+            event.write_event_bytes(&mut heap_buf);
+            self.host.emit_event_raw(E::SCHEMA.slug_hash, &heap_buf);
+        }
+    }
+
+    /// Iterate all active events of type `E` without heap allocation (`ECS-11`).
+    pub fn read_events<E: Event>(&self, mut visit: impl FnMut(E)) {
+        self.host
+            .read_events_raw(E::SCHEMA.slug_hash, &mut |bytes| {
+                visit(E::read_event_bytes(bytes));
+            });
+    }
+
+    /// Read a `#[derive(Tune)]` singleton tuning struct (returns `T::default()` if unset).
+    pub fn tuner<T: Tune>(&self) -> T {
+        let sz = core::mem::size_of::<T>();
+        let mut stack_buf = [0u8; 256];
+        if sz <= stack_buf.len() {
+            if self
+                .host
+                .read_tuner_raw(T::SCHEMA.slug_hash, &mut stack_buf[..sz])
+            {
+                T::read_tune_bytes(&stack_buf[..sz])
+            } else {
+                T::default()
+            }
+        } else {
+            let mut heap_buf = vec![0u8; sz];
+            if self.host.read_tuner_raw(T::SCHEMA.slug_hash, &mut heap_buf) {
+                T::read_tune_bytes(&heap_buf)
+            } else {
+                T::default()
+            }
+        }
+    }
+
+    pub fn intern_symbol(&mut self, text: &str) -> SymbolId {
+        self.host.intern_symbol(text)
+    }
+
+    pub fn resolve_symbol(&self, id: SymbolId) -> Option<&str> {
+        self.host.resolve_symbol(id)
+    }
+
+    pub fn alloc_blob(&mut self, bytes: &[u8]) -> BlobId {
+        self.host.alloc_blob(bytes)
+    }
+
+    pub fn read_blob(&self, id: BlobId) -> Option<&[u8]> {
+        self.host.read_blob(id)
+    }
+
+    pub fn players(&self) -> &[u32] {
+        self.host.players()
+    }
+
+    pub fn action_held(&self, player: u32, action: &str) -> bool {
+        self.host.action_held(player, fnv1a_64(action.as_bytes()))
+    }
+
+    pub fn action_value(&self, player: u32, action: &str) -> f32 {
+        self.host.action_value(player, fnv1a_64(action.as_bytes()))
+    }
+
+    pub fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
+        self.host.set_bot_action(player, action, held, value);
+    }
+
+    pub fn raycast3d(
+        &self,
+        origin_chunk: ChunkCoord,
+        origin_local: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+    ) -> Option<RayHit3d> {
+        self.host
+            .raycast3d(origin_chunk, origin_local, dir, max_dist, mask)
+    }
+
+    /// Escape hatch to underlying `WorldHost` for engine subsystems.
+    pub fn raw_host(&mut self) -> &mut dyn WorldHost {
+        self.host
+    }
+}
+
+/// Fluent entity spawner returned by [`SystemCtx::spawn`].
+pub struct EntityBuilder<'a, 'w> {
+    ctx: &'a mut SystemCtx<'w>,
+    id: EntityId,
+}
+
+impl EntityBuilder<'_, '_> {
+    #[inline]
+    pub fn id(&self) -> EntityId {
+        self.id
+    }
+
+    pub fn with<C: Component>(self, component: C) -> Self {
+        self.ctx.insert(self.id, component);
+        self
+    }
+}
+
+/// Safe macro used inside `#![forbid(unsafe_code)]` `game-logic` crates to publish a `LogicVTable` (`HOT-1`).
+#[macro_export]
+macro_rules! export_game {
+    (
+        components: [$($comp:ty),* $(,)?],
+        events: [$($ev:ty),* $(,)?],
+        tuners: [$($tune:ty),* $(,)?],
+        systems: [$($sys:expr),* $(,)?],
+        procgen: [$($pg:expr),* $(,)?],
+        probes: [$($probe:expr),* $(,)?] $(,)?
+    ) => {
+        #[allow(dead_code)]
+        pub static MYCELIUM_HEADER: $crate::LogicModuleHeader =
+            $crate::LogicModuleHeader::current();
+
+        static __MYCELIUM_COMPONENTS: &[$crate::ComponentBinding] = &[
+            $($crate::ComponentBinding::of::<$comp>()),*
+        ];
+        static __MYCELIUM_EVENTS: &[$crate::schema::SchemaDescriptor] = &[
+            $(<$ev as $crate::Event>::SCHEMA),*
+        ];
+        static __MYCELIUM_TUNERS: &[$crate::schema::SchemaDescriptor] = &[
+            $(<$tune as $crate::Tune>::SCHEMA),*
+        ];
+        static __MYCELIUM_SYSTEMS: &[$crate::SystemDescriptor] = &[
+            $($sys),*
+        ];
+        static __MYCELIUM_PROCGEN: &[$crate::ProcGenDescriptor] = &[
+            $($pg),*
+        ];
+        static __MYCELIUM_PROBES: &[$crate::ProbeDescriptor] = &[
+            $($probe),*
+        ];
+
+        pub static MYCELIUM_VTABLE: $crate::LogicVTable = $crate::LogicVTable {
+            header: $crate::LogicModuleHeader::current(),
+            components: __MYCELIUM_COMPONENTS,
+            events: __MYCELIUM_EVENTS,
+            tuners: __MYCELIUM_TUNERS,
+            systems: __MYCELIUM_SYSTEMS,
+            procgen_stages: __MYCELIUM_PROCGEN,
+            probes: __MYCELIUM_PROBES,
+        };
+
+        #[must_use]
+        pub fn logic_vtable() -> &'static $crate::LogicVTable {
+            &MYCELIUM_VTABLE
+        }
+    };
+}
+
+/// Returns the built-in engine component bindings registered automatically in every `World`.
+#[must_use]
+pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
+    use crate::builtins::{
+        AudioEmitter3d, Camera3d, Collider3d, DirectionalLight3d, Environment3d, Mesh3d, Mover2d,
+        Mover3d, NavAgent3d, PointSpotLight3d, Sprite2d, Text2d, Transform2d, Transform3d,
+        WorldTransform3d,
+    };
+    static BUILTINS: &[ComponentBinding] = &[
+        ComponentBinding::of::<Transform2d>(),
+        ComponentBinding::of::<Transform3d>(),
+        ComponentBinding::of::<WorldTransform3d>(),
+        ComponentBinding::of::<Mover2d>(),
+        ComponentBinding::of::<Mover3d>(),
+        ComponentBinding::of::<Collider3d>(),
+        ComponentBinding::of::<NavAgent3d>(),
+        ComponentBinding::of::<Mesh3d>(),
+        ComponentBinding::of::<Camera3d>(),
+        ComponentBinding::of::<DirectionalLight3d>(),
+        ComponentBinding::of::<PointSpotLight3d>(),
+        ComponentBinding::of::<Environment3d>(),
+        ComponentBinding::of::<AudioEmitter3d>(),
+        ComponentBinding::of::<Sprite2d>(),
+        ComponentBinding::of::<Text2d>(),
+    ];
+    BUILTINS
+}
+
+/// Returns the built-in engine event descriptors registered automatically in every `World`.
+#[must_use]
+pub fn builtin_event_schemas() -> &'static [SchemaDescriptor] {
+    use crate::builtins::CollisionEvent3d;
+    static EVENTS: &[SchemaDescriptor] = &[CollisionEvent3d::SCHEMA];
+    EVENTS
+}

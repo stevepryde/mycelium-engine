@@ -1,0 +1,43 @@
+[package]
+name = "mycelium-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+client = []
+render-3d = ["client"]
+server = []
+dev = ["dep:mycelium-protocol", "dep:tungstenite"]
+dev-hot = ["dev", "dep:mycelium-loader", "mycelium-loader/dev-hot"]
+physics-rigid = []
+
+[dependencies]
+glam.workspace = true
+mycelium-api.workspace = true
+mycelium-ecs.workspace = true
+mycelium-loader = { workspace = true, optional = true }
+mycelium-protocol = { workspace = true, optional = true }
+mycelium-schema.workspace = true
+ron.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sgl-core.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tungstenite = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+web-sys.workspace = true
+
+[dev-dependencies]
+mycelium-test-alloc.workspace = true
+tempfile.workspace = true
