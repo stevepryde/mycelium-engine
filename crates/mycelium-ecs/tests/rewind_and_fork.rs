@@ -36,6 +36,7 @@ static REWIND_VTABLE: LogicVTable = LogicVTable {
     components: REWIND_COMPONENTS,
     events: &[],
     tuners: &[],
+    intents: &[],
     systems: REWIND_SYSTEMS,
     procgen_stages: &[],
     probes: &[],

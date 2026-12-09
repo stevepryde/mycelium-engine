@@ -28,6 +28,10 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
 pub struct EntityId(NonZeroU64);
 
 impl EntityId {
+    /// Reserved MSB of the 32-bit slot index separating client-local presentation entities
+    /// (`1 << 31`) from server-authoritative replicated entities (`NET-9`).
+    pub const LOCAL_SLOT_BIT: u32 = 1 << 31;
+
     /// Construct an `EntityId` from a slot index and a non-zero generation.
     #[must_use]
     pub const fn new(slot: u32, generation: u32) -> Option<Self> {
@@ -39,6 +43,15 @@ impl EntityId {
             Some(nz) => Some(Self(nz)),
             None => None,
         }
+    }
+
+    /// Construct a client-local presentation `EntityId` with [`Self::LOCAL_SLOT_BIT`] set (`NET-9`).
+    #[must_use]
+    pub const fn new_local(local_index: u32, generation: u32) -> Option<Self> {
+        if (local_index & Self::LOCAL_SLOT_BIT) != 0 {
+            return None;
+        }
+        Self::new(local_index | Self::LOCAL_SLOT_BIT, generation)
     }
 
     /// Reconstruct from a raw `u64`. Returns `None` if `raw == 0` or generation bits are zero.
@@ -61,6 +74,18 @@ impl EntityId {
     #[must_use]
     pub const fn slot(self) -> u32 {
         (self.0.get() & 0xFFFF_FFFF) as u32
+    }
+
+    /// Whether this `EntityId` belongs to the client-local presentation namespace (`NET-9`).
+    #[must_use]
+    pub const fn is_local(self) -> bool {
+        (self.slot() & Self::LOCAL_SLOT_BIT) != 0
+    }
+
+    /// Dense index within the server or client-local slot table (`slot & !LOCAL_SLOT_BIT`).
+    #[must_use]
+    pub const fn table_slot(self) -> u32 {
+        self.slot() & !Self::LOCAL_SLOT_BIT
     }
 
     #[must_use]

@@ -27,7 +27,7 @@ impl DevHost {
                     "unknown process id `{id}`; start it via DevHost first"
                 ));
             };
-            if rec.role != role {
+            if !self.role_matches(&rec.role, role) {
                 return Err(format!(
                     "process `{id}` expected role `{}`, got `{role}`",
                     rec.role
@@ -66,6 +66,32 @@ impl DevHost {
             }
         }
         Ok(())
+    }
+
+    fn role_matches(&self, expected_role: &str, reported_role: &str) -> bool {
+        if expected_role == reported_role {
+            return true;
+        }
+        let Some(role_cfg) = self.inner.config.roles.get(expected_role) else {
+            return false;
+        };
+        let client_pkg = crate::export::client_package(&self.inner.config);
+        let server_pkg = crate::export::server_package(&self.inner.config);
+        let is_client_shell = role_cfg.package == "client"
+            || (role_cfg.package == client_pkg && client_pkg != server_pkg)
+            || role_cfg.browser
+            || role_cfg.args.iter().any(|a| a == "--connect");
+        let is_server_shell = role_cfg.package == "server"
+            || (role_cfg.package == server_pkg && server_pkg != client_pkg)
+            || role_cfg.args.iter().any(|a| a == "--listen");
+
+        if is_client_shell {
+            matches!(reported_role, "client" | "standalone")
+        } else if is_server_shell {
+            reported_role == "server"
+        } else {
+            false
+        }
     }
 
     pub(crate) fn handle_game_message(&self, id: &str, conn_id: u64, msg: GameMessage) {

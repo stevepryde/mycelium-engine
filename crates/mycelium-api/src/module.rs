@@ -22,7 +22,7 @@ pub const fn rustc_version_hash() -> u64 {
 
 /// Engine API contract hash ensuring host and hot-loaded `cdylib` share identical `mycelium-api` definitions.
 pub const fn engine_api_hash() -> [u8; 32] {
-    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v1").as_bytes());
+    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v2").as_bytes());
     let mut out = [0u8; 32];
     let b = seed.to_le_bytes();
     let mut i = 0;
@@ -120,6 +120,14 @@ pub trait Tune: Copy + Send + Sync + Default + 'static {
 
     fn read_tune_bytes(bytes: &[u8]) -> Self;
     fn write_tune_bytes(&self, bytes: &mut [u8]);
+}
+
+/// Trait implemented by `#[derive(ClientIntent)]` for client->server validated RPC commands (`NET-4`).
+pub trait ClientIntent: Copy + Send + Sync + Default + 'static {
+    const SCHEMA: SchemaDescriptor;
+
+    fn read_intent_bytes(bytes: &[u8]) -> Self;
+    fn write_intent_bytes(&self, bytes: &mut [u8]);
 }
 
 /// Pairs a component's static `SchemaDescriptor` with its `AtomicU16` ID binder (`ECS-5`).
@@ -330,6 +338,7 @@ pub struct LogicVTable {
     pub components: &'static [ComponentBinding],
     pub events: &'static [SchemaDescriptor],
     pub tuners: &'static [SchemaDescriptor],
+    pub intents: &'static [SchemaDescriptor],
     pub systems: &'static [SystemDescriptor],
     pub procgen_stages: &'static [ProcGenDescriptor],
     pub probes: &'static [ProbeDescriptor],
@@ -392,6 +401,14 @@ pub trait WorldHost {
     // Typed double-buffered events (`ECS-11`)
     fn emit_event_raw(&mut self, event_slug_hash: u64, bytes: &[u8]);
     fn read_events_raw(&self, event_slug_hash: u64, visit: &mut dyn FnMut(&[u8]));
+
+    // Validated client->server RPC intents (`NET-4`)
+    fn send_intent_raw(&mut self, player: u32, intent_slug_hash: u64, bytes: &[u8]) {
+        let _ = (player, intent_slug_hash, bytes);
+    }
+    fn read_intents_raw(&self, intent_slug_hash: u64, visit: &mut dyn FnMut(u32, &[u8])) {
+        let _ = (intent_slug_hash, visit);
+    }
 
     // Tuneable singleton resources
     fn read_tuner_raw(&self, slug_hash: u64, out: &mut [u8]) -> bool;
@@ -671,6 +688,36 @@ impl<'w> SystemCtx<'w> {
             });
     }
 
+    /// Transmit a declared `#[derive(ClientIntent)]` RPC command from the local player (`NET-4`).
+    pub fn send_intent<I: ClientIntent>(&mut self, intent: I) {
+        let player = self.players().first().copied().unwrap_or(0);
+        self.send_intent_as(player, intent);
+    }
+
+    /// Transmit a declared `#[derive(ClientIntent)]` RPC command tagged with `player` (`NET-4`).
+    pub fn send_intent_as<I: ClientIntent>(&mut self, player: u32, intent: I) {
+        let sz = core::mem::size_of::<I>();
+        let mut stack_buf = [0u8; 256];
+        if sz <= stack_buf.len() {
+            intent.write_intent_bytes(&mut stack_buf[..sz]);
+            self.host
+                .send_intent_raw(player, I::SCHEMA.slug_hash, &stack_buf[..sz]);
+        } else {
+            let mut heap_buf = vec![0u8; sz];
+            intent.write_intent_bytes(&mut heap_buf);
+            self.host
+                .send_intent_raw(player, I::SCHEMA.slug_hash, &heap_buf);
+        }
+    }
+
+    /// Iterate all incoming validated `(player_id, I)` client intents on `Standalone` or `Server` (`NET-4`).
+    pub fn read_intents<I: ClientIntent>(&self, mut visit: impl FnMut(u32, I)) {
+        self.host
+            .read_intents_raw(I::SCHEMA.slug_hash, &mut |player, bytes| {
+                visit(player, I::read_intent_bytes(bytes));
+            });
+    }
+
     /// Read a `#[derive(Tune)]` singleton tuning struct (returns `T::default()` if unset).
     pub fn tuner<T: Tune>(&self) -> T {
         let sz = core::mem::size_of::<T>();
@@ -773,6 +820,25 @@ macro_rules! export_game {
         procgen: [$($pg:expr),* $(,)?],
         probes: [$($probe:expr),* $(,)?] $(,)?
     ) => {
+        $crate::export_game!(
+            components: [$($comp),*],
+            events: [$($ev),*],
+            tuners: [$($tune),*],
+            intents: [],
+            systems: [$($sys),*],
+            procgen: [$($pg),*],
+            probes: [$($probe),*],
+        );
+    };
+    (
+        components: [$($comp:ty),* $(,)?],
+        events: [$($ev:ty),* $(,)?],
+        tuners: [$($tune:ty),* $(,)?],
+        intents: [$($intent:ty),* $(,)?],
+        systems: [$($sys:expr),* $(,)?],
+        procgen: [$($pg:expr),* $(,)?],
+        probes: [$($probe:expr),* $(,)?] $(,)?
+    ) => {
         #[allow(dead_code)]
         pub static MYCELIUM_HEADER: $crate::LogicModuleHeader =
             $crate::LogicModuleHeader::current();
@@ -785,6 +851,9 @@ macro_rules! export_game {
         ];
         static __MYCELIUM_TUNERS: &[$crate::schema::SchemaDescriptor] = &[
             $(<$tune as $crate::Tune>::SCHEMA),*
+        ];
+        static __MYCELIUM_INTENTS: &[$crate::schema::SchemaDescriptor] = &[
+            $(<$intent as $crate::ClientIntent>::SCHEMA),*
         ];
         static __MYCELIUM_SYSTEMS: &[$crate::SystemDescriptor] = &[
             $($sys),*
@@ -801,6 +870,7 @@ macro_rules! export_game {
             components: __MYCELIUM_COMPONENTS,
             events: __MYCELIUM_EVENTS,
             tuners: __MYCELIUM_TUNERS,
+            intents: __MYCELIUM_INTENTS,
             systems: __MYCELIUM_SYSTEMS,
             procgen_stages: __MYCELIUM_PROCGEN,
             probes: __MYCELIUM_PROBES,

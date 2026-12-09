@@ -25,6 +25,7 @@ rmcp.workspace = true
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sgl-3d.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 ttf-parser.workspace = true

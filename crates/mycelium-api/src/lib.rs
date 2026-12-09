@@ -10,7 +10,7 @@ pub mod values;
 
 pub use bytemuck;
 pub use glam;
-pub use mycelium_macros::{Component, Event, SchemaValue, Tune};
+pub use mycelium_macros::{ClientIntent, Component, Event, SchemaValue, Tune};
 pub use mycelium_schema as schema;
 pub use sgl_core;
 pub use sgl_physics;
@@ -21,7 +21,7 @@ pub use builtins::{
     Transform3d, WorldTransform3d,
 };
 pub use module::{
-    ChunkGenCtx, ChunkGenOutput, Component, ComponentBinding, EntityBuilder, Event,
+    ChunkGenCtx, ChunkGenOutput, ClientIntent, Component, ComponentBinding, EntityBuilder, Event,
     LOGIC_ABI_VERSION, LOGIC_MODULE_MAGIC, LogicModuleHeader, LogicVTable, ProbeDescriptor,
     ProbeOutcome, ProcGenDescriptor, ProcMeshData, RayHit3d, ScatterPlacement, SimRole, SystemCtx,
     SystemDescriptor, SystemDomain, SystemPhase, TerrainSample, Tune, WorldHost,
@@ -42,11 +42,11 @@ pub mod prelude {
 
     pub use crate::{
         AssetId, AudioEmitter3d, BlobId, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput,
-        Collider3d, CollisionEvent3d, Component, DirectionalLight3d, EntityFlags, EntityId,
-        Environment3d, Event, LineageId, Mesh3d, Mover2d, Mover3d, NavAgent3d, PodEntityId,
-        PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor, SchemaValue, SimRole,
-        Sprite2d, SymbolId, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Text2d,
-        Transform2d, Transform3d, Tune, WorldTransform3d, export_game,
+        ClientIntent, Collider3d, CollisionEvent3d, Component, DirectionalLight3d, EntityFlags,
+        EntityId, Environment3d, Event, LineageId, Mesh3d, Mover2d, Mover3d, NavAgent3d,
+        PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor,
+        SchemaValue, SimRole, Sprite2d, SymbolId, SystemCtx, SystemDescriptor, SystemDomain,
+        SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldTransform3d, export_game,
     };
 }
 

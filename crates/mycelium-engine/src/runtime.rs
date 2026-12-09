@@ -143,6 +143,12 @@ pub struct EngineRuntime {
     pub recorded_inputs: Vec<RecordedInputEdge>,
     pub dirty_shaders: Vec<String>,
     pub synced_chunk_visuals: BTreeMap<ChunkCoord, u64>,
+    pub bundle_bytes: Option<Vec<u8>>,
+    pub content_manifest_hash: [u8; 32],
+    pub net_server: Option<mycelium_sim::NetServer>,
+    pub net_client: Option<mycelium_sim::NetClient>,
+    pub net_now_ms: u64,
+    anchor_scratch: Vec<ChunkCoord>,
     #[cfg(feature = "dev")]
     pub forks: BTreeMap<String, World>,
     #[cfg(feature = "dev")]
@@ -168,8 +174,12 @@ impl EngineRuntime {
         role: SimRole,
         project_root: PathBuf,
     ) -> Result<Self, String> {
-        let manifest = RuntimeManifest::load_or_default(&project_root)?;
-        Self::with_manifest(vtable, role, project_root, manifest)
+        let bundle_bytes = crate::net_bundle::discover_bundle_bytes(&project_root);
+        let manifest = crate::net_bundle::load_manifest_from_disk_or_bundle(
+            &project_root,
+            bundle_bytes.as_deref(),
+        )?;
+        Self::with_manifest_and_bundle(vtable, role, project_root, manifest, bundle_bytes)
     }
 
     /// Construct a new `EngineRuntime` from an explicit `RuntimeManifest`.
@@ -178,6 +188,18 @@ impl EngineRuntime {
         role: SimRole,
         project_root: PathBuf,
         manifest: RuntimeManifest,
+    ) -> Result<Self, String> {
+        let bundle_bytes = crate::net_bundle::discover_bundle_bytes(&project_root);
+        Self::with_manifest_and_bundle(vtable, role, project_root, manifest, bundle_bytes)
+    }
+
+    /// Construct a new `EngineRuntime` with an explicit `RuntimeManifest` and optional `game.bundle` bytes (`PROJ-6`).
+    pub fn with_manifest_and_bundle(
+        vtable: &'static LogicVTable,
+        role: SimRole,
+        project_root: PathBuf,
+        manifest: RuntimeManifest,
+        bundle_bytes: Option<Vec<u8>>,
     ) -> Result<Self, String> {
         let tick_hz = manifest.tick_hz.max(1);
         let chunk_size = (manifest.chunk_size.max(8)) as f32;
@@ -192,7 +214,12 @@ impl EngineRuntime {
         world_manager.set_radii(manifest.sim_radius, manifest.render_radius, 1);
         world_manager.set_procgen_stages(vtable.procgen_stages.to_vec());
 
-        let has_world_content = load_initial_world_content(&project_root, &mut world_manager)?;
+        let (has_world_content, content_manifest_hash) =
+            crate::net_bundle::load_world_content_and_hash(
+                &project_root,
+                bundle_bytes.as_deref(),
+                &mut world_manager,
+            )?;
         let streaming_enabled = !vtable.procgen_stages.is_empty() || has_world_content;
 
         let clock = if role == SimRole::Server {
@@ -226,6 +253,12 @@ impl EngineRuntime {
             recorded_inputs: Vec::new(),
             dirty_shaders: Vec::new(),
             synced_chunk_visuals: BTreeMap::new(),
+            bundle_bytes,
+            content_manifest_hash,
+            net_server: None,
+            net_client: None,
+            net_now_ms: 0,
+            anchor_scratch: Vec::new(),
             #[cfg(feature = "dev")]
             forks: BTreeMap::new(),
             #[cfg(feature = "dev")]
@@ -305,14 +338,65 @@ impl EngineRuntime {
     /// Advance the live authoritative world by one fixed step (`HOT-4`, `ECS-8`, `PHYS-4`, `NAV-3`).
     pub fn step_once(&mut self) -> StepOutcome {
         if self.streaming_enabled {
-            let anchor = self.primary_anchor_chunk();
-            self.world_manager.update(&mut self.world, &[anchor]);
+            let mut anchors = std::mem::take(&mut self.anchor_scratch);
+            self.collect_streaming_anchors(&mut anchors);
+            self.world_manager.update(&mut self.world, &anchors);
+            self.anchor_scratch = anchors;
         } else {
             self.world_manager.physics.sync_from_world(&self.world);
             self.world_manager.nav.sync_dynamic_blockers(&self.world);
             self.world_manager
                 .hierarchy
                 .update(&self.world, self.world_manager.chunk_size);
+        }
+
+        let step_ms = (1_000 / u64::from(self.world.tick_hz().max(1))).max(1);
+        self.net_now_ms = self.net_now_ms.saturating_add(step_ms);
+
+        if let Some(mut server) = self.net_server.take() {
+            server.step_tick(
+                self.net_now_ms,
+                &mut self.sim,
+                &mut self.world,
+                &self.world_manager,
+                &self.world_manager,
+            );
+            self.net_server = Some(server);
+            #[cfg(feature = "dev")]
+            {
+                self.director_focus.tick = self.world.tick();
+                self.director_focus.paused = self.paused;
+            }
+            return StepOutcome::Ok {
+                tick: self.world.tick(),
+            };
+        }
+
+        if let Some(mut client) = self.net_client.take() {
+            let pid = client.player_id().unwrap_or(0);
+            let local_input = mycelium_sim::NetInputFrame::from_world_player(
+                &self.world,
+                pid,
+                self.world.tick() + 1,
+                0.0,
+                0.0,
+            );
+            client.step_tick(
+                self.net_now_ms,
+                local_input,
+                &mut self.sim,
+                &mut self.world,
+                &self.world_manager,
+            );
+            self.net_client = Some(client);
+            #[cfg(feature = "dev")]
+            {
+                self.director_focus.tick = self.world.tick();
+                self.director_focus.paused = self.paused;
+            }
+            return StepOutcome::Ok {
+                tick: self.world.tick(),
+            };
         }
 
         if cfg!(feature = "dev") {
@@ -411,8 +495,7 @@ impl EngineRuntime {
         bridge: &mut mycelium_render::RenderBridge,
     ) -> Result<(), String> {
         for rel in std::mem::take(&mut self.dirty_shaders) {
-            let full = self.project_root.join(&rel);
-            if let Ok(wgsl) = std::fs::read_to_string(&full) {
+            if let Some(wgsl) = self.read_project_text(&rel) {
                 let asset = mycelium_schema::AssetId(mycelium_schema::fnv1a_64(rel.as_bytes()));
                 let _ = bridge.shaders.register_or_reload_surface_shader(
                     &mut bridge.scene,
@@ -497,64 +580,4 @@ impl EngineRuntime {
             },
         }
     }
-}
-
-fn load_initial_world_content(
-    project_root: &Path,
-    world_manager: &mut WorldManager,
-) -> Result<bool, String> {
-    let mut loaded_any = false;
-    let prefabs_dir = project_root.join("world/prefabs");
-    if prefabs_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&prefabs_dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.ends_with(".prefab.ron"))
-            {
-                let rel = path
-                    .strip_prefix(project_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
-                world_manager
-                    .prefabs
-                    .load_prefab_ron(&rel, &text)
-                    .map_err(|e| e.to_string())?;
-                loaded_any = true;
-            }
-        }
-    }
-
-    let regions_dir = project_root.join("world/regions");
-    if regions_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&regions_dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.ends_with(".region.ron"))
-            {
-                let rel = path
-                    .strip_prefix(project_root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
-                world_manager
-                    .reload_region_ron(&rel, &text)
-                    .map_err(|e| e.to_string())?;
-                loaded_any = true;
-            }
-        }
-    }
-    Ok(loaded_any)
 }

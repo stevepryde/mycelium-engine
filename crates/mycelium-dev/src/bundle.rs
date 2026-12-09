@@ -130,7 +130,7 @@ fn collect_dir(
     Ok(())
 }
 
-/// Pack `world/**/*.ron`, `shaders/**/*.wgsl`, and compiled/raw `assets/**/*` into a
+/// Pack `engine.ron`, `world/**/*.ron`, `shaders/**/*.wgsl`, and compiled/raw `assets/**/*` into a
 /// deterministic 64-byte-aligned `game.bundle` archive at `out_file` (`PROJ-6`).
 pub fn pack_bundle(
     project_root: &Path,
@@ -138,6 +138,13 @@ pub fn pack_bundle(
     server_only: bool,
 ) -> Result<BundleManifest, String> {
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    let engine_ron = project_root.join("engine.ron");
+    if engine_ron.is_file() {
+        let bytes = std::fs::read(&engine_ron)
+            .map_err(|e| format!("reading {}: {e}", engine_ron.display()))?;
+        files.insert("engine.ron".to_string(), bytes);
+    }
 
     collect_dir(
         &project_root.join("world"),
@@ -362,6 +369,16 @@ impl<'a> BundleReader<'a> {
         let start = entry.offset as usize;
         let end = start + entry.len as usize;
         Some(&self.bytes[start..end])
+    }
+
+    /// UTF-8 string lookup by relative archive path.
+    pub fn get_str(&self, path: &str) -> Result<Option<&'a str>, String> {
+        let Some(slice) = self.get(path) else {
+            return Ok(None);
+        };
+        std::str::from_utf8(slice)
+            .map(Some)
+            .map_err(|e| format!("bundle entry `{path}` is not valid UTF-8: {e}"))
     }
 
     /// Verify every entry's payload matches its recorded BLAKE3 digest.

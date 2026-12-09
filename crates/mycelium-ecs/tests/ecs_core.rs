@@ -86,6 +86,7 @@ static TEST_VTABLE: LogicVTable = LogicVTable {
     components: TEST_COMPONENTS,
     events: TEST_EVENTS,
     tuners: &[],
+    intents: &[],
     systems: TEST_SYSTEMS,
     procgen_stages: &[],
     probes: &[],

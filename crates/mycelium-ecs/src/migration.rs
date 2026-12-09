@@ -8,6 +8,7 @@ use crate::archetype::{Archetype, ArchetypeLayout};
 use crate::arena::Arena;
 use crate::entity::EntityDirectory;
 use crate::events::{EventRegistry, TunerRegistry};
+use crate::net_support::IntentRegistry;
 use crate::page::PagePool;
 use crate::query::{ArchetypeStorage, AuthoredBaselineStore};
 use crate::schedule::{ComponentRegistry, ComponentSource, MigrationReport, SystemSchedule};
@@ -26,6 +27,7 @@ pub(crate) fn apply_logic_module_impl(
     components: &mut ComponentRegistry,
     events: &mut EventRegistry,
     tuners: &mut TunerRegistry,
+    intents: &mut IntentRegistry,
     host_systems: &[mycelium_api::SystemDescriptor],
     schedule: &mut SystemSchedule,
     faulted_systems: &mut FxHashSet<String>,
@@ -97,6 +99,9 @@ pub(crate) fn apply_logic_module_impl(
     for &tuner in vtable.tuners {
         let notices = tuners.register_or_migrate(tuner);
         report.notices.extend(notices);
+    }
+    for &intent in vtable.intents {
+        intents.register(intent);
     }
 
     // 4. Commit schedule, increment generation, clear panic quarantines, and trace swap.

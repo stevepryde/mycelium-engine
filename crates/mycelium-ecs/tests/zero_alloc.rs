@@ -90,6 +90,7 @@ static ZA_VTABLE: LogicVTable = LogicVTable {
     components: ZA_COMPONENTS,
     events: ZA_EVENTS,
     tuners: &[],
+    intents: &[],
     systems: ZA_SYSTEMS,
     procgen_stages: &[],
     probes: &[],

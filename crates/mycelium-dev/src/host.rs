@@ -223,7 +223,7 @@ impl DevHost {
         self.broadcast_sync_report(&report);
     }
 
-    fn broadcast_sync_report(&self, report: &SyncReport) {
+    pub(crate) fn broadcast_sync_report(&self, report: &SyncReport) {
         let procs = self
             .inner
             .processes

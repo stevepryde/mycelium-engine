@@ -1,7 +1,9 @@
 //! `WorldHost` trait implementation, deferred command flushing, and raw row mutations (`ECS-10`, `ARCH-4`).
 
-use mycelium_api::{SimRole, WorldHost};
-use mycelium_schema::{BlobId, ComponentId, EntityFlags, EntityId, LineageId, SymbolId};
+use mycelium_api::{SimRole, SystemDomain, WorldHost};
+use mycelium_schema::{
+    BlobId, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId, SymbolId,
+};
 
 use crate::archetype::Archetype;
 use crate::events::QueuedCommand;
@@ -415,13 +417,38 @@ impl WorldHost for World {
         without: &[ComponentId],
         visit: &mut dyn FnMut(&[EntityId], &mut [u8], &[&[u8]]),
     ) {
+        if self.current_domain == Some(SystemDomain::Presentation)
+            && self
+                .components
+                .schema(write_comp)
+                .flags
+                .contains(ComponentFlags::REPLICATED)
+        {
+            let mut forbidden: Option<EntityId> = None;
+            self.archetypes
+                .for_each_read_pages(&[write_comp], without, &mut |ids, _| {
+                    for &eid in ids {
+                        if !self.is_entity_local_presentation(eid) {
+                            forbidden = Some(eid);
+                            return;
+                        }
+                    }
+                });
+            if let Some(eid) = forbidden {
+                self.guard_presentation_mutation(eid, Some(write_comp), "mutate");
+            }
+        }
         self.archetypes.for_each_write_single_pages(
             write_comp, read_comps, without, &self.pool, self.tick, visit,
         );
     }
 
     fn reserve_entity(&mut self) -> EntityId {
-        self.entities.reserve()
+        if self.current_domain == Some(SystemDomain::Presentation) {
+            self.entities.reserve_local()
+        } else {
+            self.entities.reserve()
+        }
     }
 
     fn queue_spawn(
@@ -431,18 +458,28 @@ impl WorldHost for World {
         flags: EntityFlags,
         name: SymbolId,
     ) {
-        self.commands.push_spawn(entity, parent, flags, name);
+        let effective_flags =
+            if self.current_domain == Some(SystemDomain::Presentation) || entity.is_local() {
+                flags.with(EntityFlags::LOCAL_ONLY, true)
+            } else {
+                flags
+            };
+        self.commands
+            .push_spawn(entity, parent, effective_flags, name);
     }
 
     fn queue_despawn(&mut self, entity: EntityId) {
+        self.guard_presentation_mutation(entity, None, "despawn");
         self.commands.push_despawn(entity);
     }
 
     fn queue_insert_raw(&mut self, entity: EntityId, comp: ComponentId, bytes: &[u8]) {
+        self.guard_presentation_mutation(entity, Some(comp), "insert/mutate");
         self.commands.push_insert(entity, comp, bytes);
     }
 
     fn queue_remove(&mut self, entity: EntityId, comp: ComponentId) {
+        self.guard_presentation_mutation(entity, Some(comp), "remove");
         self.commands.push_remove(entity, comp);
     }
 
@@ -465,6 +502,22 @@ impl WorldHost for World {
 
     fn read_events_raw(&self, event_slug_hash: u64, visit: &mut dyn FnMut(&[u8])) {
         self.events.read_raw(event_slug_hash, visit);
+    }
+
+    fn send_intent_raw(&mut self, player: u32, intent_slug_hash: u64, bytes: &[u8]) {
+        let in_step = self.current_phase.is_some();
+        self.intents.send_from_system(
+            self.role,
+            in_step,
+            self.suppress_intent_outbound,
+            player,
+            intent_slug_hash,
+            bytes,
+        );
+    }
+
+    fn read_intents_raw(&self, intent_slug_hash: u64, visit: &mut dyn FnMut(u32, &[u8])) {
+        self.intents.read_raw(intent_slug_hash, visit);
     }
 
     fn read_tuner_raw(&self, slug_hash: u64, out: &mut [u8]) -> bool {

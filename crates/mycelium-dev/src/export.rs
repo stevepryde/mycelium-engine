@@ -3,16 +3,18 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mycelium_protocol::{EngineConfig, RoleConfig};
+use mycelium_protocol::{EngineConfig, RoleConfig, Severity};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen_cli_support::Bindgen;
 
+use crate::assets::AssetCompiler;
 use crate::bundle::{BUNDLE_FILENAME, pack_bundle};
 use crate::compiler::parse_rustc_json_diagnostics;
 use crate::host::format_compile_errors;
 pub use crate::notices::{
-    MacosAppSpec, NOTICES_FILENAME, generate_third_party_notices, package_macos_app,
+    MacosAppSpec, NOTICES_FILENAME, generate_third_party_notices,
+    generate_third_party_notices_for_target, package_macos_app,
 };
 use crate::notices::{
     bundle_identifier, copy_executable_permissions, find_macos_icon, sanitize_app_name,
@@ -36,7 +38,20 @@ const WEB_HTML_TEMPLATE: &str = r#"<!doctype html>
   <canvas id="mycelium-canvas"></canvas>
   <script type="module">
     import init from "./game.js";
-    init().catch((err) => console.error("Mycelium WASM init failed:", err));
+    async function boot() {
+      globalThis.__MYCELIUM_CONNECT =
+        new URLSearchParams(window.location.search).get("connect") || "";
+      try {
+        const resp = await fetch("./game.bundle");
+        if (resp.ok) {
+          globalThis.__MYCELIUM_BUNDLE_BYTES = new Uint8Array(await resp.arrayBuffer());
+        }
+      } catch (_) {
+        // Dev-mode browser pages stream content over WebSocket without game.bundle.
+      }
+      await init();
+    }
+    boot().catch((err) => console.error("Mycelium WASM init failed:", err));
   </script>
 </body>
 </html>
@@ -91,10 +106,12 @@ pub fn export_target(
     config: &EngineConfig,
     target: ExportTarget,
 ) -> Result<ExportReport, String> {
+    ingest_assets_for_export(project_root)?;
+
     let out_dir = project_root.join(EXPORT_DIR).join(target.slug());
     reset_dir(&out_dir)?;
 
-    let notices = generate_third_party_notices(project_root, config);
+    let notices = generate_third_party_notices_for_target(project_root, config, Some(target));
 
     match target {
         ExportTarget::Native => {
@@ -254,13 +271,44 @@ fn emit_web_page(
     output
         .emit(out_dir)
         .map_err(|e| format!("wasm-bindgen emit: {e:#}"))?;
+    let html = render_web_html(title);
+    std::fs::write(out_dir.join("index.html"), html).map_err(|e| format!("writing index.html: {e}"))
+}
+
+pub(crate) fn render_web_html(title: &str) -> String {
     let display = if title.trim().is_empty() {
         "Mycelium Game"
     } else {
         title
     };
-    let html = WEB_HTML_TEMPLATE.replace("{{title}}", &xml_escape(display));
-    std::fs::write(out_dir.join("index.html"), html).map_err(|e| format!("writing index.html: {e}"))
+    WEB_HTML_TEMPLATE.replace("{{title}}", &xml_escape(display))
+}
+
+pub(crate) fn ingest_assets_for_export(project_root: &Path) -> Result<(), String> {
+    let summary = AssetCompiler::ingest_all(project_root)?;
+    if summary.has_errors() {
+        let errors: Vec<String> = summary
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| {
+                let file = d.file.as_deref().unwrap_or("<assets>");
+                format!("error: {file}: {}", d.message)
+            })
+            .collect();
+        if errors.is_empty() {
+            return Err(format!(
+                "asset ingestion failed ({} error(s))",
+                summary.failed
+            ));
+        }
+        return Err(format!(
+            "asset validation failed with {} error(s):\n{}",
+            errors.len(),
+            errors.join("\n")
+        ));
+    }
+    Ok(())
 }
 
 fn build_cargo_bin(
@@ -376,7 +424,7 @@ fn find_artifact(
     found
 }
 
-fn client_package(config: &EngineConfig) -> String {
+pub(crate) fn client_package(config: &EngineConfig) -> String {
     config
         .roles
         .get("standalone")
@@ -384,7 +432,7 @@ fn client_package(config: &EngineConfig) -> String {
         .map_or_else(|| "client".to_string(), |r| r.package.clone())
 }
 
-fn server_package(config: &EngineConfig) -> String {
+pub(crate) fn server_package(config: &EngineConfig) -> String {
     config
         .roles
         .get("server")

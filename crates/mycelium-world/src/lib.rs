@@ -2,6 +2,7 @@
 //! partitioned `sgl-physics`, and tiled NavMesh (`mycelium-world`).
 
 pub mod audit;
+pub mod bundle;
 pub mod hierarchy;
 pub mod lineage;
 pub mod navmesh;
@@ -22,6 +23,9 @@ pub mod streamer;
 mod streamer_delta;
 
 pub use audit::*;
+pub use bundle::{
+    BUNDLE_ALIGNMENT, BUNDLE_FILENAME, BUNDLE_MAGIC, BUNDLE_VERSION, BundleEntry, BundleReader,
+};
 pub use hierarchy::{CachedWorldPose, HierarchyTransformCache};
 pub use lineage::{LineageRecord, LineageTable, OriginKind};
 pub use navmesh::{NAV_CELL_SIZE, NavCell, NavMeshWorld, NavPortal, NavTile, bake_chunk_nav_tile};

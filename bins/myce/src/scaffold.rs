@@ -132,8 +132,11 @@ strip = "debuginfo"
         "# {title} — Agent Guide\n\n\
         This game runs on **Mycelium Engine** (100% Rust + RON + WGSL).\n\n\
         - Start the live dev host: `myce dev`\n\
-        - Validate code, RON manifests, and dependency boundaries: `myce check`\n\
+        - Validate code, RON manifests, WGSL shaders, and dependency boundaries: `myce check`\n\
         - Run unit/probe/tape tests: `myce test`\n\
+        - Run visual/spatial QA audit: `myce audit [--region <slug>]`\n\
+        - Export release builds: `myce export <native|macos-app|web|server>`\n\
+        - Multiplayer shells (`engine.ron` `roles`): run `shells/server` (`--listen <addr>` / `--port <n>`) and `shells/client` (`--connect <host:port>`, or `?connect=<host:port>` for `web`).\n\
         - Inspect live schemas, Director pins/zones, and simulations via MCP at `http://127.0.0.1:{}/mcp` (`describe_schemas`, `get_director_focus`, `audit_region`, `fork_world`, `step_sim`).\n\
         - All gameplay logic lives in `crates/game-logic` (`#![forbid(unsafe_code)]`, hot-reloaded via `game-logic-dylib`).\n",
         opts.port

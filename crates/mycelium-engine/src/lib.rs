@@ -2,6 +2,7 @@
 
 #[cfg(feature = "dev")]
 pub mod control;
+pub mod net_bundle;
 pub mod runtime;
 #[cfg(feature = "dev")]
 pub mod tools;
@@ -32,7 +33,13 @@ pub use runtime::{EngineRuntime, LogicHolder, RecordedInputEdge, RuntimeManifest
 /// Entry point invoked by a game's `shells/client/src/main.rs` (`standalone`, `client`, and `web` roles).
 pub fn run_client(vtable: &'static LogicVTable) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let role = if args.iter().any(|a| a == "--connect") {
+    let has_connect_flag = parse_str_flag(&args, "--connect").is_some();
+    #[cfg(target_arch = "wasm32")]
+    let browser_has_connect = has_connect_flag || browser_url_has_connect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let browser_has_connect = has_connect_flag;
+
+    let role = if browser_has_connect {
         SimRole::Client
     } else {
         SimRole::Standalone
@@ -78,6 +85,35 @@ pub fn run_with_args(
     if smoke_only {
         let _ = runtime.step_once();
         return Ok(());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if role == SimRole::Server
+        && let Some(listen_raw) = parse_str_flag(args, "--listen")
+    {
+        let udp_addr: std::net::SocketAddr = listen_raw
+            .parse()
+            .map_err(|e| format!("invalid `--listen` address `{listen_raw}`: {e}"))?;
+        let ws_addr: std::net::SocketAddr = match parse_str_flag(args, "--ws-listen") {
+            Some(ws_raw) => ws_raw
+                .parse()
+                .map_err(|e| format!("invalid `--ws-listen` address `{ws_raw}`: {e}"))?,
+            None => std::net::SocketAddr::new(udp_addr.ip(), udp_addr.port().saturating_add(1)),
+        };
+        let _ = runtime.bind_dual_net_server(udp_addr, ws_addr, [0x4D; 32])?;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if role == SimRole::Client
+        && let Some(endpoint) = parse_str_flag(args, "--connect")
+    {
+        let player_name = parse_str_flag(args, "--name").unwrap_or("player");
+        runtime.connect_net_client(endpoint, player_name)?;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if role == SimRole::Client {
+        let _ = runtime.detect_and_connect_browser_ws(parse_str_flag(args, "--connect"))?;
     }
 
     #[cfg(feature = "dev")]
@@ -271,13 +307,38 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
 }
 
 fn parse_ticks_flag(args: &[String]) -> Option<u64> {
+    parse_str_flag(args, "--ticks").and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--ticks" {
-            return iter.next().and_then(|v| v.parse::<u64>().ok());
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            return Some(val);
+        }
+        if arg == flag {
+            return iter.next().map(String::as_str);
         }
     }
     None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_url_has_connect() -> bool {
+    if let Some(win) = web_sys::window()
+        && let Ok(search) = win.location().search()
+        && search
+            .trim_start_matches('?')
+            .split('&')
+            .any(|p| p.starts_with("connect=") && p.len() > "connect=".len())
+    {
+        return true;
+    }
+    js_sys::Reflect::get(&js_sys::global(), &"__MYCELIUM_CONNECT".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 #[cfg(feature = "dev")]

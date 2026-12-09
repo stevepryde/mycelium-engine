@@ -18,9 +18,13 @@ pub mod notices;
 pub mod pages;
 pub mod watch;
 mod watchdog;
+pub mod wgsl_check;
+mod wgsl_lex;
 
 #[cfg(test)]
 mod assets_tests;
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod tests;
 
@@ -39,10 +43,14 @@ pub use assets::{
     AssetCompiler, AssetIngestSummary, AssetKind, MAX_MESH_LODS, MAX_MESH_TRIANGLES,
     MAX_TEXTURE_DIM,
 };
-pub use bundle::{BundleEntry, BundleManifest, BundleReader, pack_bundle};
+pub use bundle::{BUNDLE_FILENAME, BundleEntry, BundleManifest, BundleReader, pack_bundle};
 pub use compiler::{BuildStatusSnapshot, Compiler, SyncOutcome, parse_rustc_json_diagnostics};
-pub use export::{ExportReport, ExportTarget, export_target, generate_third_party_notices};
+pub use export::{
+    ExportReport, ExportTarget, NOTICES_FILENAME, export_target, generate_third_party_notices,
+    generate_third_party_notices_for_target,
+};
 pub use host::DevHost;
+pub use wgsl_check::validate_wgsl_shaders_dir;
 
 /// Running dev host server handles (MCP HTTP, WebSocket control hub, web static pages,
 /// file watcher, and Hang Watchdog).

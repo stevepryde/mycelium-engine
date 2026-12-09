@@ -13,15 +13,18 @@ default = []
 physics-rigid = []
 
 [dependencies]
+blake3.workspace = true
 glam.workspace = true
 mycelium-api.workspace = true
 mycelium-ecs.workspace = true
 mycelium-schema.workspace = true
+postcard.workspace = true
 ron.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sgl-core.workspace = true
+sgl-net.workspace = true
 sgl-physics.workspace = true
 
 [dev-dependencies]

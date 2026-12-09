@@ -36,6 +36,15 @@ pub fn derive_tune(input: TokenStream) -> TokenStream {
     }
 }
 
+#[proc_macro_derive(ClientIntent, attributes(client_intent))]
+pub fn derive_client_intent(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match expand_component_like(&input, DeriveRole::ClientIntent) {
+        Ok(ts) => ts.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}
+
 #[proc_macro_derive(SchemaValue, attributes(schema_value, tune))]
 pub fn derive_schema_value(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -50,6 +59,7 @@ enum DeriveRole {
     Component,
     Event,
     Tune,
+    ClientIntent,
 }
 
 struct ContainerAttrs {
@@ -251,13 +261,14 @@ fn expand_component_like(input: &DeriveInput, role: DeriveRole) -> Result<TokenS
         DeriveRole::Component => "component",
         DeriveRole::Event => "event",
         DeriveRole::Tune => "tune_resource",
+        DeriveRole::ClientIntent => "client_intent",
     };
     let mut cattrs = parse_container_attrs(input, attr_name, role == DeriveRole::Tune)?;
 
     let Data::Struct(data) = &input.data else {
         return Err(syn::Error::new(
             input.ident.span(),
-            "Component/Event/Tune must be a `#[repr(C)]` struct with named fields",
+            "Component/Event/Tune/ClientIntent must be a `#[repr(C)]` struct with named fields",
         ));
     };
 
@@ -270,6 +281,7 @@ fn expand_component_like(input: &DeriveInput, role: DeriveRole) -> Result<TokenS
         DeriveRole::Component => "COMP",
         DeriveRole::Event => "EVENT",
         DeriveRole::Tune => "TUNE",
+        DeriveRole::ClientIntent => "INTENT",
     };
 
     match &data.fields {
@@ -463,6 +475,33 @@ fn expand_component_like(input: &DeriveInput, role: DeriveRole) -> Result<TokenS
                 }
             }
         },
+        DeriveRole::ClientIntent => quote! {
+            impl ::mycelium_api::ClientIntent for #name {
+                const SCHEMA: ::mycelium_api::schema::SchemaDescriptor =
+                    ::mycelium_api::schema::SchemaDescriptor::new(
+                        #slug,
+                        ::core::mem::size_of::<Self>(),
+                        ::core::mem::align_of::<Self>(),
+                        ::mycelium_api::schema::ComponentFlags(#flags_bits),
+                        #fields_static,
+                        #write_default_fn,
+                        #is_pod,
+                    );
+
+                #[inline]
+                fn read_intent_bytes(bytes: &[u8]) -> Self {
+                    debug_assert_eq!(bytes.len(), ::core::mem::size_of::<Self>());
+                    #construct_self
+                }
+
+                #[inline]
+                fn write_intent_bytes(&self, bytes: &mut [u8]) {
+                    debug_assert_eq!(bytes.len(), ::core::mem::size_of::<Self>());
+                    bytes.fill(0);
+                    #(#write_fields)*
+                }
+            }
+        },
     };
 
     let write_default_call = match role {
@@ -471,6 +510,9 @@ fn expand_component_like(input: &DeriveInput, role: DeriveRole) -> Result<TokenS
         }
         DeriveRole::Event => quote! { ::mycelium_api::Event::write_event_bytes(&val, buf); },
         DeriveRole::Tune => quote! { ::mycelium_api::Tune::write_tune_bytes(&val, buf); },
+        DeriveRole::ClientIntent => {
+            quote! { ::mycelium_api::ClientIntent::write_intent_bytes(&val, buf); }
+        }
     };
 
     Ok(quote! {

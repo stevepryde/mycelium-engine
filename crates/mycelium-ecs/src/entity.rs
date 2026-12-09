@@ -48,12 +48,15 @@ struct SlotPage {
     slots: Vec<EntitySlot>,
 }
 
-/// CoW-paged generational entity slot allocator and intrusive tree directory (`ECS-1`, `ECS-2`, `ECS-8`).
+/// CoW-paged generational entity slot allocator and intrusive tree directory (`ECS-1`, `ECS-2`, `ECS-8`, `NET-9`).
 #[derive(Clone, Debug, Default)]
 pub struct EntityDirectory {
     pages: Vec<Arc<SlotPage>>,
     free_slots: Arc<Vec<u32>>,
     total_slots: u32,
+    local_pages: Vec<Arc<SlotPage>>,
+    local_free_slots: Arc<Vec<u32>>,
+    local_total_slots: u32,
     live_count: usize,
 }
 
@@ -68,11 +71,21 @@ impl EntityDirectory {
         self.total_slots
     }
 
+    #[must_use]
+    pub fn local_total_slots(&self) -> u32 {
+        self.local_total_slots
+    }
+
     #[inline]
     #[must_use]
     pub fn get(&self, entity: EntityId) -> Option<&EntitySlot> {
-        let slot_idx = entity.slot() as usize;
-        let page = self.pages.get(slot_idx / SLOT_PAGE_LEN)?;
+        let slot_idx = entity.table_slot() as usize;
+        let pages = if entity.is_local() {
+            &self.local_pages
+        } else {
+            &self.pages
+        };
+        let page = pages.get(slot_idx / SLOT_PAGE_LEN)?;
         let slot = page.slots.get(slot_idx % SLOT_PAGE_LEN)?;
         (slot.alive && slot.generation == entity.generation()).then_some(slot)
     }
@@ -84,9 +97,14 @@ impl EntityDirectory {
     }
 
     #[inline]
-    fn get_mut_any(&mut self, slot_idx: u32) -> &mut EntitySlot {
-        let idx = slot_idx as usize;
-        let page = Arc::make_mut(&mut self.pages[idx / SLOT_PAGE_LEN]);
+    fn get_mut_any_table(&mut self, is_local: bool, table_slot: u32) -> &mut EntitySlot {
+        let idx = table_slot as usize;
+        let pages = if is_local {
+            &mut self.local_pages
+        } else {
+            &mut self.pages
+        };
+        let page = Arc::make_mut(&mut pages[idx / SLOT_PAGE_LEN]);
         &mut page.slots[idx % SLOT_PAGE_LEN]
     }
 
@@ -95,10 +113,10 @@ impl EntityDirectory {
         if !self.is_alive(entity) {
             return None;
         }
-        Some(self.get_mut_any(entity.slot()))
+        Some(self.get_mut_any_table(entity.is_local(), entity.table_slot()))
     }
 
-    /// Reserve a fresh generational `EntityId` (initially `alive = false` until activated).
+    /// Reserve a fresh authoritative generational `EntityId` (`!is_local()`, initially `alive = false`).
     pub fn reserve(&mut self) -> EntityId {
         if let Some(slot_idx) = Arc::make_mut(&mut self.free_slots).pop() {
             let page = &self.pages[(slot_idx as usize) / SLOT_PAGE_LEN];
@@ -107,24 +125,62 @@ impl EntityDirectory {
         }
 
         let slot_idx = self.total_slots;
-        self.total_slots = self
-            .total_slots
-            .checked_add(1)
-            .expect("entity slot count exceeded u32::MAX");
-        let need_new_page = self
-            .pages
-            .last()
-            .is_none_or(|p| p.slots.len() >= SLOT_PAGE_LEN);
-        if need_new_page {
-            let mut page = SlotPage {
-                slots: Vec::with_capacity(SLOT_PAGE_LEN),
-            };
-            page.slots.push(EntitySlot::default());
-            self.pages.push(Arc::new(page));
-        } else if let Some(last) = self.pages.last_mut() {
-            Arc::make_mut(last).slots.push(EntitySlot::default());
-        }
+        assert!(
+            (slot_idx & EntityId::LOCAL_SLOT_BIT) == 0,
+            "authoritative entity slot count reached LOCAL_SLOT_BIT"
+        );
+        self.total_slots += 1;
+        push_default_slot(&mut self.pages);
         EntityId::new(slot_idx, 1).expect("generation 1 is non-zero")
+    }
+
+    /// Reserve a client-local presentation `EntityId` (`is_local() == true`, `NET-9`).
+    pub fn reserve_local(&mut self) -> EntityId {
+        if let Some(local_idx) = Arc::make_mut(&mut self.local_free_slots).pop() {
+            let page = &self.local_pages[(local_idx as usize) / SLOT_PAGE_LEN];
+            let generation = page.slots[(local_idx as usize) % SLOT_PAGE_LEN].generation;
+            return EntityId::new_local(local_idx, generation)
+                .expect("local index and generation must be valid");
+        }
+
+        let local_idx = self.local_total_slots;
+        assert!(
+            (local_idx & EntityId::LOCAL_SLOT_BIT) == 0,
+            "local presentation entity slot count exhausted"
+        );
+        self.local_total_slots += 1;
+        push_default_slot(&mut self.local_pages);
+        EntityId::new_local(local_idx, 1).expect("generation 1 is non-zero")
+    }
+
+    /// Ensure an authoritative server `EntityId` slot exists and is ready for activation on a client (`NET-7`).
+    pub fn prepare_replicated_slot(&mut self, entity: EntityId) -> Result<(), String> {
+        if entity.is_local() {
+            return Err(format!(
+                "replicated entity {entity} cannot carry LOCAL_SLOT_BIT"
+            ));
+        }
+        let slot_idx = entity.slot();
+        while self.total_slots <= slot_idx {
+            let created = self.total_slots;
+            self.total_slots += 1;
+            push_default_slot(&mut self.pages);
+            if created != slot_idx {
+                Arc::make_mut(&mut self.free_slots).push(created);
+            }
+        }
+        if !self.free_slots.is_empty() {
+            Arc::make_mut(&mut self.free_slots).retain(|&s| s != slot_idx);
+        }
+        let slot = self.get_mut_any_table(false, slot_idx);
+        if slot.alive {
+            return Err(format!(
+                "replicated slot {} is already alive (gen {})",
+                slot_idx, slot.generation
+            ));
+        }
+        slot.generation = entity.generation();
+        Ok(())
     }
 
     /// Activate a previously reserved `EntityId` with initial header metadata and archetype location.
@@ -139,16 +195,26 @@ impl EntityDirectory {
         page_idx: u16,
         row_idx: u16,
     ) -> bool {
-        let slot_idx = entity.slot();
-        if slot_idx >= self.total_slots {
+        let is_local = entity.is_local();
+        let table_slot = entity.table_slot();
+        let limit = if is_local {
+            self.local_total_slots
+        } else {
+            self.total_slots
+        };
+        if table_slot >= limit {
             return false;
         }
-        let slot = self.get_mut_any(slot_idx);
+        let slot = self.get_mut_any_table(is_local, table_slot);
         if slot.alive || slot.generation != entity.generation() {
             return false;
         }
         slot.alive = true;
-        slot.flags = flags;
+        slot.flags = if is_local {
+            flags.with(EntityFlags::LOCAL_ONLY, true)
+        } else {
+            flags
+        };
         slot.name = name;
         slot.lineage = lineage;
         slot.parent = None;
@@ -247,13 +313,15 @@ impl EntityDirectory {
         }
     }
 
-    /// Mark `entity` dead, bump its non-zero generation, and push its slot index onto `free_slots`.
+    /// Mark `entity` dead, bump its non-zero generation, and push its slot index onto its free list.
     pub fn deactivate(&mut self, entity: EntityId) -> Option<(u32, u16, u16)> {
         let loc = {
             let s = self.get(entity)?;
             (s.archetype_id, s.page_idx, s.row_idx)
         };
-        let slot = self.get_mut_any(entity.slot());
+        let is_local = entity.is_local();
+        let table_slot = entity.table_slot();
+        let slot = self.get_mut_any_table(is_local, table_slot);
         slot.alive = false;
         slot.generation = slot.generation.checked_add(1).unwrap_or(1);
         slot.parent = None;
@@ -261,7 +329,11 @@ impl EntityDirectory {
         slot.next_sibling = None;
         slot.prev_sibling = None;
         self.live_count -= 1;
-        Arc::make_mut(&mut self.free_slots).push(entity.slot());
+        if is_local {
+            Arc::make_mut(&mut self.local_free_slots).push(table_slot);
+        } else {
+            Arc::make_mut(&mut self.free_slots).push(table_slot);
+        }
         Some(loc)
     }
 
@@ -274,6 +346,16 @@ impl EntityDirectory {
                 if slot.alive {
                     let id = EntityId::new(base + s_idx as u32, slot.generation)
                         .expect("live slot must have non-zero generation");
+                    out.push((id, slot));
+                }
+            }
+        }
+        for (p_idx, page) in self.local_pages.iter().enumerate() {
+            let base = (p_idx * SLOT_PAGE_LEN) as u32;
+            for (s_idx, &slot) in page.slots.iter().enumerate() {
+                if slot.alive {
+                    let id = EntityId::new_local(base + s_idx as u32, slot.generation)
+                        .expect("live local slot must have non-zero generation");
                     out.push((id, slot));
                 }
             }
@@ -291,5 +373,18 @@ impl EntityDirectory {
             cur = self.get(child).and_then(|s| s.next_sibling);
         }
         out
+    }
+}
+
+fn push_default_slot(pages: &mut Vec<Arc<SlotPage>>) {
+    let need_new_page = pages.last().is_none_or(|p| p.slots.len() >= SLOT_PAGE_LEN);
+    if need_new_page {
+        let mut page = SlotPage {
+            slots: Vec::with_capacity(SLOT_PAGE_LEN),
+        };
+        page.slots.push(EntitySlot::default());
+        pages.push(Arc::new(page));
+    } else if let Some(last) = pages.last_mut() {
+        Arc::make_mut(last).slots.push(EntitySlot::default());
     }
 }

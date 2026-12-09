@@ -397,19 +397,16 @@ fn macos_app_packaging_and_notices_generation() {
             .unwrap();
         assert!(plutil.status.success());
 
-        let sign = std::process::Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
-            .arg(&app_dir)
-            .output()
-            .unwrap();
-        assert!(sign.status.success());
-
-        let verify = std::process::Command::new("codesign")
+        let verify = std::process::Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
             .arg(&app_dir)
             .output()
             .unwrap();
-        assert!(verify.status.success());
+        assert!(
+            verify.status.success(),
+            "package_macos_app must ad-hoc sign cleanly: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
     }
 }
 

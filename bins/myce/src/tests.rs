@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use mycelium_protocol::EngineConfig;
 
 use crate::check::{
-    AuditOptions, find_forbidden_crate_in_tree, parse_audit_args, validate_project_assets,
+    AuditOptions, find_forbidden_crate_in_tree, parse_audit_args, run_check,
+    validate_project_assets,
 };
 use crate::scaffold::{ScaffoldOptions, scaffold_project};
 
@@ -66,6 +67,14 @@ fn myce_new_scaffolds_complete_project_structure() {
     let cfg = EngineConfig::from_ron_str(&engine_ron).expect("valid engine.ron");
     assert_eq!(cfg.mcp_port, 7905);
     assert_eq!(cfg.title, "My Game");
+    assert!(cfg.roles.contains_key("server"));
+    assert!(cfg.roles.contains_key("client"));
+    assert!(cfg.roles.contains_key("standalone"));
+    assert!(cfg.roles.contains_key("web"));
+
+    let agents_md = std::fs::read_to_string(project_dir.join("AGENTS.md")).unwrap();
+    assert!(agents_md.contains("--listen"));
+    assert!(agents_md.contains("--connect"));
 
     let mcp_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(project_dir.join(".mcp.json")).unwrap())
@@ -156,4 +165,26 @@ fn check_fails_when_assets_contain_errors() {
     std::fs::write(root.join("assets/broken.glb"), b"corrupt-glb").unwrap();
     let err = validate_project_assets(root).unwrap_err();
     assert!(err.contains("assets/broken.glb"));
+}
+
+#[test]
+fn check_rejects_unbounded_loop_wgsl_shader() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("shaders")).unwrap();
+    std::fs::write(
+        root.join("shaders/bad_loop.wgsl"),
+        r#"
+struct ShaderParams { tint: vec4<f32>, }
+fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex { return v; }
+fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface {
+    loop { break; }
+    return s;
+}
+"#,
+    )
+    .unwrap();
+    let err = run_check(root).unwrap_err();
+    assert!(err.contains("bad_loop.wgsl"), "got: {err}");
+    assert!(err.contains("SHADER_LOOP_BUDGET"), "got: {err}");
 }

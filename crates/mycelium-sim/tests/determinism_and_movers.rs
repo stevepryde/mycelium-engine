@@ -183,6 +183,7 @@ static EVENT_VTABLE: LogicVTable = LogicVTable {
     components: &[],
     events: &[],
     tuners: &[],
+    intents: &[],
     systems: EVENT_SYSTEMS,
     procgen_stages: &[],
     probes: &[],

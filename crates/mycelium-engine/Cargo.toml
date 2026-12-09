@@ -19,6 +19,7 @@ physics-rigid = ["mycelium-sim/physics-rigid"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
+blake3.workspace = true
 glam.workspace = true
 mycelium-api.workspace = true
 mycelium-director = { workspace = true, optional = true }

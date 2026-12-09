@@ -3,8 +3,8 @@
 use std::any::Any;
 
 use mycelium_api::{
-    Component, LogicVTable, SimRole, SystemCtx, SystemDescriptor, SystemPhase, Tune, WorldHost,
-    builtin_component_bindings, builtin_event_schemas,
+    Component, LogicVTable, SimRole, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune,
+    WorldHost, builtin_component_bindings, builtin_event_schemas,
 };
 use mycelium_schema::{ComponentId, EntityId, SymbolId, fnv1a_64};
 use rustc_hash::FxHashSet;
@@ -17,6 +17,7 @@ use crate::events::{
     CommandBuffer, EventRegistry, PlayerActionFrame, PlayerInputState, TunerRegistry,
 };
 use crate::migration::apply_logic_module_impl;
+use crate::net_support::IntentRegistry;
 use crate::page::PagePool;
 use crate::query::{ArchetypeStorage, AuthoredBaselineStore};
 use crate::rewind::WorldSnapshot;
@@ -50,6 +51,7 @@ pub struct World {
     pub(crate) fixed_dt_f64: f64,
     pub(crate) role: SimRole,
     pub(crate) is_prediction_step: bool,
+    pub(crate) suppress_intent_outbound: bool,
     pub(crate) tick: u64,
     pub(crate) rng: SplitMix64,
     pub(crate) pool: PagePool,
@@ -60,6 +62,7 @@ pub struct World {
     pub(crate) components: ComponentRegistry,
     pub(crate) events: EventRegistry,
     pub(crate) tuners: TunerRegistry,
+    pub(crate) intents: IntentRegistry,
     pub(crate) inputs: PlayerInputState,
     pub(crate) commands: CommandBuffer,
     pub(crate) host_systems: Vec<SystemDescriptor>,
@@ -69,6 +72,7 @@ pub struct World {
     pub(crate) faulted_systems: FxHashSet<String>,
     pub(crate) trace: CausalTraceRing,
     pub(crate) current_phase: Option<SystemPhase>,
+    pub(crate) current_domain: Option<SystemDomain>,
     pub(crate) current_system_slug: SymbolId,
     pub(crate) despawn_stack: Vec<EntityId>,
     pub(crate) sig_scratch: Vec<ComponentId>,
@@ -102,6 +106,7 @@ impl World {
             fixed_dt_f64,
             role,
             is_prediction_step: false,
+            suppress_intent_outbound: false,
             tick: 0,
             rng: SplitMix64::new(seed),
             pool,
@@ -112,6 +117,7 @@ impl World {
             components,
             events,
             tuners: TunerRegistry::default(),
+            intents: IntentRegistry::default(),
             inputs: PlayerInputState::default(),
             commands: CommandBuffer::default(),
             host_systems: Vec::new(),
@@ -121,6 +127,7 @@ impl World {
             faulted_systems: FxHashSet::default(),
             trace: CausalTraceRing::default(),
             current_phase: None,
+            current_domain: None,
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
@@ -159,6 +166,10 @@ impl World {
 
     pub fn set_prediction_step(&mut self, prediction: bool) {
         self.is_prediction_step = prediction;
+    }
+
+    pub fn set_suppress_intent_outbound(&mut self, suppress: bool) {
+        self.suppress_intent_outbound = suppress;
     }
 
     #[inline]
@@ -245,6 +256,7 @@ impl World {
             &mut self.components,
             &mut self.events,
             &mut self.tuners,
+            &mut self.intents,
             &self.host_systems,
             &mut self.schedule,
             &mut self.faulted_systems,
@@ -258,6 +270,7 @@ impl World {
     pub fn step(&mut self) {
         self.tick += 1;
         self.events.begin_step();
+        self.intents.begin_step();
 
         for phase in PHASES {
             let phase_idx = phase as usize;
@@ -271,15 +284,19 @@ impl World {
                     continue;
                 }
                 self.current_phase = Some(phase);
+                self.current_domain = Some(sys.domain);
                 self.current_system_slug = sys.slug_sym;
                 let mut ctx = SystemCtx::new(self);
                 (sys.run)(&mut ctx);
             }
+            self.current_domain = None;
             self.flush_commands();
             self.events.advance_phase(phase);
         }
 
+        self.intents.end_step();
         self.current_phase = None;
+        self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
     }
 
@@ -288,6 +305,7 @@ impl World {
         let pre_tick = self.snapshot();
         self.tick += 1;
         self.events.begin_step();
+        self.intents.begin_step();
 
         for phase in PHASES {
             let phase_idx = phase as usize;
@@ -301,6 +319,7 @@ impl World {
                     continue;
                 }
                 self.current_phase = Some(phase);
+                self.current_domain = Some(sys.domain);
                 self.current_system_slug = sys.slug_sym;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut ctx = SystemCtx::new(self);
@@ -326,11 +345,14 @@ impl World {
                     };
                 }
             }
+            self.current_domain = None;
             self.flush_commands();
             self.events.advance_phase(phase);
         }
 
+        self.intents.end_step();
         self.current_phase = None;
+        self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
         StepOutcome::Ok { tick: self.tick }
     }
@@ -348,6 +370,7 @@ impl World {
             components: self.components.clone(),
             events: self.events.clone(),
             tuners: self.tuners.clone(),
+            intents: self.intents.clone(),
             inputs: self.inputs.clone(),
         }
     }
@@ -363,11 +386,13 @@ impl World {
         self.components = snap.components.clone();
         self.events = snap.events.clone();
         self.tuners = snap.tuners.clone();
+        self.intents = snap.intents.clone();
         self.inputs = snap.inputs.clone();
         self.commands.clear();
         self.despawn_stack.clear();
         self.sig_scratch.clear();
         self.current_phase = None;
+        self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
     }
 
@@ -381,6 +406,7 @@ impl World {
             fixed_dt_f64: self.fixed_dt_f64,
             role: self.role,
             is_prediction_step: self.is_prediction_step,
+            suppress_intent_outbound: self.suppress_intent_outbound,
             tick: self.tick,
             rng: self.rng,
             pool: self.pool.clone(),
@@ -391,6 +417,7 @@ impl World {
             components: self.components.clone(),
             events: self.events.clone(),
             tuners: self.tuners.clone(),
+            intents: self.intents.clone(),
             inputs: self.inputs.clone(),
             commands: CommandBuffer::default(),
             host_systems: self.host_systems.clone(),
@@ -400,6 +427,7 @@ impl World {
             faulted_systems: self.faulted_systems.clone(),
             trace: CausalTraceRing::new(self.trace.is_enabled()),
             current_phase: None,
+            current_domain: None,
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),

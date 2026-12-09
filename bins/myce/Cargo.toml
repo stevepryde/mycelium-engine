@@ -17,4 +17,5 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 tempfile.workspace = true

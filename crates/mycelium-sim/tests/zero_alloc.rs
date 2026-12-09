@@ -151,6 +151,7 @@ static ZA_VTABLE: LogicVTable = LogicVTable {
     components: &[],
     events: &[],
     tuners: &[],
+    intents: &[],
     systems: ZA_SYSTEMS,
     procgen_stages: &[],
     probes: &[],

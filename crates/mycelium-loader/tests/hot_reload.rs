@@ -6,6 +6,7 @@ static STATIC_VTABLE: LogicVTable = LogicVTable {
     components: &[],
     events: &[],
     tuners: &[],
+    intents: &[],
     systems: &[],
     procgen_stages: &[],
     probes: &[],

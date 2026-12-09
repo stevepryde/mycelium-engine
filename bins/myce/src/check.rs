@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mycelium_dev::{AssetCompiler, AssetIngestSummary};
+use mycelium_dev::{AssetCompiler, AssetIngestSummary, validate_wgsl_shaders_dir};
 use mycelium_protocol::{EngineConfig, ReplayTape, Severity};
 
 const FORBIDDEN_LOGIC_CRATES: &[&str] = &["wgpu", "sgl-3d", "sgl-2d", "winit", "rodio", "tokio"];
@@ -25,6 +25,12 @@ pub fn run_check(project_root: &Path) -> Result<(), String> {
 
     // 2. Validate & ingest assets/ (`PROJ-3`..`PROJ-5`)
     validate_project_assets(project_root)?;
+
+    // 2b. Validate shaders/**/*.wgsl syntax & loop budgets (`PROJ-2`, `REN-9`)
+    let shader_count = validate_wgsl_shaders_dir(project_root)?;
+    if shader_count > 0 {
+        println!("ok: shaders ({shader_count} .wgsl validated)");
+    }
 
     // 3. Verify game-logic dependency boundary (`ARCH-2`)
     if project_root.join("crates/game-logic/Cargo.toml").is_file() {
