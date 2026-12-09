@@ -1,8 +1,0 @@
-(
-    description: "A line of HUD text in canvas coordinates. The scene sets its role and place.",
-    components: (
-        transform: (),
-        text: (size: 22.0, color: "#e6edf3", screen: true, z: 10.0),
-        label: (),
-    ),
-)

@@ -1,8 +1,0 @@
-(
-    description: "How an avatar is shown on this screen. Never sent anywhere.",
-    fields: (
-        appeared: (type: Int),
-        frames: (type: Int),
-        fired: (type: Int),
-    ),
-)

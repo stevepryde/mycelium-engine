@@ -1,7 +1,0 @@
-(
-    description: "Whether the central doorway can be crossed.",
-    replicated: true,
-    fields: (
-        open: (type: Bool),
-    ),
-)

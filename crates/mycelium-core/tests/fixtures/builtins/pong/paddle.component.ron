@@ -1,6 +1,0 @@
-(
-    description: "A bat. `speed` is in canvas units per second.",
-    fields: (
-        speed: (type: Float, default: 400.0),
-    ),
-)

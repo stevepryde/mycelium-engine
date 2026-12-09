@@ -1,7 +1,0 @@
-(
-    description: "Goals scored. Kept on the root entity, so it outlives scenes.",
-    fields: (
-        left: (type: Int),
-        right: (type: Int),
-    ),
-)

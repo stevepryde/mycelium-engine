@@ -1,7 +1,0 @@
-(
-    description: "A shot in flight.",
-    replicated: true,
-    fields: (
-        owner: (type: Int),
-    ),
-)

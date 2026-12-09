@@ -1,3 +1,4 @@
 /target/
 .mycelium/
+/export/
 .DS_Store

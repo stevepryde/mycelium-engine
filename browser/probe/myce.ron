@@ -1,6 +1,0 @@
-(
-    mcp_port: 7899,
-    roles: {
-        "standalone": (package: "probe"),
-    },
-)

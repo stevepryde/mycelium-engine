@@ -1,7 +1,0 @@
-components("brick")
-
-pub fn on_collision(me, event) {
-    remove(me.id)
-    send("scored", {"points": me.brick.points, "brick": me.id})
-    return me
-}

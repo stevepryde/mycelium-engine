@@ -1,8 +1,0 @@
-(
-    description: "What this process has seen of the game. Each process counts for itself.",
-    fields: (
-        scenes: (type: Int),
-        last: (type: Str),
-        farewells: (type: Int),
-    ),
-)

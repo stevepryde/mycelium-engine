@@ -1,87 +1,108 @@
 # Architecture
 
-Mycelium Engine is an AI-first game engine. An AI agent builds a game while it
-runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and
-data, and ships it as a standalone executable. Rendering, input, transports
-and deterministic helpers come from [SGL](https://github.com/stevepryde/sgl).
+Mycelium Engine is a Rust game engine library and out-of-process MCP development supervisor built on [SGL](https://github.com/stevepryde/sgl) (`0.16+`). AI coding agents build and verify large 3D and 2D games in typed Rust, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
 
-AI coding agents author the engine and the games; the owner steers. Nothing
-may depend on a person performing a step in a GUI ([D-8](decisions.md)).
+## Crate DAG
 
-Related contracts: [world model](world.md), [projects](projects.md),
-[authoring](authoring.md), [multiplayer](multiplayer.md). Planned work is
-tracked in GitHub
-[milestones](https://github.com/stevepryde/mycelium-engine/milestones) and
-issues, not in these files.
+Dependencies flow strictly downward. Cycles, upward imports, and heavy-crate leakage into `mycelium-api` are forbidden and must be guarded by an automated dependency-boundary check.
+
+```text
+                       ┌──────────────────────┐
+                       │  sgl-core / physics  │
+                       └──────────┬───────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │    mycelium-schema   │  (Pod types, SchemaDescriptor, hashes)
+                       └──────────┬───────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │     mycelium-api     │◄─── linked by game's `crates/game-logic`
+                       └──────────┬───────────┘     (NO wgpu, sgl-3d, sgl-2d, winit, tokio)
+                                  ▼
+                       ┌──────────────────────┐
+                       │     mycelium-ecs     │  (64 KiB CoW pages, archetypes, arena, trace)
+                       └──────────┬───────────┘
+                                  ▼
+                       ┌──────────────────────┐
+                       │    mycelium-world    │  (Chunks, ProcGen ⊕ Stamps, physics, NavMesh)
+                       └──────────┬───────────┘
+                                  ▼
+        ┌──────────────┬──────────┴───────────┬──────────────────┐
+        ▼              ▼                      ▼                  ▼
+┌───────────────┐ ┌──────────┐      ┌──────────────────┐ ┌───────────────┐
+│mycelium-loader│ │ sgl-net  │      │ sgl-3d / 2d /    │ │mycelium-proto │
+│(dev-hot dylib)│ └────┬─────┘      │ audio / input /  │ │(MCP + control │
+└───────┬───────┘      │            │ webgpu           │ │ wire schema)  │
+        │              ▼            └────────┬─────────┘ └───────┬───────┘
+        └────────►┌──────────────┐           │                   │
+                  │ mycelium-sim │           │                   │
+                  └──────┬───────┘           │                   │
+                         ├───────────────────┘                   │
+                         ▼                                       │
+                  ┌───────────────┐                              │
+                  │mycelium-render│  (Multi-View, readback ring, │
+                  └──────┬────────┘   audio/video capture)       │
+                         ▼                                       │
+                  ┌─────────────────┐                            │
+                  │mycelium-director│◄───────────────────────────┤ (feature = "dev")
+                  └──────┬──────────┘                            │
+                         ▼                                       ▼
+                  ┌───────────────┐                       ┌──────────────┐
+                  │mycelium-engine│                       │ mycelium-dev │
+                  │ (game facade) │                       │ (MCP host)   │
+                  └───────────────┘                       └──────┬───────┘
+                                                                 ▼
+                                                          ┌──────────────┐
+                                                          │  bins/myce   │
+                                                          └──────────────┘
+```
+
+| Crate | Owns | Forbidden Dependencies |
+| --- | --- | --- |
+| `mycelium-schema` | `SchemaDescriptor`, `FieldType`, `TuneMeta`, stable FNV-64 / `BLAKE3` schema hashes, `#[repr(C)]` Pod/Arena layout rules, 3-way migration descriptors. | `wgpu`, `winit`, `tokio`, `sgl-3d`, `sgl-2d` |
+| `mycelium-api` | Public surface imported by `game-logic`: `#[derive(Component, Tune, Event)]` proc-macros, typed `Query`/`Commands`/`Res` views, `ChunkGenCtx`, `Mover`/`SpatialQuery`/`NavQuery` traits, `BotCtx`, and `LogicVTable` ABI types (`D-5`). | `wgpu`, `winit`, `tokio`, `sgl-3d`, `sgl-2d`, `sgl-audio` playback, `libloading` |
+| `mycelium-ecs` | 64 KiB Copy-on-Write page allocator, columnar archetype tables, host `Arena` (`SymbolId`, `BlobId`, `SliceId`), `WorldSnapshot`, 60s rewind ring, `<1 ms` `World::fork()`, `StateHasher` digest, causal trace ring. | `wgpu`, `winit`, `tokio`, `sgl-3d`, `sgl-2d` |
+| `mycelium-world` | `(ChunkCoord, LocalPos)` math, chunk streaming state machine, `ProcGen ⊕ .region.ron ⊕ Entities` evaluator, `.prefab.ron` loader & `Lineage` table, partitioned `sgl-physics` chunk broadphase, tiled NavMesh + HPA\* + crowd steering, CPU spatial `audit_region` lints. | `wgpu`, `winit`, `tokio`, `sgl-2d` (`sgl_3d::PreparedModel` / `content` allowed only if GPU-free; otherwise pure mesh buffers converted in `mycelium-render`) |
+| `mycelium-loader` | Isolated `libloading` `cdylib` loader, epoch-numbered temp copies (`libgame_logic_gen<N>.dylib`), ABI handshake verification (`D-4`). Compiled only on native `dev-hot`. | None beyond `libloading` and `mycelium-api` |
+| `mycelium-sim` | Fixed-step authoritative/predicted simulation loop (`sgl-core::FixedClock`), system scheduler, `catch_unwind` tick transaction, 3D/2D `sgl-physics` mover systems, optional `rapier3d` (`physics-rigid`), `sgl-net` + `Predictor` chunk-AOI replication, tactical goal runner, `.tape.ron` recorder/player. Builds headless on native and `wasm32`. | `wgpu`, `winit` |
+| `mycelium-render` | `winit` / canvas lifecycle, `sgl-3d` (`Scene`, `Renderer`, multi-`View`) + `sgl-2d` HUD bridge, `Scene::move_origin`, chunk GPU upload throttling, `Renderer::compile` worker queue, `.wgsl` shader hot-swap, `sgl-audio` live & offline PCM driver, triple-buffered `MAP_READ` capture ring, MP4/WebM encoder. | `tokio`, `mycelium-dev` |
+| `mycelium-director` | In-game `Tab` Director Mode (`sgl_2d::ui` + `Overlay` + `sgl-3d` outlines: flycam, `@pin`/`@zone`, rewind bar, `#[tune]` drawer, PiP) and outbound WebSocket control-channel client (`D-11`). | `tokio` |
+| `mycelium-protocol` | Shared JSON/postcard schemas for the loopback WebSocket control channel and MCP tool definitions. | `wgpu`, `winit`, `sgl-3d` |
+| `mycelium-engine` | Thin feature-gated facade crate linked by game `shells/client` and `shells/server` (`D-27`). No default features. | `mycelium-dev` |
+| `mycelium-dev` | Out-of-process MCP HTTP server, WebSocket control hub, file watcher, background `cargo build` `cdylib` compiler, hang watchdog, headless fork worker pool, automated asset ingestion daemon, and release exporter (`D-9`, `D-28`). Never linked into a game binary. | `winit` |
+| `bins/myce` | CLI executable (`myce new`, `myce dev`, `myce check`, `myce test`, `myce audit`, `myce export`). Inside a game repo, delegates to that repo's pinned dev host. | — |
 
 ## Requirements
 
-- **ARCH-1** The engine is a Rust library that a game's binaries link. The
-  engine owns the loop, window, world, rendering, input, networking and script
-  hosting. The game supplies content.
-- **ARCH-2** A game is content: Nybl scripts, data (scenes, definitions,
-  settings) and assets. Only scripts contain code. Authored data is RON
-  ([D-15](decisions.md)).
-- **ARCH-3** Persistent game state must live in the engine-owned world, never
-  only inside a script instance. A script instance must be discardable and
-  reloadable at any tick boundary without losing world state
-  ([D-11](decisions.md)).
-- **ARCH-4** Scripts must run sandboxed. They reach only the engine's host API,
-  with no ambient filesystem, network or clock. Every script call must be
-  bounded, so a runaway script produces a diagnostic and not a hang.
-- **ARCH-5** Simulation must run at a fixed step and must not depend on
-  rendering, a window or wall-clock time. Rendering interpolates between
-  steps.
-- **ARCH-6** A process runs in one role: standalone, server or client
-  ([NET-2](multiplayer.md)).
-- **ARCH-7** Client and standalone must build for native desktop and for the
-  browser (`wasm32-unknown-unknown` with WebGPU), on the platforms SGL
-  supports. The server must build headless, without wgpu or winit.
-- **ARCH-8** Editor capability (control channel, hot reload, introspection)
-  must sit behind a Cargo feature. A build without it must contain no control
-  channel, no file watching and no socket other than gameplay networking.
-- **ARCH-9** Everything an agent needs to know or do to build, run, inspect,
-  test and release a game must be reachable through project files or the
-  control channel.
-- **ARCH-10** The client must support 2D on `sgl-2d` and offer 3D on
-  `sgl-3d` through `render-3d` ([D-5](decisions.md)). Both use the same
-  world and authoring tools. A client using a 3D camera must still draw
-  screen-space 2D items.
-- **ARCH-11** Mycelium must work toward exposing the full SGL feature set
-  through authored content, Nybl and engine tools. Once the engine supports
-  a feature, using it in a game must require no game-specific Rust.
-  Features that SGL can change at runtime must support adding, changing and
-  removing their authored configuration while the development client runs.
-  For settings that require backend initialization, document when they apply
-  and what needs to restart.
+- **ARCH-1 — Safety boundary (`D-4`).** Workspace root `Cargo.toml` must set `[workspace.lints.rust] unsafe_code = "forbid"`. Every crate inherits `lints.workspace = true` except `mycelium-loader`, which sets `#![deny(unsafe_code)]` and restricts `#[allow(unsafe_code)]` to the single `dlopen` / symbol-resolution function (`<50` LoC) behind `#[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]`. Game crates (`crates/game-logic` and `shells/*`) always enforce `#![forbid(unsafe_code)]`.
+- **ARCH-2 — Fast-compile gameplay boundary (`D-5`).** `mycelium-api` and `game-logic` must have zero transitive dependency on `wgpu`, `naga`, `sgl-3d`, `sgl-post-fx`, `sgl-2d`, `winit`, `rodio`, `symphonia`, `rmcp`, or `tokio`. An automated CI test (`cargo tree -p game-logic`) must fail if any forbidden crate enters `game-logic`'s graph.
+- **ARCH-3 — Incremental reload latency budget.** On reference Apple Silicon hardware (M-series), modifying one function in a 25k-LoC `game-logic` workspace under the `dev-hot` profile must recompile, link `cdylib`, migrate schemas, and swap into the running process in `<450 ms` wall-clock time without dropping the window or resetting GPU resources.
+- **ARCH-4 — Zero steady-state allocations (`D-21`).** Once warmed up at a resolution, active chunk count, and entity high-water mark, per-tick simulation (`mycelium-ecs`, `mycelium-world`, `mycelium-sim`) and per-frame presentation (`mycelium-render`, `mycelium-director`) must perform **zero CPU heap allocations** and **zero GPU buffer/texture/view/bind-group creations**. Pre-allocate scratch buffers and clear with `.clear()`; grow only on high-water-mark transitions, chunk admissions, or live reloads.
+- **ARCH-5 — Fixed-step determinism.** Authoritative simulation steps via `sgl_core::time::FixedClock` using integer tick counters and `sgl_core::SplitMix64` (`derive_stream_seed`), completely decoupled from frame rate, `wgpu`, `winit`, and wall-clock time. Identical seeds, content, and player input streams must produce identical `BLAKE3` world digests (`sgl_core::StateHasher`) across native desktop, headless Linux server, and `wasm32-unknown-unknown`.
+- **ARCH-6 — Cargo features on `mycelium-engine`.** `mycelium-engine` exposes explicit orthogonal features with `default = []`:
+  - `client`: window/canvas, `mycelium-render`, `sgl-2d`, `sgl-input`, `sgl-audio` playback.
+  - `render-3d`: enables `sgl-3d` 3D rendering in `mycelium-render`.
+  - `server`: headless authoritative server loop (`mycelium-sim` + `sgl-net`, zero `wgpu`/`winit`).
+  - `dev`: outbound control channel, `mycelium-director` HUD, `.ron`/`.wgsl`/asset hot reload, `AgentView`, and capture ring.
+  - `dev-hot`: enables `dev` plus native `mycelium-loader` `cdylib` hot-swapping (no-op on `wasm32`).
+  - `physics-rigid`: optional `rapier3d` deterministic rigid-body integration in `mycelium-sim` (`D-18`).
+- **ARCH-7 — Release stripping (`D-11`).** Builds compiled without `dev` / `dev-hot` must contain zero control-channel sockets, zero file watchers, zero `libloading`, zero Director UI code, and zero MCP schemas.
+- **ARCH-8 — Threading model.**
+  - **Main / Render Thread:** Owns `winit` / browser event loop, `wgpu` surface, `sgl_3d::View`s (`!Send`), `mycelium-director` UI, and frame encoding.
+  - **Simulation Execution:** Runs deterministic fixed steps between frames (or on a dedicated tick thread in `server` and `fork_world` workers); read-only parallel archetype queries dispatch over a bounded deterministic worker pool where system write ordering stays canonical.
+  - **Background Compute Pool:** Native bounded worker pool executes off-thread `Chunk` procedural generation, `sgl_3d::PreparedModel` meshing/QBVH4 construction, `PreparedIrradianceRegion` packing, tiled `TriangleSet` & NavMesh building, and `sgl_3d::CompileJob` pipeline compilation. On `wasm32`, compute tasks execute in frame-budgeted slices or Web Workers / async browser decode hooks (`sgl_3d::asset::load_slice_in_browser`, `sgl-webgpu` async pipeline jobs).
+- **ARCH-9 — Standard Cargo profiles.** Every generated game workspace defines three non-default profiles tuned for AI iteration and shipping:
+  - `[profile.dev-hot]`: `inherits = "dev"`, `opt-level = 1`, `debug = "line-tables-only"`, `codegen-units = 16`, `incremental = true`, `[profile.dev-hot.package."*"] opt-level = 3` (fast engine/SGL execution with sub-second `game-logic` incremental builds and preserved file:line backtraces).
+  - `[profile.release]`: `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`.
+  - `[profile.web]`: `inherits = "release"`, `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` (matching SGL3D's verified WASM distribution profile).
+- **ARCH-10 — Native and Browser parity (`D-25`).** Native desktop and browser (`wasm32-unknown-unknown` via `sgl_webgpu::instance`) are both first-class targets. Portable engine features must work on both; platform-specific capabilities (`dev-hot` `cdylib`, hardware ray tracing, native `VideoToolbox`/`ffmpeg` encoding) degrade or switch cleanly by target contract.
+- **ARCH-11 — SGL upstream rule (`D-26`).** Mycelium consumes SGL crates at a single shared version or Git revision. Never copy, fork, or monkey-patch SGL internals; build general rendering, audio, math, netcode, or kinematic physics primitives in SGL and world/ECS/streaming/agent orchestration in Mycelium.
+- **ARCH-12 — Coherence over legacy shims.** Follows SGL's clean-evolution rule: when an internal or public engine contract changes, migrate specs, guides, templates, and tests in one change; leave no deprecated aliases or compatibility shims behind.
 
-## Stack
+## Acceptance
 
-- Rust 2024. SGL 0.11 for rendering, input, transport and deterministic helpers.
-  `sgl-physics` provides kinematic physics for 2D and 3D. Mycelium uses its
-  box cast for built-in 2D collision.
-- `nybl-lang` for scripting, on its tree-walker first. Which Nybl engine runs
-  scripts stays an internal choice, changed only on a measurement of engine
-  workloads ([D-18](decisions.md)).
-- Depend on published SGL and Nybl releases. When the engine needs a change in
-  either, make it in that project; do not fork or vendor a patched copy.
-  Audio is such a change: it is added to SGL ([D-14](decisions.md)).
-
-## Crates
-
-| Crate | Owns |
-| --- | --- |
-| `mycelium-core` | World, definitions, project and bundle loading, Nybl hosting, fixed-step simulation, replication and its wire messages. No wgpu, winit or socket. |
-| `mycelium-client` | Window or canvas, rendering, input. |
-| `mycelium-net` | Networking on `sgl-net` for both ends: transport identity and limits, listening and connecting, and the server's and client's halves of a session. No wgpu or winit. |
-| `mycelium-server` | Headless host: the server's fixed-step loop. No wgpu or winit. |
-| `mycelium-protocol` | Control channel messages and MCP tool definitions, shared by the dev host and game processes. |
-| `mycelium-editor` | In-process half of the control channel: reload, introspection, capture, input injection. |
-| `mycelium-dev` | Dev host: MCP endpoint, process supervision, build and export. Never linked by a game process. |
-| `mycelium-engine` | Facade that games depend on. Select `client` or `server`, and enable `editor` and `render-3d` as needed ([D-42](decisions.md)). |
-| `myce` (binary) | The command: creates a game repository, and inside one runs that game's pinned dev host ([PROJ-10](projects.md)). |
-
-## Open questions
-
-- Exposing more of `sgl-physics` through the engine's components and scripts.
-- AOT-compiling scripts with `nybl-compile` for release builds.
+- `cargo tree` on a template game's `game-logic` crate lists zero graphics, windowing, audio-device, or async-runtime crates (`ARCH-2`).
+- `cargo check --workspace` and `cargo check --target wasm32-unknown-unknown` pass with `#![forbid(unsafe_code)]` violated nowhere outside `mycelium-loader`'s single gated loader function (`ARCH-1`, `ARCH-10`).
+- A headless server build (`--features server --no-default-features`) links neither `wgpu` nor `winit` (`ARCH-6`).
+- A release client build (`--features client,render-3d --no-default-features`) links neither `mycelium-director`, `mycelium-loader`, nor `mycelium-protocol` (`ARCH-7`).
+- Touching one system in a 25k-LoC benchmark game under `dev-hot` reloads into a running process in `<450 ms` (`ARCH-3`), and 600 steady-state frames perform zero heap allocations inside `World::step` and `Renderer::render` (`ARCH-4`).

@@ -1,6 +1,0 @@
-(
-    description: "A brick in the wall and the points it is worth.",
-    fields: (
-        points: (type: Int, default: 10),
-    ),
-)

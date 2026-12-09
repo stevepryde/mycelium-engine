@@ -1,6 +1,0 @@
-(
-    description: "Move a paddle for one step. `direction` is -1.0 (down) to 1.0 (up).",
-    payload: (
-        direction: (type: Float),
-    ),
-)

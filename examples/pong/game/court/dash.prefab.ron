@@ -1,7 +1,0 @@
-(
-    description: "One dash of the centre line.",
-    components: (
-        transform: (),
-        rect: (size: (4.0, 18.0), color: "#2a3440", z: -1.0),
-    ),
-)

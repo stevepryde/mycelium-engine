@@ -1,8 +1,0 @@
-(
-    description: "A player's piece.",
-    replicated: true,
-    fields: (
-        player: (type: Int),
-        shots: (type: Int),
-    ),
-)

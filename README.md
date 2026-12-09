@@ -1,49 +1,24 @@
 # Mycelium Engine
 
-An AI-first game engine. An AI agent builds a game while it runs, almost entirely in [Nybl](https://github.com/stevepryde/nybl-lang) and data, by pointing MCP at the running game, and ships it as a standalone executable for native or web. Rendering, input and transports come from [SGL](https://github.com/stevepryde/sgl). The model borrows ideas from [Mycelium Substrate](https://github.com/stevepryde/mycelium-substrate) without depending on it.
+An AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.16+`), designed for large 3D and 2D games authored by AI coding agents while the game runs.
 
-`sgl-physics` provides 2D and 3D kinematic physics.
-Mycelium uses it for 2D box sweeps and replicates the resulting transforms
-from the server. SGL's mover can also work with `sgl-net` and `sgl-core`
-prediction helpers for server snapshots and client input replay.
-See the [SGL physics guide](https://github.com/stevepryde/sgl/blob/v0.12.0/crates/sgl-physics/README.md#determinism-and-the-network).
+## Core Design
 
-## Getting started
+- **100% Safe Rust + RON + WGSL (`#![forbid(unsafe_code)]`):** No embedded scripting language. Gameplay systems, procedural world generators, and custom playtest bots are written in strongly-typed Rust (`crates/game-logic`), giving AI agents `<0.5 s` `rustc` verification across 100k+ LoC and native multithreaded SoA performance.
+- **Live Sub-Second Dev Loop:** The engine host process owns the window, `wgpu` device, `sgl_3d::Scene`, audio, network sessions, and **64 KiB Copy-on-Write (CoW) columnar ECS pages**. In development (`myce dev`), `game-logic` hot-compiles in the background as a thin `cdylib` (`~200–450 ms`) and swaps atomically between ticks with 3-way schema migration and `catch_unwind` panic rollback; `.ron` data, spatial stamps, and `.wgsl` shaders hot-patch in `0–5 ms`. On export, `game-logic` links statically into standalone native, macOS `.app`, headless server, and browser (`wasm32` + WebGPU) builds.
+- **Large & Procedural Worlds First:** Chunked `(ChunkCoord, LocalPos)` spatial model (`32 m` chunks) with automatic `sgl_3d::Scene::move_origin` floating origin, deterministic **`ProcGen ⊕ Spatial Region Stamps ⊕ Dynamic Entities`** chunk evaluation, background `PreparedModel` streaming, partitioned per-chunk `sgl-physics` collision worlds, and automatic off-thread tiled NavMesh + HPA\* pathfinding.
+- **In-Game Director Mode (No Traditional Editor):** Press `Tab` in development builds to enter God-Mode flycam, drop 3D spatial anchors (`@1`, `@zone_1`) highlighted with `sgl-3d` outlines and automatic source-file/procgen `Lineage` resolution, scrub a 60-second continuous rewind bar, or tweak `#[tune]` feel sliders that commit back to source files.
+- **Multimodal Agent Superpowers:** An immortal out-of-process MCP supervisor (`mycelium-dev`) gives agents an independent offscreen `AgentView` camera (rendered in the same `sgl_3d::Renderer::render` pass without hijacking the human's view), stall-free triple-buffered GPU captures (RGB, Annotated `@id` Overlay, Depth, Normal, `SourceId` picking), `audit_region` spatial/NavMesh/lighting/GPU QA lints, `<1 ms` CoW headless `fork_world` simulations running at `100×–1,000×` real-time, closed-loop NavMesh tactical bots, deterministic `.tape.ron` regression replays, and fixed-`dt` MP4 + offline spatial PCM audio capture.
 
-```sh
-cargo install --path bins/myce     # the `myce` command
-myce new my-game                   # a game repository: client, server and dev shells, an empty game/, AGENTS.md
-cd my-game
-myce dev                           # build and run its dev host: MCP at http://127.0.0.1:7801/mcp
-myce export native                 # a standalone release in export/native/
-myce export macos-app              # a macOS .app bundle in export/macos-app/ (macOS only)
-myce export web                    # a static site in export/web/ (needs the wasm32-unknown-unknown target)
-myce export server                 # the headless server in export/server/
-```
+## Start Here
 
-`myce new` depends on the engine's Git repository by default; `--engine <path>` uses a local
-checkout instead, and `--port <n>` picks the MCP port. Its `myce.ron` has the roles
-`standalone`, `server` and `client`, and `web` and `web-client` for the client in a browser
-page; the game server listens 1000 above the MCP port (8801) and the clients connect there.
-Inside a game repository, `myce dev` (or plain `myce`) runs that repository's own dev shell,
-so the dev host matches the engine its `Cargo.lock` pins. Point a coding agent at the MCP URL (Claude Code reads the generated
-`.mcp.json`) and have it call `read_guide` with topic `overview`. The guides are in
-[`docs/guide/`](docs/guide/overview.md).
-
-## 3D games
-
-Enable `render-3d` in the client shell to author 3D scenes in RON and Nybl
-for native and web. The [3D guide](docs/guide/3d.md) shows how to place
-meshes, load a GLB, add a HUD, check changes through MCP and export the
-game. The [Switch Room example](examples/switch-room) uses all of these.
-
-## Repository
-
-- `specs/`: [architecture](specs/architecture.md), [world model](specs/world.md), [game projects](specs/projects.md), [authoring](specs/authoring.md), [multiplayer](specs/multiplayer.md) and [decisions](specs/decisions.md). Planned work is in GitHub [milestones](https://github.com/stevepryde/mycelium-engine/milestones) and issues.
-- `crates/`: the engine's libraries; see [architecture](specs/architecture.md#crates).
-- `bins/`: the `myce` command and the game template it writes.
-- `docs/guide/`: the guides an agent reads to make a game on this engine revision.
-
-```sh
-cargo test --workspace
-```
+- **Implementing or modifying the engine:** Read [AGENTS.md](AGENTS.md) and the [Specification Index & 4-Phase Roadmap](specs/README.md).
+- **Specifications:**
+  - [specs/architecture.md](specs/architecture.md) — Crate DAG, `#![forbid(unsafe_code)]` boundary, Cargo profiles, threading, and performance budgets.
+  - [specs/ecs-and-hot-reload.md](specs/ecs-and-hot-reload.md) — 64 KiB CoW archetype ECS, Pod/Arena components, `cdylib`/`rlib` hot-swap, rollback, 60s rewind, and forks.
+  - [specs/world-and-procgen.md](specs/world-and-procgen.md) — Chunked coordinates, `ProcGen ⊕ Stamps` stack, prefabs, `Lineage`, partitioned `sgl-physics`, and tiled NavMesh.
+  - [specs/rendering-and-media.md](specs/rendering-and-media.md) — SGL3D/SGL2D bridge, floating origin, multi-view `AgentView`, triple-buffered GPU readback, offline PCM audio, and MP4 capture.
+  - [specs/director-and-agent.md](specs/director-and-agent.md) — `mycelium-dev` MCP host, Director Mode (`@pin`/`@zone`, rewind, `#[tune]`), `audit_region`, forks, and autonomous playtesting.
+  - [specs/multiplayer.md](specs/multiplayer.md) — `standalone` / `server` / `client` roles, `sgl-core::prediction`, and chunk-AOI quantized delta replication over `sgl-net`.
+  - [specs/projects-and-export.md](specs/projects-and-export.md) — Game repository layout, `myce` CLI, automated GLB/KTX2/LOD asset daemon, `game.bundle`, and release targets.
+  - [specs/decisions.md](specs/decisions.md) — Durable architectural decisions (`D-1`..`D-28`) and rationale.

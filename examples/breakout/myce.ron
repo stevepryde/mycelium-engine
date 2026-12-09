@@ -1,8 +1,0 @@
-(
-    mcp_port: 7812,
-    roles: {
-        "standalone": (package: "client"),
-        // The client shell in a browser page.
-        "web": (package: "client", browser: true),
-    },
-)

@@ -1,8 +1,0 @@
-(
-    description: "What the `hits` behaviour heard: how many collisions, and the last one's other entity and normal.",
-    fields: (
-        count: (type: Int),
-        other: (type: Entity),
-        normal: (type: Vec2),
-    ),
-)

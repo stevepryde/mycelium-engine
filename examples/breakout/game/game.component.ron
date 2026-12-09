@@ -1,8 +1,0 @@
-(
-    description: "One game of Breakout: score, lives left and phase (`serve`, `play`, `over` or `won`).",
-    fields: (
-        score: (type: Int),
-        lives: (type: Int, default: 3),
-        state: (type: Str, default: "serve"),
-    ),
-)

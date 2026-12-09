@@ -1,5 +1,0 @@
-(
-    description: "Where a ball at `x` should leave this paddle: -1 far left, 0 straight up, 1 far right.",
-    params: (x: (type: Float)),
-    answer: (type: Float, default: 0.0),
-)

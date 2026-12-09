@@ -1,6 +1,0 @@
-(
-    description: "The ball left the court. `side` is who scored.",
-    payload: (
-        side: (type: Str, default: "left"),
-    ),
-)

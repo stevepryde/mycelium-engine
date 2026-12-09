@@ -1,9 +1,0 @@
-(
-    description: "A ball in flight.",
-    fields: (
-        velocity: (type: Vec2),
-        speed: (type: Float, default: 200.0),
-        // Half the size of the court.
-        bounds: (type: Vec2, default: (400.0, 300.0)),
-    ),
-)

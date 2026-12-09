@@ -1,6 +1,0 @@
-# A page that exercises `mycelium-client` in a browser where the example
-# games cannot: mouse and controller bindings, and capture. Laid out as a
-# game repository, so `myce export web` exports it; see ../README.md.
-[workspace]
-members = ["shells/*"]
-resolver = "3"

@@ -1,4 +1,0 @@
-// The exporter packs a game; the probe reads none of it.
-(
-    title: "probe",
-)

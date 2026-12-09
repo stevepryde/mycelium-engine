@@ -1,5 +1,0 @@
-(
-    description: "Keeps score, lives and the phase of play; builds the wall of bricks.",
-    components: (game: ()),
-    behaviours: ["game"],
-)

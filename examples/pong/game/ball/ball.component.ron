@@ -1,8 +1,0 @@
-(
-    description: "The ball's speed now and at each serve, and which way the next serve goes (-1 left, 1 right, 0 either).",
-    fields: (
-        base_speed: (type: Float, default: 380.0),
-        speed: (type: Float, default: 380.0),
-        serve: (type: Int, default: 0),
-    ),
-)

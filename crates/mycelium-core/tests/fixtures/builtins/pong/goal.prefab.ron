@@ -1,9 +1,0 @@
-(
-    description: "A trigger behind a paddle: it reports the ball without stopping it.",
-    components: (
-        transform: (),
-        collider: (size: (8.0, 600.0), trigger: true),
-        goal: (),
-    ),
-    behaviours: ["goal"],
-)

@@ -1,6 +1,0 @@
-(
-    description: "The second play space.",
-    children: [
-        (components: (transform: (position: (480.0, 10.0)), text: (text: "Yard"))),
-    ],
-)

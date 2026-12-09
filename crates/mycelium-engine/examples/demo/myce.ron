@@ -1,9 +1,0 @@
-(
-    mcp_port: 7811,
-    roles: {
-        "standalone": (package: "demo-game"),
-        // The server and its clients agree on a port in their arguments.
-        "server": (package: "demo-server", args: ["--port", "7812"]),
-        "client": (package: "demo-game", args: ["--connect", "127.0.0.1:7812"]),
-    },
-)

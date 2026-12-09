@@ -1,8 +1,0 @@
-// Turn an aim (-1 to 1) into an upward velocity, up to 60 degrees either
-// side of straight up. Up is -y.
-const MAX_ANGLE = 1.0472
-
-fn upward(aim, speed) {
-    let angle = aim * MAX_ANGLE
-    return vec2(angle.sin() * speed, -angle.cos() * speed)
-}

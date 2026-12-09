@@ -1,8 +1,0 @@
-(
-    description: "An invisible trigger behind a paddle. The scene sets its side and position.",
-    components: (
-        transform: (),
-        collider: (size: (20.0, 600.0), trigger: true),
-        goal: (),
-    ),
-)

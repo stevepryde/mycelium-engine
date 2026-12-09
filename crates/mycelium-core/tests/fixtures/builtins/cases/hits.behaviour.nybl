@@ -1,8 +1,0 @@
-components("hits")
-
-pub fn on_collision(me, event) {
-    me.hits.count += 1
-    me.hits.other = event.other
-    me.hits.normal = event.normal
-    return me
-}

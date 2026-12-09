@@ -1,6 +1,0 @@
-(
-    description: "The bat the player steers.",
-    fields: (
-        speed: (type: Float, default: 480.0),
-    ),
-)

@@ -1,7 +1,0 @@
-(
-    description: "The root entity.",
-    components: (
-        session: (),
-    ),
-    behaviours: ["session", "hud"],
-)

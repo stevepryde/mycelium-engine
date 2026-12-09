@@ -1,6 +1,0 @@
-(
-    description: "How an avatar moves. Only the process that moves it needs this.",
-    fields: (
-        speed: (type: Float, default: 120.0),
-    ),
-)

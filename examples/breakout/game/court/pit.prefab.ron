@@ -1,8 +1,0 @@
-(
-    description: "A trigger below the paddle that reports a lost ball.",
-    components: (
-        transform: (),
-        collider: (size: (1000.0, 20.0), trigger: true),
-        pit: (),
-    ),
-)

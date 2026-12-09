@@ -1,7 +1,0 @@
-(
-    description: "The first scene.",
-    children: [
-        // Centres the view on (0, 0).
-        (components: (transform: (), camera: ())),
-    ],
-)

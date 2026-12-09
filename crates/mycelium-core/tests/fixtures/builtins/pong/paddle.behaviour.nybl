@@ -1,6 +1,0 @@
-components("motion", "paddle")
-
-pub fn on_move(me, event) {
-    me.motion.velocity = vec2(0.0, event.direction * me.paddle.speed)
-    return me
-}

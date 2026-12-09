@@ -1,6 +1,0 @@
-(
-    description: "The strip behind a paddle. side is -1 behind the left paddle, 1 behind the right.",
-    fields: (
-        side: (type: Int, default: -1),
-    ),
-)
