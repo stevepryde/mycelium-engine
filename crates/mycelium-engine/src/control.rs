@@ -230,9 +230,18 @@ impl EngineRuntime {
     pub fn poll_control(&mut self, client: &ControlClient) -> ControlDirective {
         while let Some(msg) = client.try_recv() {
             match msg {
-                HostMessage::Welcome
-                | HostMessage::Content { .. }
-                | HostMessage::FilesChanged { .. } => {}
+                HostMessage::Welcome | HostMessage::Content { .. } => {}
+                HostMessage::FilesChanged { paths } => {
+                    for err in self.reload_changed_files(&paths) {
+                        client.send(GameMessage::Diagnostic(WireDiagnostic {
+                            severity: Severity::Error,
+                            message: err,
+                            file: None,
+                            line: None,
+                            column: None,
+                        }));
+                    }
+                }
                 HostMessage::Refused { reason } => {
                     eprintln!("mycelium-engine: dev host refused connection: {reason}");
                     return ControlDirective::Shutdown;

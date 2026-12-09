@@ -5,6 +5,7 @@ extern crate self as mycelium_api;
 
 pub mod builtins;
 pub mod module;
+pub mod spatial;
 pub mod values;
 
 pub use bytemuck;
@@ -29,6 +30,10 @@ pub use module::{
 pub use mycelium_schema::{
     AssetId, BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId,
     PodEntityId, SymbolId,
+};
+pub use spatial::{
+    ChunkVisualMesh, EmptySpatialNavBackend, GroundHit3d, NavAgentProfile, NavIslandSummary,
+    NavQueryBackend, SpatialQueryBackend, WorldPos3d,
 };
 pub use values::SchemaValueType;
 

@@ -10,12 +10,12 @@ workspace = true
 
 [features]
 default = []
-client = []
-render-3d = ["client"]
+client = ["dep:mycelium-render", "dep:winit"]
+render-3d = ["client", "mycelium-render/render-3d"]
 server = []
 dev = ["dep:mycelium-protocol", "dep:tungstenite"]
 dev-hot = ["dev", "dep:mycelium-loader", "mycelium-loader/dev-hot"]
-physics-rigid = []
+physics-rigid = ["mycelium-sim/physics-rigid"]
 
 [dependencies]
 glam.workspace = true
@@ -23,12 +23,16 @@ mycelium-api.workspace = true
 mycelium-ecs.workspace = true
 mycelium-loader = { workspace = true, optional = true }
 mycelium-protocol = { workspace = true, optional = true }
+mycelium-render = { workspace = true, optional = true, default-features = false }
 mycelium-schema.workspace = true
+mycelium-sim.workspace = true
+mycelium-world.workspace = true
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sgl-core.workspace = true
 web-time.workspace = true
+winit = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tungstenite = { workspace = true, optional = true }

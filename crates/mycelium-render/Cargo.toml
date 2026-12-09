@@ -1,0 +1,45 @@
+[package]
+name = "mycelium-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["render-3d"]
+render-3d = ["dep:sgl-3d", "dep:sgl-post-fx"]
+
+[dependencies]
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+mycelium-api.workspace = true
+mycelium-ecs.workspace = true
+mycelium-schema.workspace = true
+pollster.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sgl-2d.workspace = true
+sgl-3d = { workspace = true, optional = true }
+sgl-audio.workspace = true
+sgl-core.workspace = true
+sgl-input.workspace = true
+sgl-post-fx = { workspace = true, optional = true }
+web-time.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+sgl-webgpu.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true
+
+[dev-dependencies]
+mycelium-test-alloc.workspace = true
+tempfile.workspace = true

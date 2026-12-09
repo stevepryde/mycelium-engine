@@ -317,7 +317,7 @@ fn main() -> std::process::ExitCode {
     )?;
     write_file(
         &dir.join("world/regions/start.region.ron"),
-        "(\n    slug: \"start\",\n    chunk: (0, 0, 0),\n    spawns: [\n        (prefab: \"sample_actor\", local_pos: (0.0, 0.0, 0.0)),\n    ],\n)\n",
+        "(\n    slug: \"start\",\n    stamps: [\n        (\n            key: \"spawn_sample\",\n            priority: 0,\n            shape: Box3d(\n                center: (16.0, 0.0, 16.0),\n                half_extents: (4.0, 2.0, 4.0),\n            ),\n            op: SpawnPrefab(\n                prefab: \"sample_actor\",\n            ),\n        ),\n    ],\n)\n",
     )?;
     write_file(&dir.join("world/tuning/.gitkeep"), "")?;
     write_file(&dir.join("shaders/.gitkeep"), "")?;
@@ -415,6 +415,9 @@ fn format_engine_workspace_deps(engine_path: Option<&Path>) -> Result<String, St
     let crates = [
         "mycelium-schema",
         "mycelium-api",
+        "mycelium-world",
+        "mycelium-sim",
+        "mycelium-render",
         "mycelium-loader",
         "mycelium-protocol",
         "mycelium-engine",

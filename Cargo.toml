@@ -23,7 +23,7 @@ mycelium-loader = { path = "crates/mycelium-loader" }
 mycelium-protocol = { path = "crates/mycelium-protocol" }
 mycelium-world = { path = "crates/mycelium-world" }
 mycelium-sim = { path = "crates/mycelium-sim" }
-mycelium-render = { path = "crates/mycelium-render" }
+mycelium-render = { path = "crates/mycelium-render", default-features = false }
 mycelium-director = { path = "crates/mycelium-director" }
 mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-dev = { path = "crates/mycelium-dev" }

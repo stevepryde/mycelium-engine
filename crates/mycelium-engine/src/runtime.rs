@@ -1,11 +1,18 @@
-//! Core `EngineRuntime`, dual-linkage `LogicHolder`, and fixed-step execution (`HOT-1`..`HOT-4`, `ECS-8`).
+//! Core `EngineRuntime`, dual-linkage `LogicHolder`, `WorldManager` + `SimRunner` orchestration,
+//! and live `.ron` / `.wgsl` / `cdylib` hot-reload (`HOT-1`..`HOT-4`, `WORLD-1`..`WORLD-5`, `PG-1`..`PG-4`).
 
-#[cfg(feature = "dev")]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mycelium_api::{LogicVTable, SimRole};
+use mycelium_api::{Camera3d, Component, LogicVTable, SimRole, WorldHost, WorldTransform3d};
 use mycelium_ecs::{MigrationReport, RewindRing, StepOutcome, World};
+use mycelium_schema::ChunkCoord;
+#[cfg(feature = "dev")]
+use mycelium_schema::LineageId;
+use mycelium_sim::SimRunner;
+#[cfg(feature = "dev")]
+use mycelium_world::OriginKind;
+use mycelium_world::WorldManager;
 use serde::{Deserialize, Serialize};
 use sgl_core::time::{CatchUp, FixedClock};
 
@@ -18,6 +25,7 @@ pub struct RuntimeManifest {
     pub tick_hz: u32,
     pub sim_radius: i32,
     pub render_radius: i32,
+    pub canvas: (u32, u32),
     pub world_seed: u64,
 }
 
@@ -27,8 +35,9 @@ impl Default for RuntimeManifest {
             title: "Mycelium Game".to_string(),
             chunk_size: 32,
             tick_hz: 60,
-            sim_radius: 3,
-            render_radius: 5,
+            sim_radius: 2,
+            render_radius: 3,
+            canvas: (1280, 720),
             world_seed: 1,
         }
     }
@@ -120,16 +129,20 @@ impl LogicHolder {
     }
 }
 
-/// Complete engine runtime coordinating `World`, `RewindRing`, `FixedClock`, hot-reload, and forks.
+/// Complete engine runtime coordinating `World`, `WorldManager`, `SimRunner`, `RewindRing`, hot-reload, and forks.
 pub struct EngineRuntime {
     pub manifest: RuntimeManifest,
     pub project_root: PathBuf,
     pub world: World,
+    pub world_manager: WorldManager,
+    pub sim: SimRunner,
     pub rewind: RewindRing,
-    pub clock: FixedClock,
     pub logic: LogicHolder,
     pub paused: bool,
+    pub streaming_enabled: bool,
     pub recorded_inputs: Vec<RecordedInputEdge>,
+    pub dirty_shaders: Vec<String>,
+    pub synced_chunk_visuals: BTreeMap<ChunkCoord, u64>,
     #[cfg(feature = "dev")]
     pub forks: BTreeMap<String, World>,
     #[cfg(feature = "dev")]
@@ -159,6 +172,7 @@ impl EngineRuntime {
         manifest: RuntimeManifest,
     ) -> Result<Self, String> {
         let tick_hz = manifest.tick_hz.max(1);
+        let chunk_size = (manifest.chunk_size.max(8)) as f32;
         let mut world = World::new(manifest.world_seed, tick_hz, role);
         world.set_players(&[0]);
         if cfg!(feature = "dev") {
@@ -166,10 +180,12 @@ impl EngineRuntime {
         }
         world.apply_logic_module(vtable)?;
 
-        let mut rewind = RewindRing::new();
-        if cfg!(feature = "dev") {
-            rewind.record_keyframe(world.snapshot());
-        }
+        let mut world_manager = WorldManager::new(chunk_size, manifest.world_seed);
+        world_manager.set_radii(manifest.sim_radius, manifest.render_radius, 1);
+        world_manager.set_procgen_stages(vtable.procgen_stages.to_vec());
+
+        let has_world_content = load_initial_world_content(&project_root, &mut world_manager)?;
+        let streaming_enabled = !vtable.procgen_stages.is_empty() || has_world_content;
 
         let clock = if role == SimRole::Server {
             FixedClock::with_catch_up(
@@ -182,16 +198,26 @@ impl EngineRuntime {
         } else {
             FixedClock::with_hz(tick_hz as f32)
         };
+        let sim = SimRunner::with_clock(clock);
+
+        let mut rewind = RewindRing::new();
+        if cfg!(feature = "dev") {
+            rewind.record_keyframe(world.snapshot());
+        }
 
         Ok(Self {
             manifest,
             project_root,
             world,
+            world_manager,
+            sim,
             rewind,
-            clock,
             logic: LogicHolder::from_static(vtable),
             paused: false,
+            streaming_enabled,
             recorded_inputs: Vec::new(),
+            dirty_shaders: Vec::new(),
+            synced_chunk_visuals: BTreeMap::new(),
             #[cfg(feature = "dev")]
             forks: BTreeMap::new(),
             #[cfg(feature = "dev")]
@@ -219,15 +245,72 @@ impl EngineRuntime {
         });
     }
 
-    /// Advance the live authoritative world by one fixed step (`HOT-4`, `ECS-8`).
+    /// Primary streaming anchor chunk (active `Camera3d`, Director camera, or `ChunkCoord::ZERO`).
+    #[must_use]
+    pub fn primary_anchor_chunk(&self) -> ChunkCoord {
+        #[cfg(feature = "dev")]
+        if self.director_focus.director_active {
+            return self.director_focus.camera_chunk;
+        }
+        let mut best: Option<(i32, ChunkCoord)> = None;
+        let mut ctx_cam = None;
+        if let (Some(wt_id), Some(cam_id)) = (
+            self.world
+                .components()
+                .id_by_slug(WorldTransform3d::SCHEMA.slug),
+            self.world.components().id_by_slug(Camera3d::SCHEMA.slug),
+        ) {
+            self.world
+                .for_each_read_pages(&[wt_id, cam_id], &[], &mut |_ids, cols| {
+                    let wt_col = cols[0];
+                    let cam_col = cols[1];
+                    let wt_sz = core::mem::size_of::<WorldTransform3d>();
+                    let cam_sz = core::mem::size_of::<Camera3d>();
+                    let rows = wt_col.len() / wt_sz;
+                    for i in 0..rows {
+                        let cam =
+                            Camera3d::read_component_bytes(&cam_col[i * cam_sz..(i + 1) * cam_sz]);
+                        if !cam.active {
+                            continue;
+                        }
+                        let wt = WorldTransform3d::read_component_bytes(
+                            &wt_col[i * wt_sz..(i + 1) * wt_sz],
+                        );
+                        if best.is_none_or(|(p, _)| cam.priority > p) {
+                            best = Some((cam.priority, wt.chunk));
+                        }
+                    }
+                });
+            ctx_cam = best.map(|(_, c)| c);
+        }
+        ctx_cam.unwrap_or(ChunkCoord::ZERO)
+    }
+
+    /// Advance the live authoritative world by one fixed step (`HOT-4`, `ECS-8`, `PHYS-4`, `NAV-3`).
     pub fn step_once(&mut self) -> StepOutcome {
+        if self.streaming_enabled {
+            let anchor = self.primary_anchor_chunk();
+            self.world_manager.update(&mut self.world, &[anchor]);
+        } else {
+            self.world_manager.physics.sync_from_world(&self.world);
+            self.world_manager.nav.sync_dynamic_blockers(&self.world);
+            self.world_manager
+                .hierarchy
+                .update(&self.world, self.world_manager.chunk_size);
+        }
+
         if cfg!(feature = "dev") {
             let cur_tick = self.world.tick();
             if cur_tick.is_multiple_of(self.rewind.keyframe_interval()) {
                 self.rewind.record_keyframe(self.world.snapshot());
             }
             let next_frame = self.world.capture_action_frame(cur_tick + 1);
-            let outcome = self.world.step_transactional();
+            let outcome = self.sim.step_tick(
+                &mut self.world,
+                &self.world_manager,
+                &self.world_manager,
+                true,
+            );
             if matches!(outcome, StepOutcome::Ok { .. }) {
                 self.rewind.record_input(next_frame);
             }
@@ -238,14 +321,17 @@ impl EngineRuntime {
             }
             outcome
         } else {
-            self.world.step();
-            StepOutcome::Ok {
-                tick: self.world.tick(),
-            }
+            self.sim.step_tick(
+                &mut self.world,
+                &self.world_manager,
+                &self.world_manager,
+                false,
+            )
         }
     }
 
-    /// Hot-swap a newly compiled `game-logic` `cdylib` generation and run 3-way schema migration (`HOT-2`, `HOT-3`).
+    /// Hot-swap a newly compiled `game-logic` `cdylib` generation, run 3-way schema migration,
+    /// and invalidate procedural chunks if `procgen_stages` are present (`HOT-2`, `HOT-3`, `PG-4`).
     pub fn swap_logic_dylib(
         &mut self,
         generation: u64,
@@ -253,11 +339,206 @@ impl EngineRuntime {
     ) -> Result<MigrationReport, String> {
         let new_vtable = self.logic.swap_dylib(generation, dylib_path)?;
         let report = self.world.apply_logic_module(new_vtable)?;
+        self.world_manager
+            .set_procgen_stages(new_vtable.procgen_stages.to_vec());
+        if !new_vtable.procgen_stages.is_empty() {
+            self.streaming_enabled = true;
+            for chunk in self.world_manager.resident_chunks() {
+                self.world_manager.queue_chunk(chunk);
+            }
+        }
         if cfg!(feature = "dev") {
-            // Re-anchor rewind ring at the post-migration schema layout so future rewinds match the new schemas.
             self.rewind.clear();
             self.rewind.record_keyframe(self.world.snapshot());
         }
         Ok(report)
     }
+
+    /// Reload changed `.prefab.ron`, `.region.ron`, and `.wgsl` files on disk (`WORLD-4`, `PG-4`, `REN-9`).
+    pub fn reload_changed_files(&mut self, paths: &[String]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for rel in paths {
+            let full = self.project_root.join(rel);
+            if rel.ends_with(".prefab.ron") {
+                match std::fs::read_to_string(&full) {
+                    Ok(text) => {
+                        if let Err(e) = self.world_manager.prefabs.reload_prefab_ron(
+                            rel,
+                            &text,
+                            &mut self.world,
+                            &mut self.world_manager.lineage,
+                        ) {
+                            errors.push(e.to_string());
+                        }
+                    }
+                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                }
+            } else if rel.ends_with(".region.ron") {
+                match std::fs::read_to_string(&full) {
+                    Ok(text) => match self.world_manager.reload_region_ron(rel, &text) {
+                        Ok(_) => self.streaming_enabled = true,
+                        Err(e) => errors.push(e.to_string()),
+                    },
+                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                }
+            } else if rel.ends_with(".wgsl") {
+                self.dirty_shaders.push(rel.clone());
+            }
+        }
+        errors
+    }
+
+    /// Queue newly generated chunk visual meshes and evict unloaded chunks on `RenderBridge` (`REN-4`).
+    #[cfg(all(feature = "client", feature = "render-3d"))]
+    pub fn sync_chunks_to_render_bridge(
+        &mut self,
+        bridge: &mut mycelium_render::RenderBridge,
+    ) -> Result<(), String> {
+        for rel in std::mem::take(&mut self.dirty_shaders) {
+            let full = self.project_root.join(&rel);
+            if let Ok(wgsl) = std::fs::read_to_string(&full) {
+                let asset = mycelium_schema::AssetId(mycelium_schema::fnv1a_64(rel.as_bytes()));
+                let _ = bridge.shaders.register_or_reload_surface_shader(
+                    &mut bridge.scene,
+                    &bridge.device.queue,
+                    asset,
+                    &rel,
+                    &wgsl,
+                );
+            }
+        }
+
+        let resident = self.world_manager.resident_chunks();
+        for &chunk in &resident {
+            let Some(meshes) = self.world_manager.chunk_visuals(chunk) else {
+                continue;
+            };
+            let Some(first) = meshes.first() else {
+                continue;
+            };
+            if self.synced_chunk_visuals.get(&chunk).copied() == Some(first.generation) {
+                continue;
+            }
+            let mat = bridge.chunks.default_material();
+            if let Ok(prepared) = mycelium_render::prepare_chunk_visual_mesh(first, mat) {
+                bridge.chunks.queue(prepared);
+                self.synced_chunk_visuals.insert(chunk, first.generation);
+            }
+        }
+
+        let stale: Vec<ChunkCoord> = self
+            .synced_chunk_visuals
+            .keys()
+            .copied()
+            .filter(|c| !resident.contains(c))
+            .collect();
+        for chunk in stale {
+            self.synced_chunk_visuals.remove(&chunk);
+            let _ = bridge.chunks.evict_chunk(&mut bridge.scene, chunk);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "dev")]
+    #[must_use]
+    pub fn resolve_lineage_info(&self, id: LineageId) -> mycelium_protocol::LineageInfo {
+        match self.world_manager.lineage.origin(id) {
+            None | Some(OriginKind::Dynamic) => mycelium_protocol::LineageInfo::Dynamic,
+            Some(OriginKind::Prefab {
+                file,
+                prefab_slug,
+                key_path,
+            }) => mycelium_protocol::LineageInfo::Prefab {
+                file: file.clone(),
+                prefab_slug: prefab_slug.clone(),
+                key_path: key_path
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            },
+            Some(OriginKind::RegionStamp {
+                file,
+                region_slug,
+                stamp_key,
+                target,
+            }) => mycelium_protocol::LineageInfo::RegionStamp {
+                file: file.clone(),
+                region_slug: region_slug.clone(),
+                stamp_key: stamp_key.clone(),
+                target: target.clone(),
+            },
+            Some(OriginKind::ProcGen {
+                stage_slug,
+                chunk,
+                rule_tag,
+                instance_seed,
+            }) => mycelium_protocol::LineageInfo::ProcGen {
+                stage_slug: stage_slug.clone(),
+                chunk: *chunk,
+                rule_tag: rule_tag.clone(),
+                instance_seed: *instance_seed,
+            },
+        }
+    }
+}
+
+fn load_initial_world_content(
+    project_root: &Path,
+    world_manager: &mut WorldManager,
+) -> Result<bool, String> {
+    let mut loaded_any = false;
+    let prefabs_dir = project_root.join("world/prefabs");
+    if prefabs_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&prefabs_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".prefab.ron"))
+            {
+                let rel = path
+                    .strip_prefix(project_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                world_manager
+                    .prefabs
+                    .load_prefab_ron(&rel, &text)
+                    .map_err(|e| e.to_string())?;
+                loaded_any = true;
+            }
+        }
+    }
+
+    let regions_dir = project_root.join("world/regions");
+    if regions_dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&regions_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".region.ron"))
+            {
+                let rel = path
+                    .strip_prefix(project_root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                world_manager
+                    .reload_region_ron(&rel, &text)
+                    .map_err(|e| e.to_string())?;
+                loaded_any = true;
+            }
+        }
+    }
+    Ok(loaded_any)
 }
