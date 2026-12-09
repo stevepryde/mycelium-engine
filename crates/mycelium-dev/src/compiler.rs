@@ -9,6 +9,7 @@ use std::time::Instant;
 use mycelium_protocol::{ContentFile, Severity, WireDiagnostic};
 use serde::{Deserialize, Serialize};
 
+use crate::assets::{AssetCompiler, AssetIngestSummary};
 use crate::watch::{
     FileStamp, build_content_files, diff_stamps, scan_content_files, scan_rust_files,
 };
@@ -74,6 +75,8 @@ pub struct BuildStatusSnapshot {
     pub last_content_reload_paths: Vec<String>,
     pub runtime_panics: Vec<RuntimePanicRecord>,
     pub runtime_diagnostics: Vec<WireDiagnostic>,
+    #[serde(default)]
+    pub assets: AssetIngestSummary,
 }
 
 #[derive(Default)]
@@ -88,6 +91,7 @@ struct InnerState {
     last_content_reload_paths: Vec<String>,
     runtime_panics: VecDeque<RuntimePanicRecord>,
     runtime_diagnostics: VecDeque<WireDiagnostic>,
+    assets: AssetIngestSummary,
 }
 
 /// Manages file-stamp tracking and `cargo build --profile dev-hot` execution.
@@ -102,6 +106,7 @@ impl Compiler {
     pub fn new(project_root: PathBuf) -> Self {
         let rust_stamps = scan_rust_files(&project_root, &BTreeMap::new());
         let content_stamps = scan_content_files(&project_root, &BTreeMap::new());
+        let assets = AssetCompiler::ingest_all(&project_root).unwrap_or_default();
         Self {
             project_root,
             build_lock: Mutex::new(()),
@@ -109,6 +114,7 @@ impl Compiler {
                 rust_stamps,
                 content_stamps,
                 last_build_ok: true,
+                assets,
                 ..InnerState::default()
             }),
         }
@@ -153,11 +159,19 @@ impl Compiler {
         let next_content = scan_content_files(&self.project_root, &prev_content);
         let changed_content = diff_stamps(&prev_content, &next_content);
         if !changed_content.is_empty() {
+            let assets_updated = changed_content
+                .iter()
+                .any(|p| p.starts_with("assets/"))
+                .then(|| AssetCompiler::ingest_all(&self.project_root).ok())
+                .flatten();
             let content_files = build_content_files(&self.project_root, &changed_content);
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.content_stamps = next_content;
                 st.last_content_reload_paths = changed_content.clone();
+                if let Some(summary) = assets_updated {
+                    st.assets = summary;
+                }
             }
             report.content = Some(ContentSyncResult {
                 paths: changed_content,
@@ -374,6 +388,7 @@ impl Compiler {
             last_content_reload_paths: st.last_content_reload_paths.clone(),
             runtime_panics: st.runtime_panics.iter().cloned().collect(),
             runtime_diagnostics: st.runtime_diagnostics.iter().cloned().collect(),
+            assets: st.assets.clone(),
         }
     }
 

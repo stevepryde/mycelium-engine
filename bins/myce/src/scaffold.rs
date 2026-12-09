@@ -418,6 +418,7 @@ fn format_engine_workspace_deps(engine_path: Option<&Path>) -> Result<String, St
         "mycelium-world",
         "mycelium-sim",
         "mycelium-render",
+        "mycelium-director",
         "mycelium-loader",
         "mycelium-protocol",
         "mycelium-engine",

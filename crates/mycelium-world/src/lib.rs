@@ -1,6 +1,7 @@
 //! Large-world chunk streaming, `ProcGen ⊕ Stamps ⊕ Entities`, prefabs & `Lineage`,
 //! partitioned `sgl-physics`, and tiled NavMesh (`mycelium-world`).
 
+pub mod audit;
 pub mod hierarchy;
 pub mod lineage;
 pub mod navmesh;
@@ -20,6 +21,7 @@ mod region_types;
 pub mod streamer;
 mod streamer_delta;
 
+pub use audit::*;
 pub use hierarchy::{CachedWorldPose, HierarchyTransformCache};
 pub use lineage::{LineageRecord, LineageTable, OriginKind};
 pub use navmesh::{NAV_CELL_SIZE, NavCell, NavMeshWorld, NavPortal, NavTile, bake_chunk_nav_tile};

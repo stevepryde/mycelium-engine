@@ -1,0 +1,401 @@
+//! HUD panel, overlay, rewind scrubber, status pill, and `AgentView` PiP drawing helpers.
+
+use glam::{Vec2, Vec3};
+use mycelium_api::WorldPos3d;
+use mycelium_ecs::{RewindRing, World};
+use sgl_2d::assets::{Handle, Texture};
+use sgl_2d::canvas::camera::WorldUnits;
+use sgl_2d::canvas::draw::{DrawList, Rect, SpriteInstance};
+use sgl_2d::canvas::overlay::Overlay;
+use sgl_2d::canvas::text::{HAlign, TextStyle, VAlign};
+use sgl_2d::ui::{UiFrame, UiInput, UiKey};
+
+use crate::deixis::DeixisState;
+use crate::flycam::DirectorFlycam;
+use crate::hud::StatusBarFlags;
+use crate::rewind_ui::RewindScrubber;
+use crate::tuner::TunerDrawer;
+
+const AMBER_DIRTY: [f32; 4] = [0.98, 0.72, 0.16, 1.0];
+const ERROR_BORDER: [f32; 4] = [0.95, 0.30, 0.25, 1.0];
+const PIN_COLOR: [f32; 4] = [0.30, 0.85, 1.0, 0.95];
+const ZONE_COLOR: [f32; 4] = [0.35, 0.95, 0.55, 0.80];
+
+pub(crate) fn scrubber_y_for(viewport: Vec2) -> f32 {
+    (viewport.y - 54.0).max(56.0)
+}
+
+pub(crate) fn draw_spatial_overlays(
+    flycam: &DirectorFlycam,
+    deixis: &DeixisState,
+    chunk_size: f32,
+    draw_list: &mut DrawList,
+    white_tex: Handle<Texture>,
+    viewport: Vec2,
+) {
+    let pin_overlay = Overlay {
+        white: white_tex,
+        color: PIN_COLOR,
+        z: -10.0,
+        clip: None,
+        units: WorldUnits::default(),
+    };
+    for pin in &deixis.pins {
+        let pos = WorldPos3d::new(pin.chunk, pin.local_pos);
+        if let Some(screen) = flycam.project_world_point(pos, viewport, chunk_size) {
+            pin_overlay.circle(&mut draw_list.screen, screen, 8.0, 16, 2.0);
+            pin_overlay.fill_rect(
+                &mut draw_list.screen,
+                Rect::new(screen.x - 2.0, screen.y - 2.0, 4.0, 4.0),
+            );
+        }
+    }
+
+    let zone_overlay = Overlay {
+        white: white_tex,
+        color: ZONE_COLOR,
+        z: -11.0,
+        clip: None,
+        units: WorldUnits::default(),
+    };
+    for zone in &deixis.zones {
+        let center = WorldPos3d::new(zone.center_chunk, zone.center_local);
+        let h = zone.half_extents;
+        let corners = [
+            Vec3::new(-h.x, -h.y, -h.z),
+            Vec3::new(h.x, -h.y, -h.z),
+            Vec3::new(h.x, -h.y, h.z),
+            Vec3::new(-h.x, -h.y, h.z),
+            Vec3::new(-h.x, h.y, -h.z),
+            Vec3::new(h.x, h.y, -h.z),
+            Vec3::new(h.x, h.y, h.z),
+            Vec3::new(-h.x, h.y, h.z),
+        ];
+        let mut proj = [None; 8];
+        for (i, &off) in corners.iter().enumerate() {
+            proj[i] = flycam.project_world_point(
+                center.add_offset(off, chunk_size),
+                viewport,
+                chunk_size,
+            );
+        }
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, b) in EDGES {
+            if let (Some(pa), Some(pb)) = (proj[a], proj[b]) {
+                zone_overlay.line(&mut draw_list.screen, pa, pb, 1.5);
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_pin_labels(
+    frame: &mut UiFrame<'_>,
+    flycam: &DirectorFlycam,
+    deixis: &mut DeixisState,
+    chunk_size: f32,
+    ui_input: &UiInput,
+    viewport: Vec2,
+) {
+    let style = TextStyle::new(12.0, [0.91, 0.93, 0.96, 1.0]);
+    for i in 0..deixis.pins.len() {
+        let (name, chunk, local_pos) = {
+            let pin = &deixis.pins[i];
+            (pin.name.clone(), pin.chunk, pin.local_pos)
+        };
+        let pos = WorldPos3d::new(chunk, local_pos);
+        let Some(screen) = flycam.project_world_point(pos, viewport, chunk_size) else {
+            continue;
+        };
+        let badge = Rect::new(screen.x + 10.0, screen.y - 10.0, 110.0, 20.0);
+        if deixis.renaming_pin.as_deref() == Some(name.as_str()) {
+            let mut draft = std::mem::take(&mut deixis.rename_draft);
+            frame.line_edit("pin_rename", badge, &mut draft, 48, 12.0);
+            deixis.rename_draft = draft;
+            if ui_input.keys.contains(&UiKey::Enter) {
+                let target = deixis.rename_draft.clone();
+                if deixis.rename_pin(&name, &target).is_ok() {
+                    deixis.renaming_pin = None;
+                }
+            } else if ui_input.keys.contains(&UiKey::Escape) {
+                deixis.renaming_pin = None;
+            }
+        } else {
+            frame.rounded_rect(badge, 4.0, [0.10, 0.12, 0.15, 0.88], 1.0, PIN_COLOR);
+            frame.label(badge, &name, &style, HAlign::Center, VAlign::Center);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_toolbar(
+    frame: &mut UiFrame<'_>,
+    flycam: &DirectorFlycam,
+    deixis: &mut DeixisState,
+    tuner: &mut TunerDrawer,
+    paused: &mut bool,
+    show_agent_pip: &mut bool,
+    viewport: Vec2,
+    status: StatusBarFlags,
+) {
+    let bar = Rect::new(8.0, 8.0, (viewport.x - 16.0).max(240.0), 32.0);
+    frame.panel(bar);
+    let style = TextStyle::new(13.0, [0.91, 0.93, 0.96, 1.0]);
+
+    let mut x = bar.min.x + 8.0;
+    let y = bar.min.y + 4.0;
+    let h = 24.0;
+
+    frame.rounded_rect(
+        Rect::new(x, y, 86.0, h),
+        4.0,
+        [0.18, 0.30, 0.45, 1.0],
+        1.0,
+        [0.45, 0.76, 1.0, 1.0],
+    );
+    frame.label(
+        Rect::new(x, y, 86.0, h),
+        "DIRECTOR",
+        &style,
+        HAlign::Center,
+        VAlign::Center,
+    );
+    x += 94.0;
+
+    let speed_txt = format!("{:.1} m/s", flycam.base_speed);
+    frame.label(
+        Rect::new(x, y, 78.0, h),
+        &speed_txt,
+        &style,
+        HAlign::Left,
+        VAlign::Center,
+    );
+    x += 82.0;
+
+    let pause_label = if *paused || status.paused {
+        "Resume"
+    } else {
+        "Pause"
+    };
+    if frame.toggle_button(
+        "dir_pause",
+        Rect::new(x, y, 68.0, h),
+        pause_label,
+        13.0,
+        *paused || status.paused,
+    ) {
+        *paused = !*paused;
+    }
+    x += 74.0;
+
+    let pins_label = format!("Clear Pins ({})", deixis.pins.len());
+    if frame.button(
+        "dir_clear_pins",
+        Rect::new(x, y, 108.0, h),
+        &pins_label,
+        12.0,
+    ) {
+        deixis.clear_pins();
+    }
+    x += 114.0;
+
+    let zones_label = format!("Clear Zones ({})", deixis.zones.len());
+    if frame.button(
+        "dir_clear_zones",
+        Rect::new(x, y, 114.0, h),
+        &zones_label,
+        12.0,
+    ) {
+        deixis.clear_zones();
+    }
+    x += 120.0;
+
+    if frame.toggle_button(
+        "dir_tuners",
+        Rect::new(x, y, 92.0, h),
+        "Tuners [F2]",
+        12.0,
+        tuner.open,
+    ) {
+        tuner.open = !tuner.open;
+    }
+    x += 98.0;
+
+    if frame.toggle_button(
+        "dir_pip",
+        Rect::new(x, y, 88.0, h),
+        "Agent PiP",
+        12.0,
+        *show_agent_pip,
+    ) {
+        *show_agent_pip = !*show_agent_pip;
+    }
+
+    if status.compile_errors > 0 {
+        let err_rect = Rect::new((bar.max.x - 130.0).max(x + 94.0), y, 122.0, h);
+        frame.rounded_rect(err_rect, 4.0, [0.35, 0.10, 0.10, 1.0], 1.0, ERROR_BORDER);
+        let err_txt = format!("{} err", status.compile_errors);
+        frame.label(err_rect, &err_txt, &style, HAlign::Center, VAlign::Center);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_rewind_scrubber(
+    frame: &mut UiFrame<'_>,
+    rewind: &mut RewindScrubber,
+    scrubber_dragging: &mut bool,
+    ui_input: &UiInput,
+    viewport: Vec2,
+    y: f32,
+    world: &mut World,
+    ring: &RewindRing,
+) {
+    rewind.sync_range(ring);
+    let bar = Rect::new(8.0, y, (viewport.x - 16.0).max(240.0), 44.0);
+    frame.panel(bar);
+
+    let earliest = rewind.earliest_tick;
+    let latest = rewind.latest_tick.max(earliest);
+    let shown_tick = rewind.scrubbed_tick.unwrap_or(latest);
+
+    let btn_y = bar.min.y + 10.0;
+    let btn_h = 24.0;
+    let left_w = 180.0;
+    let right_w = 216.0;
+
+    let tick_lbl = format!("T:{shown_tick} [{earliest}..{latest}]");
+    let style = TextStyle::new(12.0, [0.91, 0.93, 0.96, 1.0]);
+    frame.label(
+        Rect::new(bar.min.x + 8.0, btn_y, left_w, btn_h),
+        &tick_lbl,
+        &style,
+        HAlign::Left,
+        VAlign::Center,
+    );
+
+    let track_x = bar.min.x + left_w + 14.0;
+    let track_w = (bar.size().x - left_w - right_w - 28.0).max(60.0);
+    let track = Rect::new(track_x, bar.min.y + 14.0, track_w, 16.0);
+    frame.rounded_rect(
+        track,
+        4.0,
+        [0.07, 0.09, 0.12, 1.0],
+        1.0,
+        [0.25, 0.30, 0.36, 1.0],
+    );
+
+    let span = latest.saturating_sub(earliest);
+    let ratio = if span == 0 {
+        1.0
+    } else {
+        ((shown_tick.saturating_sub(earliest)) as f32 / span as f32).clamp(0.0, 1.0)
+    };
+    let thumb_x = track.min.x + ratio * (track.size().x - 10.0).max(0.0);
+    let thumb = Rect::new(thumb_x, track.min.y - 2.0, 10.0, 20.0);
+    let thumb_color = if rewind.is_rewound() {
+        AMBER_DIRTY
+    } else {
+        [0.45, 0.76, 1.0, 1.0]
+    };
+    frame.rect(thumb, thumb_color);
+
+    if ui_input.mouse_pressed && frame.hovered(&track) {
+        *scrubber_dragging = true;
+    }
+    if !ui_input.mouse_down {
+        *scrubber_dragging = false;
+    }
+    if *scrubber_dragging && span > 0 {
+        let norm = ((ui_input.mouse_pos.x - track.min.x) / track.size().x.max(1.0)).clamp(0.0, 1.0);
+        let target = earliest + (norm * span as f32).round() as u64;
+        let _ = rewind.scrub_to(target, world, ring);
+    }
+
+    let mut rx = track.max.x + 10.0;
+    if frame.button("rw_in", Rect::new(rx, btn_y, 34.0, btn_h), "In", 12.0) {
+        rewind.set_mark_in(shown_tick);
+    }
+    rx += 38.0;
+    if frame.button("rw_out", Rect::new(rx, btn_y, 40.0, btn_h), "Out", 12.0) {
+        rewind.set_mark_out(shown_tick);
+    }
+    rx += 44.0;
+    if frame.button(
+        "rw_clip",
+        Rect::new(rx, btn_y, 64.0, btn_h),
+        "Bookmark",
+        12.0,
+    ) {
+        let _ = rewind.bookmark_marked_clip(None);
+    }
+    rx += 68.0;
+    if frame.button("rw_live", Rect::new(rx, btn_y, 50.0, btn_h), "Live", 12.0) {
+        let _ = rewind.resume_live(world, ring);
+    }
+}
+
+pub(crate) fn draw_status_pill(frame: &mut UiFrame<'_>, viewport: Vec2, status: StatusBarFlags) {
+    let mut parts = Vec::new();
+    if status.paused {
+        parts.push("PAUSED".to_string());
+    }
+    if status.rewound {
+        parts.push("REWIND".to_string());
+    }
+    if status.input_locked {
+        parts.push("INPUT LOCKED".to_string());
+    }
+    if status.compile_errors > 0 {
+        parts.push(format!("{} COMPILE ERROR(S)", status.compile_errors));
+    }
+    let text = parts.join(" | ");
+    let text_w = frame.measure_text(&text, 12.0).x;
+    let w = (text_w + 24.0).clamp(96.0, (viewport.x - 16.0).max(96.0));
+    let h = 24.0;
+    let pill = Rect::new(
+        (viewport.x - w) * 0.5,
+        (viewport.y - h - 10.0).max(4.0),
+        w,
+        h,
+    );
+    let border = if status.compile_errors > 0 {
+        ERROR_BORDER
+    } else if status.rewound || status.input_locked {
+        AMBER_DIRTY
+    } else {
+        [0.45, 0.76, 1.0, 0.85]
+    };
+    frame.rounded_rect(pill, 12.0, [0.10, 0.12, 0.15, 0.88], 1.0, border);
+    let style = TextStyle::new(12.0, [0.94, 0.96, 0.98, 1.0]);
+    frame.label(pill, &text, &style, HAlign::Center, VAlign::Center);
+}
+
+pub(crate) fn draw_agent_pip(
+    frame: &mut UiFrame<'_>,
+    pip_rect: Rect,
+    tex: Option<Handle<Texture>>,
+) {
+    frame.panel(pip_rect);
+    if let Some(handle) = tex {
+        let mut inst = SpriteInstance::new(handle, pip_rect.min + pip_rect.size() * 0.5);
+        inst.scale = pip_rect.size();
+        frame.sprite(inst);
+    }
+    frame.border(pip_rect, 2.0, [0.45, 0.76, 1.0, 1.0]);
+    let tag = Rect::new(pip_rect.min.x + 4.0, pip_rect.min.y + 4.0, 92.0, 18.0);
+    frame.rounded_rect(tag, 3.0, [0.08, 0.10, 0.14, 0.85], 0.0, [0.0; 4]);
+    let style = TextStyle::new(11.0, [0.91, 0.93, 0.96, 1.0]);
+    frame.label(tag, "AgentView", &style, HAlign::Center, VAlign::Center);
+}

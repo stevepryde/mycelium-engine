@@ -1,0 +1,502 @@
+//! Lazy offscreen/pip `AgentView`, `observe_view`, and single-pass multi-view bridge (`REN-11`, `CAP-1`..`CAP-3`).
+
+use mycelium_api::SpatialQueryBackend;
+use mycelium_ecs::World;
+
+pub use crate::agent_camera::{
+    AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset, PickedPixel,
+    pick_pixel,
+};
+use crate::bridge::RenderBridge;
+use crate::readback::{OffscreenTarget, map_read_buffer};
+use crate::staging_ring::TripleStagingRing;
+
+pub(crate) struct AgentViewState {
+    pub(crate) view: sgl_3d::View,
+    pub(crate) settings: sgl_3d::settings::Settings,
+    pub(crate) target: OffscreenTarget,
+    pub(crate) staging_ring: TripleStagingRing,
+    pub(crate) active: bool,
+    pub(crate) pose: AgentCameraPose,
+    pub(crate) frame_counter: u64,
+}
+
+impl AgentViewState {
+    pub(crate) fn new(
+        renderer_3d: &sgl_3d::Renderer,
+        device: &crate::device::RenderDevice,
+        width: u32,
+        height: u32,
+        pose: AgentCameraPose,
+        active: bool,
+    ) -> Result<Self, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        let settings = sgl_3d::settings::Settings {
+            antialiasing: sgl_3d::settings::Antialiasing::Smaa,
+            shadow_quality: sgl_3d::settings::ShadowQuality::Low,
+            ..Default::default()
+        };
+        let view = sgl_3d::View::new(
+            renderer_3d,
+            &device.device,
+            &device.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            [w, h],
+            1.0,
+            &settings,
+        )
+        .map_err(|err| format!("failed to create AgentView: {err}"))?;
+        let target = OffscreenTarget::new(device, w, h);
+        let staging_ring = TripleStagingRing::new(&device.device, w, h);
+        Ok(Self {
+            view,
+            settings,
+            target,
+            staging_ring,
+            active,
+            pose,
+            frame_counter: 0,
+        })
+    }
+
+    fn ensure_size(
+        &mut self,
+        device: &crate::device::RenderDevice,
+        width: u32,
+        height: u32,
+        aa: sgl_3d::settings::Antialiasing,
+    ) {
+        let (w, h) = (width.max(1), height.max(1));
+        self.settings.antialiasing = aa;
+        if self.target.width != w || self.target.height != h {
+            self.target = OffscreenTarget::new(device, w, h);
+        }
+        if self.active {
+            self.staging_ring.resize(&device.device, w, h);
+        }
+        self.view
+            .resize(&device.device, [w, h], 1.0, &self.settings);
+    }
+}
+
+impl RenderBridge {
+    /// Whether `AgentView` is currently active in windowed/multi-view rendering (`REN-11`).
+    #[must_use]
+    pub fn agent_view_active(&self) -> bool {
+        self.agent_view.as_ref().is_some_and(|av| av.active)
+    }
+
+    /// Lazily allocate or update `AgentView` state and its active flag for multi-view frames (`REN-11`).
+    pub fn set_agent_view_active(
+        &mut self,
+        active: bool,
+        pose: AgentCameraPose,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let (w, h) = (width.max(1), height.max(1));
+        if self.agent_view.is_none() {
+            if !active {
+                return Ok(());
+            }
+            self.agent_view = Some(AgentViewState::new(
+                &self.renderer_3d,
+                &self.device,
+                w,
+                h,
+                pose,
+                true,
+            )?);
+            return Ok(());
+        }
+        let av = self.agent_view.as_mut().expect("checked");
+        av.active = active;
+        av.pose = pose;
+        av.ensure_size(&self.device, w, h, sgl_3d::settings::Antialiasing::Smaa);
+        Ok(())
+    }
+
+    /// Update `AgentView` pose if lazily created.
+    pub fn set_agent_view_pose(&mut self, pose: AgentCameraPose) {
+        if let Some(av) = &mut self.agent_view {
+            av.pose = pose;
+        }
+    }
+
+    /// Release `AgentView` GPU targets and staging ring when idle (`REN-11`).
+    pub fn release_agent_view(&mut self) {
+        self.agent_view = None;
+    }
+
+    /// Poll any completed non-blocking frames from `AgentView`'s [`TripleStagingRing`] (`CAP-1`).
+    pub fn poll_agent_view_captures(&mut self) -> Vec<(u64, Vec<u8>)> {
+        let Some(av) = &mut self.agent_view else {
+            return Vec::new();
+        };
+        av.staging_ring.poll_completed(&self.device.device)
+    }
+
+    /// Total `wgpu::Buffer` allocations performed by `AgentView`'s staging ring (`CAP-1`).
+    #[must_use]
+    pub fn agent_view_staging_allocations(&self) -> Option<u64> {
+        self.agent_view
+            .as_ref()
+            .map(|av| av.staging_ring.allocations())
+    }
+
+    /// Render `PrimaryView` to offscreen AND, if `agent_view_active()`, render `AgentView` in the
+    /// exact same single `Renderer::render` pass and enqueue a staging-ring copy (`REN-11`, `CAP-1`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_primary_and_agent_offscreen(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) -> Result<(Vec<u8>, Option<u64>), String> {
+        pollster::block_on(
+            self.render_primary_and_agent_offscreen_async(world, width, height, alpha),
+        )
+    }
+
+    /// Async counterpart to [`Self::render_primary_and_agent_offscreen`].
+    pub async fn render_primary_and_agent_offscreen_async(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+        alpha: f32,
+    ) -> Result<(Vec<u8>, Option<u64>), String> {
+        let (w, h) = (width.max(1), height.max(1));
+        self.audio.sync_from_world(world, &self.origin);
+        if self
+            .offscreen
+            .as_ref()
+            .is_none_or(|o| o.width != w || o.height != h)
+        {
+            self.offscreen = Some(OffscreenTarget::new(&self.device, w, h));
+        }
+
+        let target_tex = self.offscreen.as_ref().expect("allocated").texture.clone();
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let agent_frame_id =
+            render_3d_multiview_pass(self, world, alpha, w, h, 1.0, &target_view, true)?;
+
+        let target = self.offscreen.as_ref().expect("allocated");
+        map_read_buffer(&self.device.device, &target.readback_buf).await?;
+        let mapped = target
+            .readback_buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|err| format!("failed to map offscreen buffer: {err}"))?;
+        let row_bytes = (w * 4) as usize;
+        let mut pixels = Vec::with_capacity(row_bytes * h as usize);
+        for row in 0..h as usize {
+            let start = row * target.padded_bytes_per_row as usize;
+            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        target.readback_buf.unmap();
+        Ok((pixels, agent_frame_id))
+    }
+
+    /// Render an offscreen `AgentView` observation returning PNG-encoded channels (`AGT-7`, `REN-11`, `CAP-2`, `CAP-3`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_view(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+    ) -> Result<ObserveOutput, String> {
+        pollster::block_on(
+            self.observe_view_async(world, spatial, pose, preset, width, height, channels, pins),
+        )
+    }
+
+    /// Async counterpart to [`Self::observe_view`], portable across native and `wasm32`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_view_async(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+    ) -> Result<ObserveOutput, String> {
+        crate::agent_observe::run_observe_view(
+            self, world, spatial, pose, preset, width, height, channels, pins,
+        )
+        .await
+    }
+
+    pub(crate) async fn render_single_agent_rgba8_async(
+        &mut self,
+        world: &World,
+        pose: &AgentCameraPose,
+        width: u32,
+        height: u32,
+        aa: sgl_3d::settings::Antialiasing,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        let cam = pose.to_sgl_camera(
+            self.origin.render_origin_chunk,
+            self.origin.chunk_size,
+            w as f32 / h as f32,
+        );
+        let input = self.extractor.extract_for_secondary_camera(
+            world,
+            &mut self.scene,
+            &self.device.device,
+            &self.device.queue,
+            &self.origin,
+            &self.interpolator,
+            1.0,
+            cam,
+            self.elapsed_seconds,
+            self.frame_time_ms,
+        )?;
+        let av = self.agent_view.as_mut().expect("agent_view initialized");
+        av.ensure_size(&self.device, w, h, aa);
+        let mut encoder =
+            self.device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("mycelium agent_view observe"),
+                });
+        // Omit `finish_frame` so `primary_view` keeps its `scene.last_finished()` match and TAA history.
+        self.renderer_3d.render(
+            &self.device.device,
+            &self.device.queue,
+            &mut encoder,
+            &mut self.scene,
+            &mut [sgl_3d::ViewFrame {
+                view: &mut av.view,
+                input: &input,
+                settings: &av.settings,
+                output: sgl_3d::ViewOutput::Texture(&av.target.view),
+                timing: None,
+            }],
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &av.target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &av.target.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(av.target.padded_bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.device.queue.submit(Some(encoder.finish()));
+
+        map_read_buffer(&self.device.device, &av.target.readback_buf).await?;
+        let mapped = av
+            .target
+            .readback_buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|err| format!("failed to map AgentView buffer: {err}"))?;
+        let row_bytes = (w * 4) as usize;
+        let mut pixels = Vec::with_capacity(row_bytes * h as usize);
+        for row in 0..h as usize {
+            let start = row * av.target.padded_bytes_per_row as usize;
+            pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        av.target.readback_buf.unmap();
+        Ok(pixels)
+    }
+}
+
+/// Shared single-pass `[PrimaryView]` or `[PrimaryView, AgentView]` renderer used by both
+/// `render_surface_frame` and `render_primary_and_agent_offscreen_async` (`REN-11`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_3d_surface_pass(
+    bridge: &mut RenderBridge,
+    world: &World,
+    alpha: f32,
+    width: u32,
+    height: u32,
+    device_scale: f32,
+    frame_view: &wgpu::TextureView,
+) -> Result<(), String> {
+    let _ = render_3d_multiview_pass(
+        bridge,
+        world,
+        alpha,
+        width,
+        height,
+        device_scale,
+        frame_view,
+        false,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_3d_multiview_pass(
+    bridge: &mut RenderBridge,
+    world: &World,
+    alpha: f32,
+    width: u32,
+    height: u32,
+    device_scale: f32,
+    primary_output_view: &wgpu::TextureView,
+    copy_offscreen_primary: bool,
+) -> Result<Option<u64>, String> {
+    bridge.sync_3d_world(world)?;
+    let primary_input = bridge.extractor.extract(
+        world,
+        &mut bridge.scene,
+        &bridge.device.device,
+        &bridge.device.queue,
+        &bridge.origin,
+        &bridge.interpolator,
+        alpha,
+        [width, height],
+        bridge.elapsed_seconds,
+        bridge.frame_time_ms,
+    )?;
+    bridge.primary_view.resize(
+        &bridge.device.device,
+        [width, height],
+        device_scale,
+        &bridge.settings_3d,
+    );
+
+    let agent_input = if bridge.agent_view_active() {
+        let av = bridge.agent_view.as_mut().expect("active");
+        let aspect = (av.target.width.max(1) as f32) / (av.target.height.max(1) as f32);
+        let cam = av.pose.to_sgl_camera(
+            bridge.origin.render_origin_chunk,
+            bridge.origin.chunk_size,
+            aspect,
+        );
+        av.view.resize(
+            &bridge.device.device,
+            [av.target.width, av.target.height],
+            1.0,
+            &av.settings,
+        );
+        Some(bridge.extractor.extract_for_secondary_camera(
+            world,
+            &mut bridge.scene,
+            &bridge.device.device,
+            &bridge.device.queue,
+            &bridge.origin,
+            &bridge.interpolator,
+            alpha,
+            cam,
+            bridge.elapsed_seconds,
+            bridge.frame_time_ms,
+        )?)
+    } else {
+        None
+    };
+
+    let mut encoder =
+        bridge
+            .device
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mycelium multiview frame"),
+            });
+    let mut agent_frame_id = None;
+    if let (Some(av), Some(a_input)) = (&mut bridge.agent_view, &agent_input) {
+        bridge.renderer_3d.render(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut encoder,
+            &mut bridge.scene,
+            &mut [
+                sgl_3d::ViewFrame {
+                    view: &mut bridge.primary_view,
+                    input: &primary_input,
+                    settings: &bridge.settings_3d,
+                    output: sgl_3d::ViewOutput::Texture(primary_output_view),
+                    timing: None,
+                },
+                sgl_3d::ViewFrame {
+                    view: &mut av.view,
+                    input: a_input,
+                    settings: &av.settings,
+                    output: sgl_3d::ViewOutput::Texture(&av.target.view),
+                    timing: None,
+                },
+            ],
+        );
+        av.frame_counter += 1;
+        if av
+            .staging_ring
+            .encode_frame_copy(&mut encoder, &av.target.texture, av.frame_counter)
+            .is_some()
+        {
+            agent_frame_id = Some(av.frame_counter);
+        }
+    } else {
+        bridge.renderer_3d.render(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut encoder,
+            &mut bridge.scene,
+            &mut [sgl_3d::ViewFrame {
+                view: &mut bridge.primary_view,
+                input: &primary_input,
+                settings: &bridge.settings_3d,
+                output: sgl_3d::ViewOutput::Texture(primary_output_view),
+                timing: None,
+            }],
+        );
+    }
+
+    if copy_offscreen_primary && let Some(target) = &bridge.offscreen {
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &target.readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(target.padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    bridge.device.queue.submit(Some(encoder.finish()));
+    bridge.renderer_3d.finish_frame(&mut bridge.scene);
+    if let Some(av) = &mut bridge.agent_view {
+        av.staging_ring.kick_async_maps();
+    }
+    Ok(agent_frame_id)
+}

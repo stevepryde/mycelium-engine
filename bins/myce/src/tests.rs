@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use mycelium_protocol::EngineConfig;
 
-use crate::check::find_forbidden_crate_in_tree;
+use crate::check::{
+    AuditOptions, find_forbidden_crate_in_tree, parse_audit_args, validate_project_assets,
+};
 use crate::scaffold::{ScaffoldOptions, scaffold_project};
 
 #[test]
@@ -124,4 +126,34 @@ game-logic v0.1.0
 └── wgpu v30.0.1
 ";
     assert_eq!(find_forbidden_crate_in_tree(dirty_wgpu), Some("wgpu"));
+}
+
+#[test]
+fn audit_args_parser_validates_region_and_chunks() {
+    assert_eq!(
+        parse_audit_args(&["--region".into(), "start".into()]).unwrap(),
+        AuditOptions {
+            region: Some("start".into()),
+            chunks: None,
+        }
+    );
+    assert_eq!(
+        parse_audit_args(&["--chunks=-1,0,-2..2,3,4".into()]).unwrap(),
+        AuditOptions {
+            region: None,
+            chunks: Some("-1,0,-2..2,3,4".into()),
+        }
+    );
+    assert!(parse_audit_args(&["--chunks".into(), "2,0,0..1,0,0".into()]).is_err());
+    assert!(parse_audit_args(&["--unknown".into()]).is_err());
+}
+
+#[test]
+fn check_fails_when_assets_contain_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::write(root.join("assets/broken.glb"), b"corrupt-glb").unwrap();
+    let err = validate_project_assets(root).unwrap_err();
+    assert!(err.contains("assets/broken.glb"));
 }

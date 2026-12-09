@@ -151,6 +151,14 @@ pub struct EngineRuntime {
     pub director_focus: mycelium_protocol::DirectorFocusState,
     #[cfg(feature = "dev")]
     pub presented_tuners: Vec<String>,
+    #[cfg(feature = "dev")]
+    pub tuner_drawer: mycelium_director::TunerDrawer,
+    #[cfg(feature = "dev")]
+    pub clip_counter: u64,
+    #[cfg(all(feature = "dev", feature = "render-3d"))]
+    pub last_agent_pose: Option<mycelium_render::AgentCameraPose>,
+    #[cfg(all(feature = "dev", feature = "client", not(target_arch = "wasm32")))]
+    pub headless_render: Option<mycelium_render::RenderBridge>,
 }
 
 impl EngineRuntime {
@@ -230,6 +238,14 @@ impl EngineRuntime {
             },
             #[cfg(feature = "dev")]
             presented_tuners: Vec::new(),
+            #[cfg(feature = "dev")]
+            tuner_drawer: mycelium_director::TunerDrawer::default(),
+            #[cfg(feature = "dev")]
+            clip_counter: 1,
+            #[cfg(all(feature = "dev", feature = "render-3d"))]
+            last_agent_pose: None,
+            #[cfg(all(feature = "dev", feature = "client", not(target_arch = "wasm32")))]
+            headless_render: None,
         })
     }
 

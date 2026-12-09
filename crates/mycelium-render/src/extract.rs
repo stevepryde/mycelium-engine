@@ -1,6 +1,6 @@
 //! Zero-steady-state-allocation ECS -> `sgl_3d::Scene` + `FrameInput` extractor (`REN-5`..`REN-7`, `REN-10`).
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use mycelium_api::{
     Camera3d, Component, DirectionalLight3d, Environment3d, Mesh3d, PointSpotLight3d, WorldHost,
     WorldTransform3d,
@@ -9,13 +9,12 @@ use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId};
 use rustc_hash::FxHashMap;
 use sgl_3d::{
-    BloomParameters, Exposure, Fog, FrameEnvironment, FrameInput, HemisphereLight, InstanceId,
-    InstanceState, MaterialOverride, Mobility, ModelId, Scene, ShaderId, Sky,
+    FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Scene, ShaderId,
 };
 
 use crate::lighting::{
-    TrackedLight, extract_directional_lights, extract_environment, extract_primary_camera,
-    sync_dynamic_gi_cascades, sync_point_spot_lights,
+    TrackedLight, build_frame_input, extract_environment, extract_primary_camera,
+    material_override_for, sync_dynamic_gi_cascades, sync_point_spot_lights,
 };
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
 use crate::primitives::BuiltinPrimitiveModels;
@@ -177,6 +176,103 @@ impl SceneExtractor {
         elapsed_seconds: f64,
         frame_time_ms: f32,
     ) -> Result<FrameInput, String> {
+        self.sync_world_entities_and_lights(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            interpolator,
+            alpha,
+        )?;
+
+        let (camera, cam_vis_mask, mut cam_cut) = extract_primary_camera(
+            world,
+            self.comp_ids.camera,
+            self.comp_ids.world_transform,
+            origin,
+            interpolator,
+            viewport_size,
+            &mut self.last_camera_pos,
+        );
+        if self.pending_camera_cut {
+            cam_cut = true;
+            self.pending_camera_cut = false;
+        }
+
+        let env = extract_environment(world, self.comp_ids.environment);
+        sync_dynamic_gi_cascades(
+            scene,
+            device,
+            camera.eye,
+            env.dynamic_gi,
+            &mut self.last_ddgi_enabled,
+            &mut self.last_ddgi_center,
+        );
+
+        Ok(build_frame_input(
+            world,
+            self.comp_ids.dir_light,
+            self.comp_ids.world_transform,
+            camera,
+            cam_vis_mask,
+            cam_cut,
+            elapsed_seconds,
+            frame_time_ms,
+            &env,
+        ))
+    }
+
+    /// Sync ECS meshes/lights into `scene` and build a `FrameInput` for a secondary `AgentView`
+    /// camera without mutating primary-camera cut tracking or DDGI cascades (`REN-11`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_for_secondary_camera(
+        &mut self,
+        world: &World,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origin: &FloatingOriginTracker,
+        interpolator: &PoseInterpolator,
+        alpha: f32,
+        camera: sgl_3d::Camera,
+        elapsed_seconds: f64,
+        frame_time_ms: f32,
+    ) -> Result<FrameInput, String> {
+        self.sync_world_entities_and_lights(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            interpolator,
+            alpha,
+        )?;
+        let env = extract_environment(world, self.comp_ids.environment);
+        Ok(build_frame_input(
+            world,
+            self.comp_ids.dir_light,
+            self.comp_ids.world_transform,
+            camera,
+            0,
+            true,
+            elapsed_seconds,
+            frame_time_ms,
+            &env,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_world_entities_and_lights(
+        &mut self,
+        world: &World,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origin: &FloatingOriginTracker,
+        interpolator: &PoseInterpolator,
+        alpha: f32,
+    ) -> Result<(), String> {
         self.resolve_component_ids(world);
         if world.tick() != self.last_world_tick {
             self.last_world_tick = world.tick();
@@ -210,66 +306,7 @@ impl SceneExtractor {
             &mut self.tracked_lights,
             &mut self.stale_entities,
             self.seen_mark,
-        )?;
-
-        let (camera, cam_vis_mask, mut cam_cut) = extract_primary_camera(
-            world,
-            self.comp_ids.camera,
-            self.comp_ids.world_transform,
-            origin,
-            interpolator,
-            viewport_size,
-            &mut self.last_camera_pos,
-        );
-        if self.pending_camera_cut {
-            cam_cut = true;
-            self.pending_camera_cut = false;
-        }
-
-        let env = extract_environment(world, self.comp_ids.environment);
-        sync_dynamic_gi_cascades(
-            scene,
-            device,
-            camera.eye,
-            env.dynamic_gi,
-            &mut self.last_ddgi_enabled,
-            &mut self.last_ddgi_center,
-        );
-
-        let mut input = FrameInput::new(camera);
-        input.camera_cut = cam_cut;
-        input.elapsed_seconds = elapsed_seconds;
-        input.frame_time_ms = frame_time_ms;
-        input.visibility_mask = cam_vis_mask;
-        input.directional_lights = extract_directional_lights(
-            world,
-            self.comp_ids.dir_light,
-            self.comp_ids.world_transform,
-        );
-        input.hemisphere_light = HemisphereLight {
-            sky_color: env.sky_color.max(Vec3::ZERO).to_array(),
-            ground_color: env.ground_color.max(Vec3::ZERO).to_array(),
-            intensity: env.ambient_intensity.max(0.0),
-        };
-        input.environment = if env.procedural_sky {
-            FrameEnvironment::Sky(Sky::default())
-        } else {
-            FrameEnvironment::None
-        };
-        input.atmosphere = env.fog_density > 0.0;
-        input.fog = Fog {
-            density: env.fog_density.max(0.0),
-            albedo: env.fog_color.clamp(Vec3::ZERO, Vec3::ONE).to_array(),
-            ..Fog::default()
-        };
-        input.bloom = BloomParameters {
-            intensity: env.bloom_strength.clamp(0.0, 1.0),
-        };
-        input.exposure = Exposure {
-            stops: env.exposure_ev100 - 10.0,
-            automatic: None,
-        };
-        Ok(input)
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -482,42 +519,24 @@ impl SceneExtractor {
     }
 
     fn resolve_component_ids(&mut self, world: &World) {
-        if self.comp_ids.world_transform.is_none() {
-            self.comp_ids.world_transform =
-                world.component_id_by_slug(WorldTransform3d::SCHEMA.slug);
+        let c = &mut self.comp_ids;
+        if c.world_transform.is_none() {
+            c.world_transform = world.component_id_by_slug(WorldTransform3d::SCHEMA.slug);
         }
-        if self.comp_ids.mesh.is_none() {
-            self.comp_ids.mesh = world.component_id_by_slug(Mesh3d::SCHEMA.slug);
+        if c.mesh.is_none() {
+            c.mesh = world.component_id_by_slug(Mesh3d::SCHEMA.slug);
         }
-        if self.comp_ids.camera.is_none() {
-            self.comp_ids.camera = world.component_id_by_slug(Camera3d::SCHEMA.slug);
+        if c.camera.is_none() {
+            c.camera = world.component_id_by_slug(Camera3d::SCHEMA.slug);
         }
-        if self.comp_ids.dir_light.is_none() {
-            self.comp_ids.dir_light = world.component_id_by_slug(DirectionalLight3d::SCHEMA.slug);
+        if c.dir_light.is_none() {
+            c.dir_light = world.component_id_by_slug(DirectionalLight3d::SCHEMA.slug);
         }
-        if self.comp_ids.point_spot_light.is_none() {
-            self.comp_ids.point_spot_light =
-                world.component_id_by_slug(PointSpotLight3d::SCHEMA.slug);
+        if c.point_spot_light.is_none() {
+            c.point_spot_light = world.component_id_by_slug(PointSpotLight3d::SCHEMA.slug);
         }
-        if self.comp_ids.environment.is_none() {
-            self.comp_ids.environment =
-                world.component_id_by_slug(<Environment3d as Component>::SCHEMA.slug);
-        }
-    }
-}
-
-fn material_override_for(mesh: &Mesh3d) -> MaterialOverride {
-    if mesh.base_color == Vec4::ONE && mesh.emissive == Vec3::ZERO {
-        MaterialOverride::default()
-    } else {
-        MaterialOverride {
-            tint: [
-                mesh.base_color.x.max(0.0),
-                mesh.base_color.y.max(0.0),
-                mesh.base_color.z.max(0.0),
-            ],
-            alpha: mesh.base_color.w.clamp(0.0, 1.0),
-            emissive: mesh.emissive.max(Vec3::ZERO).to_array(),
+        if c.environment.is_none() {
+            c.environment = world.component_id_by_slug(<Environment3d as Component>::SCHEMA.slug);
         }
     }
 }

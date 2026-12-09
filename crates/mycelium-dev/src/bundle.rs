@@ -23,7 +23,9 @@ pub const BUNDLE_VERSION: u32 = 1;
 pub const BUNDLE_ALIGNMENT: u64 = 64;
 pub const BUNDLE_FILENAME: &str = "game.bundle";
 
-const SERVER_EXCLUDED_EXTENSIONS: &[&str] = &["png", "ktx2", "wav", "mp3", "ogg", "wgsl"];
+const SERVER_EXCLUDED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "ktx2", "hdr", "pmrem", "wav", "mp3", "ogg", "ttf", "wgsl",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleEntry {
@@ -56,6 +58,18 @@ fn is_server_excluded(path: &str) -> bool {
     };
     let lower = ext.to_ascii_lowercase();
     SERVER_EXCLUDED_EXTENSIONS.contains(&lower.as_str())
+}
+
+fn has_compiled_replacement(raw_rel: &str, compiled: &BTreeMap<String, Vec<u8>>) -> bool {
+    let Some((stem, ext)) = raw_rel.rsplit_once('.') else {
+        return false;
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "png" | "jpg" | "jpeg" => compiled.contains_key(&format!("{stem}.ktx2")),
+        "glb" | "gltf" => compiled.contains_key(&format!("{stem}.mesh.bin")),
+        "hdr" => compiled.contains_key(&format!("{stem}.pmrem")),
+        _ => false,
+    }
 }
 
 fn collect_dir(
@@ -141,21 +155,31 @@ pub fn pack_bundle(
             &mut files,
         )?;
     }
-    // Raw assets first, then compiled cache assets override matching paths if present.
-    collect_dir(
-        &project_root.join("assets"),
-        "assets",
-        None,
-        server_only,
-        &mut files,
-    )?;
+    // Compiled cache assets take precedence over raw intermediate sources (`PROJ-6`).
+    let mut compiled_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     collect_dir(
         &project_root.join(".mycelium/cache/assets"),
         "assets",
         None,
         server_only,
-        &mut files,
+        &mut compiled_assets,
     )?;
+
+    let mut raw_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    collect_dir(
+        &project_root.join("assets"),
+        "assets",
+        None,
+        server_only,
+        &mut raw_assets,
+    )?;
+    for (rel, bytes) in raw_assets {
+        if has_compiled_replacement(&rel, &compiled_assets) {
+            continue;
+        }
+        files.insert(rel, bytes);
+    }
+    files.extend(compiled_assets);
 
     let entry_count = u32::try_from(files.len())
         .map_err(|_| format!("too many bundle entries ({})", files.len()))?;

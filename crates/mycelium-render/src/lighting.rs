@@ -9,8 +9,9 @@ use mycelium_ecs::World;
 use mycelium_schema::{ComponentId, EntityId};
 use rustc_hash::FxHashMap;
 use sgl_3d::{
-    Camera, DirectionalLight, DirectionalShadow, DynamicGiVolume, Light, LightId, LightShape,
-    Scene, perspective,
+    BloomParameters, Camera, DirectionalLight, DirectionalShadow, DynamicGiVolume, Exposure, Fog,
+    FrameEnvironment, FrameInput, HemisphereLight, Light, LightId, LightShape, Scene, Sky,
+    perspective,
 };
 
 use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
@@ -348,4 +349,64 @@ pub(crate) fn sync_point_spot_lights(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_frame_input(
+    world: &World,
+    dir_light_cid: Option<ComponentId>,
+    wt_cid: Option<ComponentId>,
+    camera: Camera,
+    visibility_mask: u32,
+    camera_cut: bool,
+    elapsed_seconds: f64,
+    frame_time_ms: f32,
+    env: &Environment3d,
+) -> FrameInput {
+    let mut input = FrameInput::new(camera);
+    input.camera_cut = camera_cut;
+    input.elapsed_seconds = elapsed_seconds;
+    input.frame_time_ms = frame_time_ms;
+    input.visibility_mask = visibility_mask;
+    input.directional_lights = extract_directional_lights(world, dir_light_cid, wt_cid);
+    input.hemisphere_light = HemisphereLight {
+        sky_color: env.sky_color.max(Vec3::ZERO).to_array(),
+        ground_color: env.ground_color.max(Vec3::ZERO).to_array(),
+        intensity: env.ambient_intensity.max(0.0),
+    };
+    input.environment = if env.procedural_sky {
+        FrameEnvironment::Sky(Sky::default())
+    } else {
+        FrameEnvironment::None
+    };
+    input.atmosphere = env.fog_density > 0.0;
+    input.fog = Fog {
+        density: env.fog_density.max(0.0),
+        albedo: env.fog_color.clamp(Vec3::ZERO, Vec3::ONE).to_array(),
+        ..Fog::default()
+    };
+    input.bloom = BloomParameters {
+        intensity: env.bloom_strength.clamp(0.0, 1.0),
+    };
+    input.exposure = Exposure {
+        stops: env.exposure_ev100 - 10.0,
+        automatic: None,
+    };
+    input
+}
+
+pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::MaterialOverride {
+    if mesh.base_color == glam::Vec4::ONE && mesh.emissive == Vec3::ZERO {
+        sgl_3d::MaterialOverride::default()
+    } else {
+        sgl_3d::MaterialOverride {
+            tint: [
+                mesh.base_color.x.max(0.0),
+                mesh.base_color.y.max(0.0),
+                mesh.base_color.z.max(0.0),
+            ],
+            alpha: mesh.base_color.w.clamp(0.0, 1.0),
+            emissive: mesh.emissive.max(Vec3::ZERO).to_array(),
+        }
+    }
 }

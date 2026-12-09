@@ -6,6 +6,10 @@ pub mod runtime;
 #[cfg(feature = "dev")]
 pub mod tools;
 #[cfg(feature = "dev")]
+pub mod tools_media;
+#[cfg(feature = "dev")]
+pub mod tools_qa;
+#[cfg(feature = "dev")]
 pub mod tools_sim;
 #[cfg(feature = "dev")]
 pub mod watchpoint;
@@ -16,6 +20,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 pub use mycelium_api::{LogicVTable, SimRole};
+#[cfg(feature = "dev")]
+pub use mycelium_director;
 pub use mycelium_ecs::{MigrationReport, StepOutcome, World};
 #[cfg(feature = "client")]
 pub use mycelium_render;
@@ -92,6 +98,8 @@ pub fn run_with_args(
             runtime,
             #[cfg(feature = "dev")]
             control,
+            #[cfg(feature = "dev")]
+            director: None,
         };
         return mycelium_render::run_window(win_cfg, app);
     }
@@ -169,10 +177,48 @@ struct ClientWindowApp {
     runtime: EngineRuntime,
     #[cfg(feature = "dev")]
     control: Option<control::ControlClient>,
+    #[cfg(feature = "dev")]
+    director: Option<mycelium_director::DirectorController>,
 }
 
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 impl mycelium_render::FrameCallback for ClientWindowApp {
+    fn on_init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
+        #[cfg(feature = "dev")]
+        {
+            let mut dir = mycelium_director::DirectorController::new(&mut bridge.assets_2d);
+            dir.chunk_size = self.runtime.world_manager.chunk_size;
+            dir.project_root = Some(self.runtime.project_root.clone());
+            self.director = Some(dir);
+        }
+        #[cfg(not(feature = "dev"))]
+        let _ = bridge;
+    }
+
+    fn on_window_event(
+        &mut self,
+        _bridge: Option<&mut mycelium_render::RenderBridge>,
+        event: &winit::event::WindowEvent,
+    ) {
+        #[cfg(feature = "dev")]
+        if let winit::event::WindowEvent::KeyboardInput { event: key_ev, .. } = event
+            && let winit::keyboard::PhysicalKey::Code(code) = key_ev.physical_key
+            && let Some(ref mut dir) = self.director
+            && dir.handle_winit_key(code, key_ev.state.is_pressed())
+        {
+            self.runtime.paused = dir.paused;
+            let synced = dir
+                .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
+                .clone();
+            self.runtime.director_focus = synced.clone();
+            if let Some(ref client) = self.control {
+                client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
+            }
+        }
+        #[cfg(not(feature = "dev"))]
+        let _ = event;
+    }
+
     fn on_frame(&mut self, bridge: &mut mycelium_render::RenderBridge, dt_seconds: f32) -> bool {
         #[cfg(feature = "dev")]
         if let Some(ref client) = self.control {

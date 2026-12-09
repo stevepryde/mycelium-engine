@@ -63,7 +63,9 @@ pub struct RenderBridge {
 
     surface_state: Option<SurfaceState>,
     #[cfg(feature = "render-3d")]
-    offscreen: Option<OffscreenTarget>,
+    pub(crate) offscreen: Option<OffscreenTarget>,
+    #[cfg(feature = "render-3d")]
+    pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
 }
 
 impl RenderBridge {
@@ -197,6 +199,7 @@ impl RenderBridge {
                 shaders: ShaderRegistry::new(),
                 surface_state,
                 offscreen: None,
+                agent_view: None,
             })
         }
 
@@ -439,48 +442,15 @@ impl RenderBridge {
         self.audio.sync_from_world(world, &self.origin);
 
         #[cfg(feature = "render-3d")]
-        {
-            self.sync_3d_world(world)?;
-            let input = self.extractor.extract(
-                world,
-                &mut self.scene,
-                &self.device.device,
-                &self.device.queue,
-                &self.origin,
-                &self.interpolator,
-                alpha,
-                [width, height],
-                self.elapsed_seconds,
-                self.frame_time_ms,
-            )?;
-            self.primary_view.resize(
-                &self.device.device,
-                [width, height],
-                device_scale,
-                &self.settings_3d,
-            );
-            let mut encoder =
-                self.device
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mycelium surface frame"),
-                    });
-            self.renderer_3d.render(
-                &self.device.device,
-                &self.device.queue,
-                &mut encoder,
-                &mut self.scene,
-                &mut [sgl_3d::ViewFrame {
-                    view: &mut self.primary_view,
-                    input: &input,
-                    settings: &self.settings_3d,
-                    output: sgl_3d::ViewOutput::Texture(&frame_view),
-                    timing: None,
-                }],
-            );
-            self.device.queue.submit(Some(encoder.finish()));
-            self.renderer_3d.finish_frame(&mut self.scene);
-        }
+        crate::agent_view::render_3d_surface_pass(
+            self,
+            world,
+            alpha,
+            width,
+            height,
+            device_scale,
+            &frame_view,
+        )?;
 
         #[cfg(not(feature = "render-3d"))]
         {
@@ -503,7 +473,7 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    fn sync_3d_world(&mut self, world: &World) -> Result<(), String> {
+    pub(crate) fn sync_3d_world(&mut self, world: &World) -> Result<(), String> {
         let cam_chunk = self.extractor.find_primary_camera_chunk(world);
         if let Some(delta) = self.origin.update(cam_chunk) {
             self.scene

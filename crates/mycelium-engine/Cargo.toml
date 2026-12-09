@@ -10,26 +10,29 @@ workspace = true
 
 [features]
 default = []
-client = ["dep:mycelium-render", "dep:winit"]
-render-3d = ["client", "mycelium-render/render-3d"]
+client = ["dep:mycelium-render", "dep:sgl-audio", "dep:winit"]
+render-3d = ["client", "mycelium-render/render-3d", "mycelium-director?/render-3d"]
 server = []
-dev = ["dep:mycelium-protocol", "dep:tungstenite"]
+dev = ["dep:base64", "dep:mycelium-director", "dep:mycelium-protocol", "dep:tungstenite"]
 dev-hot = ["dev", "dep:mycelium-loader", "mycelium-loader/dev-hot"]
 physics-rigid = ["mycelium-sim/physics-rigid"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 glam.workspace = true
 mycelium-api.workspace = true
+mycelium-director = { workspace = true, optional = true }
 mycelium-ecs.workspace = true
 mycelium-loader = { workspace = true, optional = true }
 mycelium-protocol = { workspace = true, optional = true }
-mycelium-render = { workspace = true, optional = true, default-features = false }
+mycelium-render = { workspace = true, optional = true }
 mycelium-schema.workspace = true
 mycelium-sim.workspace = true
 mycelium-world.workspace = true
 ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sgl-audio = { workspace = true, optional = true }
 sgl-core.workspace = true
 web-time.workspace = true
 winit = { workspace = true, optional = true }

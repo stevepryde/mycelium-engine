@@ -1,0 +1,377 @@
+//! Deterministic fixed-`dt` clip artifact encoder: `4×N` contact-sheet `.png`, RIFF `.wav`, and
+//! optional `ffmpeg` H.264/AAC `.mp4` (`CAP-6`).
+
+use std::path::{Path, PathBuf};
+
+use image::ImageEncoder;
+use image::codecs::png::PngEncoder;
+use serde::{Deserialize, Serialize};
+
+use crate::offline_audio::{AudioTelemetry, OfflineAudioBouncer, SilentStretch};
+
+const CONTACT_SHEET_COLS: u32 = 4;
+const MAX_KEYFRAMES: usize = 12;
+
+/// Output bundle produced by [`encode_clip_artifacts`] (`CAP-6`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipCaptureReport {
+    pub frames_captured: usize,
+    pub fps: u32,
+    pub duration_ticks: u64,
+    pub mp4_path: Option<PathBuf>,
+    pub wav_path: PathBuf,
+    pub contact_sheet_png_path: PathBuf,
+    pub audio_telemetry: AudioTelemetry,
+}
+
+/// Encode captured `Rgba8` frames and bounced audio into `<clip_id>_sheet.png`, `<clip_id>.wav`,
+/// and (when `ffmpeg` is available) `<clip_id>.mp4` (`CAP-6`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_clip_artifacts(
+    output_dir: &Path,
+    clip_id: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration_ticks: u64,
+    rgba_frames: &[Vec<u8>],
+    bouncer: &OfflineAudioBouncer,
+) -> Result<ClipCaptureReport, String> {
+    if width == 0 || height == 0 {
+        return Err("clip frame dimensions must be non-zero".into());
+    }
+    if fps == 0 {
+        return Err("clip fps must be non-zero".into());
+    }
+    let expected_frame_bytes = (width as usize) * (height as usize) * 4;
+    for (idx, frame) in rgba_frames.iter().enumerate() {
+        if frame.len() != expected_frame_bytes {
+            return Err(format!(
+                "frame {idx} byte length {} does not match {}x{} RGBA8 ({expected_frame_bytes})",
+                frame.len(),
+                width,
+                height
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(output_dir).map_err(|err| {
+        format!(
+            "failed to create clip output dir {}: {err}",
+            output_dir.display()
+        )
+    })?;
+
+    let safe_id = sanitize_clip_id(clip_id);
+    let contact_sheet_png_path = output_dir.join(format!("{safe_id}.png"));
+    let wav_path = output_dir.join(format!("{safe_id}.wav"));
+    let mp4_candidate = output_dir.join(format!("{safe_id}.mp4"));
+
+    // 1. Build 4xN keyframe contact-sheet PNG sampling up to 12 evenly spaced frames.
+    let (sheet_w, sheet_h, sheet_rgba) = build_contact_sheet(width, height, rgba_frames);
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(
+            &sheet_rgba,
+            sheet_w,
+            sheet_h,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|err| format!("failed to encode contact-sheet PNG: {err}"))?;
+    std::fs::write(&contact_sheet_png_path, &png_bytes).map_err(|err| {
+        format!(
+            "failed to write {}: {err}",
+            contact_sheet_png_path.display()
+        )
+    })?;
+
+    // 2. Write 48 kHz PCM16 stereo WAV.
+    let wav_bytes = bouncer.encode_wav_pcm16();
+    std::fs::write(&wav_path, &wav_bytes)
+        .map_err(|err| format!("failed to write {}: {err}", wav_path.display()))?;
+
+    // 3. Finalize AudioTelemetry.
+    let audio_telemetry = bouncer.finalize();
+
+    // 4. Encode H.264/AAC MP4 if `ffmpeg` is available on native hosts.
+    let mp4_path =
+        encode_mp4_if_available(&mp4_candidate, &wav_path, width, height, fps, rgba_frames);
+
+    Ok(ClipCaptureReport {
+        frames_captured: rgba_frames.len(),
+        fps,
+        duration_ticks,
+        mp4_path,
+        wav_path,
+        contact_sheet_png_path,
+        audio_telemetry,
+    })
+}
+
+/// Build a `4 x N` contact sheet (`4 * width` by `N * height`) sampling up to 12 evenly spaced frames.
+#[must_use]
+pub fn build_contact_sheet(
+    width: u32,
+    height: u32,
+    rgba_frames: &[Vec<u8>],
+) -> (u32, u32, Vec<u8>) {
+    let sampled_indices = sample_keyframe_indices(rgba_frames.len(), MAX_KEYFRAMES);
+    let rows = sampled_indices
+        .len()
+        .div_ceil(CONTACT_SHEET_COLS as usize)
+        .max(1) as u32;
+    let sheet_w = width * CONTACT_SHEET_COLS;
+    let sheet_h = height * rows;
+    let mut sheet = vec![0_u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+
+    // Dark slate background for unused trailing cells.
+    for px in sheet.as_chunks_mut::<4>().0 {
+        *px = [14, 16, 22, 255];
+    }
+
+    let cell_row_bytes = (width as usize) * 4;
+    let sheet_row_bytes = (sheet_w as usize) * 4;
+    for (slot, &frame_idx) in sampled_indices.iter().enumerate() {
+        let col = (slot as u32) % CONTACT_SHEET_COLS;
+        let row = (slot as u32) / CONTACT_SHEET_COLS;
+        let src = &rgba_frames[frame_idx];
+        let dst_x_bytes = (col as usize) * cell_row_bytes;
+        let dst_y_start = (row as usize) * (height as usize);
+        for y in 0..(height as usize) {
+            let src_start = y * cell_row_bytes;
+            let dst_start = (dst_y_start + y) * sheet_row_bytes + dst_x_bytes;
+            sheet[dst_start..dst_start + cell_row_bytes]
+                .copy_from_slice(&src[src_start..src_start + cell_row_bytes]);
+        }
+    }
+
+    (sheet_w, sheet_h, sheet)
+}
+
+fn sample_keyframe_indices(total: usize, max_count: usize) -> Vec<usize> {
+    if total == 0 || max_count == 0 {
+        return Vec::new();
+    }
+    if total <= max_count {
+        return (0..total).collect();
+    }
+    if max_count == 1 {
+        return vec![0];
+    }
+    (0..max_count)
+        .map(|i| (i * (total - 1)) / (max_count - 1))
+        .collect()
+}
+
+fn sanitize_clip_id(clip_id: &str) -> String {
+    let cleaned: String = clip_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "clip".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn encode_mp4_if_available(
+    _mp4_path: &Path,
+    _wav_path: &Path,
+    _width: u32,
+    _height: u32,
+    _fps: u32,
+    _rgba_frames: &[Vec<u8>],
+) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_mp4_if_available(
+    mp4_path: &Path,
+    wav_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    rgba_frames: &[Vec<u8>],
+) -> Option<PathBuf> {
+    if rgba_frames.is_empty() {
+        return None;
+    }
+    for codec in ["libx264", "h264_videotoolbox"] {
+        if try_ffmpeg_encode(mp4_path, wav_path, width, height, fps, rgba_frames, codec) {
+            return Some(mp4_path.to_path_buf());
+        }
+    }
+    let _ = std::fs::remove_file(mp4_path);
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_ffmpeg_encode(
+    mp4_path: &Path,
+    wav_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    rgba_frames: &[Vec<u8>],
+    video_codec: &str,
+) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let size_arg = format!("{width}x{height}");
+    let fps_arg = fps.to_string();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &size_arg,
+        "-r",
+        &fps_arg,
+        "-i",
+        "-",
+        "-i",
+    ])
+    .arg(wav_path)
+    .args([
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-c:v",
+        video_codec,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ])
+    .arg(mp4_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    let write_ok = if let Some(mut stdin) = child.stdin.take() {
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || -> bool {
+                for frame in rgba_frames {
+                    if stdin.write_all(frame).is_err() {
+                        return false;
+                    }
+                }
+                stdin.flush().is_ok()
+            });
+            let status_ok = child.wait().is_ok_and(|s| s.success());
+            let wrote_ok = writer.join().unwrap_or(false);
+            status_ok && wrote_ok
+        })
+    } else {
+        false
+    };
+
+    write_ok && mp4_path.is_file()
+}
+
+pub(crate) fn detect_silent_stretches(
+    samples: &[f32],
+    total_frames: usize,
+    sample_rate_hz: u32,
+    window_frames: usize,
+    threshold: f32,
+    min_sec: f32,
+) -> Vec<SilentStretch> {
+    let mut stretches = Vec::new();
+    let mut silent_start_frame: Option<usize> = None;
+    for block_start in (0..total_frames).step_by(window_frames) {
+        let block_end = (block_start + window_frames).min(total_frames);
+        let mut block_peak = 0.0_f32;
+        for f in block_start..block_end {
+            block_peak = block_peak
+                .max(samples[f * 2].abs())
+                .max(samples[f * 2 + 1].abs());
+        }
+        let is_silent = block_peak < threshold;
+        match (silent_start_frame, is_silent) {
+            (None, true) => silent_start_frame = Some(block_start),
+            (Some(start), false) => {
+                let dur = ((block_start - start) as f32) / (sample_rate_hz as f32);
+                if dur >= min_sec {
+                    stretches.push(SilentStretch {
+                        start_sec: (start as f32) / (sample_rate_hz as f32),
+                        duration_sec: dur,
+                    });
+                }
+                silent_start_frame = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = silent_start_frame {
+        let dur = ((total_frames - start) as f32) / (sample_rate_hz as f32);
+        if dur >= min_sec {
+            stretches.push(SilentStretch {
+                start_sec: (start as f32) / (sample_rate_hz as f32),
+                duration_sec: dur,
+            });
+        }
+    }
+    stretches
+}
+
+pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid RIFF/WAVE header".into());
+    }
+    let (mut offset, mut channels, mut bits_per_sample, mut format_tag) =
+        (12usize, 1_u16, 16_u16, 1_u16);
+    let mut data_slice: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_len =
+            u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_len).min(bytes.len());
+        if chunk_id == b"fmt " && payload_end - payload_start >= 16 {
+            let p = &bytes[payload_start..payload_end];
+            format_tag = u16::from_le_bytes([p[0], p[1]]);
+            channels = u16::from_le_bytes([p[2], p[3]]).max(1);
+            bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+            break;
+        }
+        offset = payload_start + chunk_len + (chunk_len & 1);
+    }
+    let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
+    if format_tag != 1 || bits_per_sample != 16 {
+        return Err(format!(
+            "unsupported WAV format tag={format_tag} bits={bits_per_sample} (expected PCM16)"
+        ));
+    }
+    let ch = usize::from(channels);
+    let frame_bytes = ch * 2;
+    let mut out = Vec::with_capacity(data.len() / frame_bytes);
+    for frame in data.chunks_exact(frame_bytes) {
+        let sum: f32 = (0..ch)
+            .map(|c| f32::from(i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]])) / 32768.0)
+            .sum();
+        out.push(sum / (ch as f32));
+    }
+    Ok(out)
+}

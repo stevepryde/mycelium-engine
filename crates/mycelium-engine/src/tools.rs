@@ -75,7 +75,8 @@ impl EngineRuntime {
                             .collect()
                     })
                     .unwrap_or_default();
-                self.presented_tuners = fields.clone();
+                self.presented_tuners.clone_from(&fields);
+                self.tuner_drawer.present_tuners(&fields);
                 Ok(ToolOutcome::json(&json!({
                     "presented_tuners": fields,
                 })))
@@ -86,15 +87,17 @@ impl EngineRuntime {
             "read_trace" => self.tool_read_trace(args),
             "spatial_query" => self.tool_spatial_query(args),
             "patch_world" => self.tool_patch_world(args),
+            "observe_view" => self.tool_observe_view(args),
+            "pick_pixel" => self.tool_pick_pixel(args),
+            "audit_region" => self.tool_audit_region(args),
+            "capture_clip" => self.tool_capture_clip(args),
             "fork_world" => self.tool_fork_world(args),
             "step_sim" => self.tool_step_sim(args),
+            "run_sequence" => self.tool_run_sequence(args),
             "run_probe" => self.tool_run_probe(args),
             "sim_batch" => self.tool_sim_batch(args),
             "save_tape" => self.tool_save_tape(args),
             "replay_tape" => self.tool_replay_tape(args),
-            "observe_view" | "pick_pixel" | "audit_region" | "capture_clip" | "run_sequence" => {
-                Ok(ToolOutcome::NotImplemented)
-            }
             other => Err(format!("unknown game tool `{other}`")),
         }
     }
@@ -120,16 +123,18 @@ impl EngineRuntime {
     }
 
     fn tool_commit_tuners(&mut self) -> Result<ToolOutcome, String> {
-        let tuning_dir = self.project_root.join("world/tuning");
-        std::fs::create_dir_all(&tuning_dir)
-            .map_err(|e| format!("creating {}: {e}", tuning_dir.display()))?;
-        let mut committed = Vec::new();
-        for dirty in std::mem::take(&mut self.director_focus.dirty_tuners) {
-            let file_path = tuning_dir.join(format!("{}.ron", dirty.target));
-            let text = format!("(\n    {}: {},\n)\n", dirty.field, dirty.value);
-            std::fs::write(&file_path, text)
-                .map_err(|e| format!("writing {}: {e}", file_path.display()))?;
-            committed.push(format!("{}.{}", dirty.target, dirty.field));
+        let mut committed = self.tuner_drawer.commit_to_source(&self.project_root)?;
+        if !self.director_focus.dirty_tuners.is_empty() {
+            let tuning_dir = self.project_root.join("world/tuning");
+            std::fs::create_dir_all(&tuning_dir)
+                .map_err(|e| format!("creating {}: {e}", tuning_dir.display()))?;
+            for dirty in std::mem::take(&mut self.director_focus.dirty_tuners) {
+                let file_path = tuning_dir.join(format!("{}.ron", dirty.target));
+                let text = format!("(\n    {}: {},\n)\n", dirty.field, dirty.value);
+                std::fs::write(&file_path, text)
+                    .map_err(|e| format!("writing {}: {e}", file_path.display()))?;
+                committed.push(format!("{}.{}", dirty.target, dirty.field));
+            }
         }
         Ok(ToolOutcome::json(&json!({ "committed": committed })))
     }

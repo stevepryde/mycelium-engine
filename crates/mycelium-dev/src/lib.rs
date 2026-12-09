@@ -1,5 +1,10 @@
 //! Out-of-process MCP development host (`mycelium-dev`).
 
+pub mod assets;
+mod assets_audio;
+pub mod assets_glb;
+pub mod assets_media;
+mod assets_mesh;
 pub mod blake3_hash;
 pub mod bundle;
 pub mod compiler;
@@ -15,6 +20,8 @@ pub mod watch;
 mod watchdog;
 
 #[cfg(test)]
+mod assets_tests;
+#[cfg(test)]
 mod tests;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -28,6 +35,10 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+pub use assets::{
+    AssetCompiler, AssetIngestSummary, AssetKind, MAX_MESH_LODS, MAX_MESH_TRIANGLES,
+    MAX_TEXTURE_DIM,
+};
 pub use bundle::{BundleEntry, BundleManifest, BundleReader, pack_bundle};
 pub use compiler::{BuildStatusSnapshot, Compiler, SyncOutcome, parse_rustc_json_diagnostics};
 pub use export::{ExportReport, ExportTarget, export_target, generate_third_party_notices};

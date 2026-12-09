@@ -1756,7 +1756,12 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "bevy_mikktspace",
  "futures-util",
+ "glam",
+ "gltf",
+ "image",
+ "ktx2",
  "mycelium-protocol",
  "mycelium-schema",
  "notify",
@@ -1768,7 +1773,31 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "ttf-parser",
  "wasm-bindgen-cli-support",
+]
+
+[[package]]
+name = "mycelium-director"
+version = "0.2.0"
+dependencies = [
+ "glam",
+ "mycelium-api",
+ "mycelium-ecs",
+ "mycelium-protocol",
+ "mycelium-schema",
+ "mycelium-test-alloc",
+ "ron",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sgl-2d",
+ "sgl-3d",
+ "sgl-core",
+ "sgl-input",
+ "syn 2.0.119",
+ "tempfile",
+ "winit",
 ]
 
 [[package]]
@@ -1791,9 +1820,11 @@ dependencies = [
 name = "mycelium-engine"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "glam",
  "js-sys",
  "mycelium-api",
+ "mycelium-director",
  "mycelium-ecs",
  "mycelium-loader",
  "mycelium-protocol",
@@ -1805,6 +1836,7 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
+ "sgl-audio",
  "sgl-core",
  "tempfile",
  "tungstenite 0.29.0",

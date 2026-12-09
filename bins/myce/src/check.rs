@@ -3,26 +3,28 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mycelium_protocol::{EngineConfig, ReplayTape};
+use mycelium_dev::{AssetCompiler, AssetIngestSummary};
+use mycelium_protocol::{EngineConfig, ReplayTape, Severity};
 
 const FORBIDDEN_LOGIC_CRATES: &[&str] = &["wgpu", "sgl-3d", "sgl-2d", "winit", "rodio", "tokio"];
+pub const ENV_AUDIT_REGION: &str = "MYCELIUM_AUDIT_REGION";
+pub const ENV_AUDIT_CHUNKS: &str = "MYCELIUM_AUDIT_CHUNKS";
 
-/// Run `myce check`: native + wasm32 check, RON manifest validation, and `ARCH-2` crate guard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditOptions {
+    pub region: Option<String>,
+    pub chunks: Option<String>,
+}
+
+/// Run `myce check`: native + wasm32 check, RON manifest validation, asset ingestion, and `ARCH-2` crate guard.
 pub fn run_check(project_root: &Path) -> Result<(), String> {
     let cargo = cargo_bin();
 
-    // 1. Validate engine.ron
-    let manifest = project_root.join("engine.ron");
-    if manifest.is_file() {
-        let text = std::fs::read_to_string(&manifest)
-            .map_err(|e| format!("reading {}: {e}", manifest.display()))?;
-        EngineConfig::from_ron_str(&text)?;
-        println!("ok: engine.ron");
-    }
+    // 1. Validate engine.ron, world/**/*.ron, and tapes/**/*.tape.ron
+    validate_project_ron(project_root)?;
 
-    // 2. Validate world/**/*.ron and tapes/**/*.tape.ron
-    validate_ron_dir(&project_root.join("world"), false)?;
-    validate_ron_dir(&project_root.join("tapes"), true)?;
+    // 2. Validate & ingest assets/ (`PROJ-3`..`PROJ-5`)
+    validate_project_assets(project_root)?;
 
     // 3. Verify game-logic dependency boundary (`ARCH-2`)
     if project_root.join("crates/game-logic/Cargo.toml").is_file() {
@@ -126,14 +128,148 @@ pub fn run_test(project_root: &Path, filter: Option<&str>) -> Result<(), String>
     run_status(&mut cmd, "cargo test --workspace")
 }
 
-/// Run `myce audit` (Phase 3 headless `audit_region` hook / workspace probe test runner).
+/// Parse `--region <slug>` and `--chunks <x0,y0,z0..x1,y1,z1>` flags for `myce audit`.
+pub fn parse_audit_args(args: &[String]) -> Result<AuditOptions, String> {
+    let mut opts = AuditOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--region=") {
+            if val.trim().is_empty() {
+                return Err("`--region` requires a non-empty region slug".to_string());
+            }
+            opts.region = Some(val.to_string());
+            i += 1;
+        } else if arg == "--region" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "`--region` requires a region slug".to_string())?;
+            if val.trim().is_empty() {
+                return Err("`--region` requires a non-empty region slug".to_string());
+            }
+            opts.region = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--chunks=") {
+            validate_chunk_bounds(val)?;
+            opts.chunks = Some(val.to_string());
+            i += 1;
+        } else if arg == "--chunks" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "`--chunks` requires bounds `<x0,y0,z0..x1,y1,z1>`".to_string())?;
+            validate_chunk_bounds(val)?;
+            opts.chunks = Some(val.clone());
+            i += 2;
+        } else {
+            return Err(format!(
+                "unexpected argument `{arg}` for `myce audit`; usage: myce audit [--region <slug>] [--chunks <x0,y0,z0..x1,y1,z1>]"
+            ));
+        }
+    }
+    Ok(opts)
+}
+
+/// Validate `assets/` via [`AssetCompiler::ingest_all`] and fail on any `Severity::Error` diagnostic.
+pub fn validate_project_assets(project_root: &Path) -> Result<AssetIngestSummary, String> {
+    let summary = AssetCompiler::ingest_all(project_root)?;
+    let mut errors = Vec::new();
+    for diag in &summary.diagnostics {
+        let file = diag.file.as_deref().unwrap_or("<assets>");
+        match diag.severity {
+            Severity::Warning => eprintln!("warning: {file}: {}", diag.message),
+            Severity::Error => errors.push(format!("error: {file}: {}", diag.message)),
+        }
+    }
+    if summary.has_errors() {
+        if errors.is_empty() {
+            return Err(format!(
+                "asset ingestion failed ({} error(s))",
+                summary.failed
+            ));
+        }
+        return Err(format!(
+            "asset validation failed with {} error(s):\n{}",
+            errors.len(),
+            errors.join("\n")
+        ));
+    }
+    if summary.total_assets > 0 {
+        println!(
+            "ok: assets ({} total, {} rebuilt, {} cached)",
+            summary.total_assets, summary.rebuilt, summary.cached_hits
+        );
+    }
+    Ok(summary)
+}
+
+fn validate_project_ron(project_root: &Path) -> Result<(), String> {
+    let manifest = project_root.join("engine.ron");
+    if manifest.is_file() {
+        let text = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("reading {}: {e}", manifest.display()))?;
+        EngineConfig::from_ron_str(&text)?;
+        println!("ok: engine.ron");
+    }
+    validate_ron_dir(&project_root.join("world"), false)?;
+    validate_ron_dir(&project_root.join("tapes"), true)?;
+    Ok(())
+}
+
+fn validate_chunk_bounds(raw: &str) -> Result<(), String> {
+    let Some((min_str, max_str)) = raw.split_once("..") else {
+        return Err(format!(
+            "invalid `--chunks` bounds `{raw}`; expected `<x0,y0,z0..x1,y1,z1>`"
+        ));
+    };
+    let min = parse_chunk_triple(min_str, raw)?;
+    let max = parse_chunk_triple(max_str, raw)?;
+    if min[0] > max[0] || min[1] > max[1] || min[2] > max[2] {
+        return Err(format!(
+            "invalid `--chunks` bounds `{raw}`: min coordinates must be <= max coordinates"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_chunk_triple(part: &str, full: &str) -> Result<[i32; 3], String> {
+    let nums: Vec<&str> = part.split(',').collect();
+    if nums.len() != 3 {
+        return Err(format!(
+            "invalid `--chunks` bounds `{full}`; expected 3 comma-separated integers per bound"
+        ));
+    }
+    let mut out = [0i32; 3];
+    for (idx, s) in nums.iter().enumerate() {
+        out[idx] = s
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| format!("invalid integer `{s}` in `--chunks` bounds `{full}`"))?;
+    }
+    Ok(out)
+}
+
+/// Run `myce audit` (`PROJ-2`): validate assets + RON schemas and run workspace audit tests
+/// with `MYCELIUM_AUDIT_REGION` / `MYCELIUM_AUDIT_CHUNKS` exported.
 pub fn run_audit(project_root: &Path, args: &[String]) -> Result<(), String> {
+    let opts = parse_audit_args(args)?;
+    validate_project_ron(project_root)?;
+    validate_project_assets(project_root)?;
+
     println!(
-        "myce audit: Phase 3 headless `audit_region` hook (args: {:?}) — running workspace tests",
-        args
+        "myce audit: running workspace audit (region={:?}, chunks={:?})",
+        opts.region, opts.chunks
     );
     if project_root.join("Cargo.toml").is_file() {
-        run_test(project_root, None)?;
+        let cargo = cargo_bin();
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(project_root).args(["test", "--workspace"]);
+        if let Some(region) = &opts.region {
+            cmd.env(ENV_AUDIT_REGION, region);
+        }
+        if let Some(chunks) = &opts.chunks {
+            cmd.env(ENV_AUDIT_CHUNKS, chunks);
+        }
+        run_status(&mut cmd, "cargo test --workspace (audit)")?;
     }
     Ok(())
 }
