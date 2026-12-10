@@ -80,6 +80,7 @@ pub struct World {
     pub(crate) current_system_slug: SymbolId,
     pub(crate) despawn_stack: Vec<EntityId>,
     pub(crate) sig_scratch: Vec<ComponentId>,
+    pub(crate) viewport_size: glam::Vec2,
 }
 
 impl World {
@@ -136,6 +137,22 @@ impl World {
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
+            viewport_size: glam::Vec2::new(1280.0, 720.0),
+        }
+    }
+
+    /// Current logical presentation viewport `(width, height)` in UI points.
+    #[inline]
+    #[must_use]
+    pub const fn viewport_size(&self) -> glam::Vec2 {
+        self.viewport_size
+    }
+
+    /// Update the logical presentation viewport `(width, height)` in UI points (clamped >= 1x1).
+    #[inline]
+    pub fn set_viewport_size(&mut self, size: glam::Vec2) {
+        if size.x.is_finite() && size.y.is_finite() {
+            self.viewport_size = glam::Vec2::new(size.x.max(1.0), size.y.max(1.0));
         }
     }
 
@@ -489,6 +506,7 @@ impl World {
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
+            viewport_size: self.viewport_size,
         }
     }
 

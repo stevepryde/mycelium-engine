@@ -284,6 +284,10 @@ impl EngineRuntime {
         let tick_hz = manifest.tick_hz.max(1);
         let chunk_size = (manifest.chunk_size.max(8)) as f32;
         let mut world = World::new(manifest.world_seed, tick_hz, role);
+        world.set_viewport_size(glam::Vec2::new(
+            manifest.canvas.0.max(1) as f32,
+            manifest.canvas.1.max(1) as f32,
+        ));
         world.set_players(&[0]);
         world.set_pointer_capture_requested(manifest.input.capture_cursor_on_start);
         if cfg!(feature = "dev") {
@@ -483,15 +487,12 @@ impl EngineRuntime {
         });
     }
 
-    /// Primary streaming anchor chunk (active `Camera3d`, Director camera, or `ChunkCoord::ZERO`).
+    /// Active gameplay `Camera3d` pose `(chunk, local_pos, rotation, fov_y_degrees)`, if any.
     #[must_use]
-    pub fn primary_anchor_chunk(&self) -> ChunkCoord {
-        #[cfg(feature = "dev")]
-        if self.director_focus.director_active {
-            return self.director_focus.camera_chunk;
-        }
-        let mut best: Option<(i32, ChunkCoord)> = None;
-        let mut ctx_cam = None;
+    pub fn primary_gameplay_camera_pose(
+        &self,
+    ) -> Option<(ChunkCoord, glam::Vec3, glam::Quat, f32)> {
+        let mut best: Option<(i32, ChunkCoord, glam::Vec3, glam::Quat, f32)> = None;
         if let (Some(wt_id), Some(cam_id)) = (
             self.world
                 .components()
@@ -514,14 +515,59 @@ impl EngineRuntime {
                         let wt = WorldTransform3d::read_component_bytes(
                             &wt_col[i * wt_sz..(i + 1) * wt_sz],
                         );
-                        if best.is_none_or(|(p, _)| cam.priority > p) {
-                            best = Some((cam.priority, wt.chunk));
+                        if best.is_none_or(|(p, _, _, _, _)| cam.priority > p) {
+                            best = Some((
+                                cam.priority,
+                                wt.chunk,
+                                wt.local_position,
+                                wt.rotation,
+                                cam.fov_y_degrees,
+                            ));
                         }
                     }
                 });
-            ctx_cam = best.map(|(_, c)| c);
         }
-        ctx_cam.unwrap_or(ChunkCoord::ZERO)
+        best.map(|(_, chunk, pos, rot, fov)| (chunk, pos, rot, fov))
+    }
+
+    /// Primary gameplay `Camera3d` chunk (ignoring Director Mode override).
+    #[must_use]
+    pub fn primary_gameplay_camera_chunk(&self) -> Option<ChunkCoord> {
+        self.primary_gameplay_camera_pose().map(|(c, _, _, _)| c)
+    }
+
+    /// Primary streaming anchor chunk (active `Camera3d`, Director camera, or `ChunkCoord::ZERO`).
+    #[must_use]
+    pub fn primary_anchor_chunk(&self) -> ChunkCoord {
+        #[cfg(feature = "dev")]
+        if self.director_focus.director_active {
+            return self.director_focus.camera_chunk;
+        }
+        self.primary_gameplay_camera_chunk()
+            .unwrap_or(ChunkCoord::ZERO)
+    }
+
+    /// Reconstruct `self.world` to `target_tick` from `self.rewind`, stepping every replayed tick
+    /// against the live physics, navmesh, and hierarchy backends (never empty backends).
+    #[cfg(feature = "dev")]
+    pub fn reconstruct_live_tick(&mut self, target_tick: u64) -> Result<(), String> {
+        let cs = self.world_manager.chunk_size;
+        let world = &mut self.world;
+        let sim = &mut self.sim;
+        let wm = &mut self.world_manager;
+        self.rewind
+            .reconstruct_tick_with(world, target_tick, |w| {
+                wm.physics.sync_from_world(w);
+                wm.nav.sync_dynamic_blockers(w);
+                wm.hierarchy.update(w, cs);
+                let _ = sim.step_tick(w, wm, wm, false);
+            })
+            .map_err(|e| e.to_string())?;
+        wm.physics.sync_from_world(world);
+        wm.nav.sync_dynamic_blockers(world);
+        wm.hierarchy.update(world, cs);
+        self.director_focus.tick = world.tick();
+        Ok(())
     }
 
     /// Advance the live authoritative world by one fixed step (`HOT-4`, `ECS-8`, `PHYS-4`, `NAV-3`).

@@ -52,8 +52,23 @@ impl RewindScrubber {
         world: &mut World,
         ring: &RewindRing,
     ) -> Result<(), String> {
+        self.scrub_to_with(tick, world, ring, World::step)
+    }
+
+    /// Reconstruct `world` at exact historical `tick` from `ring` using `step_world` for each
+    /// replayed tick (e.g., with live physics and navmesh backends).
+    pub fn scrub_to_with<F>(
+        &mut self,
+        tick: u64,
+        world: &mut World,
+        ring: &RewindRing,
+        step_world: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut World),
+    {
         self.sync_range(ring);
-        ring.reconstruct_tick(world, tick)
+        ring.reconstruct_tick_with(world, tick, step_world)
             .map_err(|e| e.to_string())?;
         self.scrubbed_tick = Some(tick);
         Ok(())
@@ -61,11 +76,25 @@ impl RewindScrubber {
 
     /// Restore `world` to the latest recorded tick in `ring` and exit rewound inspection.
     pub fn resume_live(&mut self, world: &mut World, ring: &RewindRing) -> Result<(), String> {
+        self.resume_live_with(world, ring, World::step)
+    }
+
+    /// Restore `world` to the latest recorded tick in `ring` using `step_world` for each replayed
+    /// tick and exit rewound inspection.
+    pub fn resume_live_with<F>(
+        &mut self,
+        world: &mut World,
+        ring: &RewindRing,
+        step_world: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut World),
+    {
         self.sync_range(ring);
         if self.scrubbed_tick.is_some()
             && let Some(latest) = ring.latest_tick()
         {
-            ring.reconstruct_tick(world, latest)
+            ring.reconstruct_tick_with(world, latest, step_world)
                 .map_err(|e| e.to_string())?;
         }
         self.scrubbed_tick = None;

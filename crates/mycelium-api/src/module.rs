@@ -479,6 +479,11 @@ pub trait WorldHost {
     fn set_pointer_capture_requested(&mut self, requested: bool) {
         let _ = requested;
     }
+    /// Logical presentation viewport `(width, height)` in UI points (excluded from simulation
+    /// digests so clients at different resolutions stay bit-identical).
+    fn viewport_size(&self) -> glam::Vec2 {
+        glam::Vec2::new(1280.0, 720.0)
+    }
 
     // Spatial & NavMesh queries populated by `mycelium-world` (`PHYS-3`, `NAV-3`)
     fn chunk_size(&self) -> f32 {
@@ -942,6 +947,13 @@ impl<'w> SystemCtx<'w> {
     #[inline]
     pub fn set_pointer_capture_requested(&mut self, requested: bool) {
         self.host.set_pointer_capture_requested(requested);
+    }
+
+    /// Logical presentation viewport `(width, height)` in UI points (`Presentation` HUD layout).
+    #[inline]
+    #[must_use]
+    pub fn viewport_size(&self) -> glam::Vec2 {
+        self.host.viewport_size()
     }
 
     pub fn raycast3d(

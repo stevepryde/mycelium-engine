@@ -595,6 +595,10 @@ impl WorldHost for World {
     fn set_pointer_capture_requested(&mut self, requested: bool) {
         World::set_pointer_capture_requested(self, requested);
     }
+
+    fn viewport_size(&self) -> glam::Vec2 {
+        World::viewport_size(self)
+    }
 }
 
 /// Stack-only composite [`WorldHost`] binding a [`World`] with live [`SpatialQueryBackend`] and
@@ -807,6 +811,11 @@ impl WorldHost for HostWithBackends<'_> {
     #[inline]
     fn set_pointer_capture_requested(&mut self, requested: bool) {
         WorldHost::set_pointer_capture_requested(self.world, requested);
+    }
+
+    #[inline]
+    fn viewport_size(&self) -> glam::Vec2 {
+        WorldHost::viewport_size(self.world)
     }
 
     #[inline]

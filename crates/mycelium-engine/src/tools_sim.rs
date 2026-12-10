@@ -28,9 +28,20 @@ impl EngineRuntime {
                 .map_err(|_| format!("invalid rewind offset `{ago_str}`"))?;
             let target_tick = self.world.tick().saturating_sub(ticks_ago);
             let mut copy = self.world.fork();
+            let cs = self.world_manager.chunk_size;
+            let mut fork_sim = SimRunner::new(copy.tick_hz() as f32);
+            let wm = &mut self.world_manager;
             self.rewind
-                .reconstruct_tick(&mut copy, target_tick)
+                .reconstruct_tick_with(&mut copy, target_tick, |w| {
+                    wm.physics.sync_from_world(w);
+                    wm.nav.sync_dynamic_blockers(w);
+                    wm.hierarchy.update(w, cs);
+                    let _ = fork_sim.step_tick(w, wm, wm, false);
+                })
                 .map_err(|e| e.to_string())?;
+            wm.physics.sync_from_world(&self.world);
+            wm.nav.sync_dynamic_blockers(&self.world);
+            wm.hierarchy.update(&self.world, cs);
             copy
         } else if let Some(clip_name) = from.strip_prefix("clip:") {
             let clip = self
@@ -43,9 +54,20 @@ impl EngineRuntime {
                 })
                 .ok_or_else(|| format!("unknown @clip `{clip_name}`"))?;
             let mut copy = self.world.fork();
+            let cs = self.world_manager.chunk_size;
+            let mut fork_sim = SimRunner::new(copy.tick_hz() as f32);
+            let wm = &mut self.world_manager;
             self.rewind
-                .reconstruct_tick(&mut copy, clip.start_tick)
+                .reconstruct_tick_with(&mut copy, clip.start_tick, |w| {
+                    wm.physics.sync_from_world(w);
+                    wm.nav.sync_dynamic_blockers(w);
+                    wm.hierarchy.update(w, cs);
+                    let _ = fork_sim.step_tick(w, wm, wm, false);
+                })
                 .map_err(|e| e.to_string())?;
+            wm.physics.sync_from_world(&self.world);
+            wm.nav.sync_dynamic_blockers(&self.world);
+            wm.hierarchy.update(&self.world, cs);
             copy
         } else if let Some(seed_str) = from.strip_prefix("fresh_seed:") {
             let seed: u64 = seed_str

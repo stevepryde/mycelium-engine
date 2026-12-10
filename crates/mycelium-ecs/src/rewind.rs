@@ -202,7 +202,25 @@ impl RewindRing {
 
     /// Reconstruct `world` at exact `target_tick` by restoring the nearest keyframe `<= target_tick`
     /// and replaying recorded [`PlayerActionFrame`]s up to `target_tick` (`ECS-8`).
+    ///
+    /// Uses `World::step` (empty spatial/nav backends). When physics or navmesh queries participate
+    /// in simulation, prefer [`Self::reconstruct_tick_with`] so each replayed tick runs against the
+    /// live spatial/nav backends.
     pub fn reconstruct_tick(&self, world: &mut World, target_tick: u64) -> Result<(), RewindError> {
+        self.reconstruct_tick_with(world, target_tick, World::step)
+    }
+
+    /// Reconstruct `world` at exact `target_tick` using `step_world` for each replayed tick after
+    /// restoring the nearest keyframe `<= target_tick` (`ECS-8`).
+    pub fn reconstruct_tick_with<F>(
+        &self,
+        world: &mut World,
+        target_tick: u64,
+        mut step_world: F,
+    ) -> Result<(), RewindError>
+    where
+        F: FnMut(&mut World),
+    {
         let earliest = self.earliest_tick().ok_or(RewindError::Empty)?;
         let latest = self.latest_tick().unwrap_or(earliest);
         if target_tick < earliest || target_tick > latest {
@@ -238,7 +256,7 @@ impl RewindRing {
                 return Err(RewindError::MissingInputFrame { tick: t });
             }
             world.apply_action_frame(frame);
-            world.step();
+            step_world(world);
         }
         Ok(())
     }

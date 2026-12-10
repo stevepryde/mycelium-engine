@@ -115,6 +115,9 @@ pub struct RenderBridge {
     pub(crate) offscreen: Option<OffscreenTarget>,
     #[cfg(feature = "render-3d")]
     pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
+    /// Optional primary camera override used by Director Mode God-Mode flycam (`DIR-2`).
+    #[cfg(feature = "render-3d")]
+    pub director_camera_override: Option<crate::agent_camera::AgentCameraPose>,
     dirty_assets_scratch: Vec<AssetId>,
     #[cfg(feature = "render-3d")]
     invalidated_materials_scratch: rustc_hash::FxHashSet<AssetId>,
@@ -279,6 +282,7 @@ impl RenderBridge {
                 surface_state,
                 offscreen: None,
                 agent_view: None,
+                director_camera_override: None,
                 dirty_assets_scratch: Vec::new(),
                 invalidated_materials_scratch: rustc_hash::FxHashSet::default(),
                 last_primary_size: [w, h],
@@ -977,7 +981,7 @@ impl RenderBridge {
             self.last_primary_scale = device_scale;
         }
 
-        self.extractor.extract_with_glb(
+        let mut input = self.extractor.extract_with_glb(
             world,
             &mut self.scene,
             &self.device.device,
@@ -992,7 +996,16 @@ impl RenderBridge {
             [width, height],
             self.elapsed_seconds,
             self.frame_time_ms,
-        )
+        )?;
+        if let Some(pose) = self.director_camera_override {
+            let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+            input.camera = pose.to_sgl_camera(
+                self.origin.render_origin_chunk,
+                self.origin.chunk_size,
+                aspect,
+            );
+        }
+        Ok(input)
     }
 
     #[cfg(feature = "render-3d")]
@@ -1021,7 +1034,10 @@ impl RenderBridge {
 
     #[cfg(feature = "render-3d")]
     pub(crate) fn sync_origin_from_world(&mut self, world: &World) -> Result<ChunkCoord, String> {
-        let cam_chunk = self.extractor.find_primary_camera_chunk(world);
+        let cam_chunk = self
+            .director_camera_override
+            .map(|pose| pose.eye.chunk)
+            .unwrap_or_else(|| self.extractor.find_primary_camera_chunk(world));
         if let Some(delta) = self.origin.update(cam_chunk) {
             self.scene
                 .move_origin(&self.device.device, &self.device.queue, delta)

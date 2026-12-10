@@ -252,16 +252,21 @@ pub(crate) fn draw_toolbar(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_rewind_scrubber(
+pub(crate) fn draw_rewind_scrubber<F>(
     frame: &mut UiFrame<'_>,
     rewind: &mut RewindScrubber,
     scrubber_dragging: &mut bool,
+    paused: &mut bool,
     ui_input: &UiInput,
     viewport: Vec2,
     y: f32,
     world: &mut World,
     ring: &RewindRing,
-) {
+    step_world: &mut F,
+) -> bool
+where
+    F: FnMut(&mut World),
+{
     rewind.sync_range(ring);
     let bar = Rect::new(8.0, y, (viewport.x - 16.0).max(240.0), 44.0);
     frame.panel(bar);
@@ -311,6 +316,7 @@ pub(crate) fn draw_rewind_scrubber(
     };
     frame.rect(thumb, thumb_color);
 
+    let mut world_reconstructed = false;
     if ui_input.mouse_pressed && frame.hovered(&track) {
         *scrubber_dragging = true;
     }
@@ -318,9 +324,18 @@ pub(crate) fn draw_rewind_scrubber(
         *scrubber_dragging = false;
     }
     if *scrubber_dragging && span > 0 {
+        // Auto-pause while scrubbing so the live simulation loop never overwrites future history
+        // in `ring` from the inspected historical tick.
+        *paused = true;
         let norm = ((ui_input.mouse_pos.x - track.min.x) / track.size().x.max(1.0)).clamp(0.0, 1.0);
         let target = earliest + (norm * span as f32).round() as u64;
-        let _ = rewind.scrub_to(target, world, ring);
+        if rewind.scrubbed_tick != Some(target)
+            && rewind
+                .scrub_to_with(target, world, ring, |w| step_world(w))
+                .is_ok()
+        {
+            world_reconstructed = true;
+        }
     }
 
     let mut rx = track.max.x + 10.0;
@@ -341,9 +356,14 @@ pub(crate) fn draw_rewind_scrubber(
         let _ = rewind.bookmark_marked_clip(None);
     }
     rx += 68.0;
-    if frame.button("rw_live", Rect::new(rx, btn_y, 50.0, btn_h), "Live", 12.0) {
-        let _ = rewind.resume_live(world, ring);
+    if frame.button("rw_live", Rect::new(rx, btn_y, 50.0, btn_h), "Live", 12.0)
+        && rewind
+            .resume_live_with(world, ring, |w| step_world(w))
+            .is_ok()
+    {
+        world_reconstructed = true;
     }
+    world_reconstructed
 }
 
 pub(crate) fn draw_status_pill(frame: &mut UiFrame<'_>, viewport: Vec2, status: StatusBarFlags) {

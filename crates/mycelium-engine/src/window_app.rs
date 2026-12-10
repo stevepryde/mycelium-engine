@@ -125,7 +125,9 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
 
     fn on_window_event(
         &mut self,
-        bridge: Option<&mut mycelium_render::RenderBridge>,
+        #[cfg_attr(not(feature = "dev"), allow(unused_mut))] mut bridge: Option<
+            &mut mycelium_render::RenderBridge,
+        >,
         event: &WindowEvent,
     ) {
         if let WindowEvent::Focused(false) = event {
@@ -166,17 +168,50 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 && let PhysicalKey::Code(code) = key_ev.physical_key
             {
                 let was_active = dir.active;
+                let was_paused = self.runtime.paused;
                 if !key_ev.repeat && dir.handle_winit_key(code, key_ev.state.is_pressed()) {
                     if !was_active && dir.active {
+                        // Snap the detached flycam onto the live gameplay Camera3d so opening
+                        // Director Mode never jumps to ChunkCoord::ZERO or unloads floor chunks.
+                        if let Some((chunk, local_pos, rot, fov)) =
+                            self.runtime.primary_gameplay_camera_pose()
+                        {
+                            let forward = (rot * glam::Vec3::NEG_Z)
+                                .try_normalize()
+                                .unwrap_or(glam::Vec3::NEG_Z);
+                            dir.flycam.chunk = chunk;
+                            dir.flycam.local_pos = local_pos;
+                            dir.flycam.yaw_rad = (-forward.x).atan2(-forward.z);
+                            dir.flycam.pitch_rad = forward.y.clamp(-0.999, 0.999).asin();
+                            if fov.is_finite() && fov >= 10.0 {
+                                dir.flycam.fov_y_degrees = fov;
+                            }
+                        }
                         self.input_mapper.clear_transient_inputs();
+                        let pid = self.runtime.local_player_id();
+                        self.input_mapper.clear_all_actions(|action, held, val| {
+                            self.runtime.set_player_action(pid, action, held, val);
+                        });
+                        #[cfg(feature = "render-3d")]
+                        if let Some(b) = bridge.as_deref_mut() {
+                            b.extractor.mark_camera_cut();
+                        }
                     } else if was_active && !dir.active {
                         self.director_rmb_held = false;
                         self.director_flycam_input = mycelium_director::FlycamInput::default();
                         self.ui_input_state.mouse_down = false;
                         self.ui_input_state.mouse_pressed = false;
                         self.ui_input_state.mouse_released = false;
+                        self.input_mapper.force_resync();
+                        #[cfg(feature = "render-3d")]
+                        if let Some(b) = bridge.as_deref_mut() {
+                            b.extractor.mark_camera_cut();
+                        }
                     }
                     self.runtime.paused = dir.paused;
+                    if was_paused && !self.runtime.paused {
+                        self.input_mapper.force_resync();
+                    }
                     let synced = dir
                         .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
                         .clone();
@@ -296,6 +331,10 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
     }
 
     fn on_frame(&mut self, bridge: &mut mycelium_render::RenderBridge, dt_seconds: f32) -> bool {
+        self.runtime
+            .world
+            .set_viewport_size(bridge.surface_logical_viewport().0);
+
         #[cfg(feature = "dev")]
         if let Some(ref client) = self.control {
             match self.runtime.poll_control(client) {
@@ -438,14 +477,43 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 input_locked: false,
                 compile_errors,
             };
+            let was_paused = self.runtime.paused;
+            let cs = self.runtime.world_manager.chunk_size;
             let world = &mut self.runtime.world;
             let rewind = &self.runtime.rewind;
+            let sim = &mut self.runtime.sim;
+            let wm = &mut self.runtime.world_manager;
+            let mut reconstructed = false;
             bridge.prepare_director_overlay(|text, list, white, viewport| {
-                dir.build_hud(
-                    text, list, white, &ui_input, viewport, status, world, rewind,
+                reconstructed = dir.build_hud_with_step(
+                    text,
+                    list,
+                    white,
+                    &ui_input,
+                    viewport,
+                    status,
+                    world,
+                    rewind,
+                    |w| {
+                        wm.physics.sync_from_world(w);
+                        wm.nav.sync_dynamic_blockers(w);
+                        wm.hierarchy.update(w, cs);
+                        let _ = sim.step_tick(w, wm, wm, false);
+                    },
                 );
             });
+            if reconstructed {
+                wm.physics.sync_from_world(world);
+                wm.nav.sync_dynamic_blockers(world);
+                wm.hierarchy.update(world, cs);
+                self.input_mapper.force_resync();
+                #[cfg(feature = "render-3d")]
+                bridge.extractor.mark_camera_cut();
+            }
             self.runtime.paused = dir.paused;
+            if was_paused && !self.runtime.paused {
+                self.input_mapper.force_resync();
+            }
             let synced = dir
                 .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
                 .clone();
@@ -454,6 +522,22 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 if let Some(ref client) = self.control {
                     client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
                 }
+            }
+            #[cfg(feature = "render-3d")]
+            {
+                bridge.director_camera_override = if dir.active {
+                    let eye = dir.flycam.world_pos();
+                    let look_at = eye.add_offset(dir.flycam.forward() * 10.0, dir.chunk_size);
+                    Some(mycelium_render::AgentCameraPose {
+                        eye,
+                        look_at,
+                        up: glam::Vec3::Y,
+                        fov_y_degrees: dir.flycam.fov_y_degrees,
+                        ..mycelium_render::AgentCameraPose::default()
+                    })
+                } else {
+                    None
+                };
             }
         }
 

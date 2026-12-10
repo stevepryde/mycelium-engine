@@ -146,16 +146,48 @@ impl DirectorController {
         world: &mut World,
         ring: &RewindRing,
     ) {
+        let _ = self.build_hud_with_step(
+            text,
+            draw_list,
+            white_tex,
+            ui_input,
+            viewport,
+            status,
+            world,
+            ring,
+            World::step,
+        );
+    }
+
+    /// Build the frame's `sgl-2d` HUD draw commands, using `step_world` whenever the rewind
+    /// scrubber reconstructs a historical or live tick. Returns `true` if `world` was
+    /// reconstructed by the scrubber this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_hud_with_step<F>(
+        &mut self,
+        text: &mut TextRenderer,
+        draw_list: &mut DrawList,
+        white_tex: Handle<Texture>,
+        ui_input: &UiInput,
+        viewport: Vec2,
+        status: StatusBarFlags,
+        world: &mut World,
+        ring: &RewindRing,
+        mut step_world: F,
+    ) -> bool
+    where
+        F: FnMut(&mut World),
+    {
         if !self.active {
             self.agent_pip_rect = None;
             self.scrubber_dragging = false;
             if !status.any_active() {
-                return;
+                return false;
             }
             let mut frame = self.ui.begin(text, draw_list, ui_input);
             draw_status_pill(&mut frame, viewport, status);
             frame.end();
-            return;
+            return false;
         }
 
         draw_spatial_overlays(
@@ -199,15 +231,17 @@ impl DirectorController {
             viewport,
             status,
         );
-        draw_rewind_scrubber(
+        let reconstructed = draw_rewind_scrubber(
             &mut frame,
             &mut self.rewind,
             &mut self.scrubber_dragging,
+            &mut self.paused,
             ui_input,
             viewport,
             scrubber_y,
             world,
             ring,
+            &mut step_world,
         );
 
         let pip_clearance = if self.show_agent_pip {
@@ -232,5 +266,6 @@ impl DirectorController {
         }
 
         frame.end();
+        reconstructed
     }
 }

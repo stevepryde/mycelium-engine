@@ -381,3 +381,153 @@ fn phase3_exit_gate_director_pin_zone_observe_audit_fix_navigate_and_capture() {
     assert_eq!(clip_res["audio_telemetry"]["sample_rate_hz"], 48_000);
     assert_eq!(clip_res["audio_telemetry"]["spam_warning"], false);
 }
+
+mod rewind_fixture {
+    use mycelium_api::prelude::*;
+
+    fn move_system(ctx: &mut SystemCtx<'_>) {
+        let dt = ctx.dt();
+        let fwd = f32::from(ctx.action_held(0, "move_forward"));
+        ctx.for_each_mut::<Mover3d>(|_, m| {
+            m.velocity.z = -5.0 * fwd;
+            m.velocity.y = (m.velocity.y - 20.0 * dt).max(-30.0);
+        });
+    }
+
+    export_game!(
+        components: [],
+        events: [],
+        tuners: [],
+        systems: [SystemDescriptor::new("test_move", move_system)],
+        procgen: [],
+        probes: [],
+    );
+}
+
+#[test]
+fn director_rewind_uses_physics_backends_preserves_anchor_and_exposes_viewport_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt = EngineRuntime::new(
+        rewind_fixture::logic_vtable(),
+        SimRole::Standalone,
+        tmp.path().to_path_buf(),
+    )
+    .unwrap();
+
+    // Place a solid floor and a mover + gameplay Camera3d at distant chunk (32, 0, 0).
+    let far_chunk = ChunkCoord::new(32, 0, 0);
+    let floor_wt = WorldTransform3d {
+        chunk: far_chunk,
+        local_position: Vec3::new(16.0, -0.5, 16.0),
+        ..WorldTransform3d::default()
+    };
+    let floor_col = Collider3d {
+        shape_kind: 0,
+        half_extents: Vec3::new(16.0, 0.5, 16.0),
+        layers: 1,
+        active: true,
+        ..Collider3d::default()
+    };
+    let floor_eid = rt
+        .world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("far_floor"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    rt.world.insert_component(floor_eid, floor_wt).unwrap();
+    rt.world.insert_component(floor_eid, floor_col).unwrap();
+
+    let player_eid = rt
+        .world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("far_player"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    rt.world
+        .insert_component(
+            player_eid,
+            WorldTransform3d {
+                chunk: far_chunk,
+                local_position: Vec3::new(16.0, 1.0, 20.0),
+                ..WorldTransform3d::default()
+            },
+        )
+        .unwrap();
+    rt.world
+        .insert_component(
+            player_eid,
+            Mover3d {
+                radius: 0.4,
+                half_height: 0.5,
+                collision_mask: 1,
+                ..Mover3d::default()
+            },
+        )
+        .unwrap();
+    rt.world
+        .insert_component(
+            player_eid,
+            Camera3d {
+                active: true,
+                priority: 10,
+                fov_y_degrees: 75.0,
+                ..Camera3d::default()
+            },
+        )
+        .unwrap();
+
+    // Record 85 ticks with simulated `move_forward` input across a 60-tick keyframe boundary.
+    let mut tick_75_pos = Vec3::ZERO;
+    let mut tick_75_digest = None;
+    for t in 1..=85u64 {
+        rt.set_player_action(0, "move_forward", t <= 78, if t <= 78 { 1.0 } else { 0.0 });
+        let _ = rt.step_once();
+        if rt.world.tick() == 75 {
+            tick_75_pos = rt
+                .world
+                .get_component::<WorldTransform3d>(player_eid)
+                .unwrap()
+                .local_position;
+            tick_75_digest = Some(rt.world.state_digest());
+        }
+    }
+    assert!(
+        tick_75_pos.y > 0.7 && tick_75_pos.z < 19.0,
+        "player should stand on floor and move forward during recording, got {tick_75_pos:?}"
+    );
+
+    // Activate Director Mode with flycam at ChunkCoord::ZERO and verify gameplay camera chunk
+    // `(32, 0, 0)` is STILL preserved alongside the flycam so pressing Tab never unloads the floor.
+    rt.director_focus.director_active = true;
+    rt.director_focus.camera_chunk = ChunkCoord::ZERO;
+    assert_eq!(rt.primary_gameplay_camera_chunk(), Some(far_chunk));
+
+    // Reconstruct tick 75 (between keyframes 60 and 120) via `reconstruct_live_tick`: must use
+    // live physics backends so player stays on the floor at the EXACT recorded pose & digest!
+    rt.reconstruct_live_tick(75).expect("reconstruct tick 75");
+    let rewound_pos = rt
+        .world
+        .get_component::<WorldTransform3d>(player_eid)
+        .unwrap()
+        .local_position;
+    assert!(
+        (rewound_pos - tick_75_pos).length() < 1e-4,
+        "physics-backed rewind must match recorded position {tick_75_pos:?}, got {rewound_pos:?}"
+    );
+    assert_eq!(Some(rt.world.state_digest()), tick_75_digest);
+
+    // Viewport size is exposed via SystemCtx without mutating deterministic state_digest().
+    let digest_before = rt.world.state_digest();
+    rt.world.set_viewport_size(glam::Vec2::new(1920.0, 1080.0));
+    {
+        let ctx = SystemCtx::new(&mut rt.world);
+        assert_eq!(ctx.viewport_size(), glam::Vec2::new(1920.0, 1080.0));
+    }
+    assert_eq!(rt.world.state_digest(), digest_before);
+}

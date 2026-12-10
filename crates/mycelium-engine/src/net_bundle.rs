@@ -546,7 +546,13 @@ impl EngineRuntime {
                 return;
             }
         }
-        out.push(self.primary_anchor_chunk());
+        if let Some(gameplay_chunk) = self.primary_gameplay_camera_chunk() {
+            out.push(gameplay_chunk);
+        }
+        let primary = self.primary_anchor_chunk();
+        if !out.contains(&primary) {
+            out.push(primary);
+        }
     }
 }
 

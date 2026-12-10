@@ -90,6 +90,7 @@ pub struct InputMapper {
     pitch: f32,
     last_emitted_aim: (f32, f32),
     aim_dirty: bool,
+    force_resync_actions: bool,
     gamepads: Option<sgl_input::Gamepads>,
     active_gamepad: Option<sgl_input::GamepadId>,
 }
@@ -112,6 +113,7 @@ impl InputMapper {
             pitch: 0.0,
             last_emitted_aim: (0.0, 0.0),
             aim_dirty: false,
+            force_resync_actions: false,
             gamepads,
             active_gamepad,
         }
@@ -134,6 +136,7 @@ impl InputMapper {
             pitch: 0.0,
             last_emitted_aim: (0.0, 0.0),
             aim_dirty: false,
+            force_resync_actions: false,
             gamepads: None,
             active_gamepad: None,
         }
@@ -228,6 +231,28 @@ impl InputMapper {
             act.latched_press = false;
             act.latched_value = 0.0;
         }
+    }
+
+    /// Force the next [`Self::sample_tick`] call to emit the current physical state for every
+    /// action and aim even if it matches `last_sent_*` (for example after rewind reconstruction,
+    /// pause/resume, or exiting Director Mode so historical `held = true` actions in `World`
+    /// cannot remain stuck).
+    pub fn force_resync(&mut self) {
+        self.force_resync_actions = true;
+        self.aim_dirty = true;
+    }
+
+    /// Immediately emit `(false, 0.0)` for every compiled action so `World` releases all held
+    /// gameplay actions synchronously (e.g. when entering Director Mode or pausing).
+    pub fn clear_all_actions(&mut self, mut on_action: impl FnMut(&str, bool, f32)) {
+        for act in &mut self.actions {
+            act.latched_press = false;
+            act.latched_value = 0.0;
+            act.last_sent_held = false;
+            act.last_sent_value = 0.0;
+            on_action(&act.name, false, 0.0);
+        }
+        self.force_resync_actions = false;
     }
 
     /// Poll `sgl-input` once per frame (even while unfocused or in Director Mode) to drain disconnects
@@ -345,6 +370,9 @@ impl InputMapper {
         let dz = self.config.stick_deadzone;
         let trig_thresh = self.config.trigger_threshold;
 
+        let force_resync = self.force_resync_actions;
+        self.force_resync_actions = false;
+
         for act in &mut self.actions {
             let (held, value) = if !input_enabled {
                 act.latched_press = false;
@@ -408,7 +436,10 @@ impl InputMapper {
                 (any_held, clean_val)
             };
 
-            if held != act.last_sent_held || (value - act.last_sent_value).abs() > 1e-4 {
+            if force_resync
+                || held != act.last_sent_held
+                || (value - act.last_sent_value).abs() > 1e-4
+            {
                 act.last_sent_held = held;
                 act.last_sent_value = value;
                 on_action(&act.name, held, value);
@@ -821,5 +852,54 @@ mod tests {
             |y, p| aims.push((y, p)),
         );
         assert_eq!(aims[0].1, -MAX_AIM_PITCH_RAD);
+    }
+
+    #[test]
+    fn force_resync_clears_stuck_world_actions_after_rewind_or_director_exit() {
+        let mut mapper = InputMapper::new_without_os_gamepads(
+            &default_action_bindings(),
+            InputConfig::default(),
+        );
+        let mut world_held: BTreeMap<String, bool> = BTreeMap::new();
+
+        // Player holds W, then enters Director Mode (clearing transient keys + world actions).
+        mapper.handle_key(KeyCode::KeyW, true);
+        mapper.sample_tick_internal(
+            1.0 / 60.0,
+            true,
+            None,
+            |a, h, _| {
+                world_held.insert(a.to_owned(), h);
+            },
+            |_, _| {},
+        );
+        assert_eq!(world_held.get("move_forward"), Some(&true));
+
+        mapper.clear_transient_inputs();
+        mapper.clear_all_actions(|a, h, _| {
+            world_held.insert(a.to_owned(), h);
+        });
+        assert_eq!(world_held.get("move_forward"), Some(&false));
+
+        // Rewind scrubber restores a historical frame where W was held in `World` while
+        // `InputMapper` still believes `last_sent_held == false`.
+        world_held.insert("move_forward".to_owned(), true);
+        mapper.force_resync();
+
+        // Resuming live gameplay with no keys pressed MUST emit `move_forward = false`.
+        mapper.sample_tick_internal(
+            1.0 / 60.0,
+            true,
+            None,
+            |a, h, _| {
+                world_held.insert(a.to_owned(), h);
+            },
+            |_, _| {},
+        );
+        assert_eq!(
+            world_held.get("move_forward"),
+            Some(&false),
+            "force_resync must release historical held actions left in World by rewind"
+        );
     }
 }
