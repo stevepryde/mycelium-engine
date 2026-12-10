@@ -200,6 +200,7 @@ pub(crate) struct ClientReplicationState {
     pub last_server_tick: u64,
     pub last_delta_server_tick: u64,
     pub estimated_server_tick: u64,
+    pub last_acked_aim: (f32, f32),
     pub last_server_avatar_state: Option<PredictedAvatarState>,
     pub predictor: Option<Predictor<NetInputFrame, PredictedAvatarState>>,
     pub correction: Correction<Vec3>,
@@ -218,6 +219,7 @@ impl ClientReplicationState {
             last_server_tick: 0,
             last_delta_server_tick: 0,
             estimated_server_tick: 0,
+            last_acked_aim: (0.0, 0.0),
             last_server_avatar_state: None,
             predictor: None,
             correction: Correction::new(correction_fade),
@@ -444,6 +446,10 @@ impl ClientReplicationState {
         let pre_reconcile = world.snapshot();
         world.set_prediction_step(true);
         world.set_suppress_intent_outbound(true);
+        if let Some((_, acked_frame)) = predictor.pending().find(|(t, _)| *t == acked_input_tick) {
+            self.last_acked_aim = (acked_frame.yaw_rad(), acked_frame.pitch_rad());
+        }
+        world.seed_player_aim_baseline(player_id, self.last_acked_aim.0, self.last_acked_aim.1);
 
         let res = predictor.reconcile(acked_input_tick, server_state, |state, _tick, input| {
             state.apply_to_world(world, avatar);

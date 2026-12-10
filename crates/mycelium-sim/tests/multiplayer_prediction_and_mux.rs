@@ -355,7 +355,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
     };
 
     let mut now_ms = 0u64;
-    for _ in 0..40 {
+    for _ in 0..120 {
         now_ms += 16;
         server.step_tick(now_ms, &mut server_sim, &mut server_world, &backend, &nav);
         client_a.step_tick(
@@ -723,4 +723,344 @@ fn server_io_mux_36_clients_110_entities_and_client_intents() {
             c_world.entities().live_count()
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Component)]
+#[component(slug = "aim_driver", replicated, predicted)]
+#[repr(C)]
+struct AimDriver {
+    pub player_id: u32,
+    pub last_pitch: f32,
+    pub last_delta_yaw: f32,
+}
+
+fn predicted_aim_steer_system(ctx: &mut SystemCtx<'_>) {
+    let mut aims = [PlayerAim::default(); 64];
+    let mut fwd = [0.0f32; 64];
+    let mut strafe = [0.0f32; 64];
+    let mut active = [false; 64];
+    for &p in ctx.players() {
+        let idx = p as usize;
+        if idx < 64 {
+            active[idx] = true;
+            aims[idx] = ctx.player_aim(p);
+            let f = f32::from(ctx.action_held(p, "move_forward"))
+                - f32::from(ctx.action_held(p, "move_back"));
+            let r = f32::from(ctx.action_held(p, "move_right"))
+                - f32::from(ctx.action_held(p, "move_left"));
+            fwd[idx] = f;
+            strafe[idx] = r;
+        }
+    }
+    ctx.for_each_mut_with1::<Mover3d, AimDriver>(|_eid, mover, driver| {
+        let idx = driver.player_id as usize;
+        if idx >= 64 || !active[idx] {
+            return;
+        }
+        let aim = aims[idx];
+        let dir = aim.flat_forward() * fwd[idx] + aim.flat_right() * strafe[idx];
+        let vel_xz = if dir.length_squared() > 1e-6 {
+            dir.normalize() * 6.0
+        } else {
+            Vec3::ZERO
+        };
+        mover.velocity.x = vel_xz.x;
+        mover.velocity.y = 0.0;
+        mover.velocity.z = vel_xz.z;
+    });
+    ctx.for_each_mut_with1::<WorldTransform3d, AimDriver>(|_eid, wt, driver| {
+        let idx = driver.player_id as usize;
+        if idx >= 64 || !active[idx] {
+            return;
+        }
+        wt.rotation = aims[idx].yaw_quat();
+    });
+    ctx.for_each_mut::<AimDriver>(|_eid, driver| {
+        let idx = driver.player_id as usize;
+        if idx >= 64 || !active[idx] {
+            return;
+        }
+        driver.last_pitch = aims[idx].pitch;
+        driver.last_delta_yaw = aims[idx].delta_yaw;
+    });
+}
+
+static AIM_SYSTEMS: &[SystemDescriptor] =
+    &[
+        SystemDescriptor::new("predicted_aim_steer", predicted_aim_steer_system)
+            .in_phase(SystemPhase::PreSim)
+            .in_domain(SystemDomain::Predicted),
+    ];
+
+static AIM_COMPONENTS: &[mycelium_api::ComponentBinding] =
+    &[mycelium_api::ComponentBinding::of::<AimDriver>()];
+
+static AIM_VTABLE: LogicVTable = LogicVTable {
+    header: LogicModuleHeader::current(),
+    components: AIM_COMPONENTS,
+    events: &[],
+    tuners: &[],
+    intents: &[],
+    systems: AIM_SYSTEMS,
+    procgen_stages: &[],
+    probes: &[],
+};
+
+fn make_aim_input(forward: bool, right: bool, yaw: f32, pitch: f32) -> NetInputFrame {
+    NetInputFrame {
+        tick: 0,
+        yaw_q16: NetInputFrame::quantize_angle_rad(yaw),
+        pitch_q16: NetInputFrame::quantize_angle_rad(pitch),
+        actions: vec![
+            NetActionInput {
+                action_hash: fnv1a_64(b"move_forward"),
+                held: forward,
+                value_q16: if forward {
+                    NetInputFrame::quantize_axis(1.0)
+                } else {
+                    0
+                },
+            },
+            NetActionInput {
+                action_hash: fnv1a_64(b"move_right"),
+                held: right,
+                value_q16: if right {
+                    NetInputFrame::quantize_axis(1.0)
+                } else {
+                    0
+                },
+            },
+        ],
+    }
+}
+
+#[test]
+fn aim_steered_prediction_and_reconciliation_converge_across_chunks_under_80ms_rtt_and_2pct_loss() {
+    let sim_cfg = SimulatedConfig {
+        one_way_latency_ms: 40,
+        jitter_ms: 5,
+        loss_per_10k: 200, // 2% packet loss
+        duplicate_per_10k: 0,
+        reorder_per_10k: 0,
+        reorder_extra_ms: 0,
+        max_in_flight_datagrams: 4096,
+        lane_loss_per_10k: [0; sgl_net::RELIABLE_LANES],
+    };
+    let network = SimulatedNetwork::new(sim_cfg, 0xA1B2_C3D4).unwrap();
+    let server_addr = SocketAddr::from(([127, 0, 0, 1], 32_700));
+    let client_addr = SocketAddr::from(([127, 0, 0, 1], 40_701));
+    let server_io = simulated_udp_server(&network, server_addr, 4, [5u8; 32]).unwrap();
+    let client_io = simulated_udp_client(&network, client_addr, server_addr, 0, 201).unwrap();
+
+    let mut server = NetServer::new(Box::new(server_io), NetServerConfig::default());
+    server.set_avatar_spawner(|world, player_id, name| {
+        let e = world
+            .spawn_immediate(
+                None,
+                EntityFlags::DEFAULT_ACTOR,
+                Some(name),
+                LineageId::DYNAMIC,
+            )
+            .unwrap();
+        world
+            .insert_component(
+                e,
+                WorldTransform3d {
+                    chunk: ChunkCoord::ZERO,
+                    local_position: Vec3::new(30.5, 1.0, 2.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert_component(e, Mover3d::default()).unwrap();
+        world
+            .insert_component(
+                e,
+                AimDriver {
+                    player_id,
+                    last_pitch: 0.0,
+                    last_delta_yaw: 0.0,
+                },
+            )
+            .unwrap();
+        e
+    });
+
+    let mut client = NetClient::new(
+        Box::new(client_io),
+        NetClientConfig {
+            player_name: "Aimer".into(),
+            ..Default::default()
+        },
+    );
+
+    let mut server_world = World::new(11, 60, SimRole::Server);
+    let mut client_world = World::new(11, 60, SimRole::Client);
+    server_world.apply_logic_module(&AIM_VTABLE).unwrap();
+    client_world.apply_logic_module(&AIM_VTABLE).unwrap();
+
+    let mut server_sim = SimRunner::new(60.0);
+    let mut client_sim = SimRunner::new(60.0);
+    let backend = EmptySpatialNavBackend {
+        chunk_size: CHUNK_SIZE,
+    };
+
+    let mut now_ms = 0u64;
+    for _ in 0..120 {
+        now_ms += 16;
+        server.step_tick(
+            now_ms,
+            &mut server_sim,
+            &mut server_world,
+            &backend,
+            &backend,
+        );
+        client.step_tick(
+            now_ms,
+            make_aim_input(false, false, 0.0, 0.0),
+            &mut client_sim,
+            &mut client_world,
+            &backend,
+        );
+        if client.is_joined() && client.avatar_entity().is_some() {
+            break;
+        }
+    }
+    assert!(client.is_joined());
+    let avatar = client.avatar_entity().expect("avatar spawned");
+
+    // Continuously rotate yaw and pitch while moving forward+right across chunk boundaries (+X and -Z).
+    let mut yaw = -0.35_f32;
+    let mut pitch = 0.0_f32;
+    for t in 0..75u32 {
+        now_ms += 16;
+        yaw = PlayerAim::canonical_yaw(yaw - 0.025);
+        pitch = PlayerAim::clamp_pitch((t as f32 * 0.06).sin() * 0.7);
+        server.step_tick(
+            now_ms,
+            &mut server_sim,
+            &mut server_world,
+            &backend,
+            &backend,
+        );
+        client.step_tick(
+            now_ms,
+            make_aim_input(true, t % 3 == 0, yaw, pitch),
+            &mut client_sim,
+            &mut client_world,
+            &backend,
+        );
+    }
+
+    // Quantized NetInputFrame aim must produce zero false mispredictions before perturbation.
+    assert_eq!(
+        client.predictor_corrections(),
+        0,
+        "quantized NetInputFrame aim must produce zero false mispredictions before perturbation"
+    );
+
+    // Inject an authoritative perturbation while continuing to rotate aim so Predictor::reconcile
+    // replays pending NetInputFrames from `last_acked_aim` via `seed_player_aim_baseline`.
+    {
+        let mut wt = server_world
+            .get_component::<WorldTransform3d>(avatar)
+            .unwrap();
+        wt.local_position.x -= 0.75;
+        server_world.insert_component(avatar, wt).unwrap();
+    }
+    for t in 75..95u32 {
+        now_ms += 16;
+        yaw = PlayerAim::canonical_yaw(yaw - 0.03);
+        pitch = PlayerAim::clamp_pitch((t as f32 * 0.06).sin() * 0.7);
+        server.step_tick(
+            now_ms,
+            &mut server_sim,
+            &mut server_world,
+            &backend,
+            &backend,
+        );
+        client.step_tick(
+            now_ms,
+            make_aim_input(true, false, yaw, pitch),
+            &mut client_sim,
+            &mut client_world,
+            &backend,
+        );
+    }
+
+    // Hold final aim steady and let all in-flight inputs/deltas settle so client and server converge.
+    for _ in 0..45 {
+        now_ms += 16;
+        server.step_tick(
+            now_ms,
+            &mut server_sim,
+            &mut server_world,
+            &backend,
+            &backend,
+        );
+        client.step_tick(
+            now_ms,
+            make_aim_input(false, false, yaw, pitch),
+            &mut client_sim,
+            &mut client_world,
+            &backend,
+        );
+    }
+
+    assert!(
+        client.predictor_corrections() > 0,
+        "authoritative perturbation must trigger Predictor::reconcile"
+    );
+
+    let srv_wt = server_world
+        .get_component::<WorldTransform3d>(avatar)
+        .unwrap();
+    let cli_wt = client_world
+        .get_component::<WorldTransform3d>(avatar)
+        .unwrap();
+    let srv_drv = server_world.get_component::<AimDriver>(avatar).unwrap();
+    let cli_drv = client_world.get_component::<AimDriver>(avatar).unwrap();
+
+    assert_ne!(
+        srv_wt.chunk,
+        ChunkCoord::ZERO,
+        "aim-steered avatar must have crossed a chunk boundary"
+    );
+    assert_eq!(srv_wt.chunk, cli_wt.chunk);
+
+    let pos_diff = WorldPos3d::new(srv_wt.chunk, srv_wt.local_position).delta_to(
+        WorldPos3d::new(cli_wt.chunk, cli_wt.local_position),
+        CHUNK_SIZE,
+    );
+    assert!(
+        pos_diff.length() < 1e-3,
+        "client predicted position must converge with server, diff={pos_diff:?}"
+    );
+    let rot_dot = srv_wt
+        .rotation
+        .normalize()
+        .dot(cli_wt.rotation.normalize())
+        .abs();
+    assert!(
+        rot_dot >= 0.9999,
+        "client predicted yaw rotation must match server, dot={rot_dot}"
+    );
+    assert_eq!(
+        srv_drv, cli_drv,
+        "AimDriver pitch and delta_yaw must match bit-for-bit"
+    );
+
+    // Verify full `replicated_state_digest()` parity across all replicated components once both
+    // worlds align on the wire-quantized transform (`QuantizedTransform3d`, <0.1 mm resolution).
+    let mut aligned_server = server_world.fork();
+    let mut aligned_client = client_world.fork();
+    let wire_wt =
+        mycelium_sim::QuantizedTransform3d::quantize(&srv_wt, CHUNK_SIZE).dequantize(CHUNK_SIZE);
+    aligned_server.insert_component(avatar, wire_wt).unwrap();
+    aligned_client.insert_component(avatar, wire_wt).unwrap();
+    assert_eq!(
+        aligned_server.replicated_state_digest(),
+        aligned_client.replicated_state_digest(),
+        "replicated_state_digest must match across all replicated components after aim reconciliation"
+    );
 }

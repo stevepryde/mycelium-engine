@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mycelium_api::SystemPhase;
+use mycelium_api::{PlayerAim, SystemPhase};
 use mycelium_schema::{
     ComponentId, EntityFlags, EntityId, MigrationPlan, SchemaDescriptor, SchemaInfo, SymbolId,
     fnv1a_64,
@@ -244,12 +244,25 @@ pub struct PlayerActionEntry {
     pub value: f32,
 }
 
+/// One player aim orientation entry stored in [`PlayerActionFrame`] and [`PlayerInputState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlayerAimEntry {
+    pub player: u32,
+    pub aim: PlayerAim,
+    pub tick_start_yaw: f32,
+    pub tick_start_pitch: f32,
+}
+
 /// Per-tick snapshot of player inputs recorded by `RewindRing` (`ECS-8`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerActionFrame {
     pub tick: u64,
     pub players: Vec<u32>,
     pub actions: Vec<PlayerActionEntry>,
+    #[serde(default)]
+    pub aims: Vec<PlayerAimEntry>,
+    #[serde(default)]
+    pub pointer_capture_requested: bool,
 }
 
 /// Live player input state exposed via `WorldHost` (`NET-4`).
@@ -257,28 +270,37 @@ pub struct PlayerActionFrame {
 pub struct PlayerInputState {
     pub players: Vec<u32>,
     pub actions: Vec<PlayerActionEntry>,
+    pub aims: Vec<PlayerAimEntry>,
+    pub pointer_capture_requested: bool,
 }
 
 impl PlayerInputState {
     pub fn set_players(&mut self, players: &[u32]) {
         self.players.clear();
         self.players.extend_from_slice(players);
+        self.actions.retain(|a| players.contains(&a.player));
+        self.aims.retain(|a| players.contains(&a.player));
     }
 
     pub fn set_action(&mut self, player: u32, action_hash: u64, held: bool, value: f32) {
+        let clean_val = if !value.is_finite() || value == 0.0 {
+            0.0
+        } else {
+            value
+        };
         if let Some(existing) = self
             .actions
             .iter_mut()
             .find(|a| a.player == player && a.action_hash == action_hash)
         {
             existing.held = held;
-            existing.value = value;
+            existing.value = clean_val;
         } else {
             self.actions.push(PlayerActionEntry {
                 player,
                 action_hash,
                 held,
-                value,
+                value: clean_val,
             });
         }
     }
@@ -300,11 +322,167 @@ impl PlayerInputState {
     }
 
     #[must_use]
+    pub fn player_aim(&self, player: u32) -> PlayerAim {
+        self.aims
+            .iter()
+            .find(|a| a.player == player)
+            .map_or_else(PlayerAim::default, |a| a.aim)
+    }
+
+    /// Set absolute canonical aim for `player`; computes per-tick delta solely from
+    /// `(canonical_yaw, tick_start_yaw)` and `(clamped_pitch, tick_start_pitch)`.
+    pub fn set_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        let y = PlayerAim::canonical_yaw(yaw);
+        let p = PlayerAim::clamp_pitch(pitch);
+        if let Some(entry) = self.aims.iter_mut().find(|a| a.player == player) {
+            entry.aim.yaw = y;
+            entry.aim.pitch = p;
+            entry.aim.delta_yaw = PlayerAim::wrap_angle_pi(y - entry.tick_start_yaw);
+            let dp = p - entry.tick_start_pitch;
+            entry.aim.delta_pitch = if dp == 0.0 { 0.0 } else { dp };
+        } else {
+            self.aims.push(PlayerAimEntry {
+                player,
+                aim: PlayerAim {
+                    yaw: y,
+                    pitch: p,
+                    delta_yaw: y,
+                    delta_pitch: p,
+                },
+                tick_start_yaw: 0.0,
+                tick_start_pitch: 0.0,
+            });
+        }
+    }
+
+    /// Increment `player`'s aim by `(dyaw, dpitch)` radians and return the resulting [`PlayerAim`].
+    pub fn add_aim_delta(&mut self, player: u32, dyaw: f32, dpitch: f32) -> PlayerAim {
+        let dy = if dyaw.is_finite() { dyaw } else { 0.0 };
+        let dp = if dpitch.is_finite() { dpitch } else { 0.0 };
+        let cur = self.player_aim(player);
+        self.set_aim(player, cur.yaw + dy, cur.pitch + dp);
+        self.player_aim(player)
+    }
+
+    /// Seed both current orientation and tick-start baseline with zero deltas (used before reconciliation).
+    pub fn seed_aim_baseline(&mut self, player: u32, yaw: f32, pitch: f32) {
+        let y = PlayerAim::canonical_yaw(yaw);
+        let p = PlayerAim::clamp_pitch(pitch);
+        if let Some(entry) = self.aims.iter_mut().find(|a| a.player == player) {
+            entry.aim = PlayerAim {
+                yaw: y,
+                pitch: p,
+                delta_yaw: 0.0,
+                delta_pitch: 0.0,
+            };
+            entry.tick_start_yaw = y;
+            entry.tick_start_pitch = p;
+        } else {
+            self.aims.push(PlayerAimEntry {
+                player,
+                aim: PlayerAim {
+                    yaw: y,
+                    pitch: p,
+                    delta_yaw: 0.0,
+                    delta_pitch: 0.0,
+                },
+                tick_start_yaw: y,
+                tick_start_pitch: p,
+            });
+        }
+    }
+
+    /// Advance per-tick aim baselines at the end of a simulation step with zero allocations.
+    pub fn finish_step(&mut self) {
+        for entry in &mut self.aims {
+            entry.tick_start_yaw = entry.aim.yaw;
+            entry.tick_start_pitch = entry.aim.pitch;
+            entry.aim.delta_yaw = 0.0;
+            entry.aim.delta_pitch = 0.0;
+        }
+    }
+
+    /// Rewrite held actions and aim state from `from` onto `to`, deduplicating if `to` already exists.
+    pub fn remap_player(&mut self, from: u32, to: u32) {
+        if from == to {
+            return;
+        }
+        if self.players.contains(&from) {
+            if self.players.contains(&to) {
+                self.players.retain(|&p| p != from);
+            } else {
+                for p in &mut self.players {
+                    if *p == from {
+                        *p = to;
+                    }
+                }
+            }
+        }
+        let mut idx = 0;
+        while idx < self.actions.len() {
+            if self.actions[idx].player == from {
+                let entry = self.actions[idx];
+                if let Some(existing) = self
+                    .actions
+                    .iter_mut()
+                    .find(|a| a.player == to && a.action_hash == entry.action_hash)
+                {
+                    existing.held = entry.held;
+                    existing.value = entry.value;
+                    self.actions.remove(idx);
+                    continue;
+                }
+                self.actions[idx].player = to;
+            }
+            idx += 1;
+        }
+        if let Some(from_pos) = self.aims.iter().position(|a| a.player == from) {
+            let mut moved = self.aims.remove(from_pos);
+            moved.player = to;
+            if let Some(existing) = self.aims.iter_mut().find(|a| a.player == to) {
+                *existing = moved;
+            } else {
+                self.aims.push(moved);
+            }
+        }
+    }
+
+    /// Apply a network player input frame in place with zero steady-state heap allocations.
+    pub fn apply_network_player_input(
+        &mut self,
+        player: u32,
+        yaw_rad: f32,
+        pitch_rad: f32,
+        actions: impl Iterator<Item = (u64, bool, f32)>,
+    ) {
+        if !self.players.contains(&player) {
+            self.players.push(player);
+        }
+        self.actions.retain(|a| a.player != player);
+        for (action_hash, held, value) in actions {
+            let clean_val = if !value.is_finite() || value == 0.0 {
+                0.0
+            } else {
+                value
+            };
+            self.actions.push(PlayerActionEntry {
+                player,
+                action_hash,
+                held,
+                value: clean_val,
+            });
+        }
+        self.set_aim(player, yaw_rad, pitch_rad);
+    }
+
+    #[must_use]
     pub fn capture_frame(&self, tick: u64) -> PlayerActionFrame {
         PlayerActionFrame {
             tick,
             players: self.players.clone(),
             actions: self.actions.clone(),
+            aims: self.aims.clone(),
+            pointer_capture_requested: self.pointer_capture_requested,
         }
     }
 
@@ -313,6 +491,9 @@ impl PlayerInputState {
         self.players.extend_from_slice(&frame.players);
         self.actions.clear();
         self.actions.extend_from_slice(&frame.actions);
+        self.aims.clear();
+        self.aims.extend_from_slice(&frame.aims);
+        self.pointer_capture_requested = frame.pointer_capture_requested;
     }
 }
 

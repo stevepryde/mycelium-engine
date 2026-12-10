@@ -403,10 +403,15 @@ fn exec_look_at(
     let horiz = Vec3::new(delta.x, 0.0, delta.z);
     if horiz.length_squared() > 1e-8 {
         let dir = horiz.normalize();
-        wt.rotation = Quat::from_rotation_y((-dir.x).atan2(-dir.z));
+        let yaw = (-dir.x).atan2(-dir.z);
+        let pitch = delta.y.atan2(horiz.length());
+        wt.rotation = Quat::from_rotation_y(yaw);
         world
             .insert_component(actor, wt)
             .map_err(|r| step_err(step_index, r))?;
+        if let Some(&p) = world.players().first() {
+            world.set_player_aim(p, yaw, pitch);
+        }
     }
     Ok(())
 }

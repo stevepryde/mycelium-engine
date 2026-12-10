@@ -10,6 +10,7 @@ use mycelium_schema::{
 use serde::{Deserialize, Serialize};
 use sgl_core::SplitMix64;
 
+use crate::input::PlayerAim;
 use crate::spatial::{GroundHit3d, OverlapHit3d, SphereCastHit3d, WorldPos3d};
 
 /// Magic word `"MYCELOGI"` identifying a valid Mycelium `LogicModuleHeader` (`HOT-1`).
@@ -428,6 +429,19 @@ pub trait WorldHost {
     fn action_held(&self, player: u32, action_hash: u64) -> bool;
     fn action_value(&self, player: u32, action_hash: u64) -> f32;
     fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32);
+    fn player_aim(&self, player: u32) -> PlayerAim {
+        let _ = player;
+        PlayerAim::default()
+    }
+    fn set_bot_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        let _ = (player, yaw, pitch);
+    }
+    fn pointer_capture_requested(&self) -> bool {
+        false
+    }
+    fn set_pointer_capture_requested(&mut self, requested: bool) {
+        let _ = requested;
+    }
 
     // Spatial & NavMesh queries populated by `mycelium-world` (`PHYS-3`, `NAV-3`)
     fn chunk_size(&self) -> f32 {
@@ -871,6 +885,26 @@ impl<'w> SystemCtx<'w> {
     #[inline]
     pub fn chunk_size(&self) -> f32 {
         self.host.chunk_size()
+    }
+
+    #[inline]
+    pub fn player_aim(&self, player: u32) -> PlayerAim {
+        self.host.player_aim(player)
+    }
+
+    #[inline]
+    pub fn set_bot_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        self.host.set_bot_aim(player, yaw, pitch);
+    }
+
+    #[inline]
+    pub fn pointer_capture_requested(&self) -> bool {
+        self.host.pointer_capture_requested()
+    }
+
+    #[inline]
+    pub fn set_pointer_capture_requested(&mut self, requested: bool) {
+        self.host.set_pointer_capture_requested(requested);
     }
 
     pub fn raycast3d(

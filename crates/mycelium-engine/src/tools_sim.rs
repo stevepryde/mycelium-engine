@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use mycelium_api::{ProbeOutcome, SimRole, SystemCtx};
 use mycelium_ecs::{HostWithBackends, StepOutcome, World};
 use mycelium_protocol::{
-    DigestCheckpoint, ReplayTape, TickInputEdge, ToolOutcome, WatchpointPredicate,
+    DigestCheckpoint, ReplayTape, TickAimSample, TickInputEdge, ToolOutcome, WatchpointPredicate,
 };
 use mycelium_sim::SimRunner;
 use mycelium_world::WorldManager;
@@ -323,6 +323,18 @@ impl EngineRuntime {
             })
             .collect();
 
+        let aims: Vec<TickAimSample> = self
+            .recorded_aims
+            .iter()
+            .filter(|a| a.tick <= world.tick())
+            .map(|a| TickAimSample {
+                tick: a.tick,
+                player: a.player,
+                yaw: a.yaw,
+                pitch: a.pitch,
+            })
+            .collect();
+
         let tape = ReplayTape {
             name: path
                 .file_stem()
@@ -334,6 +346,7 @@ impl EngineRuntime {
             start_tick: 0,
             total_ticks: world.tick(),
             inputs,
+            aims,
             checkpoints: vec![DigestCheckpoint {
                 tick: world.tick(),
                 blake3_hex: world.state_digest().to_hex(),
@@ -379,6 +392,7 @@ pub fn replay_tape_with_vtable(
     world.apply_logic_module(vtable)?;
 
     let mut input_cursor = 0usize;
+    let mut aim_cursor = 0usize;
     let mut checkpoint_cursor = 0usize;
     let mut verified = 0usize;
 
@@ -407,6 +421,13 @@ pub fn replay_tape_with_vtable(
                 world.set_player_action(edge.player, &edge.action, edge.held, edge.value);
             }
             input_cursor += 1;
+        }
+        while aim_cursor < tape.aims.len() && tape.aims[aim_cursor].tick <= target_tick {
+            let sample = &tape.aims[aim_cursor];
+            if sample.tick == target_tick {
+                world.set_player_aim(sample.player, sample.yaw, sample.pitch);
+            }
+            aim_cursor += 1;
         }
 
         world.step();

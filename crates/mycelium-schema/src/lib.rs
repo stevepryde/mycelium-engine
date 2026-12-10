@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod codec;
 pub mod descriptor;
 pub mod ids;
+pub mod input;
 
 pub use bundle::{
     BUNDLE_ALIGNMENT, BUNDLE_FILENAME, BUNDLE_MAGIC, BUNDLE_VERSION, BundleEntry, BundleReader,
@@ -21,6 +22,10 @@ pub use descriptor::{
 pub use ids::{
     AssetId, BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId,
     PodEntityId, SymbolId, fnv1a_64, normalize_asset_path,
+};
+pub use input::{
+    AxisDir, GamepadAxisToken, GamepadButtonToken, InputBinding, InputConfig, KeyToken,
+    MouseButtonToken, default_action_bindings, validate_action_bindings,
 };
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use glam::Vec3;
 use mycelium_api::{
-    GroundHit3d, NavQueryBackend, OverlapHit3d, RayHit3d, SimRole, SpatialQueryBackend,
+    GroundHit3d, NavQueryBackend, OverlapHit3d, PlayerAim, RayHit3d, SimRole, SpatialQueryBackend,
     SphereCastHit3d, SystemDomain, WorldHost, WorldPos3d,
 };
 use mycelium_schema::{
@@ -563,6 +563,22 @@ impl WorldHost for World {
     fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
         self.set_player_action(player, action, held, value);
     }
+
+    fn player_aim(&self, player: u32) -> PlayerAim {
+        World::player_aim(self, player)
+    }
+
+    fn set_bot_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        self.set_player_aim(player, yaw, pitch);
+    }
+
+    fn pointer_capture_requested(&self) -> bool {
+        World::pointer_capture_requested(self)
+    }
+
+    fn set_pointer_capture_requested(&mut self, requested: bool) {
+        World::set_pointer_capture_requested(self, requested);
+    }
 }
 
 /// Stack-only composite [`WorldHost`] binding a [`World`] with live [`SpatialQueryBackend`] and
@@ -755,6 +771,26 @@ impl WorldHost for HostWithBackends<'_> {
     #[inline]
     fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
         WorldHost::set_bot_action(self.world, player, action, held, value);
+    }
+
+    #[inline]
+    fn player_aim(&self, player: u32) -> PlayerAim {
+        WorldHost::player_aim(self.world, player)
+    }
+
+    #[inline]
+    fn set_bot_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        WorldHost::set_bot_aim(self.world, player, yaw, pitch);
+    }
+
+    #[inline]
+    fn pointer_capture_requested(&self) -> bool {
+        WorldHost::pointer_capture_requested(self.world)
+    }
+
+    #[inline]
+    fn set_pointer_capture_requested(&mut self, requested: bool) {
+        WorldHost::set_pointer_capture_requested(self.world, requested);
     }
 
     #[inline]

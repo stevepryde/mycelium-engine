@@ -5,6 +5,7 @@ extern crate self as mycelium_api;
 
 pub mod builtins;
 pub mod graphics;
+pub mod input;
 pub mod module;
 pub mod spatial;
 pub mod values;
@@ -22,6 +23,7 @@ pub use builtins::{
     Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
 };
 pub use graphics::*;
+pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
 pub use module::{
     ChunkGenCtx, ChunkGenOutput, ClientIntent, Component, ComponentBinding, EntityBuilder, Event,
     LOGIC_ABI_VERSION, LOGIC_MODULE_MAGIC, LogicModuleHeader, LogicVTable, ProbeDescriptor,
@@ -49,11 +51,12 @@ pub mod prelude {
         AssetId, AudioEmitter3d, BlobId, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput,
         ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d,
         DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR,
-        LAYER_ALL, LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId, Mesh3d,
-        Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PodEntityId, PointSpotLight3d, ProbeDescriptor,
-        ProbeOutcome, ProcGenDescriptor, RayHit3d, SchemaValue, SimRole, SphereCastHit3d, Sprite2d,
-        SymbolId, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Text2d, Transform2d,
-        Transform3d, Tune, WorldPos3d, WorldTransform3d, export_game,
+        LAYER_ALL, LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId,
+        MAX_AIM_PITCH_RAD, Mesh3d, Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PlayerAim,
+        PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor, RayHit3d,
+        SchemaValue, SimRole, SphereCastHit3d, Sprite2d, SymbolId, SystemCtx, SystemDescriptor,
+        SystemDomain, SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldPos3d,
+        WorldTransform3d, export_game,
     };
 }
 

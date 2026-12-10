@@ -7,7 +7,7 @@ pub mod wire;
 
 pub use config::{
     CompareOp, DigestCheckpoint, EngineConfig, ReplayTape, RoleConfig, TacticalStep, TargetRef,
-    TickInputEdge, WatchpointPredicate,
+    TickAimSample, TickInputEdge, WatchpointPredicate,
 };
 pub use tools::{ToolDef, game_tools};
 pub use wire::{
@@ -30,6 +30,29 @@ mod tests {
     }
 
     #[test]
+    fn engine_config_minimal_ron_deserializes_with_default_input_and_rejects_bad_tokens() {
+        let minimal = r#"(
+            title: "Minimal",
+            actions: {
+                "move_forward": ["KeyW", "ArrowUp"],
+                "jump": ["Space"],
+            },
+        )"#;
+        let parsed = EngineConfig::from_ron_str(minimal).expect("minimal engine.ron parses");
+        assert_eq!(parsed.title, "Minimal");
+        assert_eq!(parsed.input, mycelium_schema::InputConfig::default());
+
+        let invalid = r#"(
+            title: "Bad",
+            actions: {
+                "fire": ["NotARealKey"],
+            },
+        )"#;
+        let err = EngineConfig::from_ron_str(invalid).unwrap_err();
+        assert!(err.contains("fire") && err.contains("NotARealKey"));
+    }
+
+    #[test]
     fn replay_tape_ron_roundtrips() {
         let tape = ReplayTape {
             name: "jump_test".into(),
@@ -44,6 +67,12 @@ mod tests {
                 held: true,
                 value: 1.0,
             }],
+            aims: vec![TickAimSample {
+                tick: 10,
+                player: 1,
+                yaw: 0.5,
+                pitch: -0.25,
+            }],
             checkpoints: vec![DigestCheckpoint {
                 tick: 120,
                 blake3_hex: "0123456789abcdef".repeat(4),
@@ -52,6 +81,19 @@ mod tests {
         let encoded = tape.to_ron_pretty().expect("encode tape");
         let decoded = ReplayTape::from_ron_str(&encoded).expect("decode tape");
         assert_eq!(decoded, tape);
+
+        // Legacy tapes without `aims:` still parse cleanly with empty `aims`.
+        let legacy = r#"(
+            name: "legacy",
+            world_seed: 7,
+            tick_hz: 60,
+            start_tick: 0,
+            total_ticks: 10,
+            inputs: [],
+            checkpoints: [],
+        )"#;
+        let parsed_legacy = ReplayTape::from_ron_str(legacy).expect("legacy tape parses");
+        assert!(parsed_legacy.aims.is_empty());
     }
 
     #[test]

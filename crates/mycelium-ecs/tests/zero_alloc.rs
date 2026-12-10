@@ -36,8 +36,15 @@ struct TickPulse {
 
 fn integrate_vel_sys(ctx: &mut SystemCtx<'_>) {
     let dt = ctx.dt();
+    let aim = ctx.player_aim(0);
+    let boost = if ctx.action_held(0, "boost") {
+        1.0 + aim.delta_yaw.abs()
+    } else {
+        1.0
+    };
+    ctx.set_pointer_capture_requested(true);
     ctx.for_each_mut_with1::<ParticlePos, ParticleVel>(|_id, pos, vel| {
-        pos.x += vel.vx * dt;
+        pos.x += vel.vx * dt * boost;
         pos.y += vel.vy * dt;
         pos.z += vel.vz * dt;
     });
@@ -127,8 +134,11 @@ fn steady_state_step_performs_zero_page_allocations_over_1000_entities() {
             .unwrap();
     }
 
-    // Warm up event ring & caches for 5 ticks.
+    // Warm up event ring, input entries, & caches for 5 ticks.
+    world.set_players(&[0]);
     for _ in 0..5 {
+        world.set_player_action(0, "boost", true, 1.0);
+        world.add_player_aim_delta(0, 0.01, 0.005);
         world.step();
     }
 
@@ -136,7 +146,9 @@ fn steady_state_step_performs_zero_page_allocations_over_1000_entities() {
     let arena_pages_before = world.arena().blob_page_count();
 
     let heap_allocs = count_allocations(|| {
-        for _ in 0..100 {
+        for i in 0..100u32 {
+            world.set_player_action(0, "boost", i % 2 == 0, 1.0);
+            world.add_player_aim_delta(0, 0.015, -0.002);
             world.step();
         }
     });

@@ -14,6 +14,8 @@ pub mod tools_qa;
 pub mod tools_sim;
 #[cfg(feature = "dev")]
 pub mod watchpoint;
+#[cfg(feature = "client")]
+mod window_app;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +30,9 @@ pub use mycelium_ecs::{MigrationReport, StepOutcome, World};
 pub use mycelium_render;
 pub use mycelium_sim;
 pub use mycelium_world;
-pub use runtime::{EngineRuntime, LogicHolder, RecordedInputEdge, RuntimeManifest};
+pub use runtime::{
+    EngineRuntime, LogicHolder, RecordedAimSample, RecordedInputEdge, RuntimeManifest,
+};
 
 /// Entry point invoked by a game's `shells/client/src/main.rs` (`standalone`, `client`, and `web` roles).
 pub fn run_client(vtable: &'static LogicVTable) -> ExitCode {
@@ -120,27 +124,32 @@ pub fn run_with_args(
     let control =
         control::ControlClient::connect_from_env(role_name(role), &runtime.manifest.title)?;
 
-    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-    if !force_headless {
-        let win_cfg = mycelium_render::WindowConfig {
-            title: runtime.manifest.title.clone(),
-            width: runtime.manifest.canvas.0.max(320),
-            height: runtime.manifest.canvas.1.max(240),
-            vsync: true,
-            chunk_size: runtime.world_manager.chunk_size,
-            resizable: true,
-        };
-        let app = ClientWindowApp {
-            runtime,
-            #[cfg(feature = "dev")]
-            control,
-            #[cfg(feature = "dev")]
-            director: None,
-        };
-        return mycelium_render::run_window(win_cfg, app);
+    #[cfg(feature = "client")]
+    {
+        #[cfg(target_arch = "wasm32")]
+        let has_window = web_sys::window().is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_window = true;
+
+        if !force_headless && has_window {
+            let win_cfg = mycelium_render::WindowConfig {
+                title: runtime.manifest.title.clone(),
+                width: runtime.manifest.canvas.0.max(320),
+                height: runtime.manifest.canvas.1.max(240),
+                vsync: true,
+                chunk_size: runtime.world_manager.chunk_size,
+                resizable: true,
+            };
+            let app = window_app::ClientWindowApp::new(
+                runtime,
+                #[cfg(feature = "dev")]
+                control,
+            );
+            return mycelium_render::run_window(win_cfg, app);
+        }
     }
 
-    #[cfg(not(all(feature = "client", not(target_arch = "wasm32"))))]
+    #[cfg(not(feature = "client"))]
     let _ = force_headless;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -205,103 +214,6 @@ pub fn run_with_args(
             let _ = runtime.step_once();
         }
         Ok(())
-    }
-}
-
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-struct ClientWindowApp {
-    runtime: EngineRuntime,
-    #[cfg(feature = "dev")]
-    control: Option<control::ControlClient>,
-    #[cfg(feature = "dev")]
-    director: Option<mycelium_director::DirectorController>,
-}
-
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-impl mycelium_render::FrameCallback for ClientWindowApp {
-    fn on_init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
-        self.runtime.configure_render_bridge(bridge);
-        #[cfg(feature = "dev")]
-        {
-            let mut dir = mycelium_director::DirectorController::new(&mut bridge.assets_2d);
-            dir.chunk_size = self.runtime.world_manager.chunk_size;
-            dir.project_root = Some(self.runtime.project_root.clone());
-            self.director = Some(dir);
-        }
-    }
-
-    fn on_window_event(
-        &mut self,
-        _bridge: Option<&mut mycelium_render::RenderBridge>,
-        event: &winit::event::WindowEvent,
-    ) {
-        #[cfg(feature = "dev")]
-        if let winit::event::WindowEvent::KeyboardInput { event: key_ev, .. } = event
-            && let winit::keyboard::PhysicalKey::Code(code) = key_ev.physical_key
-            && let Some(ref mut dir) = self.director
-            && dir.handle_winit_key(code, key_ev.state.is_pressed())
-        {
-            self.runtime.paused = dir.paused;
-            let synced = dir
-                .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
-                .clone();
-            self.runtime.director_focus = synced.clone();
-            if let Some(ref client) = self.control {
-                client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
-            }
-        }
-        #[cfg(not(feature = "dev"))]
-        let _ = event;
-    }
-
-    fn on_frame(&mut self, bridge: &mut mycelium_render::RenderBridge, dt_seconds: f32) -> bool {
-        #[cfg(feature = "dev")]
-        if let Some(ref client) = self.control {
-            match self.runtime.poll_control(client) {
-                control::ControlDirective::Continue => {}
-                control::ControlDirective::Restart | control::ControlDirective::Shutdown => {
-                    return false;
-                }
-            }
-        }
-
-        let elapsed = Duration::from_secs_f32(dt_seconds.max(0.0));
-        self.runtime.sim.clock.begin_frame(elapsed);
-        while self.runtime.sim.clock.step() {
-            if !self.runtime.paused {
-                #[cfg(feature = "render-3d")]
-                bridge.extractor.capture_previous_poses();
-                let outcome = self.runtime.step_once();
-                #[cfg(feature = "dev")]
-                if let StepOutcome::Panicked {
-                    system_slug,
-                    message,
-                } = outcome
-                    && let Some(ref client) = self.control
-                {
-                    client.send(mycelium_protocol::GameMessage::SystemPanicked {
-                        tick: self.runtime.world.tick(),
-                        system_slug,
-                        message,
-                        rolled_back: true,
-                    });
-                }
-                #[cfg(not(feature = "dev"))]
-                let _ = outcome;
-            }
-        }
-        self.runtime.sim.clock.finish();
-
-        #[cfg(feature = "render-3d")]
-        let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
-
-        let alpha = if self.runtime.paused {
-            1.0
-        } else {
-            self.runtime.sim.clock.alpha
-        };
-        let _ = bridge.render_surface_frame(&self.runtime.world, alpha);
-        true
     }
 }
 

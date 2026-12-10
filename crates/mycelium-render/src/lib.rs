@@ -21,6 +21,7 @@ pub mod device;
 pub mod extract;
 #[cfg(feature = "render-3d")]
 pub mod extract_effects;
+pub mod input;
 #[cfg(feature = "render-3d")]
 pub mod lighting;
 pub mod offline_audio;
@@ -60,6 +61,7 @@ pub use device::{RenderDevice, device_descriptor, new_instance, select_non_srgb_
 pub use extract::SceneExtractor;
 #[cfg(feature = "render-3d")]
 pub use extract_effects::{MAX_GLOW_VERTICES, MAX_LIVE_PROBES, append_glow_vertices};
+pub use input::{InputMapper, rescale_deadzone, rescale_radial_deadzone};
 #[cfg(feature = "render-3d")]
 pub use lighting::{build_frame_input, graphics_settings_to_sgl};
 pub use offline_audio::{
@@ -78,6 +80,6 @@ pub use shaders::{
 #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
 pub use shaders::{CompileWorkerPool, compile_scene_pipelines};
 pub use staging_ring::TripleStagingRing;
-#[cfg(not(target_arch = "wasm32"))]
-pub use window::run_window;
-pub use window::{FrameCallback, WindowConfig, WindowRunner};
+pub use window::{
+    CursorGrabTarget, FrameCallback, PointerLockController, WindowConfig, WindowRunner, run_window,
+};

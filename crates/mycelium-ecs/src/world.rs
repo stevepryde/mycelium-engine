@@ -3,8 +3,8 @@
 use std::any::Any;
 
 use mycelium_api::{
-    Component, EmptySpatialNavBackend, LogicVTable, NavQueryBackend, SimRole, SpatialQueryBackend,
-    SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune, WorldHost,
+    Component, EmptySpatialNavBackend, LogicVTable, NavQueryBackend, PlayerAim, SimRole,
+    SpatialQueryBackend, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune, WorldHost,
     builtin_component_bindings, builtin_event_schemas,
 };
 use mycelium_schema::{ComponentId, EntityId, SymbolId, fnv1a_64};
@@ -309,6 +309,7 @@ impl World {
         }
 
         self.intents.end_step();
+        self.inputs.finish_step();
         self.current_phase = None;
         self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
@@ -377,6 +378,7 @@ impl World {
         }
 
         self.intents.end_step();
+        self.inputs.finish_step();
         self.current_phase = None;
         self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
@@ -502,6 +504,52 @@ impl World {
     pub fn set_player_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
         self.inputs
             .set_action(player, fnv1a_64(action.as_bytes()), held, value);
+    }
+
+    #[must_use]
+    pub fn player_aim(&self, player: u32) -> PlayerAim {
+        self.inputs.player_aim(player)
+    }
+
+    pub fn set_player_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        self.inputs.set_aim(player, yaw, pitch);
+    }
+
+    pub fn add_player_aim_delta(
+        &mut self,
+        player: u32,
+        delta_yaw: f32,
+        delta_pitch: f32,
+    ) -> PlayerAim {
+        self.inputs.add_aim_delta(player, delta_yaw, delta_pitch)
+    }
+
+    pub fn seed_player_aim_baseline(&mut self, player: u32, yaw: f32, pitch: f32) {
+        self.inputs.seed_aim_baseline(player, yaw, pitch);
+    }
+
+    #[must_use]
+    pub fn pointer_capture_requested(&self) -> bool {
+        self.inputs.pointer_capture_requested
+    }
+
+    pub fn set_pointer_capture_requested(&mut self, requested: bool) {
+        self.inputs.pointer_capture_requested = requested;
+    }
+
+    pub fn remap_local_player(&mut self, from: u32, to: u32) {
+        self.inputs.remap_player(from, to);
+    }
+
+    pub fn apply_network_player_input(
+        &mut self,
+        player: u32,
+        yaw_rad: f32,
+        pitch_rad: f32,
+        actions: impl Iterator<Item = (u64, bool, f32)>,
+    ) {
+        self.inputs
+            .apply_network_player_input(player, yaw_rad, pitch_rad, actions);
     }
 
     #[must_use]

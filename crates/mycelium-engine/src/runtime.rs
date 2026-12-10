@@ -5,11 +5,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mycelium_api::{Camera3d, Component, LogicVTable, SimRole, WorldHost, WorldTransform3d};
+use mycelium_api::{
+    Camera3d, Component, LogicVTable, PlayerAim, SimRole, WorldHost, WorldTransform3d,
+};
 use mycelium_ecs::{MigrationReport, RewindRing, StepOutcome, World};
-use mycelium_schema::ChunkCoord;
 #[cfg(feature = "dev")]
 use mycelium_schema::LineageId;
+use mycelium_schema::{
+    ChunkCoord, InputConfig, default_action_bindings, fnv1a_64, validate_action_bindings,
+};
 use mycelium_sim::SimRunner;
 #[cfg(feature = "dev")]
 use mycelium_world::OriginKind;
@@ -28,6 +32,10 @@ pub struct RuntimeManifest {
     pub render_radius: i32,
     pub canvas: (u32, u32),
     pub world_seed: u64,
+    #[serde(default = "default_action_bindings")]
+    pub actions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub input: InputConfig,
 }
 
 impl Default for RuntimeManifest {
@@ -40,6 +48,8 @@ impl Default for RuntimeManifest {
             render_radius: 3,
             canvas: (1280, 720),
             world_seed: 1,
+            actions: default_action_bindings(),
+            input: InputConfig::default(),
         }
     }
 }
@@ -65,6 +75,15 @@ pub struct RecordedInputEdge {
     pub action: String,
     pub held: bool,
     pub value: f32,
+}
+
+/// Recorded player aim orientation sample for deterministic `.tape.ron` export (`AGT-12`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordedAimSample {
+    pub tick: u64,
+    pub player: u32,
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// Dual-linkage gameplay vtable holder: zero-dependency static `&'static LogicVTable` in release/WASM (`ARCH-7`),
@@ -142,6 +161,8 @@ pub struct EngineRuntime {
     pub paused: bool,
     pub streaming_enabled: bool,
     pub recorded_inputs: Vec<RecordedInputEdge>,
+    pub recorded_aims: Vec<RecordedAimSample>,
+    pub input_config_generation: u64,
     pub dirty_shaders: Vec<String>,
     pub dirty_assets: Vec<String>,
     pub synced_chunk_visuals: BTreeMap<ChunkCoord, u64>,
@@ -208,6 +229,7 @@ impl EngineRuntime {
         let chunk_size = (manifest.chunk_size.max(8)) as f32;
         let mut world = World::new(manifest.world_seed, tick_hz, role);
         world.set_players(&[0]);
+        world.set_pointer_capture_requested(manifest.input.capture_cursor_on_start);
         if cfg!(feature = "dev") {
             world.trace_mut().set_enabled(true);
         }
@@ -258,6 +280,8 @@ impl EngineRuntime {
             paused: false,
             streaming_enabled,
             recorded_inputs: Vec::new(),
+            recorded_aims: Vec::new(),
+            input_config_generation: 0,
             dirty_shaders: Vec::new(),
             dirty_assets: Vec::new(),
             synced_chunk_visuals: BTreeMap::new(),
@@ -291,15 +315,91 @@ impl EngineRuntime {
         })
     }
 
-    /// Set a player input action and log the transition edge.
+    /// Active local player ID (assigned multiplayer `NetClient::player_id`, first world player, or `0`).
+    #[must_use]
+    pub fn local_player_id(&self) -> u32 {
+        self.net_client
+            .as_ref()
+            .and_then(mycelium_sim::NetClient::player_id)
+            .or_else(|| self.world.players().first().copied())
+            .unwrap_or(0)
+    }
+
+    /// Set a player input action and log/coalesce the transition edge if state actually changed.
     pub fn set_player_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
+        let hash = fnv1a_64(action.as_bytes());
+        let prev_held = WorldHost::action_held(&self.world, player, hash);
+        let prev_val = WorldHost::action_value(&self.world, player, hash);
         self.world.set_player_action(player, action, held, value);
-        self.recorded_inputs.push(RecordedInputEdge {
-            tick: self.world.tick() + 1,
+        let new_held = WorldHost::action_held(&self.world, player, hash);
+        let new_val = WorldHost::action_value(&self.world, player, hash);
+        if new_held == prev_held && (new_val - prev_val).abs() <= 1e-6 {
+            return;
+        }
+        let target_tick = self.world.tick() + 1;
+        if let Some(existing) = self
+            .recorded_inputs
+            .iter_mut()
+            .rev()
+            .take_while(|e| e.tick == target_tick)
+            .find(|e| e.player == player && e.action == action)
+        {
+            existing.held = new_held;
+            existing.value = new_val;
+        } else {
+            self.recorded_inputs.push(RecordedInputEdge {
+                tick: target_tick,
+                player,
+                action: action.to_string(),
+                held: new_held,
+                value: new_val,
+            });
+        }
+    }
+
+    /// Set absolute player aim orientation and coalesce the sanitized sample into `recorded_aims`.
+    pub fn set_player_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
+        self.world.set_player_aim(player, yaw, pitch);
+        let aim = self.world.player_aim(player);
+        self.record_aim_sample(player, aim);
+    }
+
+    /// Increment player aim orientation by `(delta_yaw, delta_pitch)` and coalesce into `recorded_aims`.
+    pub fn add_player_aim_delta(
+        &mut self,
+        player: u32,
+        delta_yaw: f32,
+        delta_pitch: f32,
+    ) -> PlayerAim {
+        let aim = self
+            .world
+            .add_player_aim_delta(player, delta_yaw, delta_pitch);
+        self.record_aim_sample(player, aim);
+        aim
+    }
+
+    fn record_aim_sample(&mut self, player: u32, aim: PlayerAim) {
+        let target_tick = self.world.tick() + 1;
+        if let Some(last) = self
+            .recorded_aims
+            .iter_mut()
+            .rev()
+            .find(|s| s.player == player)
+        {
+            if last.tick == target_tick {
+                last.yaw = aim.yaw;
+                last.pitch = aim.pitch;
+                return;
+            }
+            if last.yaw == aim.yaw && last.pitch == aim.pitch {
+                return;
+            }
+        }
+        self.recorded_aims.push(RecordedAimSample {
+            tick: target_tick,
             player,
-            action: action.to_string(),
-            held,
-            value,
+            yaw: aim.yaw,
+            pitch: aim.pitch,
         });
     }
 
@@ -383,12 +483,13 @@ impl EngineRuntime {
 
         if let Some(mut client) = self.net_client.take() {
             let pid = client.player_id().unwrap_or(0);
+            let aim = self.world.player_aim(pid);
             let local_input = mycelium_sim::NetInputFrame::from_world_player(
                 &self.world,
                 pid,
                 self.world.tick() + 1,
-                0.0,
-                0.0,
+                aim.yaw,
+                aim.pitch,
             );
             client.step_tick(
                 self.net_now_ms,
@@ -492,6 +593,22 @@ impl EngineRuntime {
                 }
             } else if rel.ends_with(".wgsl") {
                 self.dirty_shaders.push(rel.clone());
+            } else if rel == "engine.ron" || rel.ends_with("/engine.ron") {
+                match std::fs::read_to_string(&full) {
+                    Ok(text) => match ron::from_str::<RuntimeManifest>(&text) {
+                        Ok(new_manifest) => {
+                            if let Err(e) = validate_action_bindings(&new_manifest.actions) {
+                                errors.push(format!("engine.ron: {e}"));
+                            } else {
+                                self.manifest = new_manifest;
+                                self.input_config_generation =
+                                    self.input_config_generation.wrapping_add(1);
+                            }
+                        }
+                        Err(e) => errors.push(format!("parsing {rel}: {e}")),
+                    },
+                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                }
             } else if is_hot_reloadable_asset(rel) {
                 self.dirty_assets.push(rel.clone());
             }

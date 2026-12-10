@@ -12,18 +12,28 @@ use serde_json::{Value as Json, json};
 struct EnergyMeter {
     pub level: i32,
     pub rate: i32,
+    pub aim_accum_yaw: f32,
+    pub aim_accum_pitch: f32,
 }
 
 fn charge_system(ctx: &mut SystemCtx<'_>) {
     let boost = if ctx.action_held(0, "boost") { 2 } else { 1 };
+    let aim = ctx.player_aim(0);
     ctx.for_each_mut::<EnergyMeter>(|_id, meter| {
         meter.level += meter.rate * boost;
+        meter.aim_accum_yaw += aim.yaw + aim.delta_yaw;
+        meter.aim_accum_pitch += aim.pitch + aim.delta_pitch;
     });
 }
 
 fn reach_100_probe(ctx: &mut SystemCtx<'_>, tick: u64) -> Option<ProbeOutcome> {
     if tick == 1 {
-        ctx.spawn().with(EnergyMeter { level: 0, rate: 10 });
+        ctx.spawn().with(EnergyMeter {
+            level: 0,
+            rate: 10,
+            aim_accum_yaw: 0.0,
+            aim_accum_pitch: 0.0,
+        });
     }
     let mut best = 0i32;
     ctx.for_each1::<EnergyMeter>(|_id, m| {
@@ -209,4 +219,136 @@ fn tools_fork_rewind_watchpoint_probe_batch_and_tape_roundtrip() {
         replayed["final_blake3_digest"],
         tape_rt.world.state_digest().to_hex()
     );
+}
+
+#[test]
+fn tape_aim_replay_parity_legacy_tape_and_engine_ron_hot_reload() {
+    fn aim_tape_system(ctx: &mut SystemCtx<'_>) {
+        if ctx.tick() == 1 {
+            ctx.spawn().with(EnergyMeter {
+                level: 0,
+                rate: 2,
+                aim_accum_yaw: 0.0,
+                aim_accum_pitch: 0.0,
+            });
+            return;
+        }
+        let boost = if ctx.action_held(0, "boost") { 3 } else { 1 };
+        let aim = ctx.player_aim(0);
+        ctx.for_each_mut::<EnergyMeter>(|_id, meter| {
+            meter.level += meter.rate * boost;
+            meter.aim_accum_yaw += aim.yaw + aim.delta_yaw;
+            meter.aim_accum_pitch += aim.pitch + aim.delta_pitch;
+        });
+    }
+
+    static AIM_TAPE_COMPONENTS: &[mycelium_api::ComponentBinding] =
+        &[mycelium_api::ComponentBinding::of::<EnergyMeter>()];
+    static AIM_TAPE_SYSTEMS: &[SystemDescriptor] =
+        &[SystemDescriptor::new("aim_tape_system", aim_tape_system)];
+    static AIM_TAPE_VTABLE: mycelium_api::LogicVTable = mycelium_api::LogicVTable {
+        header: mycelium_api::LogicModuleHeader::current(),
+        components: AIM_TAPE_COMPONENTS,
+        events: &[],
+        tuners: &[],
+        intents: &[],
+        systems: AIM_TAPE_SYSTEMS,
+        procgen_stages: &[],
+        probes: &[],
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt = EngineRuntime::with_manifest(
+        &AIM_TAPE_VTABLE,
+        SimRole::Standalone,
+        tmp.path().to_path_buf(),
+        RuntimeManifest {
+            world_seed: 909,
+            tick_hz: 60,
+            input: mycelium_api::schema::InputConfig {
+                capture_cursor_on_start: true,
+                ..Default::default()
+            },
+            ..RuntimeManifest::default()
+        },
+    )
+    .unwrap();
+    assert!(rt.world.pointer_capture_requested());
+
+    // Drive actions + multiple sub-tick aim deltas per tick; recorded_aims coalesces per tick.
+    for tick in 1..=20u32 {
+        rt.set_player_action(0, "boost", tick % 4 == 0, 1.0);
+        for _ in 0..4 {
+            rt.add_player_aim_delta(0, 0.025, 0.01);
+        }
+        rt.step_once();
+    }
+    assert_eq!(rt.recorded_aims.len(), 20);
+    let expected_digest = rt.world.state_digest().to_hex();
+
+    // Save tape -> .tape.ron and replay through `replay_tape` with strict BLAKE3 digest verification.
+    let saved = parse_tool_json(
+        rt.handle_tool("save_tape", &json!({ "path": "tapes/aim_parity.tape.ron" })),
+    );
+    assert_eq!(saved["total_ticks"], 20);
+
+    let replayed = parse_tool_json(rt.handle_tool(
+        "replay_tape",
+        &json!({ "path": "tapes/aim_parity.tape.ron", "verify_digests": true }),
+    ));
+    assert_eq!(replayed["ticks_replayed"], 20);
+    assert_eq!(replayed["checkpoints_verified"], 1);
+    assert_eq!(replayed["final_blake3_digest"], expected_digest);
+
+    // Legacy `.tape.ron` without `aims` field still replays cleanly.
+    let legacy_tape = r#"(
+        name: "legacy_no_aims",
+        world_seed: 123,
+        tick_hz: 60,
+        start_tick: 0,
+        total_ticks: 5,
+        inputs: [
+            (tick: 2, player: 0, action: "boost", held: true, value: 1.0),
+        ],
+        checkpoints: [],
+    )"#;
+    std::fs::write(tmp.path().join("tapes/legacy.tape.ron"), legacy_tape).unwrap();
+    let legacy_res = parse_tool_json(rt.handle_tool(
+        "replay_tape",
+        &json!({ "path": "tapes/legacy.tape.ron", "verify_digests": false }),
+    ));
+    assert_eq!(legacy_res["ticks_replayed"], 5);
+
+    // Live `engine.ron` hot-reload updates bindings & config and bumps `input_config_generation`.
+    let prev_gen = rt.input_config_generation;
+    let updated_engine_ron = r#"(
+        title: "Reloaded",
+        actions: {
+            "jump": ["Space", "Gamepad:South"],
+            "primary": ["MouseLeft", "Gamepad:RightTriggerAxis"],
+        },
+        input: (
+            mouse_sensitivity: 0.004,
+            invert_y: true,
+        ),
+    )"#;
+    std::fs::write(tmp.path().join("engine.ron"), updated_engine_ron).unwrap();
+    let errs = rt.reload_changed_files(&["engine.ron".to_string()]);
+    assert!(
+        errs.is_empty(),
+        "expected clean engine.ron reload: {errs:?}"
+    );
+    assert_eq!(rt.input_config_generation, prev_gen + 1);
+    assert!(rt.manifest.input.invert_y);
+    assert!((rt.manifest.input.mouse_sensitivity - 0.004).abs() < 1e-6);
+
+    // Invalid token in `engine.ron` is reported as an error and does not clobber existing manifest.
+    std::fs::write(
+        tmp.path().join("engine.ron"),
+        r#"(actions: { "oops": ["Gamepad:InvalidButton"] })"#,
+    )
+    .unwrap();
+    let bad_errs = rt.reload_changed_files(&["engine.ron".to_string()]);
+    assert!(!bad_errs.is_empty());
+    assert_eq!(rt.input_config_generation, prev_gen + 1);
 }

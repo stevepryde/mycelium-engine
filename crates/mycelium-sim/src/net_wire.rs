@@ -137,6 +137,13 @@ impl NetInputFrame {
         Self::dequantize_angle_rad(self.pitch_q16)
     }
 
+    /// Capture the current `World` action and `PlayerAim` state for `player` into a quantized [`NetInputFrame`].
+    #[must_use]
+    pub fn capture_world_player(world: &World, player: u32, tick: u64) -> Self {
+        let aim = world.player_aim(player);
+        Self::from_world_player(world, player, tick, aim.yaw, aim.pitch)
+    }
+
     /// Capture the current `World` action state for `player` into a quantized [`NetInputFrame`].
     #[must_use]
     pub fn from_world_player(
@@ -165,22 +172,16 @@ impl NetInputFrame {
         }
     }
 
-    /// Apply this input frame's actions to `player` inside `world` without overwriting other players.
+    /// Apply this input frame's actions and aim to `player` inside `world` in place with zero allocations.
     pub fn apply_to_world(&self, world: &mut World, player: u32) {
-        let mut frame = world.capture_action_frame(self.tick);
-        if !frame.players.contains(&player) {
-            frame.players.push(player);
-        }
-        frame.actions.retain(|a| a.player != player);
-        for action in &self.actions {
-            frame.actions.push(mycelium_ecs::PlayerActionEntry {
-                player,
-                action_hash: action.action_hash,
-                held: action.held,
-                value: Self::dequantize_axis(action.value_q16),
-            });
-        }
-        world.apply_action_frame(&frame);
+        world.apply_network_player_input(
+            player,
+            self.yaw_rad(),
+            self.pitch_rad(),
+            self.actions
+                .iter()
+                .map(|a| (a.action_hash, a.held, Self::dequantize_axis(a.value_q16))),
+        );
     }
 }
 

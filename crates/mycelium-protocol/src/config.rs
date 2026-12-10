@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use glam::Vec3;
-use mycelium_schema::ChunkCoord;
+use mycelium_schema::{ChunkCoord, InputConfig, default_action_bindings, validate_action_bindings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
@@ -24,6 +24,7 @@ pub struct EngineConfig {
     pub clear_color: [f32; 3],
     pub world_seed: u64,
     pub actions: BTreeMap<String, Vec<String>>,
+    pub input: InputConfig,
     pub roles: BTreeMap<String, RoleConfig>,
 }
 
@@ -63,16 +64,7 @@ impl Default for EngineConfig {
             },
         );
 
-        let mut actions = BTreeMap::new();
-        actions.insert("move_forward".into(), vec!["KeyW".into(), "ArrowUp".into()]);
-        actions.insert("move_back".into(), vec!["KeyS".into(), "ArrowDown".into()]);
-        actions.insert("move_left".into(), vec!["KeyA".into(), "ArrowLeft".into()]);
-        actions.insert(
-            "move_right".into(),
-            vec!["KeyD".into(), "ArrowRight".into()],
-        );
-        actions.insert("jump".into(), vec!["Space".into()]);
-        actions.insert("interact".into(), vec!["KeyE".into()]);
+        let actions = default_action_bindings();
 
         Self {
             title: "Mycelium Game".to_string(),
@@ -86,6 +78,7 @@ impl Default for EngineConfig {
             clear_color: [0.06, 0.08, 0.12],
             world_seed: 1,
             actions,
+            input: InputConfig::default(),
             roles,
         }
     }
@@ -93,7 +86,9 @@ impl Default for EngineConfig {
 
 impl EngineConfig {
     pub fn from_ron_str(text: &str) -> Result<Self, String> {
-        ron::from_str::<Self>(text).map_err(|e| format!("engine.ron: {e}"))
+        let cfg = ron::from_str::<Self>(text).map_err(|e| format!("engine.ron: {e}"))?;
+        validate_action_bindings(&cfg.actions).map_err(|e| format!("engine.ron: {e}"))?;
+        Ok(cfg)
     }
 
     pub fn to_ron_pretty(&self) -> Result<String, String> {
@@ -130,6 +125,8 @@ pub struct ReplayTape {
     pub start_tick: u64,
     pub total_ticks: u64,
     pub inputs: Vec<TickInputEdge>,
+    #[serde(default)]
+    pub aims: Vec<TickAimSample>,
     pub checkpoints: Vec<DigestCheckpoint>,
 }
 
@@ -152,6 +149,15 @@ pub struct TickInputEdge {
     pub action: String,
     pub held: bool,
     pub value: f32,
+}
+
+/// One player aim orientation sample recorded on a specific tick (`AGT-12`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TickAimSample {
+    pub tick: u64,
+    pub player: u32,
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// Hex-encoded 32-byte `BLAKE3` `World::state_digest()` checkpoint (`ECS-9`, `AGT-12`).
