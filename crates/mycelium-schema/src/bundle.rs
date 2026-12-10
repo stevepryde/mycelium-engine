@@ -28,6 +28,12 @@ pub struct BundleReader {
 }
 
 impl BundleReader {
+    /// Clone the underlying shared `Arc<[u8]>` archive buffer with zero copies.
+    #[must_use]
+    pub fn raw_bytes_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.bytes)
+    }
+
     /// Parse and validate a `game.bundle` `Vec<u8>` without copying entry payloads.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         Self::from_arc(Arc::from(bytes))

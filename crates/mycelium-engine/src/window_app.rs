@@ -93,22 +93,26 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
     fn on_init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
         self.runtime.configure_render_bridge(bridge);
         #[cfg(feature = "render-3d")]
-        {
-            if let Some(jobs) = self.compile_jobs_override {
-                bridge.precompiler.set_wasm_jobs_per_frame(jobs);
-            }
-            if self.runtime.world.tick() == 0 && !self.runtime.paused {
-                let _ = self.runtime.step_once();
+        if let Some(jobs) = self.compile_jobs_override {
+            bridge.precompiler.set_wasm_jobs_per_frame(jobs);
+        }
+        if self.runtime.world.tick() == 0 && !self.runtime.paused {
+            let _ = self.runtime.step_once();
+            #[cfg(feature = "render-3d")]
+            {
                 let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
                 bridge.extractor.mark_camera_cut();
             }
-            if bridge.gate_on_compile {
-                bridge
-                    .precompiler
-                    .request(mycelium_render::PrecompileMode::LoadingGate);
-                self.startup_gate_active = true;
-                self.startup_gate_frames = 0;
-            }
+            #[cfg(not(feature = "render-3d"))]
+            self.runtime.sync_dirty_assets_to_bridge(bridge);
+        }
+        #[cfg(feature = "render-3d")]
+        if bridge.gate_on_compile {
+            bridge
+                .precompiler
+                .request(mycelium_render::PrecompileMode::LoadingGate);
+            self.startup_gate_active = true;
+            self.startup_gate_frames = 0;
         }
         #[cfg(feature = "dev")]
         {

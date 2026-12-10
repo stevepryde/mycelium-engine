@@ -135,6 +135,9 @@ impl NetClient {
     ) {
         let _ = self.poll_network(now_ms, sim, world, spatial, nav);
         self.maybe_retry_schema_sync(now_ms, world);
+        if self.is_joined() {
+            self.send_redundant_inputs_and_ack(world);
+        }
         self.flush_reliable_queue();
         self.io.flush(now_ms);
     }

@@ -330,7 +330,7 @@ impl PointerLockController {
 }
 
 /// RAII DOM listeners on `document` (`pointerlockchange`, `pointerlockerror`, `visibilitychange`)
-/// and `window` (`blur`), unregistered cleanly in `Drop` with zero `.forget()` leaks (`ARCH-1`, `REN-13`).
+/// and `window` (`blur`, `focus`), unregistered cleanly in `Drop` with zero `.forget()` leaks (`ARCH-1`, `REN-13`).
 #[cfg(target_arch = "wasm32")]
 struct BrowserDomListeners {
     document: web_sys::Document,
@@ -338,10 +338,12 @@ struct BrowserDomListeners {
     lock_change: Rc<Cell<Option<bool>>>,
     lock_error: Rc<Cell<bool>>,
     focus_lost: Rc<Cell<bool>>,
+    focus_restored: Rc<Cell<bool>>,
     on_lock_change: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::Event)>,
     on_lock_error: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::Event)>,
     on_visibility_change: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::Event)>,
     on_blur: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::Event)>,
+    on_focus: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::Event)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -358,9 +360,11 @@ impl BrowserDomListeners {
         let lock_change = Rc::new(Cell::new(None));
         let lock_error = Rc::new(Cell::new(false));
         let focus_lost = Rc::new(Cell::new(false));
+        let focus_restored = Rc::new(Cell::new(false));
 
         let on_lock_change = {
             let doc = document.clone();
+            let canvas_el = canvas_el.clone();
             let flag = Rc::clone(&lock_change);
             let win_ref = Arc::clone(&window);
             Closure::wrap(Box::new(move |_ev: web_sys::Event| {
@@ -389,10 +393,20 @@ impl BrowserDomListeners {
 
         let on_visibility_change = {
             let doc = document.clone();
-            let flag = Rc::clone(&focus_lost);
+            let canvas_el = canvas_el.clone();
+            let lost = Rc::clone(&focus_lost);
+            let restored = Rc::clone(&focus_restored);
+            let win_ref = Arc::clone(&window);
             Closure::wrap(Box::new(move |_ev: web_sys::Event| {
                 if doc.hidden() {
-                    flag.set(true);
+                    restored.set(false);
+                    lost.set(true);
+                } else if doc.has_focus().unwrap_or(false)
+                    && doc.active_element().as_ref() == Some(&canvas_el)
+                {
+                    lost.set(false);
+                    restored.set(true);
+                    win_ref.request_redraw();
                 }
             }) as Box<dyn FnMut(web_sys::Event)>)
         };
@@ -402,12 +416,30 @@ impl BrowserDomListeners {
         );
 
         let on_blur = {
-            let flag = Rc::clone(&focus_lost);
+            let lost = Rc::clone(&focus_lost);
+            let restored = Rc::clone(&focus_restored);
             Closure::wrap(Box::new(move |_ev: web_sys::Event| {
-                flag.set(true);
+                restored.set(false);
+                lost.set(true);
             }) as Box<dyn FnMut(web_sys::Event)>)
         };
         let _ = win.add_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
+
+        let on_focus = {
+            let doc = document.clone();
+            let canvas_el = canvas_el.clone();
+            let lost = Rc::clone(&focus_lost);
+            let restored = Rc::clone(&focus_restored);
+            let win_ref = Arc::clone(&window);
+            Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                if !doc.hidden() && doc.active_element().as_ref() == Some(&canvas_el) {
+                    lost.set(false);
+                    restored.set(true);
+                    win_ref.request_redraw();
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>)
+        };
+        let _ = win.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
 
         Some(Self {
             document,
@@ -415,10 +447,12 @@ impl BrowserDomListeners {
             lock_change,
             lock_error,
             focus_lost,
+            focus_restored,
             on_lock_change,
             on_lock_error,
             on_visibility_change,
             on_blur,
+            on_focus,
         })
     }
 }
@@ -442,11 +476,16 @@ impl Drop for BrowserDomListeners {
         let _ = self
             .win
             .remove_event_listener_with_callback("blur", self.on_blur.as_ref().unchecked_ref());
+        let _ = self
+            .win
+            .remove_event_listener_with_callback("focus", self.on_focus.as_ref().unchecked_ref());
     }
 }
 
+/// Surface a fatal browser boot/surface error to `console.error`,
+/// `globalThis.__MYCELIUM_BOOT_ERROR`, and `#mycelium-boot-overlay` (`role="alert"`).
 #[cfg(target_arch = "wasm32")]
-fn report_web_surface_fatal_error(msg: &str) {
+pub fn report_browser_fatal_error(msg: &str) {
     use wasm_bindgen::JsCast;
     web_sys::console::error_1(&wasm_bindgen::JsValue::from_str(msg));
     let global = js_sys::global();
@@ -476,6 +515,11 @@ fn report_web_surface_fatal_error(msg: &str) {
             status.set_text_content(Some(msg));
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn report_web_surface_fatal_error(msg: &str) {
+    report_browser_fatal_error(msg);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -531,6 +575,7 @@ impl<C: FrameCallback> WindowRunner<C> {
         let lock_change = listeners.lock_change.take();
         let lock_error = listeners.lock_error.replace(false);
         let focus_lost = listeners.focus_lost.replace(false);
+        let focus_restored = listeners.focus_restored.replace(false);
 
         if let Some(window) = &self.window {
             if let Some(locked) = lock_change {
@@ -542,11 +587,16 @@ impl<C: FrameCallback> WindowRunner<C> {
             }
             if focus_lost {
                 self.pointer_lock.on_focus_changed(window.as_ref(), false);
+            } else if focus_restored {
+                self.pointer_lock.on_focus_changed(window.as_ref(), true);
             }
         }
         if focus_lost {
             self.callback
                 .on_window_event(self.bridge.as_mut(), &WindowEvent::Focused(false));
+        } else if focus_restored {
+            self.callback
+                .on_window_event(self.bridge.as_mut(), &WindowEvent::Focused(true));
         }
     }
 
@@ -737,6 +787,8 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
                     ..
                 } => {
                     focus_web_canvas(window.as_ref());
+                    #[cfg(target_arch = "wasm32")]
+                    self.pointer_lock.on_focus_changed(window.as_ref(), true);
                     if self.pointer_lock.on_left_click_pressed(window.as_ref()) {
                         return;
                     }

@@ -26,9 +26,7 @@ use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 #[cfg(feature = "render-3d")]
 use crate::materials::PbrMaterialRegistry;
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
-use crate::readback::populate_2d_draw_list;
-#[cfg(feature = "render-3d")]
-use crate::readback::{OffscreenTarget, map_read_buffer};
+use crate::readback::{OffscreenTarget, map_read_buffer, populate_2d_draw_list};
 #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
 use crate::shaders::CompileStats;
 #[cfg(feature = "render-3d")]
@@ -114,7 +112,6 @@ pub struct RenderBridge {
     pub gpu_timing_enabled: bool,
 
     surface_state: Option<SurfaceState>,
-    #[cfg(feature = "render-3d")]
     pub(crate) offscreen: Option<OffscreenTarget>,
     #[cfg(feature = "render-3d")]
     pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
@@ -306,6 +303,7 @@ impl RenderBridge {
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 surface_state,
+                offscreen: None,
                 dirty_assets_scratch: Vec::new(),
             })
         }
@@ -670,20 +668,104 @@ impl RenderBridge {
         #[cfg(not(feature = "render-3d"))]
         {
             let _ = alpha;
-            let gpu_2d = self.device.to_sgl_2d_gpu();
-            self.canvas_2d.set_target_size(&gpu_2d, w, h);
-            self.extract_2d_sprites(world);
-            let cam_2d = sgl_2d::canvas::Camera::new(w, h);
-            self.canvas_2d.render_scene(
-                &gpu_2d,
+            let needs_alloc = self
+                .offscreen
+                .as_ref()
+                .is_none_or(|o| o.width != w || o.height != h);
+            if needs_alloc {
+                self.offscreen = Some(OffscreenTarget::new(&self.device, w, h));
+            }
+            self.hud_2d.extract_game_2d_surface(
+                world,
+                &mut self.assets,
+                &mut self.assets_2d,
+                self.white_tex_2d,
+                &self.device.device,
+                &self.device.queue,
+                1.0,
                 &mut self.draw_list_2d,
-                &cam_2d,
-                &sgl_2d::canvas::LightFrame::default(),
             );
-            self.canvas_2d
-                .read_scene_async(&gpu_2d)
-                .await
-                .map_err(|err| format!("2d scene readback failed: {err}"))
+            self.hud_2d
+                .append_director_overlay_into(&mut self.draw_list_2d);
+            let target = self.offscreen.as_ref().expect("allocated above");
+            let mut encoder =
+                self.device
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mycelium offscreen 2d"),
+                    });
+            {
+                let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mycelium offscreen 2d clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.05,
+                                g: 0.05,
+                                b: 0.08,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            self.hud_2d.encode_offscreen_rgba8_overlay(
+                &self.device.device,
+                &self.device.queue,
+                &self.assets_2d,
+                &mut encoder,
+                &target.view,
+                true,
+                (w, h),
+                1.0,
+                &mut self.draw_list_2d,
+            );
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &target.readback_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(target.padded_bytes_per_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.device.queue.submit(Some(encoder.finish()));
+
+            map_read_buffer(&self.device.device, &target.readback_buf).await?;
+            let mapped = target
+                .readback_buf
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|err| format!("failed to map offscreen 2d buffer: {err}"))?;
+            let row_bytes = (w * 4) as usize;
+            let mut pixels = Vec::with_capacity(row_bytes * h as usize);
+            for row in 0..h as usize {
+                let start = row * target.padded_bytes_per_row as usize;
+                pixels.extend_from_slice(&mapped[start..start + row_bytes]);
+            }
+            drop(mapped);
+            target.readback_buf.unmap();
+            Ok(pixels)
         }
     }
 
@@ -734,9 +816,6 @@ impl RenderBridge {
         #[cfg(not(feature = "render-3d"))]
         {
             let _ = alpha;
-            let ui_scale = device_scale.max(0.25);
-            let logical_viewport =
-                glam::Vec2::new(width.max(1) as f32, height.max(1) as f32) / ui_scale;
             self.hud_2d.extract_game_2d_surface(
                 world,
                 &mut self.assets,
@@ -744,7 +823,6 @@ impl RenderBridge {
                 self.white_tex_2d,
                 &self.device.device,
                 &self.device.queue,
-                logical_viewport,
                 device_scale,
                 &mut self.draw_list_2d,
             );

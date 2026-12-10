@@ -17,12 +17,12 @@ impl DevHost {
         link: ControlLink,
     ) -> Result<(), String> {
         let is_browser = {
-            let mut procs = self
+            let procs = self
                 .inner
                 .processes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(rec) = procs.get_mut(id) else {
+            let Some(rec) = procs.get(id) else {
                 return Err(format!(
                     "unknown process id `{id}`; start it via DevHost first"
                 ));
@@ -33,38 +33,47 @@ impl DevHost {
                     rec.role
                 ));
             }
-            if pid.is_some() {
-                rec.pid = pid;
-            }
-            rec.running = true;
-            rec.last_pong_at = Some(Instant::now());
-            let _ = link.tx.send(HostMessage::Welcome);
-            if !rec.browser
-                && let Some((gen_num, path)) = self.inner.compiler.current_dylib()
-            {
-                let _ = link.tx.send(HostMessage::SwapLogic {
-                    generation: gen_num,
-                    dylib_path: path.display().to_string(),
-                });
-            }
-            let browser = rec.browser;
-            rec.link = Some(link);
-            browser
+            rec.browser
+        };
+        let initial_files = if is_browser {
+            Some(self.inner.compiler.all_content_files())
+        } else {
+            None
         };
 
-        if is_browser {
-            let files = self.inner.compiler.all_content_files();
-            let procs = self
-                .inner
-                .processes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = procs.get(id)
-                && let Some(link) = &rec.link
-            {
-                let _ = link.tx.send(HostMessage::Content { files });
-            }
+        let mut procs = self
+            .inner
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = procs.get_mut(id) else {
+            return Err(format!(
+                "unknown process id `{id}`; start it via DevHost first"
+            ));
+        };
+        if !self.role_matches(&rec.role, role) {
+            return Err(format!(
+                "process `{id}` expected role `{}`, got `{role}`",
+                rec.role
+            ));
         }
+        if pid.is_some() {
+            rec.pid = pid;
+        }
+        rec.running = true;
+        rec.last_pong_at = Some(Instant::now());
+        let _ = link.tx.send(HostMessage::Welcome);
+        if let Some(files) = initial_files {
+            let _ = link.tx.send(HostMessage::Content { files });
+        } else if !rec.browser
+            && let Some((gen_num, path)) = self.inner.compiler.current_dylib()
+        {
+            let _ = link.tx.send(HostMessage::SwapLogic {
+                generation: gen_num,
+                dylib_path: path.display().to_string(),
+            });
+        }
+        rec.link = Some(link);
         Ok(())
     }
 

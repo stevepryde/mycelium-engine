@@ -412,7 +412,7 @@ impl Hud2dCompositor {
     ) {
         self.extract_game_hud_with_fonts(
             false,
-            None,
+            false,
             world,
             asset_source,
             assets_2d,
@@ -425,7 +425,7 @@ impl Hud2dCompositor {
     }
 
     /// Extract all visible 2D-only game `Sprite2d` and `Text2d` entities (both screen-space and
-    /// world-space centered in `logical_viewport`) into `draw_list` (`ARCH-10`, `ARCH-4`).
+    /// world-space matching `sgl_2d::canvas::Camera::new`) into `draw_list` (`ARCH-10`, `ARCH-4`).
     #[allow(clippy::too_many_arguments)]
     pub fn extract_game_2d_surface(
         &mut self,
@@ -435,13 +435,12 @@ impl Hud2dCompositor {
         white_tex_2d: Handle<Texture>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        logical_viewport: Vec2,
         device_scale: f32,
         draw_list: &mut DrawList,
     ) {
         self.extract_game_hud_with_fonts(
             false,
-            Some(logical_viewport * 0.5),
+            true,
             world,
             asset_source,
             assets_2d,
@@ -457,7 +456,7 @@ impl Hud2dCompositor {
     fn extract_game_hud_with_fonts(
         &mut self,
         use_agent_fonts: bool,
-        world_2d_center: Option<Vec2>,
+        include_world_2d: bool,
         world: &World,
         asset_source: &mut AssetSource,
         assets_2d: &mut Assets<Texture>,
@@ -500,16 +499,12 @@ impl Hud2dCompositor {
                     }
                     let sp =
                         Sprite2d::read_component_bytes(&cols[0][row * sp_sz..(row + 1) * sp_sz]);
-                    if !sp.visible || (!sp.screen_space && world_2d_center.is_none()) {
+                    if !sp.visible || (!sp.screen_space && !include_world_2d) {
                         continue;
                     }
                     let tr =
                         Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
-                    let pos = if sp.screen_space {
-                        tr.position
-                    } else {
-                        tr.position + world_2d_center.unwrap_or(Vec2::ZERO)
-                    };
+                    let pos = tr.position;
 
                     let (handle, scale) = if sp.texture.is_none() {
                         (white_tex_2d, sp.size * tr.scale)
@@ -563,7 +558,7 @@ impl Hud2dCompositor {
                     let t2d =
                         Text2d::read_component_bytes(&cols[0][row * txt_sz..(row + 1) * txt_sz]);
                     if !t2d.visible
-                        || (!t2d.screen_space && world_2d_center.is_none())
+                        || (!t2d.screen_space && !include_world_2d)
                         || t2d.text == SymbolId::EMPTY
                         || !t2d.font_size.is_finite()
                         || t2d.font_size <= 0.0
@@ -578,11 +573,7 @@ impl Hud2dCompositor {
                     }
                     let tr =
                         Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
-                    let pos = if t2d.screen_space {
-                        tr.position
-                    } else {
-                        tr.position + world_2d_center.unwrap_or(Vec2::ZERO)
-                    };
+                    let pos = tr.position;
                     let px = if (tr.scale.y - 1.0).abs() <= 1e-6 {
                         t2d.font_size
                     } else {
@@ -694,7 +685,7 @@ impl Hud2dCompositor {
         let mut list = std::mem::take(&mut self.agent_draw_list);
         self.extract_game_hud_with_fonts(
             true,
-            None,
+            false,
             world,
             asset_source,
             assets_2d,

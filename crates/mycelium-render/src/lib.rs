@@ -102,6 +102,8 @@ pub use shaders::{
 #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
 pub use shaders::{CompileWorkerPool, compile_scene_pipelines};
 pub use staging_ring::TripleStagingRing;
+#[cfg(target_arch = "wasm32")]
+pub use window::report_browser_fatal_error;
 pub use window::{
     CursorGrabTarget, FrameCallback, PointerLockController, WindowConfig, WindowRunner, run_window,
 };

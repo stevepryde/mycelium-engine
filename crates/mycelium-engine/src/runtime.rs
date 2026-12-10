@@ -214,12 +214,25 @@ impl EngineRuntime {
         role: SimRole,
         project_root: PathBuf,
     ) -> Result<Self, String> {
-        let bundle_bytes = crate::net_bundle::discover_bundle_bytes(&project_root);
-        let manifest = crate::net_bundle::load_manifest_from_disk_or_bundle(
+        let bundle_reader = crate::net_bundle::discover_bundle_bytes(&project_root)
+            .map(|bytes| {
+                let reader = mycelium_schema::BundleReader::from_bytes(bytes)?;
+                reader.verify_hashes()?;
+                Ok::<_, String>(reader)
+            })
+            .transpose()?;
+        let manifest = crate::net_bundle::load_manifest_from_disk_or_bundle_reader(
             &project_root,
-            bundle_bytes.as_deref(),
+            bundle_reader.as_ref(),
         )?;
-        Self::with_manifest_and_bundle(vtable, role, project_root, manifest, bundle_bytes)
+        Self::with_manifest_and_bundle_and_virtual(
+            vtable,
+            role,
+            project_root,
+            manifest,
+            bundle_reader,
+            BTreeMap::new(),
+        )
     }
 
     /// Construct a new `EngineRuntime` from an explicit `RuntimeManifest`.
@@ -241,24 +254,31 @@ impl EngineRuntime {
         manifest: RuntimeManifest,
         bundle_bytes: Option<Vec<u8>>,
     ) -> Result<Self, String> {
+        let bundle_reader = bundle_bytes
+            .map(|bytes| {
+                let reader = mycelium_schema::BundleReader::from_bytes(bytes)?;
+                reader.verify_hashes()?;
+                Ok::<_, String>(reader)
+            })
+            .transpose()?;
         Self::with_manifest_and_bundle_and_virtual(
             vtable,
             role,
             project_root,
             manifest,
-            bundle_bytes,
+            bundle_reader,
             BTreeMap::new(),
         )
     }
 
-    /// Construct a new `EngineRuntime` with an explicit `RuntimeManifest`, optional `game.bundle`
-    /// bytes, and initial dev-host virtual files (`PROJ-6`, `ARCH-10`).
+    /// Construct a new `EngineRuntime` with an explicit `RuntimeManifest`, optional pre-verified
+    /// `BundleReader`, and initial dev-host virtual files (`PROJ-6`, `ARCH-10`).
     pub fn with_manifest_and_bundle_and_virtual(
         vtable: &'static LogicVTable,
         role: SimRole,
         project_root: PathBuf,
         manifest: RuntimeManifest,
-        bundle_bytes: Option<Vec<u8>>,
+        bundle_reader: Option<mycelium_schema::BundleReader>,
         initial_virtual_files: BTreeMap<String, Arc<[u8]>>,
     ) -> Result<Self, String> {
         let tick_hz = manifest.tick_hz.max(1);
@@ -275,14 +295,13 @@ impl EngineRuntime {
         world_manager.set_radii(manifest.sim_radius, manifest.render_radius, 1);
         world_manager.set_procgen_stages(vtable.procgen_stages.to_vec());
 
-        let bundle_arc: Option<Arc<[u8]>> = bundle_bytes.map(Arc::from);
-        let bundle_reader = bundle_arc
+        let bundle_arc: Option<Arc<[u8]>> = bundle_reader
             .as_ref()
-            .and_then(|arc| mycelium_schema::BundleReader::from_arc(Arc::clone(arc)).ok());
+            .map(mycelium_schema::BundleReader::raw_bytes_arc);
         let (has_world_content, content_manifest_hash) =
             crate::net_bundle::load_world_content_and_hash_with_virtual(
                 &project_root,
-                bundle_arc.as_deref(),
+                bundle_reader.as_ref(),
                 &initial_virtual_files,
                 &mut world_manager,
             )?;
@@ -626,11 +645,18 @@ impl EngineRuntime {
         Ok(report)
     }
 
-    /// Pump completed background / `wasm32` chunk generation jobs without advancing gameplay ticks
-    /// (used while waiting for initial anchor chunks behind a startup loading gate).
+    /// Refresh streaming anchors and pump completed background / `wasm32` chunk generation jobs
+    /// without advancing gameplay ticks (used while waiting behind a startup loading gate).
     pub fn pump_streaming_without_tick(&mut self) {
         if self.streaming_enabled {
-            self.world_manager.pump_completed_jobs(&mut self.world);
+            let mut anchors = std::mem::take(&mut self.anchor_scratch);
+            self.collect_streaming_anchors(&mut anchors);
+            self.world_manager.update(&mut self.world, &anchors);
+            self.anchor_scratch = anchors;
+        } else {
+            self.world_manager
+                .hierarchy
+                .update(&self.world, self.world_manager.chunk_size);
         }
     }
 

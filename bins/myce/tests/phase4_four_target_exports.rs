@@ -320,7 +320,11 @@ fn headless_chromium_webgpu_boots_exported_web_build_and_connects_server() {
         "DOM missing #mycelium-canvas"
     );
     assert!(
-        !dom.contains("class=\"error\""),
+        !dom.contains("class=\"error\"") && !dom.contains("role=\"alert\""),
         "browser reported boot error in DOM: {dom}"
+    );
+    assert!(
+        dom.contains("display: none") || dom.contains("hidden=\"\""),
+        "expected #mycelium-boot-overlay to hide after first WebGPU frame: {dom}"
     );
 }

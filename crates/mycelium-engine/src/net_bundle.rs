@@ -160,10 +160,10 @@ pub fn browser_url_has_connect() -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
-/// Load `RuntimeManifest` from virtual files first, then `"engine.ron"` packed inside `bundle_bytes`,
-/// falling back to `RuntimeManifest::default()`.
+/// Load `RuntimeManifest` from virtual files first, then `"engine.ron"` packed inside `bundle`,
+/// falling back to `RuntimeManifest::default()` with zero archive copies.
 pub fn load_manifest_from_bundle_or_virtual(
-    bundle_bytes: Option<&[u8]>,
+    bundle: Option<&BundleReader>,
     virtual_files: &BTreeMap<String, Arc<[u8]>>,
 ) -> Result<RuntimeManifest, String> {
     if let Some(bytes) = virtual_files.get("engine.ron") {
@@ -171,11 +171,10 @@ pub fn load_manifest_from_bundle_or_virtual(
             .map_err(|e| format!("virtual engine.ron is not valid UTF-8: {e}"))?;
         return RuntimeManifest::from_ron_str(text).map_err(|e| format!("virtual {e}"));
     }
-    if let Some(bytes) = bundle_bytes {
-        let reader = BundleReader::from_slice(bytes)?;
-        if let Some(text) = reader.get_str("engine.ron")? {
-            return RuntimeManifest::from_ron_str(text).map_err(|e| format!("bundled {e}"));
-        }
+    if let Some(reader) = bundle
+        && let Some(text) = reader.get_str("engine.ron")?
+    {
+        return RuntimeManifest::from_ron_str(text).map_err(|e| format!("bundled {e}"));
     }
     Ok(RuntimeManifest::default())
 }
@@ -223,6 +222,24 @@ pub fn discover_bundle_bytes(project_root: &Path) -> Option<Vec<u8>> {
 }
 
 /// Load `RuntimeManifest` from `project_root/engine.ron` if present, falling back to `"engine.ron"`
+/// packed inside an already-parsed `BundleReader`, or `RuntimeManifest::default()`.
+pub fn load_manifest_from_disk_or_bundle_reader(
+    project_root: &Path,
+    bundle: Option<&BundleReader>,
+) -> Result<RuntimeManifest, String> {
+    let disk_path = project_root.join("engine.ron");
+    if disk_path.is_file() {
+        return RuntimeManifest::load_or_default(project_root);
+    }
+    if let Some(reader) = bundle
+        && let Some(text) = reader.get_str("engine.ron")?
+    {
+        return RuntimeManifest::from_ron_str(text).map_err(|e| format!("bundled {e}"));
+    }
+    Ok(RuntimeManifest::default())
+}
+
+/// Load `RuntimeManifest` from `project_root/engine.ron` if present, falling back to `"engine.ron"`
 /// packed inside `bundle_bytes`, or `RuntimeManifest::default()`.
 pub fn load_manifest_from_disk_or_bundle(
     project_root: &Path,
@@ -248,19 +265,27 @@ pub fn load_world_content_and_hash(
     bundle_bytes: Option<&[u8]>,
     world_manager: &mut WorldManager,
 ) -> Result<(bool, [u8; 32]), String> {
+    let reader = bundle_bytes
+        .map(|bytes| {
+            let r = BundleReader::from_slice(bytes)?;
+            r.verify_hashes()?;
+            Ok::<_, String>(r)
+        })
+        .transpose()?;
     load_world_content_and_hash_with_virtual(
         project_root,
-        bundle_bytes,
+        reader.as_ref(),
         &BTreeMap::new(),
         world_manager,
     )
 }
 
 /// Load initial `world/prefabs/*.prefab.ron` and `world/regions/*.region.ron` from loose disk,
-/// virtual dev-host overrides, or `game.bundle`, returning `(loaded_any, content_manifest_hash)`.
+/// virtual dev-host overrides, or a pre-verified `BundleReader`, returning
+/// `(loaded_any, content_manifest_hash)` without copying the archive buffer.
 pub fn load_world_content_and_hash_with_virtual(
     project_root: &Path,
-    bundle_bytes: Option<&[u8]>,
+    bundle: Option<&BundleReader>,
     virtual_files: &BTreeMap<String, Arc<[u8]>>,
     world_manager: &mut WorldManager,
 ) -> Result<(bool, [u8; 32]), String> {
@@ -297,10 +322,8 @@ pub fn load_world_content_and_hash_with_virtual(
 
     if prefabs.is_empty()
         && regions.is_empty()
-        && let Some(bytes) = bundle_bytes
+        && let Some(reader) = bundle
     {
-        let reader = BundleReader::from_slice(bytes)?;
-        reader.verify_hashes()?;
         for entry in reader.entries() {
             if entry.path.starts_with("world/prefabs/") && entry.path.ends_with(".prefab.ron") {
                 if let Some(text) = reader.get_str(&entry.path)? {

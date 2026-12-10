@@ -5,9 +5,13 @@
 //! If a hot-reloaded Rust system enters an infinite loop on the simulation thread, heartbeats
 //! cease and `mycelium-dev`'s watchdog samples and respawns the process.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Mutex,
+    mpsc::{self, Receiver, Sender},
+};
 
 use mycelium_protocol::{
     ContentFile, ENGINE_VERSION, GameMessage, Hello, HostMessage, PROTOCOL_VERSION, Severity,
@@ -29,11 +33,23 @@ pub enum ControlDirective {
 /// Non-blocking outbound WebSocket client handle driven from the simulation loop.
 pub struct ControlClient {
     rx: Receiver<HostMessage>,
+    deferred: Mutex<VecDeque<HostMessage>>,
     tx: Sender<GameMessage>,
     #[cfg(target_arch = "wasm32")]
     _ws: web_sys::WebSocket,
     #[cfg(target_arch = "wasm32")]
+    _on_open: wasm_bindgen::prelude::Closure<dyn FnMut()>,
+    #[cfg(target_arch = "wasm32")]
     _on_message: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::MessageEvent)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ControlClient {
+    fn drop(&mut self) {
+        self._ws.set_onopen(None);
+        self._ws.set_onmessage(None);
+        let _ = self._ws.close();
+    }
 }
 
 impl ControlClient {
@@ -125,6 +141,7 @@ impl ControlClient {
 
         Ok(Self {
             rx: in_rx,
+            deferred: Mutex::new(VecDeque::new()),
             tx: out_tx,
         })
     }
@@ -165,8 +182,11 @@ impl ControlClient {
             title: title.to_string(),
         });
         let ws_open = ws.clone();
-        let on_open = Closure::once(move || {
-            if let Ok(text) = serde_json::to_string(&hello) {
+        let mut hello_opt = Some(hello);
+        let on_open = Closure::wrap(Box::new(move || {
+            if let Some(h) = hello_opt.take()
+                && let Ok(text) = serde_json::to_string(&h)
+            {
                 let _ = ws_open.send_with_str(&text);
             }
             while let Ok(msg) = out_rx.try_recv() {
@@ -174,14 +194,15 @@ impl ControlClient {
                     let _ = ws_open.send_with_str(&text);
                 }
             }
-        });
+        }) as Box<dyn FnMut()>);
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
-        on_open.forget();
 
         Ok(Some(Self {
             rx: in_rx,
+            deferred: Mutex::new(VecDeque::new()),
             tx: out_tx,
             _ws: ws,
+            _on_open: on_open,
             _on_message: on_message,
         }))
     }
@@ -200,8 +221,25 @@ impl ControlClient {
         let _ = self.tx.send(msg);
     }
 
+    /// Push a message back into the deferred queue so `poll_control` handles it on the first frame.
+    #[cfg(target_arch = "wasm32")]
+    pub fn push_deferred(&self, msg: HostMessage) {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(msg);
+    }
+
     /// Drain all currently queued [`HostMessage`]s without blocking.
     pub fn try_recv(&self) -> Option<HostMessage> {
+        if let Some(msg) = self
+            .deferred
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        {
+            return Some(msg);
+        }
         self.rx.try_recv().ok()
     }
 }

@@ -1,8 +1,6 @@
 //! Offscreen `Rgba8` texture target and async/blocking GPU `MAP_READ` helper (`CAP-1`).
 
-#[cfg(feature = "render-3d")]
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "render-3d")]
 use std::task::{Poll, Waker};
 
 use glam::Vec2;
@@ -13,7 +11,6 @@ use sgl_2d::{
     canvas::{DrawList, SpriteInstance},
 };
 
-#[cfg(feature = "render-3d")]
 use crate::device::RenderDevice;
 
 pub(crate) fn populate_2d_draw_list(world: &World, white: Handle<Texture>, list: &mut DrawList) {
@@ -48,7 +45,6 @@ pub(crate) fn populate_2d_draw_list(world: &World, white: Handle<Texture>, list:
     });
 }
 
-#[cfg(feature = "render-3d")]
 pub(crate) struct OffscreenTarget {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -58,7 +54,6 @@ pub(crate) struct OffscreenTarget {
     pub padded_bytes_per_row: u32,
 }
 
-#[cfg(feature = "render-3d")]
 impl OffscreenTarget {
     pub fn new(device: &RenderDevice, width: u32, height: u32) -> Self {
         let w = width.max(1);
@@ -85,7 +80,6 @@ impl OffscreenTarget {
     }
 }
 
-#[cfg(feature = "render-3d")]
 pub(crate) async fn map_read_buffer(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,

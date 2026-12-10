@@ -62,7 +62,7 @@ async fn boot_browser_client_async(
     let allow_missing_dev_bundle = cfg!(feature = "dev") && query.has_dev_control;
 
     // 3. Fetch & verify `game.bundle` (or reuse parallel `__MYCELIUM_BUNDLE_PROMISE` / preloaded bytes).
-    let bundle_bytes = fetch_bundle_bytes_async(&win, allow_missing_dev_bundle).await?;
+    let bundle_reader = fetch_bundle_async(&win, allow_missing_dev_bundle).await?;
 
     // 4. Dev-mode browser control socket & initial virtual content sync (`myce dev`).
     #[cfg_attr(not(feature = "dev"), allow(unused_mut))]
@@ -71,7 +71,7 @@ async fn boot_browser_client_async(
     let control = {
         let client =
             ControlClient::connect_from_env(crate::role_name(role), "Mycelium Browser Dev")?;
-        if bundle_bytes.is_none()
+        if bundle_reader.is_none()
             && let Some(ref ctrl) = client
         {
             set_browser_boot_status("Syncing project files from myce dev…");
@@ -83,13 +83,13 @@ async fn boot_browser_client_async(
     // 5. Load manifest & construct `EngineRuntime` with bundle / virtual world content before networking.
     set_browser_boot_status("Initializing WebGPU…");
     let manifest =
-        load_manifest_from_bundle_or_virtual(bundle_bytes.as_deref(), &initial_virtual_files)?;
+        load_manifest_from_bundle_or_virtual(bundle_reader.as_ref(), &initial_virtual_files)?;
     let mut runtime = EngineRuntime::with_manifest_and_bundle_and_virtual(
         vtable,
         role,
         PathBuf::from("."),
         manifest,
-        bundle_bytes,
+        bundle_reader,
         initial_virtual_files,
     )?;
 
@@ -124,10 +124,10 @@ async fn boot_browser_client_async(
     mycelium_render::run_window(win_cfg, app)
 }
 
-async fn fetch_bundle_bytes_async(
+async fn fetch_bundle_async(
     win: &web_sys::Window,
     allow_missing_dev_bundle: bool,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<BundleReader>, String> {
     set_browser_boot_status("Downloading game.bundle…");
     let global = js_sys::global();
 
@@ -139,8 +139,8 @@ async fn fetch_bundle_bytes_async(
     {
         let bytes = arr.to_vec();
         let _ = js_sys::Reflect::delete_property(&global, &preloaded_key);
-        verify_bundle_bytes(&bytes)?;
-        return Ok(Some(bytes));
+        let reader = parse_and_verify_bundle(bytes)?;
+        return Ok(Some(reader));
     }
 
     // Priority 2: parallel `globalThis.__MYCELIUM_BUNDLE_PROMISE`, or fresh `fetch("./game.bundle")`.
@@ -175,8 +175,8 @@ async fn fetch_bundle_bytes_async(
             .await
             .map_err(|err| format!("Failed awaiting game.bundle ArrayBuffer: {err:?}"))?;
         let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-        verify_bundle_bytes(&bytes)?;
-        return Ok(Some(bytes));
+        let reader = parse_and_verify_bundle(bytes)?;
+        return Ok(Some(reader));
     }
 
     if resp.status() == 404 && allow_missing_dev_bundle {
@@ -189,12 +189,13 @@ async fn fetch_bundle_bytes_async(
     ))
 }
 
-fn verify_bundle_bytes(bytes: &[u8]) -> Result<(), String> {
-    let reader = BundleReader::from_slice(bytes)
+fn parse_and_verify_bundle(bytes: Vec<u8>) -> Result<BundleReader, String> {
+    let reader = BundleReader::from_bytes(bytes)
         .map_err(|err| format!("Invalid game.bundle archive: {err}"))?;
     reader
         .verify_hashes()
-        .map_err(|err| format!("Corrupt game.bundle hash check: {err}"))
+        .map_err(|err| format!("Corrupt game.bundle hash check: {err}"))?;
+    Ok(reader)
 }
 
 #[cfg(feature = "dev")]
@@ -207,6 +208,7 @@ async fn sync_initial_dev_content(
     use mycelium_protocol::{GameMessage, HostMessage};
 
     const MAX_SLICES: usize = 120; // 120 * 25 ms = 3_000 ms cap
+    let mut deferred = Vec::new();
     let mut received_content = false;
     for _ in 0..MAX_SLICES {
         while let Some(msg) = client.try_recv() {
@@ -225,6 +227,7 @@ async fn sync_initial_dev_content(
                         }
                     }
                     received_content = true;
+                    break;
                 }
                 HostMessage::HeartbeatPing { seq } => {
                     client.send(GameMessage::HeartbeatPong { seq, tick: 0 });
@@ -235,16 +238,21 @@ async fn sync_initial_dev_content(
                 HostMessage::Shutdown => {
                     return Err("myce dev requested shutdown during browser boot".to_string());
                 }
-                HostMessage::FilesChanged { .. }
+                other @ (HostMessage::FilesChanged { .. }
                 | HostMessage::SwapLogic { .. }
                 | HostMessage::Request { .. }
-                | HostMessage::Restart => {}
+                | HostMessage::Restart) => {
+                    deferred.push(other);
+                }
             }
         }
         if received_content {
             break;
         }
         sleep_ms_wasm(win, 25).await;
+    }
+    for msg in deferred {
+        client.push_deferred(msg);
     }
     Ok(())
 }
@@ -283,32 +291,5 @@ pub fn hide_browser_boot_overlay() {
 /// Surface a fatal browser boot error to `console.error`, `globalThis.__MYCELIUM_BOOT_ERROR`,
 /// and `#mycelium-boot-overlay` (`role="alert"`) for both human users and automated tests.
 pub fn report_browser_fatal_error(msg: &str) {
-    web_sys::console::error_1(&JsValue::from_str(msg));
-    let global = js_sys::global();
-    let _ = js_sys::Reflect::set(
-        &global,
-        &JsValue::from_str("__MYCELIUM_BOOT_ERROR"),
-        &JsValue::from_str(msg),
-    );
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        if let Some(overlay) = doc.get_element_by_id("mycelium-boot-overlay") {
-            let _ = overlay.remove_attribute("hidden");
-            let _ = overlay.set_attribute("role", "alert");
-            if let Ok(html_el) = overlay.clone().dyn_into::<web_sys::HtmlElement>() {
-                let _ = html_el.style().set_property("display", "flex");
-            }
-            let existing = overlay.class_name();
-            if !existing.split_whitespace().any(|c| c == "error") {
-                let next = if existing.is_empty() {
-                    "error".to_string()
-                } else {
-                    format!("{existing} error")
-                };
-                overlay.set_class_name(&next);
-            }
-        }
-        if let Some(status) = doc.get_element_by_id("mycelium-boot-status") {
-            status.set_text_content(Some(msg));
-        }
-    }
+    mycelium_render::report_browser_fatal_error(msg);
 }
