@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use glam::{Vec2, Vec3};
 use mycelium_api::prelude::*;
 use mycelium_api::{
-    EmptySpatialNavBackend, GroundHit3d, LogicModuleHeader, LogicVTable, RayHit3d,
-    SpatialQueryBackend, WorldPos3d,
+    EmptySpatialNavBackend, GroundHit3d, LogicModuleHeader, LogicVTable, OverlapHit3d, RayHit3d,
+    SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
 };
 use mycelium_ecs::World;
 use sgl_physics::{
@@ -135,6 +135,18 @@ impl SpatialQueryBackend for MockChunkPhysicsBackend {
         None
     }
 
+    fn cast_sphere3d(
+        &self,
+        _origin: WorldPos3d,
+        _radius: f32,
+        _dir: Vec3,
+        _max_dist: f32,
+        _mask: u32,
+        _ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
+    }
+
     fn ground_under3d(
         &self,
         _pos: WorldPos3d,
@@ -143,6 +155,16 @@ impl SpatialQueryBackend for MockChunkPhysicsBackend {
         _mask: u32,
     ) -> Option<GroundHit3d> {
         None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _center: WorldPos3d,
+        _radius: f32,
+        _mask: u32,
+        _out: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn overlap_sphere3d(

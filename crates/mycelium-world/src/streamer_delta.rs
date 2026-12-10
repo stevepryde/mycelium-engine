@@ -257,11 +257,16 @@ pub(crate) fn execute_chunk_job(item: ChunkWorkItem) -> CompletedChunkJob {
     let mut phys = ChunkPhysicsData::new(item.chunk, item.chunk_size);
     phys.terrain_field = eval.terrain_field.clone();
     phys.static_mesh = eval.static_mesh.clone();
+    phys.terrain_lineage = eval.terrain_lineage;
+    phys.static_mesh_lineage = eval.mesh_lineage;
     if phys.terrain_field.is_some() {
         phys.collider_owners.insert(1, (None, eval.terrain_lineage));
     }
     if phys.static_mesh.is_some() {
-        phys.collider_owners.insert(2, (None, eval.mesh_lineage));
+        phys.collider_owners.insert(
+            crate::physics::STATIC_MESH_COLLIDER_ID,
+            (None, eval.mesh_lineage),
+        );
     }
 
     let mut nav_tiles = Vec::with_capacity(item.profiles.len());

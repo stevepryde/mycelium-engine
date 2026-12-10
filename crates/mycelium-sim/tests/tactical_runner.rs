@@ -36,6 +36,16 @@ impl NavQueryBackend for BlockedNav {
         false
     }
 
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        _start: WorldPos3d,
+        _goal: WorldPos3d,
+        _out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        None
+    }
+
     fn closest_nav_point(
         &self,
         _profile_id: u32,

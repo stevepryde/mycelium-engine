@@ -3,8 +3,9 @@
 use std::any::Any;
 
 use mycelium_api::{
-    Component, LogicVTable, SimRole, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune,
-    WorldHost, builtin_component_bindings, builtin_event_schemas,
+    Component, EmptySpatialNavBackend, LogicVTable, NavQueryBackend, SimRole, SpatialQueryBackend,
+    SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune, WorldHost,
+    builtin_component_bindings, builtin_event_schemas,
 };
 use mycelium_schema::{ComponentId, EntityId, SymbolId, fnv1a_64};
 use rustc_hash::FxHashSet;
@@ -16,6 +17,7 @@ use crate::entity::{EntityDirectory, EntitySlot};
 use crate::events::{
     CommandBuffer, EventRegistry, PlayerActionFrame, PlayerInputState, TunerRegistry,
 };
+use crate::host::HostWithBackends;
 use crate::migration::apply_logic_module_impl;
 use crate::net_support::IntentRegistry;
 use crate::page::PagePool;
@@ -268,6 +270,17 @@ impl World {
 
     /// Zero-overhead deterministic fixed simulation step (release / headless forks, `ECS-10`, `ARCH-4`).
     pub fn step(&mut self) {
+        let empty = EmptySpatialNavBackend::default();
+        self.step_with_backends(&empty, &empty);
+    }
+
+    /// Zero-overhead deterministic fixed simulation step exposing `spatial` and `nav` via `SystemCtx`
+    /// (`ECS-10`, `PHYS-3`, `NAV-3`, `ARCH-4`).
+    pub fn step_with_backends(
+        &mut self,
+        spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
+    ) {
         self.tick += 1;
         self.events.begin_step();
         self.intents.begin_step();
@@ -286,7 +299,8 @@ impl World {
                 self.current_phase = Some(phase);
                 self.current_domain = Some(sys.domain);
                 self.current_system_slug = sys.slug_sym;
-                let mut ctx = SystemCtx::new(self);
+                let mut host = HostWithBackends::new(self, spatial, nav);
+                let mut ctx = SystemCtx::new(&mut host);
                 (sys.run)(&mut ctx);
             }
             self.current_domain = None;
@@ -302,6 +316,17 @@ impl World {
 
     /// Transactional fixed step with `<100 µs` CoW pre-tick snapshot and per-system `catch_unwind` rollback (`HOT-4`).
     pub fn step_transactional(&mut self) -> StepOutcome {
+        let empty = EmptySpatialNavBackend::default();
+        self.step_transactional_with_backends(&empty, &empty)
+    }
+
+    /// Transactional fixed step exposing `spatial` and `nav` via `SystemCtx`, with CoW pre-tick
+    /// snapshot and per-system `catch_unwind` rollback (`HOT-4`, `PHYS-3`, `NAV-3`).
+    pub fn step_transactional_with_backends(
+        &mut self,
+        spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
+    ) -> StepOutcome {
         let pre_tick = self.snapshot();
         self.tick += 1;
         self.events.begin_step();
@@ -322,7 +347,8 @@ impl World {
                 self.current_domain = Some(sys.domain);
                 self.current_system_slug = sys.slug_sym;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut ctx = SystemCtx::new(self);
+                    let mut host = HostWithBackends::new(self, spatial, nav);
+                    let mut ctx = SystemCtx::new(&mut host);
                     (sys.run)(&mut ctx);
                 }));
                 if let Err(payload) = res {

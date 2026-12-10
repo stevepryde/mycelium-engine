@@ -10,6 +10,8 @@ use mycelium_schema::{
 use serde::{Deserialize, Serialize};
 use sgl_core::SplitMix64;
 
+use crate::spatial::{GroundHit3d, OverlapHit3d, SphereCastHit3d, WorldPos3d};
+
 /// Magic word `"MYCELOGI"` identifying a valid Mycelium `LogicModuleHeader` (`HOT-1`).
 pub const LOGIC_MODULE_MAGIC: u64 = 0x4D59_4345_4C4F_4749;
 /// Current binary ABI version of `LogicModuleHeader` + `LogicVTable`.
@@ -22,7 +24,7 @@ pub const fn rustc_version_hash() -> u64 {
 
 /// Engine API contract hash ensuring host and hot-loaded `cdylib` share identical `mycelium-api` definitions.
 pub const fn engine_api_hash() -> [u8; 32] {
-    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v2").as_bytes());
+    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v3").as_bytes());
     let mut out = [0u8; 32];
     let b = seed.to_le_bytes();
     let mut i = 0;
@@ -344,12 +346,13 @@ pub struct LogicVTable {
     pub probes: &'static [ProbeDescriptor],
 }
 
-/// 3D raycast result returned across `WorldHost` (`PHYS-5`).
+/// 3D raycast result returned across `WorldHost` (`PHYS-5`, `D-15`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayHit3d {
     pub entity: Option<EntityId>,
+    pub collider_id: u64,
     pub distance: f32,
-    pub point: Vec3,
+    pub point: WorldPos3d,
     pub normal: Vec3,
     pub lineage: LineageId,
 }
@@ -427,6 +430,10 @@ pub trait WorldHost {
     fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32);
 
     // Spatial & NavMesh queries populated by `mycelium-world` (`PHYS-3`, `NAV-3`)
+    fn chunk_size(&self) -> f32 {
+        32.0
+    }
+
     fn raycast3d(
         &self,
         origin_chunk: ChunkCoord,
@@ -435,8 +442,86 @@ pub trait WorldHost {
         max_dist: f32,
         mask: u32,
     ) -> Option<RayHit3d> {
-        let _ = (origin_chunk, origin_local, dir, max_dist, mask);
+        self.raycast3d_ignoring(
+            WorldPos3d::new(origin_chunk, origin_local),
+            dir,
+            max_dist,
+            mask,
+            None,
+        )
+    }
+
+    fn raycast3d_ignoring(
+        &self,
+        origin: WorldPos3d,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<RayHit3d> {
+        let _ = (origin, dir, max_dist, mask, ignore_entity);
         None
+    }
+
+    fn cast_sphere3d(
+        &self,
+        origin: WorldPos3d,
+        radius: f32,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<SphereCastHit3d> {
+        let _ = (origin, radius, dir, max_dist, mask, ignore_entity);
+        None
+    }
+
+    fn overlap_sphere3d(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        out: &mut [OverlapHit3d],
+    ) -> usize {
+        let _ = (center, radius, mask, out);
+        0
+    }
+
+    fn ground_under3d(
+        &self,
+        pos: WorldPos3d,
+        radius: f32,
+        max_drop: f32,
+        mask: u32,
+    ) -> Option<GroundHit3d> {
+        let _ = (pos, radius, max_drop, mask);
+        None
+    }
+
+    fn nav_find_path(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        let _ = (profile_id, start, goal, out_waypoints);
+        None
+    }
+
+    fn nav_closest_point(
+        &self,
+        profile_id: u32,
+        pos: WorldPos3d,
+        search_radius: f32,
+    ) -> Option<WorldPos3d> {
+        let _ = (profile_id, pos, search_radius);
+        None
+    }
+
+    fn nav_is_reachable(&self, profile_id: u32, start: WorldPos3d, goal: WorldPos3d) -> bool {
+        let _ = (profile_id, start, goal);
+        false
     }
 }
 
@@ -783,6 +868,11 @@ impl<'w> SystemCtx<'w> {
         self.host.set_bot_action(player, action, held, value);
     }
 
+    #[inline]
+    pub fn chunk_size(&self) -> f32 {
+        self.host.chunk_size()
+    }
+
     pub fn raycast3d(
         &self,
         origin_chunk: ChunkCoord,
@@ -793,6 +883,98 @@ impl<'w> SystemCtx<'w> {
     ) -> Option<RayHit3d> {
         self.host
             .raycast3d(origin_chunk, origin_local, dir, max_dist, mask)
+    }
+
+    pub fn raycast3d_ignoring(
+        &self,
+        origin: WorldPos3d,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<RayHit3d> {
+        self.host
+            .raycast3d_ignoring(origin, dir, max_dist, mask, ignore_entity)
+    }
+
+    pub fn cast_sphere3d(
+        &self,
+        origin: WorldPos3d,
+        radius: f32,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<SphereCastHit3d> {
+        self.host
+            .cast_sphere3d(origin, radius, dir, max_dist, mask, ignore_entity)
+    }
+
+    /// Populate `out` with deduplicated colliders overlapping `(center, radius)` in deterministic
+    /// ascending `collider_id` order and return the populated sub-slice (`ARCH-4`).
+    pub fn overlap_sphere3d<'a>(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        out: &'a mut [OverlapHit3d],
+    ) -> &'a [OverlapHit3d] {
+        let n = self
+            .host
+            .overlap_sphere3d(center, radius, mask, out)
+            .min(out.len());
+        &out[..n]
+    }
+
+    /// Stack-buffered (`128` capacity) visitor convenience wrapper around [`Self::overlap_sphere3d`].
+    pub fn visit_overlap_sphere3d(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        mut visit: impl FnMut(OverlapHit3d),
+    ) {
+        let mut buf = [OverlapHit3d::EMPTY; 128];
+        for &hit in self.overlap_sphere3d(center, radius, mask, &mut buf) {
+            visit(hit);
+        }
+    }
+
+    pub fn ground_under3d(
+        &self,
+        pos: WorldPos3d,
+        radius: f32,
+        max_drop: f32,
+        mask: u32,
+    ) -> Option<GroundHit3d> {
+        self.host.ground_under3d(pos, radius, max_drop, mask)
+    }
+
+    /// Compute a string-pulled NavMesh path into caller-owned `out_waypoints` with zero heap allocations (`ARCH-4`).
+    pub fn nav_find_path<'a>(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &'a mut [WorldPos3d],
+    ) -> Option<&'a [WorldPos3d]> {
+        let n = self
+            .host
+            .nav_find_path(profile_id, start, goal, out_waypoints)?;
+        Some(&out_waypoints[..n.min(out_waypoints.len())])
+    }
+
+    pub fn nav_closest_point(
+        &self,
+        profile_id: u32,
+        pos: WorldPos3d,
+        search_radius: f32,
+    ) -> Option<WorldPos3d> {
+        self.host.nav_closest_point(profile_id, pos, search_radius)
+    }
+
+    pub fn nav_is_reachable(&self, profile_id: u32, start: WorldPos3d, goal: WorldPos3d) -> bool {
+        self.host.nav_is_reachable(profile_id, start, goal)
     }
 
     /// Escape hatch to underlying `WorldHost` for engine subsystems.
@@ -954,7 +1136,7 @@ pub fn builtin_tuner_bindings() -> &'static [TunerBinding] {
 /// Returns the built-in engine event descriptors registered automatically in every `World`.
 #[must_use]
 pub fn builtin_event_schemas() -> &'static [SchemaDescriptor] {
-    use crate::builtins::CollisionEvent3d;
-    static EVENTS: &[SchemaDescriptor] = &[CollisionEvent3d::SCHEMA];
+    use crate::builtins::{CollisionEvent3d, CrushEvent3d};
+    static EVENTS: &[SchemaDescriptor] = &[CollisionEvent3d::SCHEMA, CrushEvent3d::SCHEMA];
     EVENTS
 }

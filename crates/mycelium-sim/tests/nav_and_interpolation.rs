@@ -34,6 +34,21 @@ impl NavQueryBackend for MockMultiWaypointNav {
         true
     }
 
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        _start: WorldPos3d,
+        _goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        if !self.reachable || out_waypoints.is_empty() || self.waypoints.is_empty() {
+            return None;
+        }
+        let n = self.waypoints.len().min(out_waypoints.len());
+        out_waypoints[..n].copy_from_slice(&self.waypoints[..n]);
+        Some(n)
+    }
+
     fn closest_nav_point(
         &self,
         _profile_id: u32,

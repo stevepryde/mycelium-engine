@@ -2,12 +2,23 @@
 //! `NavQueryBackend` traits (`WORLD-1`, `PHYS-3`..`PHYS-5`, `NAV-1`..`NAV-3`).
 
 use glam::{Vec2, Vec3};
-use mycelium_schema::{ChunkCoord, LineageId};
+use mycelium_schema::{ChunkCoord, EntityId, LineageId};
 use serde::{Deserialize, Serialize};
 use sgl_physics::{Contacts, MoverState, Unanswered};
 
 use crate::builtins::{Mover2d, Mover3d};
 use crate::module::RayHit3d;
+
+/// Default collision layer bit for static world terrain, chunk meshes, and solid props (`Collider3d::default().layers == 1`).
+pub const LAYER_WORLD_SOLID: u32 = 1 << 0;
+/// Default collision layer bit for character movers and actor hitboxes.
+pub const LAYER_ACTOR: u32 = 1 << 1;
+/// Selective barrier layer (e.g. grates/windows that block shots or movers independently of `LAYER_WORLD_SOLID`).
+pub const LAYER_WINDOW_BLOCK_SHOT: u32 = 1 << 2;
+/// Trigger, pickup, and sensor volumes.
+pub const LAYER_SENSOR: u32 = 1 << 3;
+/// Mask matching all 32 collision layers.
+pub const LAYER_ALL: u32 = u32::MAX;
 
 /// Canonical 3D position in chunked large-world space (`(ChunkCoord, LocalPos)`, `WORLD-1`, `D-15`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -110,13 +121,58 @@ pub struct NavIslandSummary {
     pub disconnected_polygons: usize,
 }
 
-/// Result of a `ground_under3d` downward support query (`PHYS-3`, `AGT-8`).
+/// Result of a 3D swept sphere cast (`PHYS-3`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereCastHit3d {
+    pub entity: Option<EntityId>,
+    pub collider_id: u64,
+    /// Fraction of requested sweep travelled in `[0.0, 1.0]`.
+    pub toi: f32,
+    /// Distance travelled by the sphere center before contact (`max_dist * toi`), in metres.
+    pub distance: f32,
+    /// Normalized sphere center at contact (`origin + dir * distance`, `D-15`).
+    pub center: WorldPos3d,
+    /// Normalized surface contact point (`center - normal * radius`, `D-15`).
+    pub point: WorldPos3d,
+    /// Unit surface normal pointing from the hit collider toward the swept sphere.
+    pub normal: Vec3,
+    pub lineage: LineageId,
+}
+
+/// One collider overlapping a queried 3D sphere (`PHYS-3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlapHit3d {
+    pub entity: Option<EntityId>,
+    pub collider_id: u64,
+    pub is_sensor: bool,
+    pub lineage: LineageId,
+}
+
+impl Default for OverlapHit3d {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl OverlapHit3d {
+    pub const EMPTY: Self = Self {
+        entity: None,
+        collider_id: 0,
+        is_sensor: false,
+        lineage: LineageId::DYNAMIC,
+    };
+}
+
+/// Result of a `ground_under3d` downward support probe (`PHYS-3`, `AGT-8`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroundHit3d {
+    pub entity: Option<EntityId>,
     pub distance: f32,
     pub point: WorldPos3d,
     pub normal: Vec3,
     pub collider_id: u64,
+    /// Surface material ID (`TerrainSample::material_id` on `HeightField` terrain, `0` otherwise).
+    pub material_id: u16,
     pub lineage: LineageId,
 }
 
@@ -184,6 +240,30 @@ pub trait SpatialQueryBackend {
         mask: u32,
     ) -> Option<RayHit3d>;
 
+    /// Hybrid 3D ray picker ignoring `ignore_collider_id` (`0` = ignore none).
+    fn pick_ray3d_ignoring(
+        &self,
+        origin: WorldPos3d,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_collider_id: u64,
+    ) -> Option<RayHit3d> {
+        let _ = ignore_collider_id;
+        self.pick_ray3d(origin, dir, max_dist, mask)
+    }
+
+    /// Swept 3D sphere cast (`sgl_physics::cast`) ignoring `ignore_collider_id` (`0` = ignore none).
+    fn cast_sphere3d(
+        &self,
+        origin: WorldPos3d,
+        radius: f32,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d>;
+
     /// Downward support query returning the nearest walkable/solid ground beneath `pos` (`PHYS-3`, `AGT-8`).
     fn ground_under3d(
         &self,
@@ -193,7 +273,17 @@ pub trait SpatialQueryBackend {
         mask: u32,
     ) -> Option<GroundHit3d>;
 
-    /// Collect collider IDs overlapping a 3D sphere centered at `center` without allocating (`PHYS-3`).
+    /// Zero-allocation sphere overlap writing deduplicated hits sorted by `collider_id` into `out`.
+    /// Returns the number of hits written (`<= out.len()`).
+    fn overlap_sphere3d_slice(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        out: &mut [OverlapHit3d],
+    ) -> usize;
+
+    /// `Vec`-collecting convenience helper used by MCP `spatial_query` tooling (`PHYS-3`).
     fn overlap_sphere3d(&self, center: WorldPos3d, radius: f32, mask: u32, out_ids: &mut Vec<u64>);
 }
 
@@ -208,6 +298,17 @@ pub trait NavQueryBackend {
         goal: WorldPos3d,
         out_waypoints: &mut Vec<WorldPos3d>,
     ) -> bool;
+
+    /// Zero-allocation path query writing string-pulled waypoints into `out_waypoints`.
+    /// Returns `Some(written)` (`1 <= written <= out_waypoints.len()`) when a complete path to `goal`
+    /// exists, or `None` when unreachable / `out_waypoints.is_empty()`.
+    fn find_path_slice(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize>;
 
     /// Project `pos` onto the nearest walkable NavMesh point within `search_radius`.
     fn closest_nav_point(
@@ -281,6 +382,18 @@ impl SpatialQueryBackend for EmptySpatialNavBackend {
         None
     }
 
+    fn cast_sphere3d(
+        &self,
+        _origin: WorldPos3d,
+        _radius: f32,
+        _dir: Vec3,
+        _max_dist: f32,
+        _mask: u32,
+        _ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
+    }
+
     fn ground_under3d(
         &self,
         _pos: WorldPos3d,
@@ -289,6 +402,16 @@ impl SpatialQueryBackend for EmptySpatialNavBackend {
         _mask: u32,
     ) -> Option<GroundHit3d> {
         None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _center: WorldPos3d,
+        _radius: f32,
+        _mask: u32,
+        _out: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn overlap_sphere3d(
@@ -314,6 +437,25 @@ impl NavQueryBackend for EmptySpatialNavBackend {
         out_waypoints.push(start);
         out_waypoints.push(goal);
         true
+    }
+
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        if out_waypoints.is_empty() {
+            return None;
+        }
+        out_waypoints[0] = start;
+        if out_waypoints.len() >= 2 {
+            out_waypoints[1] = goal;
+            Some(2)
+        } else {
+            Some(1)
+        }
     }
 
     fn closest_nav_point(

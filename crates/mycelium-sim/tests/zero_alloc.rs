@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use glam::{Vec2, Vec3};
 use mycelium_api::prelude::*;
 use mycelium_api::{
-    GroundHit3d, LogicModuleHeader, LogicVTable, NavQueryBackend, RayHit3d, SpatialQueryBackend,
-    WorldPos3d,
+    GroundHit3d, LogicModuleHeader, LogicVTable, NavQueryBackend, OverlapHit3d, RayHit3d,
+    SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
 };
 use mycelium_ecs::World;
 use mycelium_test_alloc::{CountingAllocator, count_allocations};
@@ -79,6 +79,18 @@ impl SpatialQueryBackend for ZeroAllocSpatialNavBackend {
         None
     }
 
+    fn cast_sphere3d(
+        &self,
+        _origin: WorldPos3d,
+        _radius: f32,
+        _dir: Vec3,
+        _max_dist: f32,
+        _mask: u32,
+        _ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
+    }
+
     fn ground_under3d(
         &self,
         _pos: WorldPos3d,
@@ -87,6 +99,16 @@ impl SpatialQueryBackend for ZeroAllocSpatialNavBackend {
         _mask: u32,
     ) -> Option<GroundHit3d> {
         None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _center: WorldPos3d,
+        _radius: f32,
+        _mask: u32,
+        _out: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn overlap_sphere3d(
@@ -118,6 +140,26 @@ impl NavQueryBackend for ZeroAllocSpatialNavBackend {
         true
     }
 
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        let pts = [
+            start,
+            WorldPos3d::new(ChunkCoord::new(500, 0, 0), Vec3::new(16.0, 0.0, 16.0)),
+            goal,
+        ];
+        if out_waypoints.is_empty() {
+            return None;
+        }
+        let n = pts.len().min(out_waypoints.len());
+        out_waypoints[..n].copy_from_slice(&pts[..n]);
+        Some(n)
+    }
+
     fn closest_nav_point(
         &self,
         _profile_id: u32,
@@ -133,18 +175,43 @@ impl NavQueryBackend for ZeroAllocSpatialNavBackend {
 }
 
 static COLLISION_READ_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SPATIAL_NAV_QUERY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn gameplay_queries_zero_alloc(ctx: &mut SystemCtx<'_>) {
+    let origin = WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(4.0, 2.0, 4.0));
+    let _ = ctx.raycast3d(
+        ChunkCoord::ZERO,
+        Vec3::new(4.0, 2.0, 4.0),
+        Vec3::NEG_Y,
+        10.0,
+        LAYER_ALL,
+    );
+    let _ = ctx.cast_sphere3d(origin, 0.4, Vec3::X, 10.0, LAYER_ALL, None);
+    let _ = ctx.ground_under3d(origin, 0.4, 10.0, LAYER_ALL);
+    let mut ov = [OverlapHit3d::EMPTY; 8];
+    let _ = ctx.overlap_sphere3d(origin, 2.0, LAYER_ALL, &mut ov);
+    let mut wps = [WorldPos3d::default(); 8];
+    let goal = WorldPos3d::new(ChunkCoord::new(500, 0, 0), Vec3::new(20.0, 0.0, 20.0));
+    let path = ctx.nav_find_path(0, origin, goal, &mut wps);
+    assert!(path.is_some());
+    assert!(ctx.nav_closest_point(0, origin, 4.0).is_some());
+    assert!(ctx.nav_is_reachable(0, origin, goal));
+    SPATIAL_NAV_QUERY_COUNT.fetch_add(1, Ordering::Relaxed);
+}
 
 fn read_collisions_postsim(ctx: &mut SystemCtx<'_>) {
     ctx.read_events::<CollisionEvent3d>(|_ev| {
         COLLISION_READ_COUNT.fetch_add(1, Ordering::Relaxed);
     });
+    ctx.read_events::<CrushEvent3d>(|_ev| {});
 }
 
-static ZA_SYSTEMS: &[SystemDescriptor] =
-    &[
-        SystemDescriptor::new("read_collisions_postsim", read_collisions_postsim)
-            .in_phase(SystemPhase::PostSim),
-    ];
+static ZA_SYSTEMS: &[SystemDescriptor] = &[
+    SystemDescriptor::new("gameplay_queries_zero_alloc", gameplay_queries_zero_alloc)
+        .in_phase(SystemPhase::Gameplay),
+    SystemDescriptor::new("read_collisions_postsim", read_collisions_postsim)
+        .in_phase(SystemPhase::PostSim),
+];
 
 static ZA_VTABLE: LogicVTable = LogicVTable {
     header: LogicModuleHeader::current(),

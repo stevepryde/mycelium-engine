@@ -10,8 +10,8 @@ use std::time::Duration;
 use glam::Vec3;
 use mycelium_api::prelude::*;
 use mycelium_api::{
-    EmptySpatialNavBackend, GroundHit3d, LogicModuleHeader, LogicVTable, RayHit3d,
-    SpatialQueryBackend, WorldPos3d,
+    EmptySpatialNavBackend, GroundHit3d, LogicModuleHeader, LogicVTable, OverlapHit3d, RayHit3d,
+    SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::fnv1a_64;
@@ -219,8 +219,30 @@ impl SpatialQueryBackend for StepArenaBackend {
         None
     }
 
+    fn cast_sphere3d(
+        &self,
+        _: WorldPos3d,
+        _: f32,
+        _: Vec3,
+        _: f32,
+        _: u32,
+        _: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
+    }
+
     fn ground_under3d(&self, _: WorldPos3d, _: f32, _: f32, _: u32) -> Option<GroundHit3d> {
         None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _: WorldPos3d,
+        _: f32,
+        _: u32,
+        _: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn overlap_sphere3d(&self, _: WorldPos3d, _: f32, _: u32, out_ids: &mut Vec<u64>) {

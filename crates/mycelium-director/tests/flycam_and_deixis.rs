@@ -2,7 +2,9 @@ use glam::{Vec2, Vec3};
 use mycelium_api::builtins::{Mover2d, Mover3d};
 use mycelium_api::module::RayHit3d;
 use mycelium_api::sgl_physics::{Contacts, MoverState, Unanswered};
-use mycelium_api::{GroundHit3d, NavQueryBackend, SpatialQueryBackend, WorldPos3d};
+use mycelium_api::{
+    GroundHit3d, NavQueryBackend, OverlapHit3d, SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
+};
 use mycelium_director::{DirectorController, DirectorFlycam, FlycamInput};
 use mycelium_protocol::LineageInfo;
 use mycelium_schema::{ChunkCoord, EntityId, LineageId};
@@ -69,11 +71,24 @@ impl SpatialQueryBackend for MockSpatialNav {
         let hit_pos = origin.add_offset(dir.normalize() * self.hit_distance, self.chunk_size);
         Some(RayHit3d {
             entity: Some(self.hit_entity),
+            collider_id: self.hit_entity.raw(),
             distance: self.hit_distance,
-            point: hit_pos.local,
+            point: hit_pos,
             normal: self.hit_normal,
             lineage: self.hit_lineage,
         })
+    }
+
+    fn cast_sphere3d(
+        &self,
+        _origin: WorldPos3d,
+        _radius: f32,
+        _dir: Vec3,
+        _max_dist: f32,
+        _mask: u32,
+        _ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
     }
 
     fn ground_under3d(
@@ -84,6 +99,16 @@ impl SpatialQueryBackend for MockSpatialNav {
         _mask: u32,
     ) -> Option<GroundHit3d> {
         None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _center: WorldPos3d,
+        _radius: f32,
+        _mask: u32,
+        _out: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn overlap_sphere3d(
@@ -109,6 +134,25 @@ impl NavQueryBackend for MockSpatialNav {
         out_waypoints.push(start);
         out_waypoints.push(goal);
         self.nav_walkable
+    }
+
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        if !self.nav_walkable || out_waypoints.is_empty() {
+            return None;
+        }
+        out_waypoints[0] = start;
+        if out_waypoints.len() >= 2 {
+            out_waypoints[1] = goal;
+            Some(2)
+        } else {
+            Some(1)
+        }
     }
 
     fn closest_nav_point(

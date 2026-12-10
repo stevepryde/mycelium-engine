@@ -270,14 +270,17 @@ pub fn evaluate_chunk(
         ));
         if terrain_heights.len() <= MAX_HEIGHT_SAMPLES {
             let cell = chunk_size / ((terrain_res - 1) as f32);
-            if let Ok(hf) = HeightField::new(
-                &terrain_heights,
-                terrain_res as usize,
-                terrain_res as usize,
-                cell,
-                Vec3::ZERO,
-                &[1],
-            ) {
+            let res = terrain_res as usize;
+            let mut cell_ids = Vec::with_capacity((res - 1) * (res - 1));
+            for row in 0..(res - 1) {
+                for col in 0..(res - 1) {
+                    let mat_id = terrain_samples[row * res + col].material_id;
+                    cell_ids.push(crate::physics::encode_terrain_collider_id(mat_id));
+                }
+            }
+            if let Ok(hf) =
+                HeightField::new(&terrain_heights, res, res, cell, Vec3::ZERO, &cell_ids)
+            {
                 terrain_field = Some(Arc::new(hf));
             }
         }
@@ -313,9 +316,13 @@ pub fn evaluate_chunk(
     }
 
     let static_mesh = if !combined_indices.is_empty() {
-        TriangleSet::new(&combined_positions, &combined_indices, &[2])
-            .ok()
-            .map(Arc::new)
+        TriangleSet::new(
+            &combined_positions,
+            &combined_indices,
+            &[crate::physics::STATIC_MESH_COLLIDER_ID],
+        )
+        .ok()
+        .map(Arc::new)
     } else {
         None
     };

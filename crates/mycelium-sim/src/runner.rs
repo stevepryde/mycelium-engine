@@ -89,7 +89,7 @@ impl SimRunner {
         step_movers_2d(world, spatial, &mut self.mover_scratch);
 
         if transactional {
-            let outcome = world.step_transactional();
+            let outcome = world.step_transactional_with_backends(spatial, nav);
             if matches!(outcome, StepOutcome::Panicked { .. })
                 && let Some(snap) = pre_tick
             {
@@ -97,7 +97,7 @@ impl SimRunner {
             }
             outcome
         } else {
-            world.step();
+            world.step_with_backends(spatial, nav);
             StepOutcome::Ok { tick: world.tick() }
         }
     }

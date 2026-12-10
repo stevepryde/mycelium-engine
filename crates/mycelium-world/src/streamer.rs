@@ -10,8 +10,8 @@ use glam::{Vec2, Vec3};
 use mycelium_api::builtins::{Mover2d, Mover3d};
 use mycelium_api::module::RayHit3d;
 use mycelium_api::{
-    ChunkVisualMesh, GroundHit3d, NavIslandSummary, NavQueryBackend, ProcGenDescriptor,
-    SpatialQueryBackend, WorldPos3d,
+    ChunkVisualMesh, GroundHit3d, NavIslandSummary, NavQueryBackend, OverlapHit3d,
+    ProcGenDescriptor, SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, EntityFlags, EntityId, LineageId};
@@ -340,13 +340,16 @@ impl WorldManager {
         let mut phys = ChunkPhysicsData::new(job.chunk, self.chunk_size);
         phys.terrain_field = job.eval.terrain_field;
         phys.static_mesh = job.eval.static_mesh;
+        let terrain_lin = map_lin(job.eval.terrain_lineage);
+        let mesh_lin = map_lin(job.eval.mesh_lineage);
+        phys.terrain_lineage = terrain_lin;
+        phys.static_mesh_lineage = mesh_lin;
         if phys.terrain_field.is_some() {
-            phys.collider_owners
-                .insert(1, (None, map_lin(job.eval.terrain_lineage)));
+            phys.collider_owners.insert(1, (None, terrain_lin));
         }
         if phys.static_mesh.is_some() {
             phys.collider_owners
-                .insert(2, (None, map_lin(job.eval.mesh_lineage)));
+                .insert(crate::physics::STATIC_MESH_COLLIDER_ID, (None, mesh_lin));
         }
         self.physics.insert_chunk(phys);
 
@@ -450,6 +453,31 @@ impl SpatialQueryBackend for WorldManager {
         self.physics.pick_ray3d(origin, dir, max_dist, mask)
     }
 
+    fn pick_ray3d_ignoring(
+        &self,
+        origin: WorldPos3d,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_collider_id: u64,
+    ) -> Option<RayHit3d> {
+        self.physics
+            .pick_ray3d_ignoring(origin, dir, max_dist, mask, ignore_collider_id)
+    }
+
+    fn cast_sphere3d(
+        &self,
+        origin: WorldPos3d,
+        radius: f32,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        self.physics
+            .cast_sphere3d(origin, radius, dir, max_dist, mask, ignore_collider_id)
+    }
+
     fn ground_under3d(
         &self,
         pos: WorldPos3d,
@@ -458,6 +486,17 @@ impl SpatialQueryBackend for WorldManager {
         mask: u32,
     ) -> Option<GroundHit3d> {
         self.physics.ground_under3d(pos, radius, max_drop, mask)
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        out: &mut [OverlapHit3d],
+    ) -> usize {
+        self.physics
+            .overlap_sphere3d_slice(center, radius, mask, out)
     }
 
     fn overlap_sphere3d(&self, center: WorldPos3d, radius: f32, mask: u32, out_ids: &mut Vec<u64>) {
@@ -474,6 +513,17 @@ impl NavQueryBackend for WorldManager {
         out_waypoints: &mut Vec<WorldPos3d>,
     ) -> bool {
         self.nav.find_path(profile_id, start, goal, out_waypoints)
+    }
+
+    fn find_path_slice(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        self.nav
+            .find_path_slice(profile_id, start, goal, out_waypoints)
     }
 
     fn closest_nav_point(

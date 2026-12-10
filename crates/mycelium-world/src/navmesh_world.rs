@@ -272,6 +272,16 @@ impl NavMeshWorld {
         crate::navmesh_query::find_path(self, profile_id, start, goal, out_waypoints)
     }
 
+    pub fn find_path_slice(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        crate::navmesh_query::find_path_slice(self, profile_id, start, goal, out_waypoints)
+    }
+
     #[must_use]
     pub fn closest_nav_point(
         &self,

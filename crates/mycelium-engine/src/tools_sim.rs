@@ -4,10 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use mycelium_api::{ProbeOutcome, SimRole, SystemCtx};
-use mycelium_ecs::{StepOutcome, World};
+use mycelium_ecs::{HostWithBackends, StepOutcome, World};
 use mycelium_protocol::{
     DigestCheckpoint, ReplayTape, TickInputEdge, ToolOutcome, WatchpointPredicate,
 };
+use mycelium_sim::SimRunner;
+use mycelium_world::WorldManager;
 use serde_json::{Value as Json, json};
 
 use crate::runtime::EngineRuntime;
@@ -133,11 +135,20 @@ impl EngineRuntime {
             })));
         }
 
-        let fork = self.resolve_world_mut(target)?;
+        let fork_id = target.ok_or_else(|| "step_sim requires target fork id".to_string())?;
+        let fork = self
+            .forks
+            .get_mut(fork_id)
+            .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
         let mut tracker = WatchpointTracker::new(fork, predicates);
         let mut steps_run = 0u64;
         for _ in 0..ticks {
-            match fork.step_transactional() {
+            self.world_manager.physics.sync_from_world(fork);
+            self.world_manager.nav.sync_dynamic_blockers(fork);
+            match self
+                .sim
+                .step_tick(fork, &self.world_manager, &self.world_manager, true)
+            {
                 StepOutcome::Ok { .. } => {
                     steps_run += 1;
                     if let Some(hit) = tracker.check(fork) {
@@ -196,12 +207,27 @@ impl EngineRuntime {
 
         let outcome = match target {
             Some(fork_id) if fork_id != "live" => {
-                let fork = self.resolve_world_mut(Some(fork_id))?;
-                execute_probe_on_world(fork, probe.step_bot, max_ticks)
+                let fork = self
+                    .forks
+                    .get_mut(fork_id)
+                    .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
+                execute_probe_with_backends(
+                    fork,
+                    &mut self.sim,
+                    &mut self.world_manager,
+                    probe.step_bot,
+                    max_ticks,
+                )
             }
             _ => {
                 let mut ephemeral = self.world.fork();
-                execute_probe_on_world(&mut ephemeral, probe.step_bot, max_ticks)
+                execute_probe_with_backends(
+                    &mut ephemeral,
+                    &mut self.sim,
+                    &mut self.world_manager,
+                    probe.step_bot,
+                    max_ticks,
+                )
             }
         };
 
@@ -410,6 +436,46 @@ pub fn replay_tape_with_vtable(
         "checkpoints_verified": verified,
         "final_blake3_digest": world.state_digest().to_hex(),
     }))
+}
+
+fn execute_probe_with_backends(
+    world: &mut World,
+    sim: &mut SimRunner,
+    world_manager: &mut WorldManager,
+    step_bot: fn(&mut SystemCtx<'_>, u64) -> Option<ProbeOutcome>,
+    max_ticks: u64,
+) -> ProbeOutcome {
+    for elapsed in 1..=max_ticks {
+        world_manager.physics.sync_from_world(world);
+        world_manager.nav.sync_dynamic_blockers(world);
+        match sim.step_tick(world, world_manager, world_manager, true) {
+            StepOutcome::Ok { tick } => {
+                world_manager.physics.sync_from_world(world);
+                let mut host = HostWithBackends::new(world, world_manager, world_manager);
+                let mut ctx = SystemCtx::new(&mut host);
+                if let Some(outcome) = step_bot(&mut ctx, tick) {
+                    return outcome;
+                }
+            }
+            StepOutcome::Panicked {
+                system_slug,
+                message,
+            } => {
+                return ProbeOutcome {
+                    passed: false,
+                    ticks_run: elapsed,
+                    message: format!("system `{system_slug}` panicked: {message}"),
+                    metrics: json!({ "panicked_system": system_slug }),
+                };
+            }
+        }
+    }
+    ProbeOutcome {
+        passed: false,
+        ticks_run: max_ticks,
+        message: format!("probe timed out after {max_ticks} ticks without returning ProbeOutcome"),
+        metrics: json!({ "timed_out": true }),
+    }
 }
 
 fn execute_probe_on_world(

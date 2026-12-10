@@ -95,8 +95,9 @@ impl SpatialQueryBackend for MockSpatialBackend {
         best.map(|(t, n, entity, lineage)| RayHit3d {
             entity: Some(entity),
             distance: t,
-            point: origin_abs + dir * t,
+            point: WorldPos3d::from_absolute_f32(origin_abs + dir * t, self.chunk_size),
             normal: n,
+            collider_id: entity.raw(),
             lineage,
         })
     }

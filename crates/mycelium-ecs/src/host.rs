@@ -1,8 +1,12 @@
 //! `WorldHost` trait implementation, deferred command flushing, and raw row mutations (`ECS-10`, `ARCH-4`).
 
-use mycelium_api::{SimRole, SystemDomain, WorldHost};
+use glam::Vec3;
+use mycelium_api::{
+    GroundHit3d, NavQueryBackend, OverlapHit3d, RayHit3d, SimRole, SpatialQueryBackend,
+    SphereCastHit3d, SystemDomain, WorldHost, WorldPos3d,
+};
 use mycelium_schema::{
-    BlobId, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId, SymbolId,
+    BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId, SymbolId,
 };
 
 use crate::archetype::Archetype;
@@ -558,6 +562,309 @@ impl WorldHost for World {
 
     fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
         self.set_player_action(player, action, held, value);
+    }
+}
+
+/// Stack-only composite [`WorldHost`] binding a [`World`] with live [`SpatialQueryBackend`] and
+/// [`NavQueryBackend`] references without heap allocation (`PHYS-3`, `NAV-3`, `ARCH-4`).
+pub struct HostWithBackends<'a> {
+    pub world: &'a mut World,
+    pub spatial: &'a dyn SpatialQueryBackend,
+    pub nav: &'a dyn NavQueryBackend,
+}
+
+impl<'a> HostWithBackends<'a> {
+    #[inline]
+    #[must_use]
+    pub fn new(
+        world: &'a mut World,
+        spatial: &'a dyn SpatialQueryBackend,
+        nav: &'a dyn NavQueryBackend,
+    ) -> Self {
+        Self {
+            world,
+            spatial,
+            nav,
+        }
+    }
+}
+
+impl WorldHost for HostWithBackends<'_> {
+    #[inline]
+    fn tick(&self) -> u64 {
+        WorldHost::tick(self.world)
+    }
+
+    #[inline]
+    fn dt_f64(&self) -> f64 {
+        WorldHost::dt_f64(self.world)
+    }
+
+    #[inline]
+    fn fixed_dt(&self) -> f32 {
+        WorldHost::fixed_dt(self.world)
+    }
+
+    #[inline]
+    fn role(&self) -> SimRole {
+        WorldHost::role(self.world)
+    }
+
+    #[inline]
+    fn random_u64(&mut self) -> u64 {
+        WorldHost::random_u64(self.world)
+    }
+
+    #[inline]
+    fn is_alive(&self, entity: EntityId) -> bool {
+        WorldHost::is_alive(self.world, entity)
+    }
+
+    #[inline]
+    fn entity_flags(&self, entity: EntityId) -> Option<EntityFlags> {
+        WorldHost::entity_flags(self.world, entity)
+    }
+
+    #[inline]
+    fn component_id_by_slug(&self, slug: &str) -> Option<ComponentId> {
+        WorldHost::component_id_by_slug(self.world, slug)
+    }
+
+    #[inline]
+    fn read_component_raw(&self, entity: EntityId, comp: ComponentId, out: &mut [u8]) -> bool {
+        WorldHost::read_component_raw(self.world, entity, comp, out)
+    }
+
+    #[inline]
+    fn for_each_read_pages(
+        &self,
+        required: &[ComponentId],
+        without: &[ComponentId],
+        visit: &mut dyn FnMut(&[EntityId], &[&[u8]]),
+    ) {
+        WorldHost::for_each_read_pages(self.world, required, without, visit);
+    }
+
+    #[inline]
+    fn for_each_write_single_pages(
+        &mut self,
+        write_comp: ComponentId,
+        read_comps: &[ComponentId],
+        without: &[ComponentId],
+        visit: &mut dyn FnMut(&[EntityId], &mut [u8], &[&[u8]]),
+    ) {
+        WorldHost::for_each_write_single_pages(self.world, write_comp, read_comps, without, visit);
+    }
+
+    #[inline]
+    fn reserve_entity(&mut self) -> EntityId {
+        WorldHost::reserve_entity(self.world)
+    }
+
+    #[inline]
+    fn queue_spawn(
+        &mut self,
+        entity: EntityId,
+        parent: Option<EntityId>,
+        flags: EntityFlags,
+        name: SymbolId,
+    ) {
+        WorldHost::queue_spawn(self.world, entity, parent, flags, name);
+    }
+
+    #[inline]
+    fn queue_despawn(&mut self, entity: EntityId) {
+        WorldHost::queue_despawn(self.world, entity);
+    }
+
+    #[inline]
+    fn queue_insert_raw(&mut self, entity: EntityId, comp: ComponentId, bytes: &[u8]) {
+        WorldHost::queue_insert_raw(self.world, entity, comp, bytes);
+    }
+
+    #[inline]
+    fn queue_remove(&mut self, entity: EntityId, comp: ComponentId) {
+        WorldHost::queue_remove(self.world, entity, comp);
+    }
+
+    #[inline]
+    fn emit_event_raw(&mut self, event_slug_hash: u64, bytes: &[u8]) {
+        WorldHost::emit_event_raw(self.world, event_slug_hash, bytes);
+    }
+
+    #[inline]
+    fn read_events_raw(&self, event_slug_hash: u64, visit: &mut dyn FnMut(&[u8])) {
+        WorldHost::read_events_raw(self.world, event_slug_hash, visit);
+    }
+
+    #[inline]
+    fn send_intent_raw(&mut self, player: u32, intent_slug_hash: u64, bytes: &[u8]) {
+        WorldHost::send_intent_raw(self.world, player, intent_slug_hash, bytes);
+    }
+
+    #[inline]
+    fn read_intents_raw(&self, intent_slug_hash: u64, visit: &mut dyn FnMut(u32, &[u8])) {
+        WorldHost::read_intents_raw(self.world, intent_slug_hash, visit);
+    }
+
+    #[inline]
+    fn read_tuner_raw(&self, slug_hash: u64, out: &mut [u8]) -> bool {
+        WorldHost::read_tuner_raw(self.world, slug_hash, out)
+    }
+
+    #[inline]
+    fn write_tuner_raw(&mut self, slug_hash: u64, bytes: &[u8]) -> bool {
+        WorldHost::write_tuner_raw(self.world, slug_hash, bytes)
+    }
+
+    #[inline]
+    fn intern_symbol(&mut self, text: &str) -> SymbolId {
+        WorldHost::intern_symbol(self.world, text)
+    }
+
+    #[inline]
+    fn resolve_symbol(&self, id: SymbolId) -> Option<&str> {
+        WorldHost::resolve_symbol(self.world, id)
+    }
+
+    #[inline]
+    fn alloc_blob(&mut self, bytes: &[u8]) -> BlobId {
+        WorldHost::alloc_blob(self.world, bytes)
+    }
+
+    #[inline]
+    fn read_blob(&self, id: BlobId) -> Option<&[u8]> {
+        WorldHost::read_blob(self.world, id)
+    }
+
+    #[inline]
+    fn players(&self) -> &[u32] {
+        WorldHost::players(self.world)
+    }
+
+    #[inline]
+    fn action_held(&self, player: u32, action_hash: u64) -> bool {
+        WorldHost::action_held(self.world, player, action_hash)
+    }
+
+    #[inline]
+    fn action_value(&self, player: u32, action_hash: u64) -> f32 {
+        WorldHost::action_value(self.world, player, action_hash)
+    }
+
+    #[inline]
+    fn set_bot_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
+        WorldHost::set_bot_action(self.world, player, action, held, value);
+    }
+
+    #[inline]
+    fn chunk_size(&self) -> f32 {
+        self.spatial.chunk_size()
+    }
+
+    #[inline]
+    fn raycast3d(
+        &self,
+        origin_chunk: ChunkCoord,
+        origin_local: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+    ) -> Option<RayHit3d> {
+        self.spatial.pick_ray3d(
+            WorldPos3d::new(origin_chunk, origin_local),
+            dir,
+            max_dist,
+            mask,
+        )
+    }
+
+    #[inline]
+    fn raycast3d_ignoring(
+        &self,
+        origin: WorldPos3d,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<RayHit3d> {
+        self.spatial.pick_ray3d_ignoring(
+            origin,
+            dir,
+            max_dist,
+            mask,
+            ignore_entity.map_or(0, EntityId::raw),
+        )
+    }
+
+    #[inline]
+    fn cast_sphere3d(
+        &self,
+        origin: WorldPos3d,
+        radius: f32,
+        dir: Vec3,
+        max_dist: f32,
+        mask: u32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<SphereCastHit3d> {
+        self.spatial.cast_sphere3d(
+            origin,
+            radius,
+            dir,
+            max_dist,
+            mask,
+            ignore_entity.map_or(0, EntityId::raw),
+        )
+    }
+
+    #[inline]
+    fn overlap_sphere3d(
+        &self,
+        center: WorldPos3d,
+        radius: f32,
+        mask: u32,
+        out: &mut [OverlapHit3d],
+    ) -> usize {
+        self.spatial
+            .overlap_sphere3d_slice(center, radius, mask, out)
+    }
+
+    #[inline]
+    fn ground_under3d(
+        &self,
+        pos: WorldPos3d,
+        radius: f32,
+        max_drop: f32,
+        mask: u32,
+    ) -> Option<GroundHit3d> {
+        self.spatial.ground_under3d(pos, radius, max_drop, mask)
+    }
+
+    #[inline]
+    fn nav_find_path(
+        &self,
+        profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        self.nav
+            .find_path_slice(profile_id, start, goal, out_waypoints)
+    }
+
+    #[inline]
+    fn nav_closest_point(
+        &self,
+        profile_id: u32,
+        pos: WorldPos3d,
+        search_radius: f32,
+    ) -> Option<WorldPos3d> {
+        self.nav.closest_nav_point(profile_id, pos, search_radius)
+    }
+
+    #[inline]
+    fn nav_is_reachable(&self, profile_id: u32, start: WorldPos3d, goal: WorldPos3d) -> bool {
+        self.nav.is_reachable(profile_id, start, goal)
     }
 }
 

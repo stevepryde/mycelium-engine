@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use glam::{Quat, Vec2, Vec3};
-use mycelium_api::Component;
 use mycelium_api::builtins::{Collider3d, Mover2d, Transform2d, WorldTransform3d};
+use mycelium_api::{Component, LAYER_WORLD_SOLID, WorldHost, WorldPos3d};
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId};
 use rustc_hash::FxHashMap;
@@ -20,6 +20,30 @@ pub const MAX_REGION_CHUNKS: usize = 64;
 /// Broadphase cell size (metres) inside each chunk's `ColliderSet` (`PHYS-2`).
 pub const COLLIDER_CELL_SIZE: f32 = 4.0;
 
+/// Collider ID prefix for `HeightField` terrain cells (`(id >> 32) == 0`, never collides with `EntityId`).
+pub const TERRAIN_COLLIDER_ID_PREFIX: u64 = 0x0001_0000;
+
+/// Collider ID for static procedural chunk meshes (`(id >> 32) == 0`, never collides with `EntityId`).
+pub const STATIC_MESH_COLLIDER_ID: u64 = 2;
+
+/// Encode a `TerrainSample::material_id` into a non-entity `HeightField` cell collider ID.
+#[inline]
+#[must_use]
+pub const fn encode_terrain_collider_id(material_id: u16) -> u64 {
+    TERRAIN_COLLIDER_ID_PREFIX | (material_id as u64)
+}
+
+/// Decode `TerrainSample::material_id` from a terrain cell collider ID, or `None` for non-terrain IDs.
+#[inline]
+#[must_use]
+pub const fn decode_terrain_material_id(collider_id: u64) -> Option<u16> {
+    if (collider_id & !0xFFFF) == TERRAIN_COLLIDER_ID_PREFIX {
+        Some((collider_id & 0xFFFF) as u16)
+    } else {
+        None
+    }
+}
+
 /// Per-chunk static collision geometry stored in chunk-local `[0, chunk_size)` coordinates (`PHYS-2`).
 #[derive(Clone, Debug)]
 pub struct ChunkPhysicsData {
@@ -27,9 +51,14 @@ pub struct ChunkPhysicsData {
     pub chunk_size: f32,
     pub terrain_field: Option<Arc<HeightField>>,
     pub static_mesh: Option<Arc<TriangleSet>>,
+    pub terrain_layers: u32,
+    pub static_mesh_layers: u32,
+    pub terrain_lineage: LineageId,
+    pub static_mesh_lineage: LineageId,
     pub static_colliders: ColliderSet<Vec3>,
     pub sensor_colliders: ColliderSet<Vec3>,
     pub collider_owners: FxHashMap<u64, (Option<EntityId>, LineageId)>,
+    pub max_overhang: f32,
 }
 
 impl ChunkPhysicsData {
@@ -40,9 +69,14 @@ impl ChunkPhysicsData {
             chunk_size,
             terrain_field: None,
             static_mesh: None,
+            terrain_layers: LAYER_WORLD_SOLID,
+            static_mesh_layers: LAYER_WORLD_SOLID,
+            terrain_lineage: LineageId::DYNAMIC,
+            static_mesh_lineage: LineageId::DYNAMIC,
             static_colliders: ColliderSet::new(COLLIDER_CELL_SIZE),
             sensor_colliders: ColliderSet::new(COLLIDER_CELL_SIZE),
             collider_owners: FxHashMap::default(),
+            max_overhang: 0.0,
         }
     }
 
@@ -53,6 +87,18 @@ impl ChunkPhysicsData {
         entity: Option<EntityId>,
         lineage: LineageId,
     ) {
+        let half = collider.shape.half_extents();
+        let cmin = collider.position - half;
+        let cmax = collider.position + half;
+        let protrude = (-cmin.x)
+            .max(-cmin.y)
+            .max(-cmin.z)
+            .max(cmax.x - self.chunk_size)
+            .max(cmax.y - self.chunk_size)
+            .max(cmax.z - self.chunk_size);
+        if protrude.is_finite() && protrude > 0.0 {
+            self.max_overhang = self.max_overhang.max(protrude + 0.5);
+        }
         self.collider_owners.insert(collider.id, (entity, lineage));
         if collider.kind == ColliderKind::Sensor {
             self.sensor_colliders.insert(collider);
@@ -65,7 +111,86 @@ impl ChunkPhysicsData {
     #[inline]
     #[must_use]
     pub fn owner_of(&self, collider_id: u64) -> Option<(Option<EntityId>, LineageId)> {
+        if decode_terrain_material_id(collider_id).is_some() {
+            return Some((None, self.terrain_lineage));
+        }
+        if collider_id == STATIC_MESH_COLLIDER_ID {
+            return self
+                .collider_owners
+                .get(&STATIC_MESH_COLLIDER_ID)
+                .copied()
+                .or(Some((None, self.static_mesh_lineage)));
+        }
         self.collider_owners.get(&collider_id).copied()
+    }
+
+    /// Visit colliders near `[min, max]`, skipping terrain/static-mesh walks when masked out and
+    /// tagging yielded surface triangles with `terrain_layers` / `static_mesh_layers`.
+    pub fn colliders_near_masked(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        mask: u32,
+        visit: &mut dyn FnMut(&Collider<Vec3>),
+    ) -> Result<(), Unanswered> {
+        if (self.terrain_layers & mask) != 0
+            && let Some(hf) = &self.terrain_field
+        {
+            let layers = self.terrain_layers;
+            hf.colliders_near(min, max, &mut |c| {
+                let mut tagged = *c;
+                tagged.layers = layers;
+                visit(&tagged);
+            })?;
+        }
+        if (self.static_mesh_layers & mask) != 0
+            && let Some(mesh) = &self.static_mesh
+        {
+            let layers = self.static_mesh_layers;
+            mesh.colliders_near(min, max, &mut |c| {
+                let mut tagged = *c;
+                tagged.layers = layers;
+                visit(&tagged);
+            })?;
+        }
+        self.static_colliders.colliders_near(min, max, visit)?;
+        self.sensor_colliders.colliders_near(min, max, visit)
+    }
+
+    /// Visit colliders along `[min, max] + motion`, skipping terrain/static-mesh walks when masked
+    /// out and tagging yielded surface triangles with `terrain_layers` / `static_mesh_layers`.
+    pub fn colliders_along_masked(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        motion: Vec3,
+        mask: u32,
+        visit: &mut dyn FnMut(&Collider<Vec3>),
+    ) -> Result<(), Unanswered> {
+        if (self.terrain_layers & mask) != 0
+            && let Some(hf) = &self.terrain_field
+        {
+            let layers = self.terrain_layers;
+            hf.colliders_along(min, max, motion, &mut |c| {
+                let mut tagged = *c;
+                tagged.layers = layers;
+                visit(&tagged);
+            })?;
+        }
+        if (self.static_mesh_layers & mask) != 0
+            && let Some(mesh) = &self.static_mesh
+        {
+            let layers = self.static_mesh_layers;
+            mesh.colliders_along(min, max, motion, &mut |c| {
+                let mut tagged = *c;
+                tagged.layers = layers;
+                visit(&tagged);
+            })?;
+        }
+        self.static_colliders
+            .colliders_along(min, max, motion, visit)?;
+        self.sensor_colliders
+            .colliders_along(min, max, motion, visit)
     }
 }
 
@@ -76,14 +201,7 @@ impl PhysicsWorld<Vec3> for ChunkPhysicsData {
         max: Vec3,
         visit: &mut dyn FnMut(&Collider<Vec3>),
     ) -> Result<(), Unanswered> {
-        if let Some(hf) = &self.terrain_field {
-            hf.colliders_near(min, max, visit)?;
-        }
-        if let Some(mesh) = &self.static_mesh {
-            mesh.colliders_near(min, max, visit)?;
-        }
-        self.static_colliders.colliders_near(min, max, visit)?;
-        self.sensor_colliders.colliders_near(min, max, visit)
+        self.colliders_near_masked(min, max, u32::MAX, visit)
     }
 
     fn colliders_along(
@@ -93,16 +211,7 @@ impl PhysicsWorld<Vec3> for ChunkPhysicsData {
         motion: Vec3,
         visit: &mut dyn FnMut(&Collider<Vec3>),
     ) -> Result<(), Unanswered> {
-        if let Some(hf) = &self.terrain_field {
-            hf.colliders_along(min, max, motion, visit)?;
-        }
-        if let Some(mesh) = &self.static_mesh {
-            mesh.colliders_along(min, max, motion, visit)?;
-        }
-        self.static_colliders
-            .colliders_along(min, max, motion, visit)?;
-        self.sensor_colliders
-            .colliders_along(min, max, motion, visit)
+        self.colliders_along_masked(min, max, motion, u32::MAX, visit)
     }
 }
 
@@ -130,6 +239,7 @@ pub struct RegionChunkEntry<'a> {
     pub chunk: ChunkCoord,
     pub static_data: Option<&'a ChunkPhysicsData>,
     pub dynamic_bucket: Option<&'a DynamicChunkBucket>,
+    pub static_ecs_bucket: Option<&'a DynamicChunkBucket>,
     pub offset: Vec3,
 }
 
@@ -140,6 +250,7 @@ pub struct RegionPhysicsWorld<'a> {
     len: usize,
     ignore_id: u64,
     sensors_only: bool,
+    query_mask: u32,
 }
 
 impl<'a> RegionPhysicsWorld<'a> {
@@ -150,12 +261,19 @@ impl<'a> RegionPhysicsWorld<'a> {
             len: 0,
             ignore_id,
             sensors_only: false,
+            query_mask: u32::MAX,
         }
     }
 
     #[must_use]
     pub fn with_sensors_only(mut self, sensors_only: bool) -> Self {
         self.sensors_only = sensors_only;
+        self
+    }
+
+    #[must_use]
+    pub fn with_mask(mut self, mask: u32) -> Self {
+        self.query_mask = mask;
         self
     }
 
@@ -174,6 +292,7 @@ impl<'a> RegionPhysicsWorld<'a> {
             e.static_data
                 .is_some_and(|s| !s.sensor_colliders.is_empty())
                 || e.dynamic_bucket.is_some_and(|d| !d.sensors.is_empty())
+                || e.static_ecs_bucket.is_some_and(|d| !d.sensors.is_empty())
         })
     }
 
@@ -202,6 +321,14 @@ impl<'a> RegionPhysicsWorld<'a> {
                 }
                 fallback = Some((Some(ent), lin));
             }
+            if let Some(sec) = entry.static_ecs_bucket
+                && let Some(&(ent, lin)) = sec.owners.get(&collider_id)
+            {
+                if inside {
+                    return (Some(ent), lin);
+                }
+                fallback = fallback.or(Some((Some(ent), lin)));
+            }
             if let Some(s) = entry.static_data
                 && let Some(owner) = s.owner_of(collider_id)
             {
@@ -223,18 +350,23 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
         visit: &mut dyn FnMut(&Collider<Vec3>),
     ) -> Result<(), Unanswered> {
         let ignore_id = self.ignore_id;
+        let mask = self.query_mask;
+        let sensors_only = self.sensors_only;
         for entry in self.entries[..self.len].iter().flatten() {
             let local_min = min - entry.offset;
             let local_max = max - entry.offset;
             let mut translate = |c: &Collider<Vec3>| {
-                if ignore_id != 0 && c.id == ignore_id {
+                if (ignore_id != 0 && c.id == ignore_id) || (c.layers & mask) == 0 {
                     return;
                 }
                 let mut shifted = *c;
                 shifted.position += entry.offset;
+                if sensors_only {
+                    shifted.kind = ColliderKind::Solid;
+                }
                 visit(&shifted);
             };
-            if self.sensors_only {
+            if sensors_only {
                 if let Some(s) = entry.static_data
                     && !s.sensor_colliders.is_empty()
                 {
@@ -247,14 +379,26 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
                     d.sensors
                         .colliders_near(local_min, local_max, &mut translate)?;
                 }
+                if let Some(sec) = entry.static_ecs_bucket
+                    && !sec.sensors.is_empty()
+                {
+                    sec.sensors
+                        .colliders_near(local_min, local_max, &mut translate)?;
+                }
             } else {
                 if let Some(s) = entry.static_data {
-                    s.colliders_near(local_min, local_max, &mut translate)?;
+                    s.colliders_near_masked(local_min, local_max, mask, &mut translate)?;
                 }
                 if let Some(d) = entry.dynamic_bucket {
                     d.colliders
                         .colliders_near(local_min, local_max, &mut translate)?;
                     d.sensors
+                        .colliders_near(local_min, local_max, &mut translate)?;
+                }
+                if let Some(sec) = entry.static_ecs_bucket {
+                    sec.colliders
+                        .colliders_near(local_min, local_max, &mut translate)?;
+                    sec.sensors
                         .colliders_near(local_min, local_max, &mut translate)?;
                 }
             }
@@ -270,18 +414,23 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
         visit: &mut dyn FnMut(&Collider<Vec3>),
     ) -> Result<(), Unanswered> {
         let ignore_id = self.ignore_id;
+        let mask = self.query_mask;
+        let sensors_only = self.sensors_only;
         for entry in self.entries[..self.len].iter().flatten() {
             let local_min = min - entry.offset;
             let local_max = max - entry.offset;
             let mut translate = |c: &Collider<Vec3>| {
-                if ignore_id != 0 && c.id == ignore_id {
+                if (ignore_id != 0 && c.id == ignore_id) || (c.layers & mask) == 0 {
                     return;
                 }
                 let mut shifted = *c;
                 shifted.position += entry.offset;
+                if sensors_only {
+                    shifted.kind = ColliderKind::Solid;
+                }
                 visit(&shifted);
             };
-            if self.sensors_only {
+            if sensors_only {
                 if let Some(s) = entry.static_data
                     && !s.sensor_colliders.is_empty()
                 {
@@ -298,9 +447,15 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
                     d.sensors
                         .colliders_along(local_min, local_max, motion, &mut translate)?;
                 }
+                if let Some(sec) = entry.static_ecs_bucket
+                    && !sec.sensors.is_empty()
+                {
+                    sec.sensors
+                        .colliders_along(local_min, local_max, motion, &mut translate)?;
+                }
             } else {
                 if let Some(s) = entry.static_data {
-                    s.colliders_along(local_min, local_max, motion, &mut translate)?;
+                    s.colliders_along_masked(local_min, local_max, motion, mask, &mut translate)?;
                 }
                 if let Some(d) = entry.dynamic_bucket {
                     d.colliders
@@ -308,10 +463,24 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
                     d.sensors
                         .colliders_along(local_min, local_max, motion, &mut translate)?;
                 }
+                if let Some(sec) = entry.static_ecs_bucket {
+                    sec.colliders
+                        .colliders_along(local_min, local_max, motion, &mut translate)?;
+                    sec.sensors
+                        .colliders_along(local_min, local_max, motion, &mut translate)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PrevKinematicColliderSlot {
+    generation: u32,
+    last_sync_tick: u64,
+    collider_pos: WorldPos3d,
+    velocity: Vec3,
 }
 
 /// Partitioned 3D static + dynamic physics storage and 2D physics world (`PHYS-1`..`PHYS-5`).
@@ -322,6 +491,9 @@ pub struct PhysicsPartition {
     pub dynamic_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub static_ecs_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub world_2d: ColliderSet<Vec2>,
+    pub(crate) max_overhang: f32,
+    static_max_overhang: f32,
+    prev_kinematic_slots: Vec<PrevKinematicColliderSlot>,
     wt3_id: Option<ComponentId>,
     col3_id: Option<ComponentId>,
     t2_id: Option<ComponentId>,
@@ -337,6 +509,9 @@ impl PhysicsPartition {
             dynamic_3d: FxHashMap::default(),
             static_ecs_3d: FxHashMap::default(),
             world_2d: ColliderSet::new(chunk_size),
+            max_overhang: 2.0,
+            static_max_overhang: 2.0,
+            prev_kinematic_slots: Vec::new(),
             wt3_id: None,
             col3_id: None,
             t2_id: None,
@@ -345,6 +520,10 @@ impl PhysicsPartition {
     }
 
     pub fn insert_chunk(&mut self, data: ChunkPhysicsData) {
+        if data.max_overhang > self.static_max_overhang {
+            self.static_max_overhang = data.max_overhang;
+            self.max_overhang = self.max_overhang.max(self.static_max_overhang);
+        }
         self.static_chunks.insert(data.chunk, data);
     }
 
@@ -365,6 +544,16 @@ impl PhysicsPartition {
             b.owners.clear();
         }
         self.world_2d.clear();
+
+        let tick = world.tick();
+        let dt = WorldHost::fixed_dt(world).max(1e-6);
+        let total_slots = world.entities().total_slots() as usize;
+        if total_slots > self.prev_kinematic_slots.len() {
+            self.prev_kinematic_slots
+                .resize(total_slots, PrevKinematicColliderSlot::default());
+        }
+        let max_delta_sq = self.chunk_size * self.chunk_size;
+        let mut overhang = self.static_max_overhang.max(2.0);
 
         self.wt3_id = self
             .wt3_id
@@ -410,7 +599,69 @@ impl PhysicsPartition {
                         let slot = world.entities().get(entity);
                         let is_static = slot.is_some_and(|s| s.flags.contains(EntityFlags::STATIC));
                         let lineage = slot.map_or(LineageId::DYNAMIC, |s| s.lineage);
-                        let collider = build_sgl_collider3d(entity.raw(), &wt, &col);
+                        let mut collider = build_sgl_collider3d(entity.raw(), &wt, &col);
+
+                        let half = collider.shape.half_extents();
+                        let cmin = collider.position - half;
+                        let cmax = collider.position + half;
+                        let protrude = (-cmin.x)
+                            .max(-cmin.y)
+                            .max(-cmin.z)
+                            .max(cmax.x - self.chunk_size)
+                            .max(cmax.y - self.chunk_size)
+                            .max(cmax.z - self.chunk_size);
+                        if protrude.is_finite() && protrude > 0.0 {
+                            overhang = overhang.max(protrude + 0.5);
+                        }
+
+                        if !is_static && !entity.is_local() {
+                            let idx = entity.table_slot() as usize;
+                            if idx < self.prev_kinematic_slots.len() {
+                                let cur_pos = WorldPos3d::from_chunk_and_local_normalized(
+                                    wt.chunk,
+                                    collider.position,
+                                    self.chunk_size,
+                                );
+                                let kslot = &mut self.prev_kinematic_slots[idx];
+                                if kslot.generation != entity.generation()
+                                    || tick < kslot.last_sync_tick
+                                {
+                                    kslot.generation = entity.generation();
+                                    kslot.last_sync_tick = tick;
+                                    kslot.collider_pos = cur_pos;
+                                    kslot.velocity = Vec3::ZERO;
+                                } else if tick > kslot.last_sync_tick {
+                                    let elapsed = dt * ((tick - kslot.last_sync_tick) as f32);
+                                    let delta =
+                                        kslot.collider_pos.delta_to(cur_pos, self.chunk_size);
+                                    let vel = if !col.is_sensor
+                                        && delta.is_finite()
+                                        && delta.length_squared() <= max_delta_sq
+                                    {
+                                        delta / elapsed
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    kslot.collider_pos = cur_pos;
+                                    kslot.last_sync_tick = tick;
+                                    kslot.velocity = vel;
+                                } else if cur_pos != kslot.collider_pos {
+                                    let delta =
+                                        kslot.collider_pos.delta_to(cur_pos, self.chunk_size);
+                                    kslot.velocity = if !col.is_sensor
+                                        && delta.is_finite()
+                                        && delta.length_squared() <= max_delta_sq
+                                    {
+                                        delta / dt
+                                    } else {
+                                        Vec3::ZERO
+                                    };
+                                    kslot.collider_pos = cur_pos;
+                                }
+                                collider = collider.with_velocity(kslot.velocity);
+                            }
+                        }
+
                         let bucket_map = if is_static {
                             &mut self.static_ecs_3d
                         } else {
@@ -427,6 +678,7 @@ impl PhysicsPartition {
                 }
             }
         }
+        self.max_overhang = overhang;
 
         if let (Some(t2_id), Some(m2_id)) = (self.t2_id, self.mov2_id) {
             let t2_sz = core::mem::size_of::<Transform2d>();

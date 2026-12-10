@@ -705,3 +705,21 @@ pub struct CollisionEvent3d {
     pub normal: Vec3,
     pub is_sensor: bool,
 }
+
+/// Built-in 3D kinematic crush event emitted when a moving collider (lift, bridge, door, or crusher)
+/// traps a `Mover3d` against opposing solid geometry with no valid push-out escape (`PHYS-4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Event)]
+#[event(slug = "crush3d")]
+#[repr(C)]
+pub struct CrushEvent3d {
+    /// Crushed `Mover3d` entity.
+    pub victim: PodEntityId,
+    /// Moving collider entity (`Contacts::pushed_by`) driving the crush (`PodEntityId::NONE` if non-entity).
+    pub crusher: PodEntityId,
+    /// Prior floor/support entity under `victim` (`PodEntityId::NONE` if airborne or static chunk surface).
+    pub support_entity: PodEntityId,
+    /// Translation applied to `victim` during the crush press before halting (`Contacts::effective`).
+    pub press_translation: Vec3,
+    /// `true` when `victim`'s own rising carrier platform (`carried_by == pushed_by`) crushed it into a ceiling.
+    pub from_carrier: bool,
+}

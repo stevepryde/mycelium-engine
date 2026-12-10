@@ -32,7 +32,8 @@ pub use navmesh::{NAV_CELL_SIZE, NavCell, NavMeshWorld, NavPortal, NavTile, bake
 pub use navmesh_query::NavSearchScratch;
 pub use physics::{
     COLLIDER_CELL_SIZE, ChunkPhysicsData, DynamicChunkBucket, MAX_REGION_CHUNKS, PhysicsPartition,
-    RegionChunkEntry, RegionPhysicsWorld, build_sgl_collider3d,
+    RegionChunkEntry, RegionPhysicsWorld, STATIC_MESH_COLLIDER_ID, TERRAIN_COLLIDER_ID_PREFIX,
+    build_sgl_collider3d, decode_terrain_material_id, encode_terrain_collider_id,
 };
 pub use prefab::{
     PrefabChildDef, PrefabDef, PrefabError, PrefabFlags, PrefabInstance, PrefabLiveNode,

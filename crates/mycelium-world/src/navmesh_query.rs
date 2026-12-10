@@ -47,6 +47,7 @@ pub struct NavSearchScratch {
     portal_seq: Vec<(ChunkCoord, u32)>,
 
     raw_points: Vec<WorldPos3d>,
+    pulled_points: Vec<WorldPos3d>,
 }
 
 impl Default for NavSearchScratch {
@@ -79,6 +80,7 @@ impl NavSearchScratch {
             portal_seq: Vec::with_capacity(256),
 
             raw_points: Vec::with_capacity(1024),
+            pulled_points: Vec::with_capacity(256),
         }
     }
 
@@ -170,20 +172,64 @@ pub(crate) fn find_path(
     out_waypoints: &mut Vec<WorldPos3d>,
 ) -> bool {
     out_waypoints.clear();
+    let Ok(mut scratch) = world.scratch.lock() else {
+        return false;
+    };
+    if !compute_raw_path(world, profile_id, start, goal, &mut scratch) {
+        return false;
+    }
+    string_pull_world(world, profile_id, &scratch.raw_points, out_waypoints);
+    !out_waypoints.is_empty()
+}
+
+pub(crate) fn find_path_slice(
+    world: &NavMeshWorld,
+    profile_id: u32,
+    start: WorldPos3d,
+    goal: WorldPos3d,
+    out_waypoints: &mut [WorldPos3d],
+) -> Option<usize> {
+    if out_waypoints.is_empty() {
+        return None;
+    }
+    let Ok(mut scratch) = world.scratch.lock() else {
+        return None;
+    };
+    if !compute_raw_path(world, profile_id, start, goal, &mut scratch) {
+        return None;
+    }
+    let NavSearchScratch {
+        raw_points,
+        pulled_points,
+        ..
+    } = &mut *scratch;
+    string_pull_world(world, profile_id, raw_points, pulled_points);
+    if pulled_points.is_empty() {
+        return None;
+    }
+    let n = pulled_points.len().min(out_waypoints.len());
+    out_waypoints[..n].copy_from_slice(&pulled_points[..n]);
+    Some(n)
+}
+
+fn compute_raw_path(
+    world: &NavMeshWorld,
+    profile_id: u32,
+    start: WorldPos3d,
+    goal: WorldPos3d,
+    scratch: &mut NavSearchScratch,
+) -> bool {
     let Some((sc, s_cell)) = resolve_cell(world, profile_id, start, 4.0) else {
         return false;
     };
     let Some((gc, g_cell)) = resolve_cell(world, profile_id, goal, 4.0) else {
         return false;
     };
-    let Ok(mut scratch) = world.scratch.lock() else {
-        return false;
-    };
     scratch.raw_points.clear();
 
     if sc == gc {
         let tile = &world.tiles[&(profile_id, sc)];
-        if !astar_within_tile(tile, s_cell, g_cell, &mut scratch) {
+        if !astar_within_tile(tile, s_cell, g_cell, scratch) {
             return false;
         }
         for i in 0..scratch.cell_seq.len() {
@@ -198,7 +244,7 @@ pub(crate) fn find_path(
                 ));
         }
     } else {
-        if !plan_portal_chain(world, profile_id, sc, s_cell, gc, g_cell, &mut scratch) {
+        if !plan_portal_chain(world, profile_id, sc, s_cell, gc, g_cell, scratch) {
             return false;
         }
         let mut cur_chunk = sc;
@@ -212,7 +258,7 @@ pub(crate) fn find_path(
             let tile = &world.tiles[&(profile_id, cur_chunk)];
             let portal = &tile.portals[p_id as usize];
             let target_cell = portal.rep_cell;
-            if !astar_within_tile(tile, cur_cell, target_cell, &mut scratch) {
+            if !astar_within_tile(tile, cur_cell, target_cell, scratch) {
                 return false;
             }
             for i in 0..scratch.cell_seq.len() {
@@ -241,7 +287,7 @@ pub(crate) fn find_path(
             return false;
         }
         let goal_tile = &world.tiles[&(profile_id, gc)];
-        if !astar_within_tile(goal_tile, cur_cell, g_cell, &mut scratch) {
+        if !astar_within_tile(goal_tile, cur_cell, g_cell, scratch) {
             return false;
         }
         for i in 0..scratch.cell_seq.len() {
@@ -257,11 +303,7 @@ pub(crate) fn find_path(
         }
     }
 
-    if scratch.raw_points.is_empty() {
-        return false;
-    }
-    string_pull_world(world, profile_id, &scratch.raw_points, out_waypoints);
-    !out_waypoints.is_empty()
+    !scratch.raw_points.is_empty()
 }
 
 fn resolve_cell(
@@ -386,10 +428,14 @@ fn plan_portal_chain(
             continue;
         }
         for portal in &tile.portals {
-            let idx = scratch.portal_nodes.len();
             scratch.portal_nodes.push((chunk, portal.id));
-            scratch.portal_map.insert((chunk, portal.id), idx);
         }
+    }
+    scratch
+        .portal_nodes
+        .sort_unstable_by_key(|&(chunk, pid)| (chunk.x, chunk.y, chunk.z, pid));
+    for (idx, &(chunk, pid)) in scratch.portal_nodes.iter().enumerate() {
+        scratch.portal_map.insert((chunk, pid), idx);
     }
     let total = scratch.portal_nodes.len();
     if total == 0 {

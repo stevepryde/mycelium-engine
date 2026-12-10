@@ -97,10 +97,10 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "spatial_query",
-            "Execute raycast3d, ground_under, overlap_sphere, or nav_path spatial queries against the live or forked world.",
+            "Execute raycast3d, cast_sphere3d, ground_under, overlap_sphere, or nav_path spatial queries against the live or forked world.",
             json!({
                 "target": { "type": "string" },
-                "kind": { "type": "string", "enum": ["raycast3d", "ground_under", "overlap_sphere", "nav_path"] },
+                "kind": { "type": "string", "enum": ["raycast3d", "cast_sphere3d", "ground_under", "overlap_sphere", "nav_path"] },
                 "params": { "type": "object" }
             }),
             &["kind", "params"],

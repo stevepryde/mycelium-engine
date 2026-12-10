@@ -263,10 +263,53 @@ impl EngineRuntime {
                     .world_manager
                     .pick_ray3d(origin, dir, max_dist, mask)
                     .map(|h| {
+                        let abs = h.point.relative_to(ChunkCoord::ZERO, cs);
                         json!({
                             "entity": h.entity.map(EntityId::raw),
+                            "collider_id": h.collider_id,
                             "distance": h.distance,
-                            "point": [h.point.x, h.point.y, h.point.z],
+                            "chunk": [h.point.chunk.x, h.point.chunk.y, h.point.chunk.z],
+                            "local": [h.point.local.x, h.point.local.y, h.point.local.z],
+                            "point": [abs.x, abs.y, abs.z],
+                            "normal": [h.normal.x, h.normal.y, h.normal.z],
+                            "lineage": self.resolve_lineage_info(h.lineage),
+                        })
+                    });
+                Ok(ToolOutcome::json(&json!({ "hit": hit })))
+            }
+            "cast_sphere3d" => {
+                let origin = WorldPos3d::from_chunk_and_local_normalized(
+                    parse_chunk("origin_chunk"),
+                    parse_vec3("origin_local", Vec3::ZERO),
+                    cs,
+                );
+                let radius = params.get("radius").and_then(Json::as_f64).unwrap_or(0.5) as f32;
+                let dir = parse_vec3("dir", Vec3::NEG_Z);
+                let max_dist = params
+                    .get("max_dist")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(100.0) as f32;
+                let ignore_id = params
+                    .get("ignore_entity")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(0);
+                let hit = self
+                    .world_manager
+                    .cast_sphere3d(origin, radius, dir, max_dist, mask, ignore_id)
+                    .map(|h| {
+                        let center_abs = h.center.relative_to(ChunkCoord::ZERO, cs);
+                        let point_abs = h.point.relative_to(ChunkCoord::ZERO, cs);
+                        json!({
+                            "entity": h.entity.map(EntityId::raw),
+                            "collider_id": h.collider_id,
+                            "toi": h.toi,
+                            "distance": h.distance,
+                            "center_chunk": [h.center.chunk.x, h.center.chunk.y, h.center.chunk.z],
+                            "center_local": [h.center.local.x, h.center.local.y, h.center.local.z],
+                            "center": [center_abs.x, center_abs.y, center_abs.z],
+                            "chunk": [h.point.chunk.x, h.point.chunk.y, h.point.chunk.z],
+                            "local": [h.point.local.x, h.point.local.y, h.point.local.z],
+                            "point": [point_abs.x, point_abs.y, point_abs.z],
                             "normal": [h.normal.x, h.normal.y, h.normal.z],
                             "lineage": self.resolve_lineage_info(h.lineage),
                         })
@@ -289,11 +332,13 @@ impl EngineRuntime {
                     .ground_under3d(pos, radius, max_drop, mask)
                     .map(|g| {
                         json!({
+                            "entity": g.entity.map(EntityId::raw),
                             "distance": g.distance,
                             "chunk": [g.point.chunk.x, g.point.chunk.y, g.point.chunk.z],
                             "local": [g.point.local.x, g.point.local.y, g.point.local.z],
                             "normal": [g.normal.x, g.normal.y, g.normal.z],
                             "collider_id": g.collider_id,
+                            "material_id": g.material_id,
                             "lineage": self.resolve_lineage_info(g.lineage),
                         })
                     });

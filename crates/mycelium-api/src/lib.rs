@@ -17,7 +17,7 @@ pub use sgl_core;
 pub use sgl_physics;
 
 pub use builtins::{
-    AudioEmitter3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d,
+    AudioEmitter3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d, CrushEvent3d,
     DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d,
     Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
 };
@@ -35,8 +35,9 @@ pub use mycelium_schema::{
     PodEntityId, SymbolId,
 };
 pub use spatial::{
-    ChunkVisualMesh, EmptySpatialNavBackend, GroundHit3d, NavAgentProfile, NavIslandSummary,
-    NavQueryBackend, SpatialQueryBackend, WorldPos3d,
+    ChunkVisualMesh, EmptySpatialNavBackend, GroundHit3d, LAYER_ACTOR, LAYER_ALL, LAYER_SENSOR,
+    LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, NavAgentProfile, NavIslandSummary, NavQueryBackend,
+    OverlapHit3d, SpatialQueryBackend, SphereCastHit3d, WorldPos3d,
 };
 pub use values::SchemaValueType;
 
@@ -46,12 +47,13 @@ pub mod prelude {
     pub use crate::graphics::*;
     pub use crate::{
         AssetId, AudioEmitter3d, BlobId, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput,
-        ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d, Component,
-        DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, LineageId, Mesh3d,
-        Mover2d, Mover3d, NavAgent3d, PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome,
-        ProcGenDescriptor, SchemaValue, SimRole, Sprite2d, SymbolId, SystemCtx, SystemDescriptor,
-        SystemDomain, SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldTransform3d,
-        export_game,
+        ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d,
+        DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR,
+        LAYER_ALL, LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId, Mesh3d,
+        Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PodEntityId, PointSpotLight3d, ProbeDescriptor,
+        ProbeOutcome, ProcGenDescriptor, RayHit3d, SchemaValue, SimRole, SphereCastHit3d, Sprite2d,
+        SymbolId, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Text2d, Transform2d,
+        Transform3d, Tune, WorldPos3d, WorldTransform3d, export_game,
     };
 }
 

@@ -26,6 +26,7 @@ pub use events::{
     CommandBuffer, DEFAULT_MAX_EVENTS_PER_STEP, EventRegistry, PlayerActionEntry,
     PlayerActionFrame, PlayerInputState, QueuedCommand, TunerEntry, TunerRegistry,
 };
+pub use host::HostWithBackends;
 pub use net_support::{IntentRegistry, RawClientIntent};
 pub use page::{DEFAULT_MAX_POOLED_PAGES, PAGE_BYTES, PageData, PagePool, make_page_mut};
 pub use query::{ArchetypeStorage, AuthoredBaselineStore};

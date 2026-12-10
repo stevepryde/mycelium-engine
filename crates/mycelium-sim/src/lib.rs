@@ -17,7 +17,9 @@ pub mod tactical;
 pub use interpolation::{
     DEFAULT_TELEPORT_THRESHOLD_3D, PrevPose2d, PrevPose3d, PrevTransformCache,
 };
-pub use movers::{ActorRow2d, ActorRow3d, MoverScratch, step_movers_2d, step_movers_3d};
+pub use movers::{
+    ActorRow2d, ActorRow3d, MoverScratch, PlatformMotionSlot, step_movers_2d, step_movers_3d,
+};
 pub use nav_steering::{NavSlotState, NavSteeringCache, step_nav_agents_3d};
 pub use net_client::{
     BulkChunkDelta, NetClient, NetClientConfig, NetClientState, PredictedAvatarState,
