@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use glam::Vec3;
 use mycelium_api::{
-    Component, EmptySpatialNavBackend, Mover3d, SpatialQueryBackend, WorldPos3d, WorldTransform3d,
+    Component, Mover3d, NavQueryBackend, SpatialQueryBackend, WorldPos3d, WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, ComponentFlags, EntityFlags, EntityId};
@@ -300,6 +300,7 @@ impl ClientReplicationState {
         sim: &mut SimRunner,
         world: &mut World,
         spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
         config: &NetClientConfig,
     ) -> bool {
         if batch.server_tick <= self.last_delta_server_tick && self.last_delta_server_tick > 0 {
@@ -369,6 +370,7 @@ impl ClientReplicationState {
             sim,
             world,
             spatial,
+            nav,
             config,
         );
         true
@@ -414,6 +416,7 @@ impl ClientReplicationState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_avatar(
         &mut self,
         server_tick: u64,
@@ -421,6 +424,7 @@ impl ClientReplicationState {
         sim: &mut SimRunner,
         world: &mut World,
         spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
         config: &NetClientConfig,
     ) {
         let (Some(player_id), Some(avatar), Some(mut predictor), Some(server_state)) = (
@@ -439,9 +443,6 @@ impl ClientReplicationState {
         }
 
         let old_wt = predictor.state().transform;
-        let nav = EmptySpatialNavBackend {
-            chunk_size: self.chunk_size,
-        };
         let cs = self.chunk_size;
         let pre_reconcile = world.snapshot();
         world.set_prediction_step(true);
@@ -454,7 +455,7 @@ impl ClientReplicationState {
         let res = predictor.reconcile(acked_input_tick, server_state, |state, _tick, input| {
             state.apply_to_world(world, avatar);
             input.apply_to_world(world, player_id);
-            sim.step_tick(world, spatial, &nav, false);
+            sim.step_tick(world, spatial, nav, false);
             *state = PredictedAvatarState::capture(world, avatar, cs);
         });
 

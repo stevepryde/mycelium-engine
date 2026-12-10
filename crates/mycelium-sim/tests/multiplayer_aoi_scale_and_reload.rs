@@ -289,7 +289,14 @@ fn aoi_scale_50000_entities_400_chunks_64_players_and_bulk_lane_isolation() {
             &backend,
         );
         for (client, world, sim) in &mut full_clients {
-            client.step_tick(now_ms, NetInputFrame::default(), sim, world, &backend);
+            client.step_tick(
+                now_ms,
+                NetInputFrame::default(),
+                sim,
+                world,
+                &backend,
+                &backend,
+            );
         }
         for peer in &mut wire_peers {
             peer.step(now_ms);
@@ -330,7 +337,14 @@ fn aoi_scale_50000_entities_400_chunks_64_players_and_bulk_lane_isolation() {
             &backend,
         );
         for (client, world, sim) in &mut full_clients {
-            client.step_tick(now_ms, NetInputFrame::default(), sim, world, &backend);
+            client.step_tick(
+                now_ms,
+                NetInputFrame::default(),
+                sim,
+                world,
+                &backend,
+                &backend,
+            );
         }
         for peer in &mut wire_peers {
             peer.step(now_ms);
@@ -368,7 +382,14 @@ fn aoi_scale_50000_entities_400_chunks_64_players_and_bulk_lane_isolation() {
             &backend,
         );
         for (client, world, sim) in &mut full_clients {
-            client.step_tick(now_ms, NetInputFrame::default(), sim, world, &backend);
+            client.step_tick(
+                now_ms,
+                NetInputFrame::default(),
+                sim,
+                world,
+                &backend,
+                &backend,
+            );
         }
         for peer in &mut wire_peers {
             peer.step(now_ms);
@@ -434,6 +455,7 @@ fn handshake_mismatch_dev_auto_rejoin_and_spoof_rejection() {
                 &mut client_sim,
                 &mut client_world,
                 &backend,
+                &backend,
             );
         }
         assert!(matches!(client.state(), NetClientState::Refused { .. }));
@@ -475,6 +497,7 @@ fn handshake_mismatch_dev_auto_rejoin_and_spoof_rejection() {
                 &mut client_sim,
                 &mut client_world,
                 &backend,
+                &backend,
             );
         }
         assert!(
@@ -498,6 +521,7 @@ fn handshake_mismatch_dev_auto_rejoin_and_spoof_rejection() {
                 NetInputFrame::default(),
                 &mut client_sim,
                 &mut client_world,
+                &backend,
                 &backend,
             );
         }

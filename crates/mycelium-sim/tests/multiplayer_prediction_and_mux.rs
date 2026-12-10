@@ -364,6 +364,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_a_sim,
             &mut client_a_world,
             &backend,
+            &nav,
         );
         client_b.step_tick(
             now_ms,
@@ -371,6 +372,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_b_sim,
             &mut client_b_world,
             &backend,
+            &nav,
         );
         if client_a.is_joined()
             && client_b.is_joined()
@@ -394,6 +396,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_a_sim,
             &mut client_a_world,
             &backend,
+            &nav,
         );
         client_b.step_tick(
             now_ms,
@@ -401,6 +404,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_b_sim,
             &mut client_b_world,
             &backend,
+            &nav,
         );
     }
 
@@ -424,6 +428,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_a_sim,
             &mut client_a_world,
             &backend,
+            &nav,
         );
         client_b.step_tick(
             now_ms,
@@ -431,6 +436,7 @@ fn predicted_chunk_crossing_and_step_up_converge_under_80ms_rtt_and_2pct_loss() 
             &mut client_b_sim,
             &mut client_b_world,
             &backend,
+            &nav,
         );
         if client_a.visual_correction_offset().length() > 0.05 {
             saw_nonzero_correction = true;
@@ -657,7 +663,14 @@ fn server_io_mux_36_clients_110_entities_and_client_intents() {
             &backend,
         );
         for (client, world, sim) in &mut clients {
-            client.step_tick(now_ms, make_input(false, 1.0), sim, world, &backend);
+            client.step_tick(
+                now_ms,
+                make_input(false, 1.0),
+                sim,
+                world,
+                &backend,
+                &backend,
+            );
         }
         if clients
             .iter()
@@ -696,7 +709,14 @@ fn server_io_mux_36_clients_110_entities_and_client_intents() {
         );
         for (idx, (client, world, sim)) in clients.iter_mut().enumerate() {
             let speed = if idx % 2 == 0 { 1.0 } else { 0.5 };
-            client.step_tick(now_ms, make_input(walking, speed), sim, world, &backend);
+            client.step_tick(
+                now_ms,
+                make_input(walking, speed),
+                sim,
+                world,
+                &backend,
+                &backend,
+            );
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -921,6 +941,7 @@ fn aim_steered_prediction_and_reconciliation_converge_across_chunks_under_80ms_r
             &mut client_sim,
             &mut client_world,
             &backend,
+            &backend,
         );
         if client.is_joined() && client.avatar_entity().is_some() {
             break;
@@ -948,6 +969,7 @@ fn aim_steered_prediction_and_reconciliation_converge_across_chunks_under_80ms_r
             make_aim_input(true, t % 3 == 0, yaw, pitch),
             &mut client_sim,
             &mut client_world,
+            &backend,
             &backend,
         );
     }
@@ -985,6 +1007,7 @@ fn aim_steered_prediction_and_reconciliation_converge_across_chunks_under_80ms_r
             &mut client_sim,
             &mut client_world,
             &backend,
+            &backend,
         );
     }
 
@@ -1003,6 +1026,7 @@ fn aim_steered_prediction_and_reconciliation_converge_across_chunks_under_80ms_r
             make_aim_input(false, false, yaw, pitch),
             &mut client_sim,
             &mut client_world,
+            &backend,
             &backend,
         );
     }

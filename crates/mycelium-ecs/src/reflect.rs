@@ -316,7 +316,16 @@ impl World {
             .filter(matches)
             .collect();
         let events: Vec<SchemaInfo> = self.events.infos().into_iter().filter(matches).collect();
-        let tuners: Vec<SchemaInfo> = self.tuners.infos().into_iter().filter(matches).collect();
+        let mut tuners: Vec<SchemaInfo> = self.tuners.infos().into_iter().filter(matches).collect();
+        for binding in mycelium_api::builtin_tuner_bindings() {
+            if self.tuners.get_by_slug(binding.schema.slug).is_none() {
+                let info = binding.schema.to_info();
+                if matches(&info) {
+                    tuners.push(info);
+                }
+            }
+        }
+        tuners.sort_by(|a, b| a.slug.cmp(&b.slug));
         json!({
             "components": components,
             "events": events,

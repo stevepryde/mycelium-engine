@@ -517,6 +517,23 @@ impl EngineRuntime {
                     "component": comp,
                 })))
             }
+            "set_tuner" => {
+                let slug = args
+                    .get("tuner")
+                    .or_else(|| args.get("slug"))
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| "set_tuner requires `tuner` slug".to_string())?;
+                let fields = args
+                    .get("fields")
+                    .ok_or_else(|| "set_tuner requires `fields` object".to_string())?;
+                let world = self.resolve_world_mut(target)?;
+                let value = world.patch_tuner_json(slug, fields)?;
+                Ok(ToolOutcome::json(&json!({
+                    "patched": true,
+                    "tuner": slug,
+                    "value": value,
+                })))
+            }
             other => Err(format!("unsupported patch_world op `{other}`")),
         }
     }

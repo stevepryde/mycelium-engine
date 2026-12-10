@@ -339,7 +339,11 @@ impl WorldManager {
 
         let mut phys = ChunkPhysicsData::new(job.chunk, self.chunk_size);
         phys.terrain_field = job.eval.terrain_field;
+        phys.terrain_y_bounds = job.eval.terrain_y_bounds;
         phys.static_mesh = job.eval.static_mesh;
+        if let Some((bmin, bmax)) = job.eval.static_mesh_bounds {
+            phys.record_local_bounds(bmin, bmax);
+        }
         let terrain_lin = map_lin(job.eval.terrain_lineage);
         let mesh_lin = map_lin(job.eval.mesh_lineage);
         phys.terrain_lineage = terrain_lin;

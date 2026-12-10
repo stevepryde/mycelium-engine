@@ -32,7 +32,8 @@ pub struct ActorRow2d {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlatformMotionSlot {
     generation: u32,
-    epoch: u64,
+    last_tick: u64,
+    initialized: bool,
     prev_pos: WorldPos3d,
     prev_rot: Quat,
     cur_pos: WorldPos3d,
@@ -53,7 +54,6 @@ pub struct MoverScratch {
     pub crush_events: Vec<CrushEvent3d>,
     soft_offsets_3d: Vec<Vec3>,
     platform_slots: Vec<PlatformMotionSlot>,
-    platform_epoch: u64,
 }
 
 impl MoverScratch {
@@ -107,7 +107,7 @@ pub fn step_movers_3d(
     let inv_dt = if dt > 1e-6 { 1.0 / dt } else { 0.0 };
     let chunk_size = spatial.chunk_size();
 
-    let epoch = capture_platform_motions_3d(world, wt_id, chunk_size, scratch);
+    let tick = capture_platform_motions_3d(world, wt_id, chunk_size, scratch);
 
     {
         let entities = world.entities();
@@ -166,7 +166,10 @@ pub fn step_movers_3d(
                 .filter(|ent| !ent.is_local())
                 .and_then(|ent| {
                     let slot = scratch.platform_slots.get(ent.table_slot() as usize)?;
-                    (slot.generation == ent.generation() && slot.epoch == epoch && slot.has_motion)
+                    (slot.initialized
+                        && slot.generation == ent.generation()
+                        && slot.last_tick == tick
+                        && slot.has_motion)
                         .then_some(*slot)
                 })
         } else {
@@ -183,8 +186,10 @@ pub fn step_movers_3d(
             if rot_delta != Vec3::ZERO {
                 row.transform.local_position += rot_delta;
                 row.transform.normalize(chunk_size);
-                let fwd = plat.delta_rot * Vec3::NEG_Z;
-                let yaw = (-fwd.x).atan2(-fwd.z);
+            }
+            let fwd = plat.delta_rot * Vec3::NEG_Z;
+            let yaw = (-fwd.x).atan2(-fwd.z);
+            if yaw.is_finite() && yaw.abs() > 1e-6 {
                 row.transform.rotation =
                     (Quat::from_rotation_y(yaw) * row.transform.rotation).normalize();
             }
@@ -274,8 +279,7 @@ fn capture_platform_motions_3d(
     chunk_size: f32,
     scratch: &mut MoverScratch,
 ) -> u64 {
-    scratch.platform_epoch = scratch.platform_epoch.wrapping_add(1).max(1);
-    let epoch = scratch.platform_epoch;
+    let tick = world.tick();
     let total_slots = world.entities().total_slots() as usize;
     if total_slots > scratch.platform_slots.len() {
         scratch
@@ -283,7 +287,7 @@ fn capture_platform_motions_3d(
             .resize(total_slots, PlatformMotionSlot::default());
     }
     let Some(col_id) = resolve_component_id::<Collider3d>(world) else {
-        return epoch;
+        return tick;
     };
     let wt_sz = core::mem::size_of::<WorldTransform3d>();
     let col_sz = core::mem::size_of::<Collider3d>();
@@ -312,19 +316,27 @@ fn capture_platform_motions_3d(
             let mut wt =
                 WorldTransform3d::read_component_bytes(&wt_col[i * wt_sz..(i + 1) * wt_sz]);
             wt.normalize(chunk_size);
-            let cur_pos = WorldPos3d::new(wt.chunk, wt.local_position);
             let cur_rot = if wt.rotation.length_squared() > 1e-12 {
                 wt.rotation.normalize()
             } else {
                 Quat::IDENTITY
             };
+            // Track the offset collider center `C = pos + rot * (offset * |scale|)` so `linear_delta`
+            // matches `PhysicsPartition`'s synthesized `Collider::velocity` and rotational carry
+            // around `C` never double-carries offset hinged platforms.
+            let collider_local = wt.local_position + cur_rot * (col.offset * wt.scale.abs());
+            let cur_pos =
+                WorldPos3d::from_chunk_and_local_normalized(wt.chunk, collider_local, chunk_size);
 
             let slot_idx = eid.table_slot() as usize;
             if slot_idx >= slots.len() {
                 continue;
             }
             let pslot = &mut slots[slot_idx];
-            if pslot.generation == eid.generation() && pslot.epoch.wrapping_add(1) == epoch {
+            if pslot.initialized
+                && pslot.generation == eid.generation()
+                && pslot.last_tick.checked_add(1) == Some(tick)
+            {
                 let linear_delta = pslot.cur_pos.delta_to(cur_pos, chunk_size);
                 let delta_rot = (cur_rot * pslot.cur_rot.inverse()).normalize();
                 let valid =
@@ -338,11 +350,12 @@ fn capture_platform_motions_3d(
                 pslot.has_motion = valid
                     && (pslot.linear_delta != Vec3::ZERO
                         || pslot.delta_rot.angle_between(Quat::IDENTITY) > 1e-5);
-                pslot.epoch = epoch;
+                pslot.last_tick = tick;
             } else {
                 *pslot = PlatformMotionSlot {
                     generation: eid.generation(),
-                    epoch,
+                    last_tick: tick,
+                    initialized: true,
                     prev_pos: cur_pos,
                     prev_rot: cur_rot,
                     cur_pos,
@@ -355,7 +368,7 @@ fn capture_platform_motions_3d(
         }
     });
 
-    epoch
+    tick
 }
 
 /// Step all active 2D kinematic movers (`Transform2d` + `Mover2d`) deterministically in

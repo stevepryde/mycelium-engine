@@ -43,7 +43,7 @@ impl World {
                     len,
                 } => {
                     let slice = &self.commands.payload[offset..offset + len];
-                    let mut stack = [0u8; 256];
+                    let mut stack = [0u8; 512];
                     if len <= stack.len() {
                         stack[..len].copy_from_slice(slice);
                         let _ = self.insert_raw_internal(entity, comp, &stack[..len]);

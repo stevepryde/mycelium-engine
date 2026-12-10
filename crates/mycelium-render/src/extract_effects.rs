@@ -19,7 +19,7 @@ use sgl_3d::{
 
 use crate::asset_source::AssetSource;
 use crate::decal_atlas::DecalAtlasRegistry;
-use crate::origin::{FloatingOriginTracker, normalize_quat_or_identity};
+use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
 
 /// SGL3D hard cap on live specular probes per `Scene`.
 pub const MAX_LIVE_PROBES: usize = 16;
@@ -56,11 +56,13 @@ pub(crate) struct EffectsExtractorState {
     pub scene_probe_face_size: Option<u32>,
     pub probe_cap_warned: bool,
     pub in_flight_probe: Option<EntityId>,
+    pub last_published_probe: Option<EntityId>,
     pub has_finished_primary_frame: bool,
     pub published_probe_count: u64,
     pub probe_order_scratch: Vec<EntityId>,
     pub glow_vertices: Vec<Glow>,
     pub last_glow_vertices: Vec<Glow>,
+    pub glow_poses: FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
     pub had_active_glows: bool,
 }
 
@@ -428,7 +430,16 @@ pub(crate) fn step_live_probe_refreshes(
             }
         }
         state.probe_order_scratch.sort_unstable();
-        state.probe_order_scratch.first().copied()
+        if let Some(last) = state.last_published_probe {
+            state
+                .probe_order_scratch
+                .iter()
+                .copied()
+                .find(|&e| e > last)
+                .or_else(|| state.probe_order_scratch.first().copied())
+        } else {
+            state.probe_order_scratch.first().copied()
+        }
     });
 
     let Some(entity) = target_entity else {
@@ -456,6 +467,7 @@ pub(crate) fn step_live_probe_refreshes(
                 tracked.frames_since_publish = 0;
             }
             state.in_flight_probe = None;
+            state.last_published_probe = Some(entity);
             state.published_probe_count = state.published_probe_count.saturating_add(1);
         }
         Ok(ProbeRefresh::InFlight) => {
@@ -579,6 +591,8 @@ pub(crate) fn sync_glows(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     origin: &FloatingOriginTracker,
+    interpolator: &PoseInterpolator,
+    alpha: f32,
     camera_view: Mat4,
     glow_cid: Option<ComponentId>,
     wt_cid: Option<ComponentId>,
@@ -604,6 +618,7 @@ pub(crate) fn sync_glows(
 
         let required = [glow_cid, wt_cid];
         let vertices = &mut state.glow_vertices;
+        let glow_poses = &mut state.glow_poses;
         world.for_each_read_pages(&required, &[], &mut |entities, cols| {
             let g_sz = Glow3d::SCHEMA.size;
             let wt_sz = WorldTransform3d::SCHEMA.size;
@@ -611,10 +626,13 @@ pub(crate) fn sync_glows(
                 if vertices.len() >= MAX_GLOW_VERTICES {
                     return;
                 }
-                let entity_visible = world
-                    .entities()
-                    .get(entity)
-                    .is_some_and(|s| s.flags.contains(EntityFlags::VISIBLE));
+                let (entity_visible, is_static) =
+                    world.entities().get(entity).map_or((false, false), |s| {
+                        (
+                            s.flags.contains(EntityFlags::VISIBLE),
+                            s.flags.contains(EntityFlags::STATIC),
+                        )
+                    });
                 if !entity_visible {
                     continue;
                 }
@@ -625,11 +643,27 @@ pub(crate) fn sync_glows(
                 let wt = WorldTransform3d::read_component_bytes(
                     &cols[1][row * wt_sz..(row + 1) * wt_sz],
                 );
-                let pos = origin.relative_transform(&wt);
-                let rot = normalize_quat_or_identity(wt.rotation);
+                let (pos, rot) = if is_static {
+                    (
+                        origin.relative_transform(&wt),
+                        normalize_quat_or_identity(wt.rotation),
+                    )
+                } else {
+                    let (prev_wt, curr_wt) = glow_poses.entry(entity).or_insert((wt, wt));
+                    *curr_wt = wt;
+                    let interp = interpolator.interpolate(
+                        prev_wt,
+                        &wt,
+                        origin.render_origin_chunk,
+                        origin.chunk_size,
+                        alpha,
+                    );
+                    (interp.position, normalize_quat_or_identity(interp.rotation))
+                };
                 append_glow_vertices(&glow, pos, rot, cam_right, cam_up, vertices);
             }
         });
+        glow_poses.retain(|eid, _| world.entities().is_alive(*eid));
     }
 
     let changed = state.glow_vertices != state.last_glow_vertices;

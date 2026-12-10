@@ -131,9 +131,17 @@ impl PoseInterpolator {
             1.0
         };
         let r0 = normalize_quat_or_identity(prev.rotation);
-        let position = p0.lerp(p1, t);
-        let rotation = r0.slerp(r1, t).normalize();
-        let scale = prev.scale.lerp(curr.scale, t);
+        let position = if p0 == p1 { p1 } else { p0.lerp(p1, t) };
+        let rotation = if r0 == r1 {
+            r1
+        } else {
+            r0.slerp(r1, t).normalize()
+        };
+        let scale = if prev.scale == curr.scale {
+            curr.scale
+        } else {
+            prev.scale.lerp(curr.scale, t)
+        };
         let matrix = Mat4::from_scale_rotation_translation(scale, rotation, position);
 
         InterpolatedPose {

@@ -512,6 +512,7 @@ impl EngineRuntime {
                 &mut self.sim,
                 &mut self.world,
                 &self.world_manager,
+                &self.world_manager,
             );
             self.net_client = Some(client);
             #[cfg(feature = "dev")]

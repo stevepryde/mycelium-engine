@@ -141,48 +141,57 @@ impl EngineRuntime {
             .get_mut(fork_id)
             .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
         let mut tracker = WatchpointTracker::new(fork, predicates);
+        let mut fork_sim = SimRunner::new(fork.tick_hz());
+        let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
         let mut steps_run = 0u64;
+        let mut outcome_json: Option<Json> = None;
         for _ in 0..ticks {
             self.world_manager.physics.sync_from_world(fork);
             self.world_manager.nav.sync_dynamic_blockers(fork);
-            match self
-                .sim
-                .step_tick(fork, &self.world_manager, &self.world_manager, true)
-            {
+            match fork_sim.step_tick(fork, &self.world_manager, &self.world_manager, true) {
                 StepOutcome::Ok { .. } => {
                     steps_run += 1;
                     if let Some(hit) = tracker.check(fork) {
-                        return Ok(ToolOutcome::json(&json!({
+                        outcome_json = Some(json!({
                             "status": "watchpoint_triggered",
                             "ticks_run": steps_run,
                             "tick": fork.tick(),
                             "watchpoint": hit.to_json(),
                             "blake3_digest": fork.state_digest().to_hex(),
-                        })));
+                        }));
+                        break;
                     }
                 }
                 StepOutcome::Panicked {
                     system_slug,
                     message,
                 } => {
-                    return Ok(ToolOutcome::json(&json!({
+                    outcome_json = Some(json!({
                         "status": "panicked",
                         "ticks_run": steps_run,
                         "tick": fork.tick(),
                         "system": system_slug,
                         "message": message,
                         "blake3_digest": fork.state_digest().to_hex(),
-                    })));
+                    }));
+                    break;
                 }
             }
         }
-
-        Ok(ToolOutcome::json(&json!({
-            "status": "completed",
-            "ticks_run": steps_run,
-            "tick": fork.tick(),
-            "blake3_digest": fork.state_digest().to_hex(),
-        })))
+        let result = outcome_json.unwrap_or_else(|| {
+            json!({
+                "status": "completed",
+                "ticks_run": steps_run,
+                "tick": fork.tick(),
+                "blake3_digest": fork.state_digest().to_hex(),
+            })
+        });
+        self.world_manager
+            .physics
+            .restore_kinematic_state(saved_kinematic);
+        self.world_manager.physics.sync_from_world(&self.world);
+        self.world_manager.nav.sync_dynamic_blockers(&self.world);
+        Ok(ToolOutcome::json(&result))
     }
 
     pub(crate) fn tool_run_probe(&mut self, args: &Json) -> Result<ToolOutcome, String> {
@@ -205,15 +214,17 @@ impl EngineRuntime {
             .copied()
             .ok_or_else(|| format!("unknown probe `{probe_slug}`"))?;
 
+        let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
         let outcome = match target {
             Some(fork_id) if fork_id != "live" => {
                 let fork = self
                     .forks
                     .get_mut(fork_id)
                     .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
+                let mut fork_sim = SimRunner::new(fork.tick_hz());
                 execute_probe_with_backends(
                     fork,
-                    &mut self.sim,
+                    &mut fork_sim,
                     &mut self.world_manager,
                     probe.step_bot,
                     max_ticks,
@@ -221,15 +232,21 @@ impl EngineRuntime {
             }
             _ => {
                 let mut ephemeral = self.world.fork();
+                let mut fork_sim = SimRunner::new(ephemeral.tick_hz());
                 execute_probe_with_backends(
                     &mut ephemeral,
-                    &mut self.sim,
+                    &mut fork_sim,
                     &mut self.world_manager,
                     probe.step_bot,
                     max_ticks,
                 )
             }
         };
+        self.world_manager
+            .physics
+            .restore_kinematic_state(saved_kinematic);
+        self.world_manager.physics.sync_from_world(&self.world);
+        self.world_manager.nav.sync_dynamic_blockers(&self.world);
 
         Ok(ToolOutcome::json(
             &serde_json::to_value(&outcome).map_err(|e| e.to_string())?,

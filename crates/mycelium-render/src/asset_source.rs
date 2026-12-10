@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use mycelium_ecs::Arena;
-use mycelium_schema::{AssetId, bundle::BundleReader, normalize_asset_path};
+use mycelium_schema::{AssetId, SymbolId, bundle::BundleReader, normalize_asset_path};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const KTX2_MAGIC: [u8; 12] = [
@@ -106,8 +106,10 @@ pub struct AssetSource {
     /// Dirty `AssetId`s accumulated since the last `drain_dirty()` drain.
     dirty: Vec<AssetId>,
     dirty_set: FxHashSet<AssetId>,
-    /// Cursor into `world.arena()` symbol count so `sync_arena_symbols` is `O(1)` steady-state.
+    /// Cursor into `world.arena()` symbol count + last symbol ID so `sync_arena_symbols` is `O(1)`
+    /// steady-state while still catching post-rewind equal-length symbol replacement.
     synced_arena_symbols: usize,
+    last_synced_symbol: Option<SymbolId>,
     next_revision: u64,
 }
 
@@ -133,6 +135,7 @@ impl AssetSource {
             dirty: Vec::new(),
             dirty_set: FxHashSet::default(),
             synced_arena_symbols: 0,
+            last_synced_symbol: None,
             next_revision: 1,
         }
     }
@@ -271,10 +274,14 @@ impl AssetSource {
     /// Executes one integer comparison and zero allocations in warmed steady state (`ARCH-4`).
     pub fn sync_arena_symbols(&mut self, arena: &Arena) {
         let total = arena.symbol_count();
-        if self.synced_arena_symbols == total {
+        let last_sym = total
+            .checked_sub(1)
+            .and_then(|idx| arena.symbol_at(idx))
+            .map(|(sym, _)| sym);
+        if self.synced_arena_symbols == total && self.last_synced_symbol == last_sym {
             return;
         }
-        if total < self.synced_arena_symbols {
+        if total < self.synced_arena_symbols || self.last_synced_symbol != last_sym {
             self.synced_arena_symbols = 0;
         }
         for idx in self.synced_arena_symbols..total {
@@ -291,6 +298,7 @@ impl AssetSource {
             }
         }
         self.synced_arena_symbols = total;
+        self.last_synced_symbol = last_sym;
     }
 
     /// Record external file-change notifications (from `mycelium-dev` / `EngineRuntime::reload_changed_files`).
@@ -321,6 +329,27 @@ impl AssetSource {
                 if self.id_to_path.contains_key(&pid) {
                     self.bump_revision(pid);
                     self.mark_dirty(pid);
+                }
+            }
+            if let Some(stem) = norm_str.strip_suffix(".ktx2") {
+                for ext in ["png", "jpg", "jpeg"] {
+                    let src_path = format!("{stem}.{ext}");
+                    let src_id = AssetId::from_path(&src_path);
+                    if self.id_to_path.contains_key(&src_id)
+                        || self.bundle_aliases.contains_key(&src_id)
+                    {
+                        self.bump_revision(src_id);
+                        self.mark_dirty(src_id);
+                    }
+                    if let Some(stripped) = src_path.strip_prefix("assets/") {
+                        let sid = AssetId::from_path(stripped);
+                        if self.id_to_path.contains_key(&sid)
+                            || self.bundle_aliases.contains_key(&sid)
+                        {
+                            self.bump_revision(sid);
+                            self.mark_dirty(sid);
+                        }
+                    }
                 }
             }
         }

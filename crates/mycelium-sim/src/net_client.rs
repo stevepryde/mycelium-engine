@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use glam::Vec3;
 use mycelium_api::{
-    ClientIntent, EmptySpatialNavBackend, SpatialQueryBackend, WorldHost, WorldTransform3d,
+    ClientIntent, NavQueryBackend, SpatialQueryBackend, WorldHost, WorldTransform3d,
 };
 use mycelium_ecs::{RawClientIntent, World};
 use mycelium_schema::{ChunkCoord, EntityId};
@@ -132,8 +132,9 @@ impl NetClient {
         sim: &mut SimRunner,
         world: &mut World,
         spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
     ) {
-        let received_delta = self.poll_network(now_ms, sim, world, spatial);
+        let received_delta = self.poll_network(now_ms, sim, world, spatial, nav);
         self.maybe_retry_schema_sync(now_ms, world);
 
         let dt = WorldHost::fixed_dt(world);
@@ -152,9 +153,6 @@ impl NetClient {
                     .min(self.rep.last_server_tick + self.config.max_extrapolate_ticks);
             }
 
-            let nav = EmptySpatialNavBackend {
-                chunk_size: self.rep.chunk_size,
-            };
             if let (Some(player_id), Some(avatar), Some(mut predictor)) = (
                 self.rep.player_id,
                 self.rep.avatar_entity,
@@ -168,7 +166,7 @@ impl NetClient {
                 let res = predictor.predict(local_input.clone(), |state, _tick, input| {
                     state.apply_to_world(world, avatar);
                     input.apply_to_world(world, player_id);
-                    sim.step_tick(world, spatial, &nav, false);
+                    sim.step_tick(world, spatial, nav, false);
                     *state = PredictedAvatarState::capture(world, avatar, cs);
                 });
                 if let Err(PredictError::HistoryFull { .. }) = res {
@@ -178,14 +176,14 @@ impl NetClient {
                     let _ = predictor.predict(local_input, |state, _tick, input| {
                         state.apply_to_world(world, avatar);
                         input.apply_to_world(world, player_id);
-                        sim.step_tick(world, spatial, &nav, false);
+                        sim.step_tick(world, spatial, nav, false);
                         *state = PredictedAvatarState::capture(world, avatar, cs);
                     });
                 }
                 self.rep.predictor = Some(predictor);
             } else {
                 world.set_prediction_step(false);
-                sim.step_tick(world, spatial, &nav, false);
+                sim.step_tick(world, spatial, nav, false);
             }
 
             self.rep.sample_remote_entities(world, dt);
@@ -203,6 +201,7 @@ impl NetClient {
         sim: &mut SimRunner,
         world: &mut World,
         spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
     ) -> bool {
         let mut spawns = Vec::new();
         let mut deltas = Vec::new();
@@ -262,7 +261,7 @@ impl NetClient {
             for batch in deltas {
                 applied_delta |=
                     self.rep
-                        .apply_delta_batch(batch, sim, world, spatial, &self.config);
+                        .apply_delta_batch(batch, sim, world, spatial, nav, &self.config);
             }
         }
         if !exits.is_empty() {

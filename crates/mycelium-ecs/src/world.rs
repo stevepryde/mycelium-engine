@@ -570,7 +570,7 @@ impl World {
     pub fn get_component<C: Component>(&self, entity: EntityId) -> Option<C> {
         let cid = self.components.id_by_slug(C::SCHEMA.slug)?;
         let sz = core::mem::size_of::<C>();
-        let mut stack = [0u8; 256];
+        let mut stack = [0u8; 512];
         if sz <= stack.len() {
             if self.read_component_raw(entity, cid, &mut stack[..sz]) {
                 Some(C::read_component_bytes(&stack[..sz]))

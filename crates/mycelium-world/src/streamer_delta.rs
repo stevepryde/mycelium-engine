@@ -256,7 +256,11 @@ pub(crate) fn execute_chunk_job(item: ChunkWorkItem) -> CompletedChunkJob {
 
     let mut phys = ChunkPhysicsData::new(item.chunk, item.chunk_size);
     phys.terrain_field = eval.terrain_field.clone();
+    phys.terrain_y_bounds = eval.terrain_y_bounds;
     phys.static_mesh = eval.static_mesh.clone();
+    if let Some((bmin, bmax)) = eval.static_mesh_bounds {
+        phys.record_local_bounds(bmin, bmax);
+    }
     phys.terrain_lineage = eval.terrain_lineage;
     phys.static_mesh_lineage = eval.mesh_lineage;
     if phys.terrain_field.is_some() {

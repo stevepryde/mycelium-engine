@@ -399,6 +399,7 @@ fn phase4_exit_gate_34_players_105_entities_dual_udp_ws_and_simulated_net() {
                 bot_sim,
                 bot_world,
                 &fast_bot_spatial,
+                &fast_bot_spatial,
             );
         }
 

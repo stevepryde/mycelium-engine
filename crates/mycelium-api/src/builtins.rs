@@ -366,7 +366,7 @@ impl Default for DirectionalLight3d {
 
 /// Local point, spot, or rect light (`shape`: 0 = Point, 1 = Spot, 2 = Rect) (`REN-7`).
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[component(slug = "point_spot_light3d", replicated)]
+#[component(slug = "light3d", replicated)]
 #[repr(C)]
 pub struct PointSpotLight3d {
     pub cookie: AssetId,

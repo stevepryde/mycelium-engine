@@ -58,6 +58,9 @@ pub struct ChunkPhysicsData {
     pub static_colliders: ColliderSet<Vec3>,
     pub sensor_colliders: ColliderSet<Vec3>,
     pub collider_owners: FxHashMap<u64, (Option<EntityId>, LineageId)>,
+    /// World-Y `[min_height, max_height]` span of `terrain_field` when present (used so actors/casts
+    /// in `chunk.y != 0` still hit elevated/depressed `HeightField` terrain stored on `chunk.y == 0`).
+    pub terrain_y_bounds: Option<(f32, f32)>,
     pub max_overhang: f32,
 }
 
@@ -76,7 +79,22 @@ impl ChunkPhysicsData {
             static_colliders: ColliderSet::new(COLLIDER_CELL_SIZE),
             sensor_colliders: ColliderSet::new(COLLIDER_CELL_SIZE),
             collider_owners: FxHashMap::default(),
+            terrain_y_bounds: None,
             max_overhang: 0.0,
+        }
+    }
+
+    /// Record chunk-local geometry bounds `[min, max]` (e.g., from a `TriangleSet` static mesh)
+    /// into `max_overhang` so queries in neighboring chunks include overhanging triangles.
+    pub fn record_local_bounds(&mut self, min: Vec3, max: Vec3) {
+        let protrude = (-min.x)
+            .max(-min.y)
+            .max(-min.z)
+            .max(max.x - self.chunk_size)
+            .max(max.y - self.chunk_size)
+            .max(max.z - self.chunk_size);
+        if protrude.is_finite() && protrude > 0.0 {
+            self.max_overhang = self.max_overhang.max(protrude + 0.5);
         }
     }
 
@@ -133,28 +151,52 @@ impl ChunkPhysicsData {
         mask: u32,
         visit: &mut dyn FnMut(&Collider<Vec3>),
     ) -> Result<(), Unanswered> {
+        let mut unanswered = false;
         if (self.terrain_layers & mask) != 0
             && let Some(hf) = &self.terrain_field
         {
             let layers = self.terrain_layers;
-            hf.colliders_near(min, max, &mut |c| {
-                let mut tagged = *c;
-                tagged.layers = layers;
-                visit(&tagged);
-            })?;
+            if hf
+                .colliders_near(min, max, &mut |c| {
+                    let mut tagged = *c;
+                    tagged.layers = layers;
+                    visit(&tagged);
+                })
+                .is_err()
+            {
+                unanswered = true;
+            }
         }
         if (self.static_mesh_layers & mask) != 0
             && let Some(mesh) = &self.static_mesh
         {
             let layers = self.static_mesh_layers;
-            mesh.colliders_near(min, max, &mut |c| {
-                let mut tagged = *c;
-                tagged.layers = layers;
-                visit(&tagged);
-            })?;
+            if mesh
+                .colliders_near(min, max, &mut |c| {
+                    let mut tagged = *c;
+                    tagged.layers = layers;
+                    visit(&tagged);
+                })
+                .is_err()
+            {
+                unanswered = true;
+            }
         }
-        self.static_colliders.colliders_near(min, max, visit)?;
-        self.sensor_colliders.colliders_near(min, max, visit)
+        if self
+            .static_colliders
+            .colliders_near(min, max, visit)
+            .is_err()
+        {
+            unanswered = true;
+        }
+        if self
+            .sensor_colliders
+            .colliders_near(min, max, visit)
+            .is_err()
+        {
+            unanswered = true;
+        }
+        if unanswered { Err(Unanswered) } else { Ok(()) }
     }
 
     /// Visit colliders along `[min, max] + motion`, skipping terrain/static-mesh walks when masked
@@ -475,6 +517,11 @@ impl PhysicsWorld<Vec3> for RegionPhysicsWorld<'_> {
     }
 }
 
+/// Opaque snapshot of [`PhysicsPartition`] kinematic velocity tracking slots used to isolate
+/// fork and probe simulation steps from the live world (`ECS-8`, `AGT-9`).
+#[derive(Clone, Debug, Default)]
+pub struct KinematicSyncSnapshot(Vec<PrevKinematicColliderSlot>);
+
 #[derive(Clone, Copy, Debug, Default)]
 struct PrevKinematicColliderSlot {
     generation: u32,
@@ -529,6 +576,17 @@ impl PhysicsPartition {
 
     pub fn remove_chunk(&mut self, chunk: ChunkCoord) {
         self.static_chunks.remove(&chunk);
+    }
+
+    /// Snapshot kinematic velocity tracking state before temporarily syncing a fork/probe world.
+    #[must_use]
+    pub fn snapshot_kinematic_state(&self) -> KinematicSyncSnapshot {
+        KinematicSyncSnapshot(self.prev_kinematic_slots.clone())
+    }
+
+    /// Restore kinematic velocity tracking state after stepping a fork/probe world.
+    pub fn restore_kinematic_state(&mut self, snapshot: KinematicSyncSnapshot) {
+        self.prev_kinematic_slots = snapshot.0;
     }
 
     /// Synchronize dynamic (and ECS-spawned static) `Collider3d` and 2D `Mover2d` colliders from `world`.
@@ -597,6 +655,9 @@ impl PhysicsPartition {
                         );
                         wt.normalize(self.chunk_size);
                         let slot = world.entities().get(entity);
+                        if slot.is_some_and(|s| !s.flags.contains(EntityFlags::ENABLED)) {
+                            continue;
+                        }
                         let is_static = slot.is_some_and(|s| s.flags.contains(EntityFlags::STATIC));
                         let lineage = slot.map_or(LineageId::DYNAMIC, |s| s.lineage);
                         let mut collider = build_sgl_collider3d(entity.raw(), &wt, &col);

@@ -81,7 +81,7 @@ impl TunerDrawer {
         let mut out = Vec::new();
         let has_filter = !self.presented_fields.is_empty();
 
-        // 1. Registered `#[derive(Tune)]` singleton resources.
+        // 1. Registered `#[derive(Tune)]` singleton resources plus lazy built-in tuners.
         for info in world.tuners().infos() {
             let Some(entry) = world.tuners().get_by_slug(&info.slug) else {
                 continue;
@@ -106,6 +106,35 @@ impl TunerDrawer {
                     tune: field.tune,
                     value,
                     dirty: self.is_dirty(entry.schema.slug, None, field.name),
+                });
+            }
+        }
+        for binding in mycelium_api::builtin_tuner_bindings() {
+            if world.tuners().get_by_slug(binding.schema.slug).is_some() {
+                continue;
+            }
+            let mut defaults = vec![0u8; binding.schema.size];
+            (binding.schema.write_default)(&mut defaults);
+            for field in binding.schema.fields {
+                let matches_presented = self.matches_presented(binding.schema.slug, field.name);
+                let include = if has_filter {
+                    matches_presented
+                } else {
+                    field.tune.is_some()
+                };
+                if !include {
+                    continue;
+                }
+                let slice = &defaults[field.offset..field.offset + field.size];
+                let value = encode_field_json(field.kind, slice, world.arena());
+                out.push(TuneableFieldItem {
+                    target: binding.schema.slug.to_string(),
+                    entity: None,
+                    field: field.name.to_string(),
+                    kind: field.kind,
+                    tune: field.tune,
+                    value,
+                    dirty: self.is_dirty(binding.schema.slug, None, field.name),
                 });
             }
         }
@@ -282,11 +311,7 @@ fn read_current_field_json(
             &buf[fd.offset..fd.offset + fd.size],
             world.arena(),
         ))
-    } else {
-        let entry = world
-            .tuners()
-            .get_by_slug(target)
-            .ok_or_else(|| format!("unknown tuner `{target}`"))?;
+    } else if let Some(entry) = world.tuners().get_by_slug(target) {
         let fd = entry
             .schema
             .field(field)
@@ -296,5 +321,22 @@ fn read_current_field_json(
             &entry.bytes[fd.offset..fd.offset + fd.size],
             world.arena(),
         ))
+    } else if let Some(binding) = mycelium_api::builtin_tuner_bindings()
+        .iter()
+        .find(|b| b.schema.slug == target)
+    {
+        let fd = binding
+            .schema
+            .field(field)
+            .ok_or_else(|| format!("unknown field `{field}` on tuner `{target}`"))?;
+        let mut defaults = vec![0u8; binding.schema.size];
+        (binding.schema.write_default)(&mut defaults);
+        Ok(encode_field_json(
+            fd.kind,
+            &defaults[fd.offset..fd.offset + fd.size],
+            world.arena(),
+        ))
+    } else {
+        Err(format!("unknown tuner `{target}`"))
     }
 }

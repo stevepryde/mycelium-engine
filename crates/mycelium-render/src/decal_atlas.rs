@@ -111,6 +111,11 @@ impl DecalAtlasRegistry {
         if let Some(entry) = self.entries.get(&asset) {
             return Some(entry.id);
         }
+        // Fast zero-alloc early return when the asset path has not yet been registered into
+        // `AssetSource`; avoids both per-frame error formatting and poisoning `failed_revisions`.
+        if assets.resolve_path(asset).is_none() {
+            return None;
+        }
         let rev = assets.revision(asset);
         if self.failed_revisions.get(&asset).copied() == Some(rev) {
             return None;

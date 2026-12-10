@@ -28,6 +28,7 @@ pub(crate) async fn run_observe_view(
 ) -> Result<ObserveOutput, String> {
     let (w, h) = (width.max(1), height.max(1));
     let req: BTreeSet<ObserveChannel> = channels.iter().copied().collect();
+    bridge.sync_assets_and_dirty(world);
     bridge.sync_3d_world(world)?;
     if bridge.agent_view.is_none() {
         bridge.agent_view = Some(AgentViewState::new(

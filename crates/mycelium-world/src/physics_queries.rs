@@ -89,6 +89,46 @@ impl PhysicsPartition {
             }
         }
 
+        // Terrain HeightFields live on `chunk.y == 0` chunks even when heights extend into
+        // `chunk.y != 0` (tall hills or deep valleys). Include `(cx, 0, cz)` columns whenever
+        // `chunk.y == 0` fell outside `[min_dc.y, max_dc.y]` and the query's world-Y interval
+        // overlaps that chunk's terrain height bounds.
+        let min_world_cy = base_chunk.y + min_dc.y;
+        let max_world_cy = base_chunk.y + max_dc.y;
+        if min_world_cy > 0 || max_world_cy < 0 {
+            let base_y = (base_chunk.y as f32) * self.chunk_size;
+            let q_min_y = base_y + local_min.y - 2.0;
+            let q_max_y = base_y + local_max.y + 2.0;
+            let dy_zero = -base_chunk.y;
+            for dz in min_dc.z..=max_dc.z {
+                for dx in min_dc.x..=max_dc.x {
+                    let c = ChunkCoord::new(base_chunk.x + dx, 0, base_chunk.z + dz);
+                    let Some(s) = self.static_chunks.get(&c) else {
+                        continue;
+                    };
+                    if s.terrain_field.is_none() || (s.terrain_layers & mask) == 0 {
+                        continue;
+                    }
+                    let y_overlaps = s
+                        .terrain_y_bounds
+                        .is_none_or(|(tmin, tmax)| tmax >= q_min_y && tmin <= q_max_y);
+                    if y_overlaps {
+                        let offset =
+                            Vec3::new(dx as f32, dy_zero as f32, dz as f32) * self.chunk_size;
+                        if !region.push(RegionChunkEntry {
+                            chunk: c,
+                            static_data: Some(s),
+                            dynamic_bucket: None,
+                            static_ecs_bucket: None,
+                            offset,
+                        }) {
+                            return Err(Unanswered);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(region)
     }
 
@@ -625,6 +665,53 @@ impl PhysicsPartition {
                             .colliders_near(cmin, cmax, &mut visit_bucket);
                         let _ = bucket.sensors.colliders_near(cmin, cmax, &mut visit_bucket);
                     }
+                }
+            }
+        }
+
+        // Also check `chunk.y == 0` terrain HeightField columns when the sphere sits in `chunk.y != 0`.
+        let min_world_cy = center.chunk.y + min_dc.y;
+        let max_world_cy = center.chunk.y + max_dc.y;
+        if min_world_cy > 0 || max_world_cy < 0 {
+            let base_y = (center.chunk.y as f32) * self.chunk_size;
+            let q_min_y = base_y + center.local.y - ext.y - 2.0;
+            let q_max_y = base_y + center.local.y + ext.y + 2.0;
+            let dy_zero = -center.chunk.y;
+            for dz in min_dc.z..=max_dc.z {
+                for dx in min_dc.x..=max_dc.x {
+                    let chunk = ChunkCoord::new(center.chunk.x + dx, 0, center.chunk.z + dz);
+                    let Some(s) = self.static_chunks.get(&chunk) else {
+                        continue;
+                    };
+                    if s.terrain_field.is_none() || (s.terrain_layers & mask) == 0 {
+                        continue;
+                    }
+                    let y_overlaps = s
+                        .terrain_y_bounds
+                        .is_none_or(|(tmin, tmax)| tmax >= q_min_y && tmin <= q_max_y);
+                    if !y_overlaps {
+                        continue;
+                    }
+                    let offset = Vec3::new(dx as f32, dy_zero as f32, dz as f32) * self.chunk_size;
+                    let local_center = center.local - offset;
+                    let cmin = local_center - ext;
+                    let cmax = local_center + ext;
+                    let _ = s.colliders_near_masked(cmin, cmax, mask, &mut |c| {
+                        if (c.layers & mask) != 0
+                            && c.id != 0
+                            && distance(&sphere, local_center, c)
+                                .is_some_and(|sep| sep.distance <= 0.0)
+                        {
+                            let (entity, lineage) =
+                                s.owner_of(c.id).unwrap_or((None, LineageId::DYNAMIC));
+                            record(OverlapHit3d {
+                                entity,
+                                collider_id: c.id,
+                                is_sensor: c.kind == ColliderKind::Sensor,
+                                lineage,
+                            });
+                        }
+                    });
                 }
             }
         }

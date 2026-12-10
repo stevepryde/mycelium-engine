@@ -637,15 +637,7 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    pub(crate) fn prepare_3d_frame(
-        &mut self,
-        world: &World,
-        width: u32,
-        height: u32,
-        device_scale: f32,
-        alpha: f32,
-        interactive: bool,
-    ) -> Result<sgl_3d::FrameInput, String> {
+    pub(crate) fn sync_assets_and_dirty(&mut self, world: &World) {
         self.assets.sync_arena_symbols(world.arena());
         if self.assets.has_dirty() {
             self.dirty_assets_scratch.clear();
@@ -656,6 +648,19 @@ impl RenderBridge {
                 &self.dirty_assets_scratch,
             );
         }
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn prepare_3d_frame(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+        device_scale: f32,
+        alpha: f32,
+        interactive: bool,
+    ) -> Result<sgl_3d::FrameInput, String> {
+        self.sync_assets_and_dirty(world);
 
         self.sync_3d_world(world)?;
 

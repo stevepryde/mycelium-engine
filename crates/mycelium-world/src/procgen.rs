@@ -56,7 +56,9 @@ pub struct EvaluatedChunk {
     pub mesh_lineage: LineageId,
     pub visual_meshes: Vec<ChunkVisualMesh>,
     pub terrain_field: Option<Arc<HeightField>>,
+    pub terrain_y_bounds: Option<(f32, f32)>,
     pub static_mesh: Option<Arc<TriangleSet>>,
+    pub static_mesh_bounds: Option<(Vec3, Vec3)>,
     pub scatter: Vec<EvaluatedScatter>,
     pub prefab_spawns: Vec<StampedPrefabRequest>,
 }
@@ -315,6 +317,34 @@ pub fn evaluate_chunk(
         });
     }
 
+    let terrain_y_bounds = if terrain_field.is_some() && !terrain_heights.is_empty() {
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for &h in &terrain_heights {
+            if h.is_finite() {
+                min_h = min_h.min(h);
+                max_h = max_h.max(h);
+            }
+        }
+        (min_h.is_finite() && max_h.is_finite()).then_some((min_h, max_h))
+    } else {
+        None
+    };
+
+    let static_mesh_bounds = if !combined_positions.is_empty() {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for &p in &combined_positions {
+            if p.is_finite() {
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
+        (bmin.is_finite() && bmax.is_finite()).then_some((bmin, bmax))
+    } else {
+        None
+    };
+
     let static_mesh = if !combined_indices.is_empty() {
         TriangleSet::new(
             &combined_positions,
@@ -350,7 +380,9 @@ pub fn evaluate_chunk(
         mesh_lineage,
         visual_meshes,
         terrain_field,
+        terrain_y_bounds,
         static_mesh,
+        static_mesh_bounds,
         scatter,
         prefab_spawns,
     }

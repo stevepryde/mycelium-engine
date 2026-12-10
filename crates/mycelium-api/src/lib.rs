@@ -248,7 +248,7 @@ mod tests {
             "decal3d",
             "live_specular_probe3d",
             "glow3d",
-            "point_spot_light3d",
+            "light3d",
         ] {
             assert!(
                 comp_slugs.contains(&slug),

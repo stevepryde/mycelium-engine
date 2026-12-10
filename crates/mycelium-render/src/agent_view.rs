@@ -247,6 +247,7 @@ impl RenderBridge {
         aa: sgl_3d::settings::Antialiasing,
     ) -> Result<Vec<u8>, String> {
         let (w, h) = (width.max(1), height.max(1));
+        self.sync_assets_and_dirty(world);
         let cam = pose.to_sgl_camera(
             self.origin.render_origin_chunk,
             self.origin.chunk_size,
@@ -434,20 +435,12 @@ fn render_3d_multiview_pass(
             1.0,
             &av.settings,
         );
-        Some(bridge.extractor.extract_for_secondary_camera(
+        Some(bridge.extractor.build_secondary_frame_input(
             world,
-            &mut bridge.scene,
-            &bridge.device.device,
-            &bridge.device.queue,
-            &bridge.origin,
-            &bridge.interpolator,
-            &mut bridge.decal_atlas,
-            &mut bridge.assets,
-            alpha,
             cam,
             bridge.elapsed_seconds,
             bridge.frame_time_ms,
-        )?)
+        ))
     } else {
         None
     };

@@ -126,6 +126,9 @@ impl SceneExtractor {
         for tracked in self.tracked_instances.values_mut() {
             tracked.prev_wt = tracked.curr_wt;
         }
+        for (prev, curr) in self.effects.glow_poses.values_mut() {
+            *prev = *curr;
+        }
     }
 
     /// Force `camera_cut = true` on the next extracted frame.
@@ -287,6 +290,8 @@ impl SceneExtractor {
             device,
             queue,
             origin,
+            interpolator,
+            alpha,
             camera.view,
             self.comp_ids.glow,
             self.comp_ids.world_transform,
@@ -352,13 +357,30 @@ impl SceneExtractor {
             device,
             queue,
             origin,
+            interpolator,
+            alpha,
             camera.view,
             self.comp_ids.glow,
             self.comp_ids.world_transform,
             &mut self.effects,
         )?;
+        Ok(self.build_secondary_frame_input(world, camera, elapsed_seconds, frame_time_ms))
+    }
+
+    /// Build a `FrameInput` for a secondary `AgentView` camera reusing the scene already synced
+    /// by `extract` in the same frame (avoids double ECS scans and preserves `PlayerView` billboard
+    /// `Glow3d` orientation, `REN-11`).
+    #[must_use]
+    pub fn build_secondary_frame_input(
+        &mut self,
+        world: &World,
+        camera: sgl_3d::Camera,
+        elapsed_seconds: f64,
+        frame_time_ms: f32,
+    ) -> FrameInput {
+        self.resolve_component_ids(world);
         let env = extract_environment(world, self.comp_ids.environment);
-        Ok(build_frame_input(
+        build_frame_input(
             world,
             self.comp_ids.dir_light,
             self.comp_ids.world_transform,
@@ -368,7 +390,7 @@ impl SceneExtractor {
             elapsed_seconds,
             frame_time_ms,
             &env,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
