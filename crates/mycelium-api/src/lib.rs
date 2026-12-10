@@ -18,9 +18,10 @@ pub use sgl_core;
 pub use sgl_physics;
 
 pub use builtins::{
-    AudioEmitter3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d, CrushEvent3d,
-    DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d,
-    Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
+    AnimationClipLayer3d, AnimationState3d, AudioEmitter3d, BoneAttachment3d, Camera3d, Collider3d,
+    CollisionEvent3d, ColorGradingSection3d, CrushEvent3d, DirectionalLight3d, Environment3d,
+    MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d, Sprite2d, Text2d,
+    Transform2d, Transform3d, WorldTransform3d,
 };
 pub use graphics::*;
 pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
@@ -48,11 +49,12 @@ pub mod prelude {
 
     pub use crate::graphics::*;
     pub use crate::{
-        AssetId, AudioEmitter3d, BlobId, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput,
-        ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d,
-        DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR,
-        LAYER_ALL, LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId,
-        MAX_AIM_PITCH_RAD, Mesh3d, Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PlayerAim,
+        AnimationClipLayer3d, AnimationState3d, AssetId, AudioEmitter3d, BlobId, BoneAttachment3d,
+        Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput, ClientIntent, Collider3d,
+        CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d, DirectionalLight3d,
+        EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR, LAYER_ALL,
+        LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId, MAX_AIM_PITCH_RAD,
+        MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PlayerAim,
         PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor, RayHit3d,
         SchemaValue, SimRole, SphereCastHit3d, Sprite2d, SymbolId, SystemCtx, SystemDescriptor,
         SystemDomain, SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldPos3d,
@@ -261,5 +263,155 @@ mod tests {
             .collect();
         assert!(tuner_slugs.contains(&"environment3d"));
         assert!(tuner_slugs.contains(&"graphics_settings3d"));
+    }
+
+    #[test]
+    fn animation_state3d_and_bone_attachment_schema_roundtrip_and_helpers() {
+        use crate::schema::{SymbolResolver, decode_component_json_patch};
+
+        struct VecSymbols(Vec<String>);
+        impl SymbolResolver for VecSymbols {
+            fn resolve_symbol(&self, id: SymbolId) -> Option<&str> {
+                id.0.checked_sub(1)
+                    .and_then(|i| self.0.get(i as usize))
+                    .map(String::as_str)
+            }
+            fn intern_symbol(&mut self, text: &str) -> SymbolId {
+                if text.is_empty() {
+                    return SymbolId::EMPTY;
+                }
+                if let Some(pos) = self.0.iter().position(|s| s == text) {
+                    return SymbolId((pos + 1) as u32);
+                }
+                self.0.push(text.to_owned());
+                SymbolId(self.0.len() as u32)
+            }
+        }
+
+        // Stack-allocation budget (`ARCH-4`): both components fit well within 256 B (and 512 B).
+        assert!(core::mem::size_of::<AnimationClipLayer3d>() <= 64);
+        assert!(core::mem::size_of::<AnimationState3d>() <= 256);
+        assert!(core::mem::size_of::<BoneAttachment3d>() <= 128);
+
+        // Built-in registration check.
+        let comp_slugs: Vec<&str> = crate::builtin_component_bindings()
+            .iter()
+            .map(|b| b.schema.slug)
+            .collect();
+        assert!(comp_slugs.contains(&"animation_state3d"));
+        assert!(comp_slugs.contains(&"bone_attachment3d"));
+
+        // JSON/RON string `clip: "Walk"` + `mask_root: "Spine"` + `Mesh3d.asset` path decoding.
+        let mut syms = VecSymbols(Vec::new());
+        let mut anim_bytes = vec![0u8; AnimationState3d::SCHEMA.size];
+        AnimationState3d::default().write_component_bytes(&mut anim_bytes);
+        let patch = json!({
+            "playback_rate": 1.25,
+            "spring_bones_enabled": true,
+            "paused": false,
+            "layers": [
+                {
+                    "clip_hash": 0,
+                    "bone_mask": u64::MAX,
+                    "clip": "Walk",
+                    "mask_root": "",
+                    "time": 0.25,
+                    "speed": 1.0,
+                    "weight": 1.0,
+                    "fade_target": 1.0,
+                    "fade_rate": 0.0,
+                    "clip_index": 0,
+                    "looping": true,
+                    "additive": false,
+                    "playing": true
+                },
+                {
+                    "clip_hash": 0,
+                    "bone_mask": u64::MAX,
+                    "clip": "Wave",
+                    "mask_root": "Spine",
+                    "time": 0.0,
+                    "speed": 1.0,
+                    "weight": 0.5,
+                    "fade_target": 1.0,
+                    "fade_rate": 2.0,
+                    "clip_index": 1,
+                    "looping": false,
+                    "additive": false,
+                    "playing": true
+                },
+                encode_component_json(&AnimationState3d::SCHEMA, &anim_bytes, &syms)["layers"][2],
+                encode_component_json(&AnimationState3d::SCHEMA, &anim_bytes, &syms)["layers"][3]
+            ]
+        });
+        decode_component_json_patch(
+            &AnimationState3d::SCHEMA,
+            &patch,
+            &mut anim_bytes,
+            &mut syms,
+        )
+        .expect("decode AnimationState3d patch");
+        let decoded = AnimationState3d::read_component_bytes(&anim_bytes);
+        assert_eq!(syms.resolve_symbol(decoded.layers[0].clip), Some("Walk"));
+        assert_eq!(syms.resolve_symbol(decoded.layers[1].clip), Some("Wave"));
+        assert_eq!(
+            syms.resolve_symbol(decoded.layers[1].mask_root),
+            Some("Spine")
+        );
+        assert!((decoded.playback_rate - 1.25).abs() < 1e-6);
+
+        let reencoded = encode_component_json(&AnimationState3d::SCHEMA, &anim_bytes, &syms);
+        assert_eq!(reencoded["layers"][0]["clip"], json!("Walk"));
+        assert_eq!(reencoded["layers"][1]["mask_root"], json!("Spine"));
+
+        // Mesh3d AssetId path string decoding.
+        let mut mesh_bytes = vec![0u8; Mesh3d::SCHEMA.size];
+        Mesh3d::default().write_component_bytes(&mut mesh_bytes);
+        decode_component_json_patch(
+            &Mesh3d::SCHEMA,
+            &json!({ "primitive_kind": 3, "asset": "assets/chars/bot.glb" }),
+            &mut mesh_bytes,
+            &mut syms,
+        )
+        .expect("decode Mesh3d asset path");
+        let decoded_mesh = Mesh3d::read_component_bytes(&mesh_bytes);
+        assert_eq!(decoded_mesh.primitive_kind, 3);
+        assert_eq!(
+            decoded_mesh.asset,
+            AssetId::from_path("assets/chars/bot.glb")
+        );
+
+        // Deterministic `crossfade_to` and `step` helpers.
+        let mut state = AnimationState3d::play_clip_name("Idle", true);
+        assert_eq!(state.layers[0].weight, 1.0);
+        assert!(state.layers[0].playing);
+        state.crossfade_to(1, AnimationClipLayer3d::from_clip_name("Wave"), 0.5);
+        assert_eq!(state.layers[0].fade_target, 0.0);
+        assert!((state.layers[0].fade_rate - 2.0).abs() < 1e-5);
+        assert_eq!(state.layers[1].weight, 0.0);
+        assert_eq!(state.layers[1].fade_target, 1.0);
+        state.step(0.25);
+        assert!((state.layers[0].weight - 0.5).abs() < 1e-5);
+        assert!((state.layers[1].weight - 0.5).abs() < 1e-5);
+        assert!((state.layers[1].time - 0.25).abs() < 1e-5);
+        state.step(0.25);
+        assert_eq!(state.layers[0].weight, 0.0);
+        assert!(!state.layers[0].playing);
+        assert_eq!(state.layers[1].weight, 1.0);
+
+        // BoneAttachment3d roundtrip.
+        let parent = EntityId::new(42, 3).unwrap();
+        let hand_sym = syms.intern_symbol("Hand");
+        let att = BoneAttachment3d {
+            parent_entity: PodEntityId::some(parent),
+            bone_name: hand_sym,
+            bone_index: -1,
+            local_position: Vec3::new(0.0, 1.0, 0.0),
+            local_rotation: Quat::IDENTITY,
+            local_scale: Vec3::ONE,
+        };
+        let mut att_bytes = vec![0u8; BoneAttachment3d::SCHEMA.size];
+        att.write_component_bytes(&mut att_bytes);
+        assert_eq!(BoneAttachment3d::read_component_bytes(&att_bytes), att);
     }
 }

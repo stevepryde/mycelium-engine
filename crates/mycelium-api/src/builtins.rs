@@ -4,7 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use mycelium_macros::{Component, Event, SchemaValue, Tune};
-use mycelium_schema::{AssetId, ChunkCoord, PodEntityId, SymbolId};
+use mycelium_schema::{AssetId, ChunkCoord, PodEntityId, SymbolId, fnv1a_64};
 
 /// Local 2D transform (`position`, `rotation` radians, `scale`).
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable, Component)]
@@ -722,4 +722,236 @@ pub struct CrushEvent3d {
     pub press_translation: Vec3,
     /// `true` when `victim`'s own rising carrier platform (`carried_by == pushed_by`) crushed it into a ceiling.
     pub from_carrier: bool,
+}
+
+/// Maximum blended animation clip layers per [`AnimationState3d`] (`4 * 56 + 8 = 232` bytes <= 256 B stack limit).
+pub const MAX_ANIM_LAYERS: usize = 4;
+
+/// Single layered skeletal animation slot inside [`AnimationState3d`] (`REN-6`).
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+#[repr(C)]
+pub struct AnimationClipLayer3d {
+    /// FNV-1a 64-bit hash of the glTF clip name (`0` when unset; usable from stateless Rust via [`Self::from_clip_name`]).
+    pub clip_hash: u64,
+    /// Bitmask over rig node indices `0..64` (`u64::MAX` = all nodes; bit 63 extends to nodes `>= 64`).
+    pub bone_mask: u64,
+    /// Optional Arena-interned clip name (authored as a string in `.prefab.ron`, overrides `clip_hash` when non-empty).
+    pub clip: SymbolId,
+    /// Optional Arena-interned root bone name restricting this layer to that node and its descendants.
+    pub mask_root: SymbolId,
+    /// Playback time cursor in seconds.
+    pub time: f32,
+    /// Layer playback speed multiplier (`1.0` = authored speed).
+    pub speed: f32,
+    /// Current blend weight in `0.0..=1.0`.
+    pub weight: f32,
+    /// Target blend weight for smooth cross-fades in `0.0..=1.0`.
+    pub fade_target: f32,
+    /// Weight ramp speed in `weight_units / second` (`0.0` = disabled, hold `weight`).
+    pub fade_rate: f32,
+    /// Fallback clip index into `Rig::clips` used when `clip == SymbolId::EMPTY && clip_hash == 0`.
+    pub clip_index: u16,
+    /// `true` -> `sgl_3d::animation::Wrap::Loop`; `false` -> `Wrap::Clamp`.
+    pub looping: bool,
+    /// `true` -> additive delta from `t = 0.0` (`Pose::add`); `false` -> normalized/override (`Pose::blend`).
+    pub additive: bool,
+    /// Whether this layer advances its playback cursor.
+    pub playing: bool,
+}
+
+impl AnimationClipLayer3d {
+    /// Construct a playing, full-weight animation layer addressing a glTF clip by name hash.
+    #[must_use]
+    pub const fn from_clip_name(name: &str) -> Self {
+        Self {
+            clip_hash: fnv1a_64(name.as_bytes()),
+            bone_mask: u64::MAX,
+            clip: SymbolId::EMPTY,
+            mask_root: SymbolId::EMPTY,
+            time: 0.0,
+            speed: 1.0,
+            weight: 1.0,
+            fade_target: 1.0,
+            fade_rate: 0.0,
+            clip_index: 0,
+            looping: true,
+            additive: false,
+            playing: true,
+        }
+    }
+
+    /// Construct a playing, full-weight animation layer addressing a glTF clip by index into `Rig::clips`.
+    #[must_use]
+    pub const fn from_clip_index(index: u16) -> Self {
+        Self {
+            clip_hash: 0,
+            bone_mask: u64::MAX,
+            clip: SymbolId::EMPTY,
+            mask_root: SymbolId::EMPTY,
+            time: 0.0,
+            speed: 1.0,
+            weight: 1.0,
+            fade_target: 1.0,
+            fade_rate: 0.0,
+            clip_index: index,
+            looping: true,
+            additive: false,
+            playing: true,
+        }
+    }
+}
+
+impl Default for AnimationClipLayer3d {
+    fn default() -> Self {
+        Self {
+            clip_hash: 0,
+            bone_mask: u64::MAX,
+            clip: SymbolId::EMPTY,
+            mask_root: SymbolId::EMPTY,
+            time: 0.0,
+            speed: 1.0,
+            weight: 0.0,
+            fade_target: 1.0,
+            fade_rate: 0.0,
+            clip_index: 0,
+            looping: true,
+            additive: false,
+            playing: false,
+        }
+    }
+}
+
+/// Multi-layer replicated skeletal animation state driving `PoseAnimator` (`REN-6`).
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[component(slug = "animation_state3d", replicated, predicted)]
+#[repr(C)]
+pub struct AnimationState3d {
+    pub layers: [AnimationClipLayer3d; MAX_ANIM_LAYERS],
+    #[tune(min = 0.0, max = 4.0, step = 0.05)]
+    pub playback_rate: f32,
+    pub spring_bones_enabled: bool,
+    pub paused: bool,
+}
+
+impl AnimationState3d {
+    /// Construct an animation state playing a single named clip on `layers[0]`.
+    #[must_use]
+    pub fn play_clip_name(name: &str, looping: bool) -> Self {
+        let mut state = Self::default();
+        let mut layer = AnimationClipLayer3d::from_clip_name(name);
+        layer.looping = looping;
+        state.layers[0] = layer;
+        state
+    }
+
+    /// Cross-fade active non-additive base layers out while ramping `next` into `layers[slot]`
+    /// over `duration_sec` seconds (`<= 1e-4` switches instantaneously).
+    pub fn crossfade_to(&mut self, slot: usize, next: AnimationClipLayer3d, duration_sec: f32) {
+        if slot >= MAX_ANIM_LAYERS {
+            return;
+        }
+        let fade_rate = if duration_sec > 1e-4 {
+            1.0 / duration_sec
+        } else {
+            0.0
+        };
+        for (idx, layer) in self.layers.iter_mut().enumerate() {
+            if idx == slot || layer.additive {
+                continue;
+            }
+            if layer.weight > 0.0 || layer.playing {
+                if fade_rate > 0.0 {
+                    layer.fade_target = 0.0;
+                    layer.fade_rate = fade_rate;
+                } else {
+                    layer.weight = 0.0;
+                    layer.fade_target = 0.0;
+                    layer.fade_rate = 0.0;
+                    layer.playing = false;
+                }
+            }
+        }
+        let mut entering = next;
+        let target = if entering.fade_target > 0.0 {
+            entering.fade_target.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        entering.fade_target = target;
+        entering.playing = true;
+        if fade_rate > 0.0 {
+            entering.weight = 0.0;
+            entering.fade_rate = fade_rate;
+        } else {
+            entering.weight = target;
+            entering.fade_rate = 0.0;
+        }
+        self.layers[slot] = entering;
+    }
+
+    /// Advance active layer cursors and cross-fade weights deterministically by `dt` seconds.
+    pub fn step(&mut self, dt: f32) {
+        if self.paused || dt <= 0.0 {
+            return;
+        }
+        for layer in &mut self.layers {
+            if layer.playing {
+                layer.time += dt * layer.speed * self.playback_rate;
+            }
+            if layer.fade_rate > 0.0 {
+                let target = layer.fade_target.clamp(0.0, 1.0);
+                let delta = layer.fade_rate * dt;
+                if layer.weight < target {
+                    layer.weight = (layer.weight + delta).min(target);
+                } else if layer.weight > target {
+                    layer.weight = (layer.weight - delta).max(target);
+                }
+                if (layer.weight - target).abs() <= 1e-6 {
+                    layer.weight = target;
+                }
+                if layer.fade_target <= 0.0 && layer.weight <= 0.0 {
+                    layer.weight = 0.0;
+                    layer.playing = false;
+                }
+            }
+        }
+    }
+}
+
+impl Default for AnimationState3d {
+    fn default() -> Self {
+        Self {
+            layers: [AnimationClipLayer3d::default(); MAX_ANIM_LAYERS],
+            playback_rate: 1.0,
+            spring_bones_enabled: true,
+            paused: false,
+        }
+    }
+}
+
+/// Attaches an entity's rendered 3D pose to a named or indexed rig node on `parent_entity` (`REN-6`).
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[component(slug = "bone_attachment3d", replicated)]
+#[repr(C)]
+pub struct BoneAttachment3d {
+    pub parent_entity: PodEntityId,
+    pub bone_name: SymbolId,
+    /// Direct node index into `Rig::nodes` (`< 0` = resolve via `bone_name`).
+    pub bone_index: i32,
+    pub local_position: Vec3,
+    pub local_rotation: Quat,
+    pub local_scale: Vec3,
+}
+
+impl Default for BoneAttachment3d {
+    fn default() -> Self {
+        Self {
+            parent_entity: PodEntityId::NONE,
+            bone_name: SymbolId::EMPTY,
+            bone_index: -1,
+            local_position: Vec3::ZERO,
+            local_rotation: Quat::IDENTITY,
+            local_scale: Vec3::ONE,
+        }
+    }
 }

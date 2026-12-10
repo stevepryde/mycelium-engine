@@ -23,7 +23,7 @@ pub use mycelium_schema::bundle::{
 };
 
 const SERVER_EXCLUDED_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "ktx2", "hdr", "pmrem", "wav", "mp3", "ogg", "ttf", "wgsl",
+    "png", "jpg", "jpeg", "ktx2", "hdr", "pmrem", "wav", "mp3", "ogg", "ttf", "wgsl", "glb", "gltf",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,6 @@ fn has_compiled_replacement(raw_rel: &str, compiled: &BTreeMap<String, Vec<u8>>)
     };
     match ext.to_ascii_lowercase().as_str() {
         "png" | "jpg" | "jpeg" => compiled.contains_key(&format!("{stem}.ktx2")),
-        "glb" | "gltf" => compiled.contains_key(&format!("{stem}.mesh.bin")),
         "hdr" => compiled.contains_key(&format!("{stem}.pmrem")),
         _ => false,
     }
@@ -251,4 +250,48 @@ pub fn pack_bundle(
         total_bytes,
         server_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_bundle_retains_glb_beside_mesh_bin_and_server_excludes_glb() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("assets/chars")).unwrap();
+        std::fs::create_dir_all(root.join(".mycelium/cache/assets/chars")).unwrap();
+
+        std::fs::write(root.join("assets/chars/hero.glb"), b"glTF-raw-payload").unwrap();
+        std::fs::write(
+            root.join(".mycelium/cache/assets/chars/hero.mesh.bin"),
+            b"collision-mesh-bin",
+        )
+        .unwrap();
+
+        let client_out = root.join("client.bundle");
+        pack_bundle(root, &client_out, false).expect("pack client bundle");
+        let client_bytes = std::fs::read(&client_out).unwrap();
+        let client_reader = BundleReader::from_slice(&client_bytes).unwrap();
+        assert_eq!(
+            client_reader.get("assets/chars/hero.glb"),
+            Some(&b"glTF-raw-payload"[..]),
+            "client/web game.bundle must retain raw .glb alongside compiled .mesh.bin"
+        );
+        assert!(client_reader.get("assets/chars/hero.mesh.bin").is_some());
+
+        let server_out = root.join("server.bundle");
+        pack_bundle(root, &server_out, true).expect("pack server bundle");
+        let server_bytes = std::fs::read(&server_out).unwrap();
+        let server_reader = BundleReader::from_slice(&server_bytes).unwrap();
+        assert!(
+            server_reader.get("assets/chars/hero.glb").is_none(),
+            "server_only bundle must strip visual .glb models"
+        );
+        assert!(
+            server_reader.get("assets/chars/hero.mesh.bin").is_some(),
+            "server_only bundle must keep .mesh.bin collision artifacts"
+        );
+    }
 }

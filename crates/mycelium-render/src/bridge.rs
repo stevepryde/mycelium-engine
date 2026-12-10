@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use glam::Vec3;
+#[cfg(feature = "render-3d")]
+use mycelium_api::WorldHost;
 use mycelium_ecs::World;
 #[cfg(feature = "render-3d")]
 use mycelium_schema::AssetId;
@@ -20,6 +22,8 @@ use crate::device::RenderDevice;
 use crate::device::surface_configuration;
 #[cfg(feature = "render-3d")]
 use crate::extract::SceneExtractor;
+#[cfg(feature = "render-3d")]
+use crate::glb_loader::GlbModelRegistry;
 #[cfg(feature = "render-3d")]
 use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
@@ -96,6 +100,8 @@ pub struct RenderBridge {
     pub shaders: ShaderRegistry,
     #[cfg(feature = "render-3d")]
     pub decal_atlas: DecalAtlasRegistry,
+    #[cfg(feature = "render-3d")]
+    pub glb_models: GlbModelRegistry,
     #[cfg(feature = "render-3d")]
     pub precompiler: PipelinePrecompiler,
     #[cfg(feature = "render-3d")]
@@ -252,6 +258,7 @@ impl RenderBridge {
                 extractor,
                 shaders: ShaderRegistry::new(),
                 decal_atlas: DecalAtlasRegistry::new(),
+                glb_models: GlbModelRegistry::new(),
                 precompiler: PipelinePrecompiler::new(),
                 gate_on_compile: false,
                 gpu_timing: None,
@@ -639,6 +646,18 @@ impl RenderBridge {
     #[cfg(feature = "render-3d")]
     pub(crate) fn sync_assets_and_dirty(&mut self, world: &World) {
         self.assets.sync_arena_symbols(world.arena());
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.glb_models.flush_async_loads(
+                &mut self.scene,
+                &self.device.device,
+                &self.device.queue,
+                |scene, device, queue, event| {
+                    self.extractor
+                        .handle_glb_reload_event(scene, device, queue, event);
+                },
+            );
+        }
         if self.assets.has_dirty() {
             self.dirty_assets_scratch.clear();
             self.dirty_assets_scratch.extend(self.assets.drain_dirty());
@@ -647,6 +666,49 @@ impl RenderBridge {
                 &mut self.assets,
                 &self.dirty_assets_scratch,
             );
+            self.glb_models.reload_dirty(
+                &mut self.scene,
+                &self.device.device,
+                &self.device.queue,
+                &mut self.assets,
+                &self.dirty_assets_scratch,
+                |scene, device, queue, event| {
+                    self.extractor
+                        .handle_glb_reload_event(scene, device, queue, event);
+                },
+            );
+        }
+        // Pre-resolve any newly referenced `.glb` models so secondary `AgentView` passes
+        // (e.g. `observe_view`) see them even before the first primary frame.
+        if let Some(mesh_cid) = self.extractor.mesh_component_id(world) {
+            let mesh_sz = <mycelium_api::Mesh3d as mycelium_api::Component>::SCHEMA.size;
+            world.for_each_read_pages(&[mesh_cid], &[], &mut |_entities, cols| {
+                let col = cols[0];
+                let count = col.len() / mesh_sz;
+                for row in 0..count {
+                    let mesh =
+                        <mycelium_api::Mesh3d as mycelium_api::Component>::read_component_bytes(
+                            &col[row * mesh_sz..(row + 1) * mesh_sz],
+                        );
+                    if mesh.primitive_kind == 3
+                        && !mesh.asset.is_none()
+                        && self.glb_models.get(mesh.asset).is_none()
+                        && let Some(loaded) = self.glb_models.get_or_load(
+                            &mut self.scene,
+                            &self.device.device,
+                            &self.device.queue,
+                            &mut self.assets,
+                            mesh.asset,
+                        )
+                    {
+                        self.extractor.sync_known_glb_model(
+                            mesh.asset,
+                            loaded.model_id,
+                            loaded.deforms,
+                        );
+                    }
+                }
+            });
         }
     }
 
@@ -694,7 +756,7 @@ impl RenderBridge {
             self.last_primary_scale = device_scale;
         }
 
-        self.extractor.extract(
+        self.extractor.extract_with_glb(
             world,
             &mut self.scene,
             &self.device.device,
@@ -702,6 +764,7 @@ impl RenderBridge {
             &self.origin,
             &self.interpolator,
             &mut self.decal_atlas,
+            &mut self.glb_models,
             &mut self.assets,
             &self.settings_3d,
             alpha,

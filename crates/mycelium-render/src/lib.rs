@@ -21,6 +21,8 @@ pub mod device;
 pub mod extract;
 #[cfg(feature = "render-3d")]
 pub mod extract_effects;
+#[cfg(feature = "render-3d")]
+pub mod glb_loader;
 pub mod input;
 #[cfg(feature = "render-3d")]
 pub mod lighting;
@@ -55,12 +57,14 @@ pub use clip_recorder::{ClipCaptureReport, encode_clip_artifacts};
 #[cfg(feature = "render-3d")]
 pub use decal_atlas::{DecalAtlasRegistry, DecalSamplingMask};
 #[cfg(feature = "render-3d")]
-pub use deform::{DeformationDirtyTracker, PoseAnimator};
+pub use deform::{DeformationDirtyTracker, LayerPlaybackCursor, PoseAnimator};
 pub use device::{RenderDevice, device_descriptor, new_instance, select_non_srgb_surface_format};
 #[cfg(feature = "render-3d")]
 pub use extract::SceneExtractor;
 #[cfg(feature = "render-3d")]
 pub use extract_effects::{MAX_GLOW_VERTICES, MAX_LIVE_PROBES, append_glow_vertices};
+#[cfg(feature = "render-3d")]
+pub use glb_loader::{GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
 pub use input::{InputMapper, rescale_deadzone, rescale_radial_deadzone};
 #[cfg(feature = "render-3d")]
 pub use lighting::{build_frame_input, graphics_settings_to_sgl};
