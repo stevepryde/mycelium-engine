@@ -79,6 +79,9 @@ serde_json = "1.0"
 [profile.dev]
 overflow-checks = true
 
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.dev-hot]
 inherits = "dev"
 opt-level = 1

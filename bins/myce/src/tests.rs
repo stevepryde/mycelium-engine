@@ -58,6 +58,7 @@ fn myce_new_scaffolds_complete_project_structure() {
     }
 
     let root_toml = std::fs::read_to_string(project_dir.join("Cargo.toml")).unwrap();
+    assert!(root_toml.contains("[profile.dev.package.\"*\"]"));
     assert!(root_toml.contains("[profile.dev-hot]"));
     assert!(root_toml.contains("[profile.release]"));
     assert!(root_toml.contains("[profile.web]"));

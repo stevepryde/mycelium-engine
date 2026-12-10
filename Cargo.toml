@@ -101,6 +101,9 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 [profile.dev]
 overflow-checks = true
 
+[profile.dev.package."*"]
+opt-level = 3
+
 # Fast live hot-reload profile (ARCH-9)
 [profile.dev-hot]
 inherits = "dev"
