@@ -406,3 +406,179 @@ fn steady_state_scene_extractor_allocates_zero_bytes() {
         "steady-state SceneExtractor::extract must allocate 0 heap bytes, got {allocs}"
     );
 }
+
+#[test]
+fn steady_state_hud_extraction_text_and_sort_allocate_zero_bytes() {
+    use glam::{Vec2, Vec4};
+    use mycelium_api::{Sprite2d, TEXT_ALIGN_CENTER, Text2d, Transform2d};
+    use mycelium_render::{DEFAULT_HUD_FONT_TTF, Hud2dCompositor, RenderDevice};
+    use sgl_2d::assets::{Assets, white_texture};
+    use sgl_2d::canvas::DrawList;
+
+    let Ok(gpu) = RenderDevice::new_headless() else {
+        eprintln!("skipping Hud2dCompositor zero_alloc test: no wgpu adapter available");
+        return;
+    };
+
+    let mut world = World::new(66, 60, SimRole::Standalone);
+    let label_default = world.arena_mut().intern_symbol("HP 100 / 100");
+    let label_custom = world.arena_mut().intern_symbol("WAVE 04");
+
+    let mut assets = AssetSource::new();
+    let mut png_bytes = Vec::new();
+    {
+        let mut img = image::RgbaImage::new(8, 8);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([255, 255, 255, 255]);
+        }
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("encode png");
+    }
+    let tex_id = assets.insert_virtual("assets/ui/reticle.png", png_bytes);
+    let font_id = assets.insert_virtual("assets/fonts/hud_custom.ttf", DEFAULT_HUD_FONT_TTF);
+
+    let solid_e = world.reserve_entity();
+    let tex_e = world.reserve_entity();
+    let txt_default_e = world.reserve_entity();
+    let txt_custom_e = world.reserve_entity();
+    for e in [solid_e, tex_e, txt_default_e, txt_custom_e] {
+        world.queue_spawn(e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    }
+    world.flush_commands();
+
+    world
+        .insert_component(
+            solid_e,
+            Transform2d {
+                position: Vec2::new(64.0, 24.0),
+                z_order: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            solid_e,
+            Sprite2d::hud_rect(Vec2::new(120.0, 16.0), Vec4::new(0.8, 0.2, 0.1, 1.0)),
+        )
+        .unwrap();
+
+    world
+        .insert_component(
+            tex_e,
+            Transform2d {
+                position: Vec2::new(160.0, 90.0),
+                z_order: 2.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            tex_e,
+            Sprite2d::hud_textured(tex_id, Vec2::new(16.0, 16.0), Vec4::ONE),
+        )
+        .unwrap();
+
+    world
+        .insert_component(
+            txt_default_e,
+            Transform2d {
+                position: Vec2::new(160.0, 140.0),
+                z_order: 3.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            txt_default_e,
+            Text2d {
+                font: AssetId::NONE,
+                text: label_default,
+                font_size: 18.0,
+                color: Vec4::ONE,
+                align: TEXT_ALIGN_CENTER,
+                screen_space: true,
+                visible: true,
+            },
+        )
+        .unwrap();
+
+    world
+        .insert_component(
+            txt_custom_e,
+            Transform2d {
+                position: Vec2::new(160.0, 170.0),
+                z_order: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            txt_custom_e,
+            Text2d {
+                font: font_id,
+                text: label_custom,
+                font_size: 16.0,
+                color: Vec4::new(0.9, 0.9, 0.2, 1.0),
+                align: TEXT_ALIGN_CENTER,
+                screen_space: true,
+                visible: true,
+            },
+        )
+        .unwrap();
+
+    let mut assets_2d = Assets::new();
+    let white = white_texture(&mut assets_2d);
+    let mut hud = Hud2dCompositor::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &assets_2d,
+        white,
+    );
+    let mut draw_list = DrawList::new();
+
+    // Warm up texture decode, font glyph pages, DrawList capacity, and sort scratch for 3 frames.
+    for _ in 0..3 {
+        hud.extract_game_hud(
+            &world,
+            &mut assets,
+            &mut assets_2d,
+            white,
+            &gpu.device,
+            &gpu.queue,
+            1.0,
+            &mut draw_list,
+        );
+        draw_list.sort();
+    }
+    assert!(
+        draw_list.screen.len() >= 10,
+        "expected sprites + rasterized text glyph quads in DrawList, got {}",
+        draw_list.screen.len()
+    );
+
+    let allocs = count_allocations(|| {
+        for _ in 0..100 {
+            hud.extract_game_hud(
+                &world,
+                &mut assets,
+                &mut assets_2d,
+                white,
+                &gpu.device,
+                &gpu.queue,
+                1.0,
+                &mut draw_list,
+            );
+            draw_list.sort();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state HUD extraction + TextRenderer::end_frame + DrawList::sort must allocate 0 heap bytes, got {allocs}"
+    );
+}

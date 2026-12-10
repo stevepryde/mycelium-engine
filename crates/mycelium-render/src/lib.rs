@@ -23,6 +23,7 @@ pub mod extract;
 pub mod extract_effects;
 #[cfg(feature = "render-3d")]
 pub mod glb_loader;
+pub mod hud_2d;
 pub mod input;
 #[cfg(feature = "render-3d")]
 pub mod lighting;
@@ -68,6 +69,10 @@ pub use extract::SceneExtractor;
 pub use extract_effects::{MAX_GLOW_VERTICES, MAX_LIVE_PROBES, append_glow_vertices};
 #[cfg(feature = "render-3d")]
 pub use glb_loader::{GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
+pub use hud_2d::{
+    DEFAULT_HUD_FONT_TTF, Hud2dCompositor, adjust_hud_color_for_view,
+    convert_screen_colors_srgb_to_linear, encode_overlay_on_encoder, hud_needs_cpu_srgb_to_linear,
+};
 pub use input::{InputMapper, rescale_deadzone, rescale_radial_deadzone};
 #[cfg(feature = "render-3d")]
 pub use lighting::{build_frame_input, graphics_settings_to_sgl};

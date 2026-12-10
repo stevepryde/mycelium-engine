@@ -353,7 +353,7 @@ fn extract_cargo_notices_filtered(
                 out.lines
                     .insert(format!("{name} {version} — {license} ({repo})"));
             }
-            if name.starts_with("sgl-")
+            if (name.starts_with("sgl-") || name.starts_with("mycelium-"))
                 && let Some(manifest) = pkg.get("manifest_path").and_then(Value::as_str)
                 && let Some(crate_dir) = Path::new(manifest).parent()
             {

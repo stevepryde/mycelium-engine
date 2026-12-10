@@ -17,6 +17,7 @@ pub(crate) struct AgentViewState {
     pub(crate) target: OffscreenTarget,
     pub(crate) staging_ring: TripleStagingRing,
     pub(crate) active: bool,
+    pub(crate) include_hud: bool,
     pub(crate) pose: AgentCameraPose,
     pub(crate) frame_counter: u64,
 }
@@ -54,6 +55,7 @@ impl AgentViewState {
             target,
             staging_ring,
             active,
+            include_hud: false,
             pose,
             frame_counter: 0,
         })
@@ -121,6 +123,19 @@ impl RenderBridge {
         if let Some(av) = &mut self.agent_view {
             av.pose = pose;
         }
+    }
+
+    /// Toggle whether `AgentView` composites game HUD (`Sprite2d`/`Text2d`, never Director UI) (`REN-11`).
+    pub fn set_agent_view_include_hud(&mut self, include_hud: bool) {
+        if let Some(av) = &mut self.agent_view {
+            av.include_hud = include_hud;
+        }
+    }
+
+    /// Whether `AgentView` currently composites game HUD overlays (`REN-11`).
+    #[must_use]
+    pub fn agent_view_include_hud(&self) -> bool {
+        self.agent_view.as_ref().is_some_and(|av| av.include_hud)
     }
 
     /// Release `AgentView` GPU targets and staging ring when idle (`REN-11`).
@@ -214,9 +229,37 @@ impl RenderBridge {
         channels: &[ObserveChannel],
         pins: &[ObservePinMarker],
     ) -> Result<ObserveOutput, String> {
-        pollster::block_on(
-            self.observe_view_async(world, spatial, pose, preset, width, height, channels, pins),
+        self.observe_view_with_hud(
+            world, spatial, pose, preset, width, height, channels, pins, false,
         )
+    }
+
+    /// Render an offscreen `AgentView` observation with optional Game HUD overlay (`REN-11`, `CAP-2`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_view_with_hud(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+        include_hud: bool,
+    ) -> Result<ObserveOutput, String> {
+        pollster::block_on(self.observe_view_with_hud_async(
+            world,
+            spatial,
+            pose,
+            preset,
+            width,
+            height,
+            channels,
+            pins,
+            include_hud,
+        ))
     }
 
     /// Async counterpart to [`Self::observe_view`], portable across native and `wasm32`.
@@ -232,8 +275,37 @@ impl RenderBridge {
         channels: &[ObserveChannel],
         pins: &[ObservePinMarker],
     ) -> Result<ObserveOutput, String> {
+        self.observe_view_with_hud_async(
+            world, spatial, pose, preset, width, height, channels, pins, false,
+        )
+        .await
+    }
+
+    /// Async counterpart to [`Self::observe_view_with_hud`], portable across native and `wasm32`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_view_with_hud_async(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+        include_hud: bool,
+    ) -> Result<ObserveOutput, String> {
         crate::agent_observe::run_observe_view(
-            self, world, spatial, pose, preset, width, height, channels, pins,
+            self,
+            world,
+            spatial,
+            pose,
+            preset,
+            width,
+            height,
+            channels,
+            pins,
+            include_hud,
         )
         .await
     }
@@ -245,6 +317,7 @@ impl RenderBridge {
         width: u32,
         height: u32,
         aa: sgl_3d::settings::Antialiasing,
+        include_hud: bool,
     ) -> Result<Vec<u8>, String> {
         let (w, h) = (width.max(1), height.max(1));
         self.sync_assets_and_dirty(world);
@@ -267,6 +340,16 @@ impl RenderBridge {
             self.elapsed_seconds,
             self.frame_time_ms,
         )?;
+        if include_hud {
+            self.hud_2d.extract_game_hud_for_agent(
+                world,
+                &mut self.assets,
+                &mut self.assets_2d,
+                self.white_tex_2d,
+                &self.device.device,
+                &self.device.queue,
+            );
+        }
         let av = self.agent_view.as_mut().expect("agent_view initialized");
         av.ensure_size(&self.device, w, h, aa);
         let mut encoder =
@@ -289,6 +372,17 @@ impl RenderBridge {
                 timing: None,
             }],
         );
+        if include_hud {
+            self.hud_2d.encode_agent_overlay(
+                &self.device.device,
+                &self.device.queue,
+                &self.assets_2d,
+                &mut encoder,
+                &av.target.view,
+                av.view.output_encodes_srgb(),
+                (w, h),
+            );
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &av.target.texture,
@@ -464,7 +558,7 @@ fn render_3d_multiview_pass(
                 label: Some("mycelium multiview frame"),
             });
     let mut agent_frame_id = None;
-    if let (Some(av), Some(a_input)) = (&mut bridge.agent_view, &agent_input) {
+    let rendered_agent = if let (Some(av), Some(a_input)) = (&mut bridge.agent_view, &agent_input) {
         bridge.renderer_3d.render(
             &bridge.device.device,
             &bridge.device.queue,
@@ -487,14 +581,7 @@ fn render_3d_multiview_pass(
                 },
             ],
         );
-        av.frame_counter += 1;
-        if av
-            .staging_ring
-            .encode_frame_copy(&mut encoder, &av.target.texture, av.frame_counter)
-            .is_some()
-        {
-            agent_frame_id = Some(av.frame_counter);
-        }
+        true
     } else {
         bridge.renderer_3d.render(
             &bridge.device.device,
@@ -509,6 +596,82 @@ fn render_3d_multiview_pass(
                 timing: timing_ref,
             }],
         );
+        false
+    };
+
+    // Composite Game HUD + Director Mode UI onto `PrimaryView` (`LoadOp::Load` on same encoder).
+    bridge.hud_2d.extract_game_hud(
+        world,
+        &mut bridge.assets,
+        &mut bridge.assets_2d,
+        bridge.white_tex_2d,
+        &bridge.device.device,
+        &bridge.device.queue,
+        device_scale,
+        &mut bridge.draw_list_2d,
+    );
+    bridge
+        .hud_2d
+        .append_director_overlay_into(&mut bridge.draw_list_2d);
+    if copy_offscreen_primary && bridge.hud_2d.primary_format() != wgpu::TextureFormat::Rgba8Unorm {
+        bridge.hud_2d.encode_offscreen_rgba8_overlay(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &bridge.assets_2d,
+            &mut encoder,
+            primary_output_view,
+            bridge.primary_view.output_encodes_srgb(),
+            (width, height),
+            device_scale,
+            &mut bridge.draw_list_2d,
+        );
+    } else {
+        bridge.hud_2d.encode_primary_overlay(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut encoder,
+            primary_output_view,
+            bridge.primary_view.output_encodes_srgb(),
+            (width, height),
+            device_scale,
+            &mut bridge.draw_list_2d,
+        );
+    }
+
+    // Optionally composite Game HUD ONLY (never Director UI) onto `AgentView` before staging copy.
+    if rendered_agent {
+        let agent_include_hud = bridge.agent_view.as_ref().is_some_and(|av| av.include_hud);
+        if agent_include_hud {
+            bridge.hud_2d.extract_game_hud_for_agent(
+                world,
+                &mut bridge.assets,
+                &mut bridge.assets_2d,
+                bridge.white_tex_2d,
+                &bridge.device.device,
+                &bridge.device.queue,
+            );
+            if let Some(av) = &bridge.agent_view {
+                bridge.hud_2d.encode_agent_overlay(
+                    &bridge.device.device,
+                    &bridge.device.queue,
+                    &bridge.assets_2d,
+                    &mut encoder,
+                    &av.target.view,
+                    av.view.output_encodes_srgb(),
+                    (av.target.width, av.target.height),
+                );
+            }
+        }
+        if let Some(av) = &mut bridge.agent_view {
+            av.frame_counter += 1;
+            if av
+                .staging_ring
+                .encode_frame_copy(&mut encoder, &av.target.texture, av.frame_counter)
+                .is_some()
+            {
+                agent_frame_id = Some(av.frame_counter);
+            }
+        }
     }
 
     if copy_offscreen_primary && let Some(target) = &bridge.offscreen {

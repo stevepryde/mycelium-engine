@@ -25,6 +25,7 @@ pub(crate) async fn run_observe_view(
     height: u32,
     channels: &[ObserveChannel],
     pins: &[ObservePinMarker],
+    include_hud: bool,
 ) -> Result<ObserveOutput, String> {
     let (w, h) = (width.max(1), height.max(1));
     let req: BTreeSet<ObserveChannel> = channels.iter().copied().collect();
@@ -43,7 +44,19 @@ pub(crate) async fn run_observe_view(
 
     let chunk_size = bridge.origin.chunk_size;
     if preset == ObservePreset::Turntable4 {
-        return run_turntable4(bridge, world, spatial, pose, w, h, &req, pins, chunk_size).await;
+        return run_turntable4(
+            bridge,
+            world,
+            spatial,
+            pose,
+            w,
+            h,
+            &req,
+            pins,
+            chunk_size,
+            include_hud,
+        )
+        .await;
     }
 
     let is_ortho = preset == ObservePreset::OrthoTopMap;
@@ -61,7 +74,7 @@ pub(crate) async fn run_observe_view(
     let rgba = if req.contains(&ObserveChannel::Rgb) || req.contains(&ObserveChannel::Annotated) {
         Some(
             bridge
-                .render_single_agent_rgba8_async(world, &eff_pose, w, h, aa)
+                .render_single_agent_rgba8_async(world, &eff_pose, w, h, aa, include_hud)
                 .await?,
         )
     } else {
@@ -135,6 +148,7 @@ async fn run_turntable4(
     req: &BTreeSet<ObserveChannel>,
     pins: &[ObservePinMarker],
     chunk_size: f32,
+    include_hud: bool,
 ) -> Result<ObserveOutput, String> {
     let (sub_w, sub_h) = ((w / 2).max(1), (h / 2).max(1));
     let (sheet_w, sheet_h) = (sub_w * 2, sub_h * 2);
@@ -168,6 +182,7 @@ async fn run_turntable4(
                         sub_w,
                         sub_h,
                         sgl_3d::settings::Antialiasing::Smaa,
+                        include_hud,
                     )
                     .await?,
             )

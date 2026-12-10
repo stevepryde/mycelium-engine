@@ -1,0 +1,873 @@
+//! Screen-space `sgl-2d` HUD & crisp TTF text overlay compositor over 3D frames (`REN-1`, `REN-11`, `ARCH-4`).
+//!
+//! Composites `Sprite2d` (`screen_space == true`) and `Text2d` (`screen_space == true`) entities
+//! plus optional Director Mode UI chrome directly onto a 3D frame's target view using
+//! `LoadOp::Load` on the same `wgpu::CommandEncoder` with exact `View::output_encodes_srgb()`
+//! color-space parity.
+
+use std::path::PathBuf;
+
+use glam::{Mat4, Vec2};
+use mycelium_api::{
+    Component, Sprite2d, TEXT_ALIGN_CENTER, TEXT_ALIGN_RIGHT, Text2d, Transform2d, WorldHost,
+};
+use mycelium_ecs::World;
+use mycelium_schema::{AssetId, ComponentId, EntityFlags, SymbolId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use sgl_2d::assets::{Assets, Handle, Texture};
+use sgl_2d::canvas::sprite::SpritePass;
+use sgl_2d::canvas::text::{HAlign, TextChannel, TextRenderer, TextStyle, VAlign};
+use sgl_2d::canvas::{
+    Camera, DrawList, LightingSpace, Rect, SpriteInstance, WorldUnits, srgb_to_linear,
+};
+
+use crate::asset_source::{AssetRevision, AssetSource};
+
+/// Bundled SIL OFL 1.1 default HUD typeface (`IBM Plex Sans Regular`).
+pub const DEFAULT_HUD_FONT_TTF: &[u8] = include_bytes!("../assets/IBMPlexSans-Regular.ttf");
+
+/// Whether CPU-side sRGB-to-linear conversion is required before encoding `SpritePass` onto
+/// `target_format` given `sgl_3d::View::output_encodes_srgb()` (`REN-1`).
+///
+/// - `(Rgba8Unorm | Bgra8Unorm, output_encodes_srgb = true)` -> `false` (direct gamma match).
+/// - `(Rgba8UnormSrgb | Bgra8UnormSrgb, output_encodes_srgb = false)` -> `false` (`TARGET_SRGB` in shader).
+/// - `(Rgba16Float / linear non-sRGB target, output_encodes_srgb = false)` -> `true` (convert RGB on CPU).
+#[must_use]
+pub fn hud_needs_cpu_srgb_to_linear(
+    target_format: wgpu::TextureFormat,
+    output_encodes_srgb: bool,
+) -> bool {
+    !output_encodes_srgb && !target_format.is_srgb()
+}
+
+/// Adjust one straight-alpha sRGB color to match the target surface/view color space (`REN-1`).
+#[must_use]
+pub fn adjust_hud_color_for_view(
+    color: [f32; 4],
+    target_format: wgpu::TextureFormat,
+    output_encodes_srgb: bool,
+) -> [f32; 4] {
+    if hud_needs_cpu_srgb_to_linear(target_format, output_encodes_srgb) {
+        [
+            srgb_to_linear(color[0]),
+            srgb_to_linear(color[1]),
+            srgb_to_linear(color[2]),
+            color[3],
+        ]
+    } else {
+        color
+    }
+}
+
+/// Convert RGB channels of every screen-channel `SpriteInstance` (fill, underlay, shape border)
+/// from sRGB to linear in place while preserving straight alpha.
+pub fn convert_screen_colors_srgb_to_linear(screen: &mut [SpriteInstance]) {
+    for inst in screen {
+        inst.color[0] = srgb_to_linear(inst.color[0]);
+        inst.color[1] = srgb_to_linear(inst.color[1]);
+        inst.color[2] = srgb_to_linear(inst.color[2]);
+        if let Some(underlay) = &mut inst.underlay {
+            underlay.color[0] = srgb_to_linear(underlay.color[0]);
+            underlay.color[1] = srgb_to_linear(underlay.color[1]);
+            underlay.color[2] = srgb_to_linear(underlay.color[2]);
+        }
+        if let Some(shape) = &mut inst.shape {
+            shape.border_color[0] = srgb_to_linear(shape.border_color[0]);
+            shape.border_color[1] = srgb_to_linear(shape.border_color[1]);
+            shape.border_color[2] = srgb_to_linear(shape.border_color[2]);
+        }
+    }
+}
+
+/// Encode `draw_list.screen` over an already-rendered target texture using `LoadOp::Load` on the
+/// caller's `CommandEncoder` (`REN-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_overlay_on_encoder(
+    pass: &mut SpritePass,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target_view: &wgpu::TextureView,
+    target_format: wgpu::TextureFormat,
+    output_encodes_srgb: bool,
+    physical_size: (u32, u32),
+    device_scale: f32,
+    draw_list: &mut DrawList,
+) {
+    if draw_list.screen.is_empty() {
+        return;
+    }
+    draw_list.sort();
+    if hud_needs_cpu_srgb_to_linear(target_format, output_encodes_srgb) {
+        convert_screen_colors_srgb_to_linear(&mut draw_list.screen);
+    }
+    let ui_scale = device_scale.max(0.25);
+    let logical_size = Vec2::new(physical_size.0 as f32, physical_size.1 as f32) / ui_scale;
+    let screen_vp = Camera::screen_view_proj_size(logical_size);
+    pass.prepare(
+        device,
+        queue,
+        draw_list,
+        Mat4::IDENTITY,
+        WorldUnits::default(),
+        screen_vp,
+        physical_size,
+        ui_scale,
+    );
+    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("mycelium sgl-2d hud overlay"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target_view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.draw_screen(&mut rpass);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoadedSpriteTex {
+    handle: Handle<Texture>,
+    size: Vec2,
+    revision: AssetRevision,
+    dirty: bool,
+}
+
+struct CustomFontSlot {
+    renderer: TextRenderer,
+    revision: AssetRevision,
+    dirty: bool,
+    used_this_frame: bool,
+}
+
+#[derive(Default)]
+struct HudCompIds {
+    transform_2d: Option<ComponentId>,
+    sprite_2d: Option<ComponentId>,
+    text_2d: Option<ComponentId>,
+}
+
+/// Isolated `sgl-2d` screen-space HUD compositor supporting primary surface/offscreen views,
+/// Director Mode UI layering, and independent `AgentView` HUD rendering without buffer overwrite.
+pub struct Hud2dCompositor {
+    primary_pass: SpritePass,
+    primary_format: wgpu::TextureFormat,
+    offscreen_rgba8_pass: Option<SpritePass>,
+    uploaded_handles: Vec<Handle<Texture>>,
+    uploaded_set: FxHashSet<Handle<Texture>>,
+    default_text: TextRenderer,
+    custom_fonts: FxHashMap<AssetId, CustomFontSlot>,
+    missing_fonts: FxHashMap<AssetId, (AssetRevision, bool)>,
+    textures: FxHashMap<AssetId, LoadedSpriteTex>,
+    missing_textures: FxHashMap<AssetId, (AssetRevision, bool)>,
+    pub director_draw_list: DrawList,
+    pub agent_draw_list: DrawList,
+    comp_ids: HudCompIds,
+}
+
+impl Hud2dCompositor {
+    /// Construct a new HUD compositor targeting `primary_format` and registering `white_tex_2d`.
+    #[must_use]
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        primary_format: wgpu::TextureFormat,
+        assets_2d: &Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+    ) -> Self {
+        let mut primary_pass = SpritePass::new(
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            primary_format,
+            LightingSpace::Gamma,
+        );
+        let mut uploaded_handles = Vec::new();
+        let mut uploaded_set = FxHashSet::default();
+        if let Some(tex) = assets_2d.get(white_tex_2d) {
+            if let Err(err) = primary_pass.upload(device, queue, white_tex_2d, tex) {
+                log::warn!("failed uploading white HUD texture: {err}");
+            } else if uploaded_set.insert(white_tex_2d) {
+                uploaded_handles.push(white_tex_2d);
+            }
+        }
+        let default_text =
+            TextRenderer::new(DEFAULT_HUD_FONT_TTF).expect("bundled IBM Plex Sans TTF must parse");
+        Self {
+            primary_pass,
+            primary_format,
+            offscreen_rgba8_pass: None,
+            uploaded_handles,
+            uploaded_set,
+            default_text,
+            custom_fonts: FxHashMap::default(),
+            missing_fonts: FxHashMap::default(),
+            textures: FxHashMap::default(),
+            missing_textures: FxHashMap::default(),
+            director_draw_list: DrawList::new(),
+            agent_draw_list: DrawList::new(),
+            comp_ids: HudCompIds::default(),
+        }
+    }
+
+    /// Texture format configured for the primary overlay `SpritePass`.
+    #[must_use]
+    pub const fn primary_format(&self) -> wgpu::TextureFormat {
+        self.primary_format
+    }
+
+    /// Mark hot-reloaded asset IDs dirty so textures and custom fonts reload on the next HUD frame,
+    /// clearing any negative caches (`PROJ-4`, `REN-7`).
+    pub fn mark_dirty(&mut self, dirty: &[AssetId]) {
+        for &id in dirty {
+            self.missing_textures.remove(&id);
+            self.missing_fonts.remove(&id);
+            if let Some(slot) = self.textures.get_mut(&id) {
+                slot.dirty = true;
+            }
+            if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                slot.dirty = true;
+            }
+        }
+    }
+
+    /// Upload or replace `handle` on the primary pass (and the offscreen `Rgba8Unorm` pass if initialized).
+    pub fn upload_handle(
+        &mut self,
+        handle: Handle<Texture>,
+        assets_2d: &Assets<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        upload_handles_to_passes(
+            &[handle],
+            &mut self.primary_pass,
+            &mut self.offscreen_rgba8_pass,
+            &mut self.uploaded_handles,
+            &mut self.uploaded_set,
+            assets_2d,
+            device,
+            queue,
+        );
+    }
+
+    /// Lazily create the secondary `Rgba8Unorm` `SpritePass` (for `AgentView` or non-`Rgba8` primary
+    /// bridges rendering offscreen) and sync all previously uploaded texture handles into it.
+    pub fn ensure_offscreen_rgba8_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets_2d: &Assets<Texture>,
+    ) {
+        if self.offscreen_rgba8_pass.is_some() {
+            return;
+        }
+        let mut pass = SpritePass::new(
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            LightingSpace::Gamma,
+        );
+        for &handle in &self.uploaded_handles {
+            if let Some(tex) = assets_2d.get(handle)
+                && let Err(err) = pass.upload(device, queue, handle, tex)
+            {
+                log::warn!("failed syncing HUD texture handle to offscreen pass: {err}");
+            }
+        }
+        self.offscreen_rgba8_pass = Some(pass);
+    }
+
+    /// Extract all visible screen-space `Sprite2d` and `Text2d` entities from `world` into `draw_list`
+    /// with crisp physical-pixel glyph scaling and zero steady-state heap allocations (`ARCH-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_game_hud(
+        &mut self,
+        world: &World,
+        asset_source: &mut AssetSource,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        device_scale: f32,
+        draw_list: &mut DrawList,
+    ) {
+        draw_list.clear();
+        let ui_scale = device_scale.max(0.25);
+        self.default_text.set_pixel_scale(ui_scale);
+        for slot in self.custom_fonts.values_mut() {
+            slot.used_this_frame = false;
+            slot.renderer.set_pixel_scale(ui_scale);
+        }
+
+        if self.comp_ids.transform_2d.is_none() {
+            self.comp_ids.transform_2d = world.component_id_by_slug(Transform2d::SCHEMA.slug);
+        }
+        if self.comp_ids.sprite_2d.is_none() {
+            self.comp_ids.sprite_2d = world.component_id_by_slug(Sprite2d::SCHEMA.slug);
+        }
+        if self.comp_ids.text_2d.is_none() {
+            self.comp_ids.text_2d = world.component_id_by_slug(Text2d::SCHEMA.slug);
+        }
+
+        let Some(t2d_cid) = self.comp_ids.transform_2d else {
+            return;
+        };
+
+        // 1. Screen-space `Sprite2d` entities.
+        if let Some(sprite_cid) = self.comp_ids.sprite_2d {
+            let required = [sprite_cid, t2d_cid];
+            let sp_sz = Sprite2d::SCHEMA.size;
+            let tr_sz = Transform2d::SCHEMA.size;
+            world.for_each_read_pages(&required, &[], &mut |entities, cols| {
+                for (row, &eid) in entities.iter().enumerate() {
+                    if !world
+                        .entities()
+                        .get(eid)
+                        .is_some_and(|s| s.flags.contains(EntityFlags::VISIBLE))
+                    {
+                        continue;
+                    }
+                    let sp =
+                        Sprite2d::read_component_bytes(&cols[0][row * sp_sz..(row + 1) * sp_sz]);
+                    if !sp.visible || !sp.screen_space {
+                        continue;
+                    }
+                    let tr =
+                        Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
+
+                    let (handle, scale) = if sp.texture.is_none() {
+                        (white_tex_2d, sp.size * tr.scale)
+                    } else if let Some((tex_handle, tex_size)) =
+                        self.ensure_texture(sp.texture, asset_source, assets_2d, device, queue)
+                    {
+                        let desired = if sp.size.x > 0.0 && sp.size.y > 0.0 {
+                            sp.size * tr.scale
+                        } else {
+                            tex_size * tr.scale
+                        };
+                        (tex_handle, desired / tex_size.max(Vec2::ONE))
+                    } else {
+                        continue;
+                    };
+
+                    let mut inst = SpriteInstance::new(handle, tr.position);
+                    inst.scale = scale;
+                    inst.rot = tr.rotation;
+                    inst.z = tr.z_order;
+                    inst.color = sp.color.to_array();
+                    draw_list.push_screen(inst);
+                }
+            });
+        }
+
+        // 2. Screen-space `Text2d` entities.
+        if let Some(text_cid) = self.comp_ids.text_2d {
+            let required = [text_cid, t2d_cid];
+            let txt_sz = Text2d::SCHEMA.size;
+            let tr_sz = Transform2d::SCHEMA.size;
+            let mut any_default_text = false;
+            world.for_each_read_pages(&required, &[], &mut |entities, cols| {
+                for (row, &eid) in entities.iter().enumerate() {
+                    if !world
+                        .entities()
+                        .get(eid)
+                        .is_some_and(|s| s.flags.contains(EntityFlags::VISIBLE))
+                    {
+                        continue;
+                    }
+                    let t2d =
+                        Text2d::read_component_bytes(&cols[0][row * txt_sz..(row + 1) * txt_sz]);
+                    if !t2d.visible
+                        || !t2d.screen_space
+                        || t2d.text == SymbolId::EMPTY
+                        || !t2d.font_size.is_finite()
+                        || t2d.font_size <= 0.0
+                    {
+                        continue;
+                    }
+                    let Some(label) = world.arena().resolve_symbol(t2d.text) else {
+                        continue;
+                    };
+                    if label.is_empty() {
+                        continue;
+                    }
+                    let tr =
+                        Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
+                    let px = if (tr.scale.y - 1.0).abs() <= 1e-6 {
+                        t2d.font_size
+                    } else {
+                        t2d.font_size * tr.scale.y.abs()
+                    };
+                    if !px.is_finite() || px <= 0.0 {
+                        continue;
+                    }
+                    let style = TextStyle::new(px, t2d.color.to_array());
+
+                    let renderer = if t2d.font.is_none() {
+                        any_default_text = true;
+                        &mut self.default_text
+                    } else {
+                        let (r, fell_back) = self.ensure_font(t2d.font, ui_scale, asset_source);
+                        if fell_back {
+                            any_default_text = true;
+                        }
+                        r
+                    };
+
+                    if tr.rotation == 0.0 {
+                        if t2d.align == TEXT_ALIGN_CENTER || t2d.align == TEXT_ALIGN_RIGHT {
+                            let h_align = if t2d.align == TEXT_ALIGN_CENTER {
+                                HAlign::Center
+                            } else {
+                                HAlign::Right
+                            };
+                            renderer.draw_in_rect(
+                                label,
+                                Rect::new(tr.position.x, tr.position.y, 0.0, 0.0),
+                                h_align,
+                                VAlign::Top,
+                                &style,
+                                tr.z_order,
+                                TextChannel::Screen,
+                            );
+                        } else {
+                            renderer.draw(
+                                label,
+                                tr.position,
+                                &style,
+                                tr.z_order,
+                                TextChannel::Screen,
+                            );
+                        }
+                    } else {
+                        let x_off = match t2d.align {
+                            TEXT_ALIGN_CENTER => -renderer.measure(label, px).x * 0.5,
+                            TEXT_ALIGN_RIGHT => -renderer.measure(label, px).x,
+                            _ => 0.0,
+                        };
+                        renderer.draw_rotated(
+                            label,
+                            Vec2::new(tr.position.x + x_off, tr.position.y),
+                            tr.position,
+                            tr.rotation,
+                            &style,
+                            tr.z_order,
+                            TextChannel::Screen,
+                        );
+                    }
+                }
+            });
+
+            if any_default_text {
+                let dirty = self.default_text.end_frame(assets_2d, draw_list);
+                if !dirty.is_empty() {
+                    upload_handles_to_passes(
+                        dirty,
+                        &mut self.primary_pass,
+                        &mut self.offscreen_rgba8_pass,
+                        &mut self.uploaded_handles,
+                        &mut self.uploaded_set,
+                        assets_2d,
+                        device,
+                        queue,
+                    );
+                }
+            }
+            for slot in self.custom_fonts.values_mut() {
+                if !slot.used_this_frame {
+                    continue;
+                }
+                let dirty = slot.renderer.end_frame(assets_2d, draw_list);
+                if !dirty.is_empty() {
+                    upload_handles_to_passes(
+                        dirty,
+                        &mut self.primary_pass,
+                        &mut self.offscreen_rgba8_pass,
+                        &mut self.uploaded_handles,
+                        &mut self.uploaded_set,
+                        assets_2d,
+                        device,
+                        queue,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Extract Game HUD (never Director Mode UI) into `self.agent_draw_list` for `AgentView`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_game_hud_for_agent(
+        &mut self,
+        world: &World,
+        asset_source: &mut AssetSource,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let mut list = std::mem::take(&mut self.agent_draw_list);
+        self.extract_game_hud(
+            world,
+            asset_source,
+            assets_2d,
+            white_tex_2d,
+            device,
+            queue,
+            1.0,
+            &mut list,
+        );
+        self.agent_draw_list = list;
+    }
+
+    /// Build Director Mode overlay commands into `self.director_draw_list` using the compositor's
+    /// default crisp TTF `TextRenderer`, uploading any dirty glyph pages immediately.
+    pub fn prepare_director_overlay(
+        &mut self,
+        device_scale: f32,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        build: impl FnOnce(&mut TextRenderer, &mut DrawList, Handle<Texture>),
+    ) {
+        self.director_draw_list.clear();
+        self.default_text.set_pixel_scale(device_scale.max(0.25));
+        build(
+            &mut self.default_text,
+            &mut self.director_draw_list,
+            white_tex_2d,
+        );
+        let dirty = self
+            .default_text
+            .end_frame(assets_2d, &mut self.director_draw_list);
+        if !dirty.is_empty() {
+            upload_handles_to_passes(
+                dirty,
+                &mut self.primary_pass,
+                &mut self.offscreen_rgba8_pass,
+                &mut self.uploaded_handles,
+                &mut self.uploaded_set,
+                assets_2d,
+                device,
+                queue,
+            );
+        }
+        // Upload any custom texture handles referenced by Director overlays (e.g. AgentView PiP).
+        for inst in &self.director_draw_list.screen {
+            if !self.primary_pass.has_texture(inst.texture) {
+                upload_handles_to_passes(
+                    &[inst.texture],
+                    &mut self.primary_pass,
+                    &mut self.offscreen_rgba8_pass,
+                    &mut self.uploaded_handles,
+                    &mut self.uploaded_set,
+                    assets_2d,
+                    device,
+                    queue,
+                );
+            }
+        }
+    }
+
+    /// Append any queued Director Mode UI commands strictly above `target`'s Game HUD z-range
+    /// and clear `self.director_draw_list` (retaining capacity for zero steady-state allocations).
+    pub fn append_director_overlay_into(&mut self, target: &mut DrawList) {
+        if self.director_draw_list.screen.is_empty() {
+            return;
+        }
+        let z_base = target
+            .screen
+            .iter()
+            .map(|s| s.z)
+            .filter(|z| z.is_finite())
+            .fold(0.0_f32, f32::max)
+            + 1024.0;
+        for mut inst in self.director_draw_list.screen.drain(..) {
+            inst.z += z_base;
+            target.push_screen(inst);
+        }
+    }
+
+    /// Encode `draw_list.screen` onto the primary target using `self.primary_pass`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_primary_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        output_encodes_srgb: bool,
+        physical_size: (u32, u32),
+        device_scale: f32,
+        draw_list: &mut DrawList,
+    ) {
+        encode_overlay_on_encoder(
+            &mut self.primary_pass,
+            device,
+            queue,
+            encoder,
+            target_view,
+            self.primary_format,
+            output_encodes_srgb,
+            physical_size,
+            device_scale,
+            draw_list,
+        );
+    }
+
+    /// Encode `draw_list.screen` onto an `Rgba8Unorm` offscreen target (used by single-view
+    /// `render_offscreen_rgba8_async`; reuses `primary_pass` when `primary_format == Rgba8Unorm`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_offscreen_rgba8_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets_2d: &Assets<Texture>,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        output_encodes_srgb: bool,
+        physical_size: (u32, u32),
+        device_scale: f32,
+        draw_list: &mut DrawList,
+    ) {
+        if draw_list.screen.is_empty() {
+            return;
+        }
+        if self.primary_format == wgpu::TextureFormat::Rgba8Unorm {
+            encode_overlay_on_encoder(
+                &mut self.primary_pass,
+                device,
+                queue,
+                encoder,
+                target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                output_encodes_srgb,
+                physical_size,
+                device_scale,
+                draw_list,
+            );
+        } else {
+            self.ensure_offscreen_rgba8_pass(device, queue, assets_2d);
+            let pass = self.offscreen_rgba8_pass.as_mut().expect("ensured above");
+            encode_overlay_on_encoder(
+                pass,
+                device,
+                queue,
+                encoder,
+                target_view,
+                wgpu::TextureFormat::Rgba8Unorm,
+                output_encodes_srgb,
+                physical_size,
+                device_scale,
+                draw_list,
+            );
+        }
+    }
+
+    /// Encode `self.agent_draw_list.screen` onto an `AgentView` `Rgba8Unorm` target using the
+    /// dedicated `offscreen_rgba8_pass` so multi-view `[PrimaryView, AgentView]` frames never
+    /// overwrite `primary_pass`'s uniform or instance buffers before `queue.submit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_agent_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets_2d: &Assets<Texture>,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        output_encodes_srgb: bool,
+        physical_size: (u32, u32),
+    ) {
+        if self.agent_draw_list.screen.is_empty() {
+            return;
+        }
+        self.ensure_offscreen_rgba8_pass(device, queue, assets_2d);
+        let pass = self.offscreen_rgba8_pass.as_mut().expect("ensured above");
+        encode_overlay_on_encoder(
+            pass,
+            device,
+            queue,
+            encoder,
+            target_view,
+            wgpu::TextureFormat::Rgba8Unorm,
+            output_encodes_srgb,
+            physical_size,
+            1.0,
+            &mut self.agent_draw_list,
+        );
+    }
+
+    fn ensure_texture(
+        &mut self,
+        id: AssetId,
+        asset_source: &mut AssetSource,
+        assets_2d: &mut Assets<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<(Handle<Texture>, Vec2)> {
+        let rev = asset_source.revision(id);
+        if let Some(slot) = self.textures.get(&id)
+            && !slot.dirty
+            && slot.revision == rev
+        {
+            return Some((slot.handle, slot.size));
+        }
+
+        let has_path = asset_source.resolve_path(id).is_some();
+        if self.missing_textures.get(&id) == Some(&(rev, has_path)) {
+            return self.textures.get(&id).map(|s| (s.handle, s.size));
+        }
+
+        match asset_source.load_rgba8_image(id) {
+            Ok(img) => {
+                let loaded_rev = asset_source.revision(id);
+                let (width, height) = img.dimensions();
+                let size = Vec2::new(width as f32, height as f32);
+                let tex = Texture {
+                    width,
+                    height,
+                    rgba: img.into_raw(),
+                };
+                let handle =
+                    assets_2d.insert(PathBuf::from(format!("mycelium://tex/{}", id.0)), tex);
+                upload_handles_to_passes(
+                    &[handle],
+                    &mut self.primary_pass,
+                    &mut self.offscreen_rgba8_pass,
+                    &mut self.uploaded_handles,
+                    &mut self.uploaded_set,
+                    assets_2d,
+                    device,
+                    queue,
+                );
+                self.missing_textures.remove(&id);
+                self.textures.insert(
+                    id,
+                    LoadedSpriteTex {
+                        handle,
+                        size,
+                        revision: loaded_rev,
+                        dirty: false,
+                    },
+                );
+                Some((handle, size))
+            }
+            Err(err) => {
+                log::warn!("failed loading HUD sprite texture {id:?}: {err}");
+                let err_rev = asset_source.revision(id);
+                self.missing_textures.insert(id, (err_rev, has_path));
+                if let Some(slot) = self.textures.get_mut(&id) {
+                    slot.dirty = false;
+                }
+                self.textures.get(&id).map(|s| (s.handle, s.size))
+            }
+        }
+    }
+
+    fn ensure_font(
+        &mut self,
+        id: AssetId,
+        ui_scale: f32,
+        asset_source: &mut AssetSource,
+    ) -> (&mut TextRenderer, bool) {
+        let rev = asset_source.revision(id);
+        if self
+            .custom_fonts
+            .get(&id)
+            .is_some_and(|slot| !slot.dirty && slot.revision == rev)
+        {
+            let slot = self.custom_fonts.get_mut(&id).expect("checked");
+            slot.used_this_frame = true;
+            return (&mut slot.renderer, false);
+        }
+
+        let has_path = asset_source.resolve_path(id).is_some();
+        if self.missing_fonts.get(&id) == Some(&(rev, has_path)) {
+            if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                slot.used_this_frame = true;
+                return (&mut slot.renderer, false);
+            }
+            return (&mut self.default_text, true);
+        }
+
+        let parsed = match asset_source.load_bytes(id) {
+            Ok(bytes) => match TextRenderer::new(bytes.as_slice()) {
+                Ok(mut renderer) => {
+                    renderer.set_pixel_scale(ui_scale);
+                    Ok(renderer)
+                }
+                Err(err) => Err(format!("invalid TTF font {id:?}: {err}")),
+            },
+            Err(err) => Err(format!("failed loading HUD font {id:?}: {err}")),
+        };
+        let loaded_rev = asset_source.revision(id);
+
+        match parsed {
+            Ok(renderer) => {
+                self.missing_fonts.remove(&id);
+                self.custom_fonts.insert(
+                    id,
+                    CustomFontSlot {
+                        renderer,
+                        revision: loaded_rev,
+                        dirty: false,
+                        used_this_frame: true,
+                    },
+                );
+                let slot = self.custom_fonts.get_mut(&id).expect("just inserted");
+                (&mut slot.renderer, false)
+            }
+            Err(msg) => {
+                log::warn!("{msg}");
+                self.missing_fonts.insert(id, (loaded_rev, has_path));
+                if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                    slot.dirty = false;
+                    slot.used_this_frame = true;
+                    (&mut slot.renderer, false)
+                } else {
+                    (&mut self.default_text, true)
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_handles_to_passes(
+    handles: &[Handle<Texture>],
+    primary_pass: &mut SpritePass,
+    offscreen_rgba8_pass: &mut Option<SpritePass>,
+    uploaded_handles: &mut Vec<Handle<Texture>>,
+    uploaded_set: &mut FxHashSet<Handle<Texture>>,
+    assets_2d: &Assets<Texture>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) {
+    for &handle in handles {
+        let Some(tex) = assets_2d.get(handle) else {
+            continue;
+        };
+        if let Err(err) = primary_pass.upload(device, queue, handle, tex) {
+            log::warn!("failed uploading HUD texture to primary pass: {err}");
+            continue;
+        }
+        if let Some(pass) = offscreen_rgba8_pass.as_mut()
+            && let Err(err) = pass.upload(device, queue, handle, tex)
+        {
+            log::warn!("failed uploading HUD texture to offscreen pass: {err}");
+        }
+        if uploaded_set.insert(handle) {
+            uploaded_handles.push(handle);
+        }
+    }
+}

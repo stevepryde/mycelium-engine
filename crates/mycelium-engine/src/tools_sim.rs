@@ -141,7 +141,7 @@ impl EngineRuntime {
             .get_mut(fork_id)
             .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
         let mut tracker = WatchpointTracker::new(fork, predicates);
-        let mut fork_sim = SimRunner::new(fork.tick_hz());
+        let mut fork_sim = SimRunner::new(fork.tick_hz() as f32);
         let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
         let mut steps_run = 0u64;
         let mut outcome_json: Option<Json> = None;
@@ -221,7 +221,7 @@ impl EngineRuntime {
                     .forks
                     .get_mut(fork_id)
                     .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
-                let mut fork_sim = SimRunner::new(fork.tick_hz());
+                let mut fork_sim = SimRunner::new(fork.tick_hz() as f32);
                 execute_probe_with_backends(
                     fork,
                     &mut fork_sim,
@@ -232,7 +232,7 @@ impl EngineRuntime {
             }
             _ => {
                 let mut ephemeral = self.world.fork();
-                let mut fork_sim = SimRunner::new(ephemeral.tick_hz());
+                let mut fork_sim = SimRunner::new(ephemeral.tick_hz() as f32);
                 execute_probe_with_backends(
                     &mut ephemeral,
                     &mut fork_sim,

@@ -669,11 +669,45 @@ impl Default for Sprite2d {
     }
 }
 
-/// 2D HUD / world text label (`text` interned in host `Arena` via `SymbolId`).
+impl Sprite2d {
+    /// Screen-space solid-color HUD rectangle (`texture == AssetId::NONE`, `screen_space: true`).
+    #[must_use]
+    pub const fn hud_rect(size: Vec2, color: Vec4) -> Self {
+        Self {
+            texture: AssetId::NONE,
+            size,
+            color,
+            screen_space: true,
+            visible: true,
+        }
+    }
+
+    /// Screen-space textured HUD sprite (`screen_space: true`).
+    #[must_use]
+    pub const fn hud_textured(texture: AssetId, size: Vec2, color: Vec4) -> Self {
+        Self {
+            texture,
+            size,
+            color,
+            screen_space: true,
+            visible: true,
+        }
+    }
+}
+
+/// Horizontal text alignment: left-aligned at `Transform2d.position` (`Text2d::align`).
+pub const TEXT_ALIGN_LEFT: u32 = 0;
+/// Horizontal text alignment: horizontally centered on `Transform2d.position` (`Text2d::align`).
+pub const TEXT_ALIGN_CENTER: u32 = 1;
+/// Horizontal text alignment: right-aligned at `Transform2d.position` (`Text2d::align`).
+pub const TEXT_ALIGN_RIGHT: u32 = 2;
+
+/// 2D HUD / world text label (`text` interned in host `Arena` via `SymbolId`; `font == AssetId::NONE` uses bundled TTF).
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 #[component(slug = "text2d", replicated)]
 #[repr(C)]
 pub struct Text2d {
+    pub font: AssetId,
     pub text: SymbolId,
     pub font_size: f32,
     pub color: Vec4,
@@ -685,10 +719,11 @@ pub struct Text2d {
 impl Default for Text2d {
     fn default() -> Self {
         Self {
+            font: AssetId::NONE,
             text: SymbolId::EMPTY,
             font_size: 18.0,
             color: Vec4::ONE,
-            align: 0,
+            align: TEXT_ALIGN_LEFT,
             screen_space: true,
             visible: true,
         }

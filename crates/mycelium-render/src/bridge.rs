@@ -22,6 +22,7 @@ use crate::device::RenderDevice;
 use crate::device::surface_configuration;
 #[cfg(feature = "render-3d")]
 use crate::extract::SceneExtractor;
+use crate::hud_2d::Hud2dCompositor;
 #[cfg(feature = "render-3d")]
 use crate::glb_loader::GlbModelRegistry;
 #[cfg(feature = "render-3d")]
@@ -81,6 +82,7 @@ pub struct RenderBridge {
     pub assets_2d: sgl_2d::assets::Assets<sgl_2d::assets::Texture>,
     pub draw_list_2d: sgl_2d::canvas::DrawList,
     pub white_tex_2d: sgl_2d::assets::Handle<sgl_2d::assets::Texture>,
+    pub hud_2d: Hud2dCompositor,
     pub elapsed_seconds: f64,
     pub frame_time_ms: f32,
 
@@ -202,6 +204,16 @@ impl RenderBridge {
         );
         let mut assets_2d = sgl_2d::assets::Assets::new();
         let white_tex_2d = canvas_2d.white_texture(&gpu_2d, &mut assets_2d);
+        let primary_format = surface_state
+            .as_ref()
+            .map_or(wgpu::TextureFormat::Rgba8Unorm, |ss| ss.config.format);
+        let hud_2d = Hud2dCompositor::new(
+            &device.device,
+            &device.queue,
+            primary_format,
+            &assets_2d,
+            white_tex_2d,
+        );
         let audio = AudioBridge::new_live().unwrap_or_else(|_| AudioBridge::new_headless());
         let assets = AssetSource::new();
 
@@ -253,6 +265,7 @@ impl RenderBridge {
                 assets_2d,
                 draw_list_2d: sgl_2d::canvas::DrawList::new(),
                 white_tex_2d,
+                hud_2d,
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 scene,
@@ -293,6 +306,7 @@ impl RenderBridge {
                 assets_2d,
                 draw_list_2d: sgl_2d::canvas::DrawList::new(),
                 white_tex_2d,
+                hud_2d,
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 surface_state,
@@ -405,6 +419,51 @@ impl RenderBridge {
         {
             true
         }
+    }
+
+    /// Logical viewport size `(width, height)` in UI points and `device_scale` for the primary view.
+    #[must_use]
+    pub fn surface_logical_viewport(&self) -> (glam::Vec2, f32) {
+        if let Some(ss) = &self.surface_state {
+            let scale = ss.device_scale.max(0.25);
+            (
+                glam::Vec2::new(ss.config.width as f32, ss.config.height as f32) / scale,
+                scale,
+            )
+        } else {
+            #[cfg(feature = "render-3d")]
+            {
+                let [w, h] = self.last_primary_size;
+                let scale = self.last_primary_scale.max(0.25);
+                (glam::Vec2::new(w as f32, h as f32) / scale, scale)
+            }
+            #[cfg(not(feature = "render-3d"))]
+            {
+                (glam::Vec2::new(960.0, 540.0), 1.0)
+            }
+        }
+    }
+
+    /// Build Director Mode UI overlay draw commands using the compositor's default TTF font renderer,
+    /// flushing any dirty glyph pages immediately before [`Self::render_surface_frame`].
+    pub fn prepare_director_overlay(
+        &mut self,
+        build: impl FnOnce(
+            &mut sgl_2d::canvas::text::TextRenderer,
+            &mut sgl_2d::canvas::DrawList,
+            sgl_2d::assets::Handle<sgl_2d::assets::Texture>,
+            glam::Vec2,
+        ),
+    ) {
+        let (viewport, device_scale) = self.surface_logical_viewport();
+        self.hud_2d.prepare_director_overlay(
+            device_scale,
+            &mut self.assets_2d,
+            self.white_tex_2d,
+            &self.device.device,
+            &self.device.queue,
+            |text, list, white| build(text, list, white, viewport),
+        );
     }
 
     /// Resize the window surface and primary render views.
@@ -522,6 +581,29 @@ impl RenderBridge {
                     output: sgl_3d::ViewOutput::Texture(&target.view),
                     timing: timing_ref,
                 }],
+            );
+            self.hud_2d.extract_game_hud(
+                world,
+                &mut self.assets,
+                &mut self.assets_2d,
+                self.white_tex_2d,
+                &self.device.device,
+                &self.device.queue,
+                1.0,
+                &mut self.draw_list_2d,
+            );
+            self.hud_2d
+                .append_director_overlay_into(&mut self.draw_list_2d);
+            self.hud_2d.encode_offscreen_rgba8_overlay(
+                &self.device.device,
+                &self.device.queue,
+                &self.assets_2d,
+                &mut encoder,
+                &target.view,
+                self.primary_view.output_encodes_srgb(),
+                (w, h),
+                1.0,
+                &mut self.draw_list_2d,
             );
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
@@ -703,6 +785,7 @@ impl RenderBridge {
             {
                 log::warn!("chunk material hot-reload rebuild failed: {err}");
             }
+            self.hud_2d.mark_dirty(&self.dirty_assets_scratch);
         }
         // Pre-resolve any newly referenced `.glb` models so secondary `AgentView` passes
         // (e.g. `observe_view`) see them even before the first primary frame.

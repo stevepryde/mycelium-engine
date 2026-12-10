@@ -49,6 +49,10 @@ impl EngineRuntime {
                 .get("annotated")
                 .and_then(Json::as_bool)
                 .unwrap_or(false);
+            let include_hud = args
+                .get("include_hud")
+                .and_then(Json::as_bool)
+                .unwrap_or(false);
             let mut channels: Vec<ObserveChannel> = args
                 .get("channels")
                 .and_then(Json::as_array)
@@ -94,7 +98,7 @@ impl EngineRuntime {
             let sync_res = self.sync_chunks_to_render_bridge(&mut bridge);
             self.world_manager.physics.sync_from_world(&self.world);
             let obs_res = sync_res.and_then(|()| {
-                bridge.observe_view(
+                bridge.observe_view_with_hud(
                     &self.world,
                     Some(&self.world_manager),
                     &pose,
@@ -103,6 +107,7 @@ impl EngineRuntime {
                     384,
                     &channels,
                     &pins,
+                    include_hud,
                 )
             });
             self.headless_render = Some(bridge);
