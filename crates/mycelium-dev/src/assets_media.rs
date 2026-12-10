@@ -191,7 +191,11 @@ fn is_linear_texture_name(lower: &str) -> bool {
 }
 
 fn is_directx_texture_name(lower: &str) -> bool {
-    lower.contains("directx") || lower.contains("dx_normal") || lower.contains("norm_dx")
+    lower.contains("directx")
+        || lower.contains("dx_normal")
+        || lower.contains("norm_dx")
+        || lower.contains("_dx.")
+        || lower.contains("-dx.")
 }
 
 fn generate_rgba_mipmaps(

@@ -669,6 +669,36 @@ impl AssetSource {
                 self.bump_revision(mat_slug_id);
                 self.mark_dirty(mat_slug_id);
             }
+            return;
+        }
+
+        // Also dirty stem-discovered texture kits when any sibling map arrives or changes on disk.
+        for ext in [".ktx2", ".png", ".jpg", ".jpeg"] {
+            if let Some(without_ext) = strip_suffix_ignore_ascii_case(norm, ext) {
+                for suffix in [
+                    "_albedo",
+                    "_basecolor",
+                    "_normal",
+                    "_nrm",
+                    "_orm",
+                    "_arm",
+                    "_emissive",
+                ] {
+                    if let Some(stem) = strip_suffix_ignore_ascii_case(without_ext, suffix)
+                        && !stem.is_empty()
+                    {
+                        let stem_id = AssetId::from_path(stem);
+                        self.bump_revision(stem_id);
+                        self.mark_dirty(stem_id);
+                        if let Some(stripped) = stem.strip_prefix("assets/") {
+                            let stripped_id = AssetId::from_path(stripped);
+                            self.bump_revision(stripped_id);
+                            self.mark_dirty(stripped_id);
+                        }
+                    }
+                }
+                break;
+            }
         }
     }
 
@@ -688,10 +718,13 @@ impl AssetSource {
                     continue;
                 };
                 for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
                     let path = entry.path();
-                    if path.is_dir() {
+                    if ft.is_dir() {
                         stack.push(path);
-                    } else if path.is_file()
+                    } else if ft.is_file()
                         && let Ok(rel) = path.strip_prefix(&base_dir)
                     {
                         let rel_str = rel.to_string_lossy().replace('\\', "/");

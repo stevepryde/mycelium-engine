@@ -687,6 +687,11 @@ impl EngineRuntime {
                 continue;
             };
             let Some(first) = meshes.first() else {
+                if self.synced_chunk_visuals.remove(&chunk).is_some()
+                    || bridge.chunks.has_chunk(chunk)
+                {
+                    let _ = bridge.chunks.evict_chunk(&mut bridge.scene, chunk);
+                }
                 continue;
             };
             if self.synced_chunk_visuals.get(&chunk).copied() == Some(first.generation) {

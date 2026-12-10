@@ -317,7 +317,7 @@ impl Default for ProcMeshData {
             indices: Vec::new(),
             base_color: [1.0, 1.0, 1.0, 1.0],
             emissive: [0.0, 0.0, 0.0],
-            roughness: 0.75,
+            roughness: 0.85,
             metallic: 0.0,
             uv_scale: [1.0, 1.0],
             alpha_cutoff: 0.5,

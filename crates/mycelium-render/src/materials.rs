@@ -28,7 +28,7 @@ pub enum ProceduralFallbackKind {
 /// Authored PBR material kit descriptor loaded from `assets/materials/*.mat.ron` or registered
 /// programmatically (`PG-1`, `REN-4`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RawPbrMaterialDef")]
 pub struct PbrMaterialDef {
     pub name: String,
     pub albedo_texture: Option<String>,
@@ -148,13 +148,10 @@ impl Default for RawPbrMaterialDef {
     }
 }
 
-impl PbrMaterialDef {
-    /// Parse a `.mat.ron` descriptor, applying ORM-aware defaults (`1.0` when `orm_texture` is set).
-    pub fn from_ron_str(text: &str) -> Result<Self, String> {
-        let raw = ron::from_str::<RawPbrMaterialDef>(text)
-            .map_err(|e| format!("parsing .mat.ron: {e}"))?;
+impl From<RawPbrMaterialDef> for PbrMaterialDef {
+    fn from(raw: RawPbrMaterialDef) -> Self {
         let has_orm = raw.orm_texture.is_some();
-        Ok(Self {
+        Self {
             name: raw.name,
             albedo_texture: raw.albedo_texture,
             normal_texture: raw.normal_texture,
@@ -180,7 +177,14 @@ impl PbrMaterialDef {
             emits_into_gi: raw.emits_into_gi,
             flip_normal_green: raw.flip_normal_green,
             procedural_fallback: raw.procedural_fallback,
-        })
+        }
+    }
+}
+
+impl PbrMaterialDef {
+    /// Parse a `.mat.ron` descriptor, applying ORM-aware defaults (`1.0` when `orm_texture` is set).
+    pub fn from_ron_str(text: &str) -> Result<Self, String> {
+        ron::from_str::<Self>(text).map_err(|e| format!("parsing .mat.ron: {e}"))
     }
 }
 
@@ -196,14 +200,38 @@ pub struct MaterialVariantKey {
     pub flags: u8,
 }
 
+const INHERIT_KIT_FACTOR_SENTINEL: u32 = u32::MAX;
+
+#[inline]
+fn explicit_submesh_roughness(mesh: &ChunkVisualMesh) -> Option<f32> {
+    let r = sanitize_finite(mesh.roughness, 0.85).clamp(0.0, 1.0);
+    if mesh.material_key.is_none() || (r - 0.85).abs() > 1e-5 {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn explicit_submesh_metallic(mesh: &ChunkVisualMesh) -> Option<f32> {
+    let m = sanitize_finite(mesh.metallic, 0.0).clamp(0.0, 1.0);
+    if mesh.material_key.is_none() || m.abs() > 1e-5 {
+        Some(m)
+    } else {
+        None
+    }
+}
+
 impl MaterialVariantKey {
     fn from_chunk_mesh(mesh: &ChunkVisualMesh) -> Self {
         let uv_scale = [
             sanitize_nonzero_finite(mesh.uv_scale[0], 1.0),
             sanitize_nonzero_finite(mesh.uv_scale[1], 1.0),
         ];
-        let roughness = sanitize_finite(mesh.roughness, 0.85).clamp(0.0, 1.0);
-        let metallic = sanitize_finite(mesh.metallic, 0.0).clamp(0.0, 1.0);
+        let roughness_bits =
+            explicit_submesh_roughness(mesh).map_or(INHERIT_KIT_FACTOR_SENTINEL, canon_f32_bits);
+        let metallic_bits =
+            explicit_submesh_metallic(mesh).map_or(INHERIT_KIT_FACTOR_SENTINEL, canon_f32_bits);
         let emissive = [
             sanitize_finite(mesh.emissive[0], 0.0).max(0.0),
             sanitize_finite(mesh.emissive[1], 0.0).max(0.0),
@@ -216,8 +244,8 @@ impl MaterialVariantKey {
         Self {
             material_key: mesh.material_key,
             uv_scale_bits: [canon_f32_bits(uv_scale[0]), canon_f32_bits(uv_scale[1])],
-            roughness_bits: canon_f32_bits(roughness),
-            metallic_bits: canon_f32_bits(metallic),
+            roughness_bits,
+            metallic_bits,
             emissive_bits: [
                 canon_f32_bits(emissive[0]),
                 canon_f32_bits(emissive[1]),
@@ -456,7 +484,13 @@ impl PbrMaterialRegistry {
             }
         }
 
+        let effective_rough = explicit_submesh_roughness(mesh)
+            .unwrap_or_else(|| sanitize_finite(def.roughness_factor, 0.8).clamp(0.0, 1.0));
+        let effective_metal = explicit_submesh_metallic(mesh)
+            .unwrap_or_else(|| sanitize_finite(def.metallic_factor, 0.0).clamp(0.0, 1.0));
+
         // Synthesize deterministic 32x32 procedural fallback maps when a kit or referenced map is absent.
+        let mut synthesized_orm = false;
         if def.procedural_fallback != ProceduralFallbackKind::None {
             let need_full_fallback = used_fallback;
             if (need_full_fallback || missing_albedo) && base_texture.is_none() {
@@ -478,15 +512,14 @@ impl PbrMaterialRegistry {
                 used_fallback = true;
             }
             if (need_full_fallback || missing_orm) && mr_texture.is_none() {
-                let rough = sanitize_finite(def.roughness_factor, 0.8).clamp(0.0, 1.0);
-                let metal = sanitize_finite(def.metallic_factor, 0.0).clamp(0.0, 1.0);
-                let img = synthesize_fallback_orm(rough, metal);
+                let img = synthesize_fallback_orm(effective_rough, effective_metal);
                 let idx = images.len();
                 images.push(SglImage::Rgba8(img));
                 let orm_tex = make_tex(idx);
                 mr_texture = Some(orm_tex);
                 occlusion_texture = Some(orm_tex);
                 used_fallback = true;
+                synthesized_orm = true;
             }
         }
 
@@ -515,15 +548,13 @@ impl PbrMaterialRegistry {
             sanitize_finite(def.base_color[2], 1.0).max(0.0),
             sanitize_finite(def.base_color[3], 1.0).clamp(0.0, 1.0),
         ];
-        // When procedural ORM encodes `roughness_factor`/`metallic_factor`, keep material multipliers
-        // at `1.0` so we don't square the fallback roughness/metallic values.
-        let (roughness, metallic) = if used_fallback && def.orm_texture.is_none() {
+        // When procedural ORM encodes effective roughness/metallic directly into its G/B channels,
+        // keep material multipliers at `1.0` so we don't square them; never force metallic to 1.0
+        // when no ORM texture was synthesized.
+        let (roughness, metallic) = if synthesized_orm {
             (1.0, 1.0)
         } else {
-            (
-                sanitize_finite(def.roughness_factor, 0.8).clamp(0.0, 1.0),
-                sanitize_finite(def.metallic_factor, 0.0).clamp(0.0, 1.0),
-            )
+            (effective_rough, effective_metal)
         };
 
         let sgl_mat = SglMaterial {
@@ -623,13 +654,23 @@ impl PbrMaterialRegistry {
         }
     }
 
-    /// Free retired `MaterialId`s no longer referenced by any `sgl_3d` model mesh, retaining any
-    /// still in-flight until their chunk swaps via `Scene::set_model`.
-    pub fn collect_retired(&mut self, scene: &mut Scene) -> usize {
+    /// Free retired `MaterialId`s no longer referenced by any `sgl_3d` model mesh or protected by
+    /// `is_protected` (e.g. still referenced by in-flight worker jobs or pending chunk uploads).
+    pub fn collect_retired_if<F>(&mut self, scene: &mut Scene, mut is_protected: F) -> usize
+    where
+        F: FnMut(MaterialId) -> bool,
+    {
+        if self.retired_materials.is_empty() {
+            return 0;
+        }
         let mut freed = 0usize;
         let mut idx = 0usize;
         while idx < self.retired_materials.len() {
             let id = self.retired_materials[idx];
+            if is_protected(id) {
+                idx += 1;
+                continue;
+            }
             if scene.remove_material(id).is_ok() {
                 self.info_by_id.remove(&id);
                 self.retired_materials.swap_remove(idx);
@@ -639,6 +680,11 @@ impl PbrMaterialRegistry {
             }
         }
         freed
+    }
+
+    /// Free retired `MaterialId`s no longer referenced by any `sgl_3d` model mesh.
+    pub fn collect_retired(&mut self, scene: &mut Scene) -> usize {
+        self.collect_retired_if(scene, |_| false)
     }
 
     fn invalidate_material_key(&mut self, material_key: AssetId) {

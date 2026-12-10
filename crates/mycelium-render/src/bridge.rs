@@ -898,7 +898,9 @@ impl RenderBridge {
     pub(crate) fn post_finish_frame_3d(&mut self, input: &sgl_3d::FrameInput) {
         self.extractor.mark_primary_frame_finished();
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
-        self.materials.collect_retired(&mut self.scene);
+        self.materials.collect_retired_if(&mut self.scene, |id| {
+            self.chunks.is_material_pending_or_in_flight(id)
+        });
         let timing_ref = if self.gpu_timing_enabled {
             self.gpu_timing.as_ref()
         } else {
@@ -934,7 +936,9 @@ impl RenderBridge {
             self.origin.chunk_size,
             self.chunk_budget,
         )?;
-        self.materials.collect_retired(&mut self.scene);
+        self.materials.collect_retired_if(&mut self.scene, |id| {
+            self.chunks.is_material_pending_or_in_flight(id)
+        });
         Ok(())
     }
 
