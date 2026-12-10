@@ -93,6 +93,53 @@ pub fn select_non_srgb_surface_format(
     wgpu::TextureFormat::Bgra8Unorm
 }
 
+/// Resolve `(physical_width, physical_height, scale_factor)` for `window`, falling back on `wasm32`
+/// to the `<canvas>` `getBoundingClientRect() * devicePixelRatio` when `winit`'s `ResizeObserver`
+/// has not yet populated `window.inner_size()` (`(0, 0)` on initial resumed tick).
+#[must_use]
+pub fn resolve_window_physical_size(
+    window: &Window,
+    fallback_logical: (u32, u32),
+) -> (u32, u32, f32) {
+    let scale = (window.scale_factor() as f32).clamp(0.25, 8.0);
+    let inner = window.inner_size();
+    if inner.width > 0 && inner.height > 0 {
+        return (inner.width, inner.height, scale);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::WindowExtWebSys;
+        if let Some(canvas) = window.canvas() {
+            let rect = canvas.get_bounding_client_rect();
+            let pw = (rect.width() * f64::from(scale)).round() as u32;
+            let ph = (rect.height() * f64::from(scale)).round() as u32;
+            if pw > 0 && ph > 0 {
+                return (pw, ph, scale);
+            }
+        }
+        if let Some(win) = web_sys::window() {
+            let vw = win
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let vh = win
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let pw = (vw * f64::from(scale)).round() as u32;
+            let ph = (vh * f64::from(scale)).round() as u32;
+            if pw > 0 && ph > 0 {
+                return (pw, ph, scale);
+            }
+        }
+    }
+    let pw = ((fallback_logical.0.max(1) as f32) * scale).round() as u32;
+    let ph = ((fallback_logical.1.max(1) as f32) * scale).round() as u32;
+    (pw.max(1), ph.max(1), scale)
+}
+
 /// Build a [`wgpu::SurfaceConfiguration`] enforcing the non-sRGB contract (`REN-1`).
 pub fn surface_configuration(
     capabilities: &wgpu::SurfaceCapabilities,
@@ -210,11 +257,11 @@ impl RenderDevice {
             .await
             .map_err(|err| format!("failed to request wgpu device: {err}"))?;
         let capabilities = surface.get_capabilities(&adapter);
-        let size = window.inner_size();
+        let (phys_w, phys_h, _scale) = resolve_window_physical_size(&window, (1280, 720));
         let config = surface_configuration(
             &capabilities,
-            size.width,
-            size.height,
+            phys_w,
+            phys_h,
             vsync,
             device.limits().max_texture_dimension_2d,
         )?;

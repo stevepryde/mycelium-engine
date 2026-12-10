@@ -20,6 +20,14 @@ pub(crate) struct ClientWindowApp {
     runtime: EngineRuntime,
     input_mapper: mycelium_render::InputMapper,
     loaded_input_gen: u64,
+    #[cfg(feature = "render-3d")]
+    compile_jobs_override: Option<usize>,
+    #[cfg(feature = "render-3d")]
+    startup_gate_active: bool,
+    #[cfg(feature = "render-3d")]
+    startup_gate_frames: u32,
+    #[cfg(target_arch = "wasm32")]
+    dom_boot_overlay_hidden: bool,
     #[cfg(feature = "dev")]
     control: Option<control::ControlClient>,
     #[cfg(feature = "dev")]
@@ -37,6 +45,21 @@ impl ClientWindowApp {
         runtime: EngineRuntime,
         #[cfg(feature = "dev")] control: Option<control::ControlClient>,
     ) -> Self {
+        Self::new_with_compile_budget(
+            runtime,
+            None,
+            #[cfg(feature = "dev")]
+            control,
+        )
+    }
+
+    pub(crate) fn new_with_compile_budget(
+        runtime: EngineRuntime,
+        compile_jobs_override: Option<usize>,
+        #[cfg(feature = "dev")] control: Option<control::ControlClient>,
+    ) -> Self {
+        #[cfg(not(feature = "render-3d"))]
+        let _ = compile_jobs_override;
         let input_mapper =
             mycelium_render::InputMapper::new(&runtime.manifest.actions, runtime.manifest.input);
         let loaded_input_gen = runtime.input_config_generation;
@@ -44,6 +67,14 @@ impl ClientWindowApp {
             runtime,
             input_mapper,
             loaded_input_gen,
+            #[cfg(feature = "render-3d")]
+            compile_jobs_override,
+            #[cfg(feature = "render-3d")]
+            startup_gate_active: false,
+            #[cfg(feature = "render-3d")]
+            startup_gate_frames: 0,
+            #[cfg(target_arch = "wasm32")]
+            dom_boot_overlay_hidden: false,
             #[cfg(feature = "dev")]
             control,
             #[cfg(feature = "dev")]
@@ -61,6 +92,24 @@ impl ClientWindowApp {
 impl mycelium_render::FrameCallback for ClientWindowApp {
     fn on_init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
         self.runtime.configure_render_bridge(bridge);
+        #[cfg(feature = "render-3d")]
+        {
+            if let Some(jobs) = self.compile_jobs_override {
+                bridge.precompiler.set_wasm_jobs_per_frame(jobs);
+            }
+            if self.runtime.world.tick() == 0 && !self.runtime.paused {
+                let _ = self.runtime.step_once();
+                let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
+                bridge.extractor.mark_camera_cut();
+            }
+            if bridge.gate_on_compile {
+                bridge
+                    .precompiler
+                    .request(mycelium_render::PrecompileMode::LoadingGate);
+                self.startup_gate_active = true;
+                self.startup_gate_frames = 0;
+            }
+        }
         #[cfg(feature = "dev")]
         {
             let mut dir = mycelium_director::DirectorController::new(&mut bridge.assets_2d);
@@ -259,6 +308,42 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             self.loaded_input_gen = self.runtime.input_config_generation;
         }
 
+        #[cfg(feature = "render-3d")]
+        if self.startup_gate_active {
+            if self.runtime.world.role() == mycelium_api::SimRole::Client {
+                self.runtime.poll_net_during_loading(dt_seconds);
+            }
+            if self.runtime.streaming_enabled {
+                self.runtime.pump_streaming_without_tick();
+            }
+            let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
+
+            const MAX_STARTUP_WAIT_FRAMES: u32 = 180;
+            let chunks_settled = (self.runtime.world_manager.pending_chunk_count() == 0
+                || self.startup_gate_frames >= MAX_STARTUP_WAIT_FRAMES)
+                && bridge.chunks.pending_upload_count() == 0;
+            let glbs_settled = bridge.glb_models.pending_async_count() == 0
+                || self.startup_gate_frames >= MAX_STARTUP_WAIT_FRAMES;
+            if !chunks_settled || !glbs_settled {
+                bridge
+                    .precompiler
+                    .request(mycelium_render::PrecompileMode::LoadingGate);
+            }
+
+            let _ = bridge.render_surface_frame(&self.runtime.world, 1.0);
+            #[cfg(target_arch = "wasm32")]
+            if !self.dom_boot_overlay_hidden {
+                crate::browser::hide_browser_boot_overlay();
+                self.dom_boot_overlay_hidden = true;
+            }
+            self.startup_gate_frames = self.startup_gate_frames.saturating_add(1);
+            if chunks_settled && glbs_settled && !bridge.precompiler.is_loading_gate_active() {
+                self.startup_gate_active = false;
+                bridge.extractor.mark_camera_cut();
+            }
+            return true;
+        }
+
         let director_active = self.is_director_active();
 
         #[cfg(feature = "dev")]
@@ -374,6 +459,11 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             self.runtime.sim.clock.alpha
         };
         let _ = bridge.render_surface_frame(&self.runtime.world, alpha);
+        #[cfg(target_arch = "wasm32")]
+        if !self.dom_boot_overlay_hidden {
+            crate::browser::hide_browser_boot_overlay();
+            self.dom_boot_overlay_hidden = true;
+        }
         true
     }
 }

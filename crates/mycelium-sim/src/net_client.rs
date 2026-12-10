@@ -123,6 +123,22 @@ impl NetClient {
         }
     }
 
+    /// Poll inbound handshake/AOI packets and flush outbound control frames without advancing
+    /// gameplay prediction ticks (used during startup shader compilation loading gates).
+    pub fn poll_handshake_and_flush(
+        &mut self,
+        now_ms: u64,
+        sim: &mut SimRunner,
+        world: &mut World,
+        spatial: &dyn SpatialQueryBackend,
+        nav: &dyn NavQueryBackend,
+    ) {
+        let _ = self.poll_network(now_ms, sim, world, spatial, nav);
+        self.maybe_retry_schema_sync(now_ms, world);
+        self.flush_reliable_queue();
+        self.io.flush(now_ms);
+    }
+
     /// Poll server events, reconcile local prediction, step the client world (`Predicted` +
     /// `Presentation`), interpolate remote entities, and transmit redundant inputs & intents.
     pub fn step_tick(

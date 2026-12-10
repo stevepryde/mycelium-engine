@@ -233,14 +233,14 @@ impl DevHost {
         if let Some(content) = &report.content {
             for rec in procs.values() {
                 if let Some(link) = &rec.link {
-                    let _ = link.tx.send(HostMessage::FilesChanged {
-                        paths: content.paths.clone(),
-                    });
                     if rec.browser {
                         let _ = link.tx.send(HostMessage::Content {
                             files: content.content_files.clone(),
                         });
                     }
+                    let _ = link.tx.send(HostMessage::FilesChanged {
+                        paths: content.paths.clone(),
+                    });
                 }
             }
         }

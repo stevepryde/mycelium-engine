@@ -122,13 +122,32 @@ impl WorldManager {
 
     #[must_use]
     pub fn resident_chunks(&self) -> Vec<ChunkCoord> {
-        let mut out: Vec<ChunkCoord> = self
-            .chunk_states
-            .iter()
-            .filter_map(|(&c, &s)| (s == ChunkState::Resident).then_some(c))
-            .collect();
-        out.sort();
+        let mut out = Vec::new();
+        self.collect_resident_chunks_into(&mut out);
         out
+    }
+
+    /// Populate `out` with sorted resident chunk coordinates, reusing `out`'s allocation (`ARCH-4`).
+    pub fn collect_resident_chunks_into(&self, out: &mut Vec<ChunkCoord>) {
+        out.clear();
+        out.extend(
+            self.chunk_states
+                .iter()
+                .filter_map(|(&coord, &state)| (state == ChunkState::Resident).then_some(coord)),
+        );
+        out.sort_by_key(|c| (c.x, c.y, c.z));
+    }
+
+    /// Number of chunk generation jobs currently queued or executing in workers / `wasm32` slices.
+    #[must_use]
+    pub fn pending_chunk_count(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Drain completed background chunk jobs (or advance a bounded `wasm32` slice) without
+    /// advancing gameplay simulation ticks.
+    pub fn pump_completed_jobs(&mut self, world: &mut World) {
+        self.drain_completed_jobs(world);
     }
 
     #[must_use]

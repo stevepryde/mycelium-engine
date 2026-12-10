@@ -16,11 +16,16 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::bundle::{BundleReader, pack_bundle};
 use crate::compiler::{ContentSyncResult, RustSyncResult, SyncReport};
 use crate::control;
-use crate::export::{ExportTarget, ingest_assets_for_export, render_web_html};
+use crate::export::{
+    ExportTarget, detect_client_export_features, ingest_assets_for_export, render_web_html,
+    web_headers_template,
+};
 use crate::host::DevHost;
 use crate::notices::{
     extract_cargo_notices_from_metadata, generate_third_party_notices_for_target,
 };
+use crate::pages::content_type_for_file;
+use crate::watch::build_content_files;
 use crate::wgsl_check::validate_wgsl_shaders_dir;
 
 #[test]
@@ -93,11 +98,90 @@ fn web_html_template_fetches_relative_bundle_and_reads_connect_query() {
     let html = render_web_html("Lantern & Post");
     assert!(html.contains("<title>Lantern &amp; Post</title>"));
     assert!(html.contains("import init from \"./game.js\";"));
-    assert!(html.contains("fetch(\"./game.bundle\")"));
-    assert!(html.contains("globalThis.__MYCELIUM_BUNDLE_BYTES"));
+    assert!(html.contains("globalThis.__MYCELIUM_BUNDLE_PROMISE = fetch(\"./game.bundle\")"));
     assert!(html.contains("globalThis.__MYCELIUM_CONNECT"));
-    assert!(html.contains("new URLSearchParams(window.location.search).get(\"connect\")"));
+    assert!(html.contains("params.get(\"connect\")"));
+    assert!(html.contains("id=\"mycelium-canvas\""));
+    assert!(html.contains("id=\"mycelium-boot-overlay\""));
+    assert!(html.contains("id=\"mycelium-boot-status\""));
+    assert!(html.contains("\"gpu\" in navigator"));
     assert!(!html.contains("\"/game."));
+
+    let headers = web_headers_template();
+    assert!(headers.contains("Cross-Origin-Opener-Policy: same-origin"));
+    assert!(headers.contains("Cross-Origin-Embedder-Policy: credentialless"));
+    assert!(headers.contains("Content-Type: application/wasm"));
+    assert!(headers.contains("Content-Type: application/octet-stream"));
+}
+
+#[test]
+fn pages_mime_types_and_client_export_features_and_cache_priority() {
+    assert_eq!(
+        content_type_for_file("index.html"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        content_type_for_file("game.js"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        content_type_for_file("snippets/helper.mjs"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        content_type_for_file("game_bg.wasm"),
+        Some("application/wasm")
+    );
+    assert_eq!(
+        content_type_for_file("game.bundle"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        content_type_for_file("THIRD_PARTY_NOTICES.txt"),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(
+        content_type_for_file("manifest.json"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(content_type_for_file("secret.env"), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("shells/client")).unwrap();
+    std::fs::write(
+        root.join("shells/client/Cargo.toml"),
+        "[package]\nname = \"client\"\n[features]\ndefault = [\"client\", \"dev\"]\n",
+    )
+    .unwrap();
+    assert_eq!(detect_client_export_features(root, "client"), "client");
+
+    std::fs::write(
+        root.join("shells/client/Cargo.toml"),
+        "[package]\nname = \"client\"\n[features]\ndefault = [\"client\", \"render-3d\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        detect_client_export_features(root, "client"),
+        "client,render-3d"
+    );
+
+    // Compiled cache takes precedence over raw source asset when building browser ContentFiles.
+    std::fs::create_dir_all(root.join("assets/models")).unwrap();
+    std::fs::create_dir_all(root.join(".mycelium/cache/assets/models")).unwrap();
+    std::fs::write(root.join("assets/models/hero.glb"), b"raw-glb").unwrap();
+    std::fs::write(
+        root.join(".mycelium/cache/assets/models/hero.glb"),
+        b"compiled-glb",
+    )
+    .unwrap();
+    let files = build_content_files(root, &["assets/models/hero.glb".to_string()]);
+    assert_eq!(files.len(), 1);
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(files[0].bytes_base64.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(decoded, b"compiled-glb");
 }
 
 #[test]
@@ -361,6 +445,87 @@ async fn dev_host_attaches_one_server_and_two_clients_and_broadcasts_reloads() {
         }
         assert!(got_files && got_swap);
     }
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn dev_host_sends_browser_content_before_files_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let control_addr = listener.local_addr().unwrap();
+
+    let host = DevHost::new(
+        dir.path().to_path_buf(),
+        EngineConfig::default(),
+        format!("ws://{control_addr}"),
+        "http://127.0.0.1:49996".to_string(),
+    );
+    host.register_external_process("web-1", "web", true);
+    let server_task = tokio::spawn(control::serve(listener, host.clone()));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{control_addr}"))
+        .await
+        .unwrap();
+    let hello = GameMessage::Hello(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        engine_version: ENGINE_VERSION.to_string(),
+        process_id: Some("web-1".to_string()),
+        role: "standalone".to_string(),
+        pid: None,
+        title: "BrowserOrder".to_string(),
+    });
+    ws.send(Message::text(serde_json::to_string(&hello).unwrap()))
+        .await
+        .unwrap();
+    // Drain initial Welcome + initial Content snapshot.
+    let first: HostMessage =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(first, HostMessage::Welcome);
+    let second: HostMessage =
+        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(matches!(second, HostMessage::Content { .. }));
+
+    // Broadcast a live content edit: browser MUST receive `Content` BEFORE `FilesChanged`.
+    host.broadcast_sync_report(&SyncReport {
+        rust: None,
+        content: Some(ContentSyncResult {
+            paths: vec!["world/prefabs/hero.prefab.ron".to_string()],
+            content_files: vec![ContentFile {
+                path: "world/prefabs/hero.prefab.ron".to_string(),
+                bytes_base64: Some("KCk=".to_string()),
+            }],
+        }),
+    });
+
+    let msg1: HostMessage = serde_json::from_str(
+        tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap(),
+    )
+    .unwrap();
+    let msg2: HostMessage = serde_json::from_str(
+        tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(msg1, HostMessage::Content { .. }),
+        "expected HostMessage::Content first, got {msg1:?}"
+    );
+    assert!(
+        matches!(msg2, HostMessage::FilesChanged { .. }),
+        "expected HostMessage::FilesChanged second, got {msg2:?}"
+    );
 
     server_task.abort();
 }

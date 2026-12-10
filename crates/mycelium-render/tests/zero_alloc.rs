@@ -699,3 +699,76 @@ fn steady_state_hud_extraction_text_and_sort_allocate_zero_bytes() {
         "steady-state HUD extraction + TextRenderer::end_frame + DrawList::sort must allocate 0 heap bytes, got {allocs}"
     );
 }
+
+#[test]
+fn steady_state_loading_overlay_formatting_allocates_zero_bytes() {
+    use mycelium_render::{Hud2dCompositor, RenderDevice};
+    use sgl_2d::assets::{Assets, white_texture};
+    use sgl_2d::canvas::DrawList;
+
+    let Ok(gpu) = RenderDevice::new_headless() else {
+        eprintln!("skipping loading overlay zero_alloc test: no wgpu adapter available");
+        return;
+    };
+
+    let mut assets_2d = Assets::new();
+    let white = white_texture(&mut assets_2d);
+    let mut hud = Hud2dCompositor::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &assets_2d,
+        white,
+    );
+    let mut draw_list = DrawList::new();
+
+    // Warm up glyph atlas pages for title, digits, bullet, and pipeline label characters.
+    let labels = [
+        Some("pbr_opaque_forward"),
+        Some("shadow_depth_skinned"),
+        Some("bloom_downsample"),
+        None,
+    ];
+    for step in 0..=20 {
+        hud.build_loading_overlay(
+            &mut assets_2d,
+            white,
+            &gpu.device,
+            &gpu.queue,
+            (1280, 720),
+            1.0,
+            step,
+            20,
+            labels[step % labels.len()],
+            &mut draw_list,
+        );
+        draw_list.sort();
+    }
+    assert!(
+        draw_list.screen.len() >= 10,
+        "expected progress bar track/fill + glyph quads in loading overlay"
+    );
+
+    let allocs = count_allocations(|| {
+        for i in 0..60 {
+            let completed = i % 21;
+            hud.build_loading_overlay(
+                &mut assets_2d,
+                white,
+                &gpu.device,
+                &gpu.queue,
+                (1280, 720),
+                1.0,
+                completed,
+                20,
+                labels[completed % labels.len()],
+                &mut draw_list,
+            );
+            draw_list.sort();
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state Hud2dCompositor::build_loading_overlay must allocate 0 heap bytes, got {allocs}"
+    );
+}

@@ -491,6 +491,12 @@ impl ChunkSceneTable {
         }
     }
 
+    /// Total chunk uploads currently preparing in workers or awaiting main-thread GPU admission.
+    #[must_use]
+    pub fn pending_upload_count(&self) -> usize {
+        self.pending.len().saturating_add(self.in_flight_count())
+    }
+
     #[must_use]
     pub fn resident_count(&self) -> usize {
         self.resident.len()

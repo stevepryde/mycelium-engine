@@ -568,6 +568,81 @@ fn standalone_runtime_boots_from_game_bundle_with_zero_source_files() {
     );
 }
 
+#[test]
+fn bare_ws_url_without_game_ws_suffix_joins_dual_net_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest = RuntimeManifest {
+        title: "BareWsConnect".into(),
+        chunk_size: 32,
+        tick_hz: 60,
+        sim_radius: 1,
+        render_radius: 1,
+        world_seed: 69,
+        ..RuntimeManifest::default()
+    };
+
+    let mut server_rt = EngineRuntime::with_manifest(
+        logic_vtable(),
+        SimRole::Server,
+        tmp.path().to_path_buf(),
+        manifest.clone(),
+    )
+    .unwrap();
+    let (_udp_addr, ws_addr) = server_rt
+        .bind_dual_net_server(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            [0x69; 32],
+        )
+        .unwrap();
+
+    let mut client_rt = EngineRuntime::with_manifest(
+        logic_vtable(),
+        SimRole::Client,
+        tmp.path().to_path_buf(),
+        manifest,
+    )
+    .unwrap();
+    // Intentionally omit `/game/ws` suffix to verify `normalize_ws_url_for_protocol` appends it (`NET-2`).
+    client_rt
+        .connect_net_client(&format!("ws://{ws_addr}"), "web-sim")
+        .unwrap();
+
+    for _ in 0..80 {
+        let _ = server_rt.step_once();
+        let _ = client_rt.step_once();
+        if client_rt
+            .net_client
+            .as_ref()
+            .is_some_and(NetClient::is_joined)
+            && client_rt
+                .net_client
+                .as_ref()
+                .and_then(NetClient::avatar_entity)
+                .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    assert!(
+        client_rt
+            .net_client
+            .as_ref()
+            .is_some_and(NetClient::is_joined),
+        "bare ws://host:port client must join bind_dual_net_server via normalized /game/ws"
+    );
+    assert!(
+        client_rt
+            .net_client
+            .as_ref()
+            .and_then(NetClient::avatar_entity)
+            .is_some(),
+        "joined WebSocket client must receive its replicated avatar entity"
+    );
+}
+
 fn collect_all_entities(world: &mycelium_ecs::World) -> Vec<(EntityId, mycelium_ecs::EntitySlot)> {
     let mut out = Vec::new();
     world.entities().collect_live_sorted(&mut out);

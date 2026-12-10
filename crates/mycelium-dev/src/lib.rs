@@ -46,8 +46,8 @@ pub use assets::{
 pub use bundle::{BUNDLE_FILENAME, BundleEntry, BundleManifest, BundleReader, pack_bundle};
 pub use compiler::{BuildStatusSnapshot, Compiler, SyncOutcome, parse_rustc_json_diagnostics};
 pub use export::{
-    ExportReport, ExportTarget, NOTICES_FILENAME, export_target, generate_third_party_notices,
-    generate_third_party_notices_for_target,
+    ExportReport, ExportTarget, NOTICES_FILENAME, WEB_HEADERS_FILENAME, export_target,
+    generate_third_party_notices, generate_third_party_notices_for_target,
 };
 pub use host::DevHost;
 pub use wgsl_check::validate_wgsl_shaders_dir;

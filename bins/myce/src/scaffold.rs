@@ -99,7 +99,7 @@ inherits = "release"
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
-strip = "debuginfo"
+strip = "symbols"
 "#
     );
     write_file(&dir.join("Cargo.toml"), &root_cargo)?;

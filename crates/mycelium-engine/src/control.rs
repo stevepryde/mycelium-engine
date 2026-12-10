@@ -6,10 +6,12 @@
 //! cease and `mycelium-dev`'s watchdog samples and respawns the process.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use mycelium_protocol::{
-    ENGINE_VERSION, GameMessage, Hello, HostMessage, PROTOCOL_VERSION, Severity, WireDiagnostic,
+    ContentFile, ENGINE_VERSION, GameMessage, Hello, HostMessage, PROTOCOL_VERSION, Severity,
+    WireDiagnostic,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use mycelium_protocol::{ENV_CONTROL_URL, ENV_PROCESS_ID};
@@ -226,35 +228,49 @@ fn parse_wasm_query(search: &str) -> (Option<String>, Option<String>) {
 }
 
 impl EngineRuntime {
+    /// Decode a `HostMessage::Content` batch into `self.virtual_files` and queue virtual asset
+    /// updates for `RenderBridge::assets`, returning any base64 decode diagnostics.
+    pub fn apply_dev_content_files(&mut self, files: Vec<ContentFile>) -> Vec<WireDiagnostic> {
+        use base64::Engine as _;
+        let mut diagnostics = Vec::new();
+        for file in files {
+            if let Some(b64) = file.bytes_base64 {
+                match base64::engine::general_purpose::STANDARD.decode(&b64) {
+                    Ok(bytes) => {
+                        let arc: Arc<[u8]> = Arc::from(bytes);
+                        self.virtual_files
+                            .insert(file.path.clone(), Arc::clone(&arc));
+                        self.pending_virtual_assets.push((file.path, Some(arc)));
+                    }
+                    Err(err) => {
+                        diagnostics.push(WireDiagnostic {
+                            severity: Severity::Error,
+                            message: format!(
+                                "failed decoding HostMessage::Content `{}`: {err}",
+                                file.path
+                            ),
+                            file: Some(file.path),
+                            line: None,
+                            column: None,
+                        });
+                    }
+                }
+            } else {
+                self.virtual_files.remove(&file.path);
+                self.pending_virtual_assets.push((file.path, None));
+            }
+        }
+        diagnostics
+    }
+
     /// Process all pending control-channel messages on the simulation thread (`DEV-2`, `HOT-2`, `HOT-5`).
     pub fn poll_control(&mut self, client: &ControlClient) -> ControlDirective {
         while let Some(msg) = client.try_recv() {
             match msg {
                 HostMessage::Welcome => {}
                 HostMessage::Content { files } => {
-                    use base64::Engine as _;
-                    for file in files {
-                        if let Some(b64) = file.bytes_base64 {
-                            match base64::engine::general_purpose::STANDARD.decode(&b64) {
-                                Ok(bytes) => {
-                                    self.pending_virtual_assets.push((file.path, Some(bytes)));
-                                }
-                                Err(err) => {
-                                    client.send(GameMessage::Diagnostic(WireDiagnostic {
-                                        severity: Severity::Error,
-                                        message: format!(
-                                            "failed decoding HostMessage::Content `{}`: {err}",
-                                            file.path
-                                        ),
-                                        file: Some(file.path),
-                                        line: None,
-                                        column: None,
-                                    }));
-                                }
-                            }
-                        } else {
-                            self.pending_virtual_assets.push((file.path, None));
-                        }
+                    for diag in self.apply_dev_content_files(files) {
+                        client.send(GameMessage::Diagnostic(diag));
                     }
                 }
                 HostMessage::FilesChanged { paths } => {
@@ -309,5 +325,119 @@ impl EngineRuntime {
             }
         }
         ControlDirective::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use mycelium_api::prelude::*;
+    use mycelium_protocol::ContentFile;
+
+    use crate::runtime::{EngineRuntime, RuntimeManifest};
+
+    export_game!(
+        components: [],
+        events: [],
+        tuners: [],
+        systems: [],
+        procgen: [],
+        probes: [],
+    );
+
+    #[test]
+    fn dev_content_message_updates_virtual_files_and_reloads_ron_without_disk() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let vtable = logic_vtable();
+        let mut rt = EngineRuntime::with_manifest(
+            vtable,
+            SimRole::Standalone,
+            empty_dir.path().to_path_buf(),
+            RuntimeManifest::default(),
+        )
+        .expect("runtime");
+
+        let prefab_ron = r#"(
+    slug: "virtual_crate",
+    components: {},
+)"#;
+        let region_ron = r#"(
+    slug: "virtual_yard",
+    stamps: [
+        (
+            key: "pad",
+            priority: 1,
+            shape: Box3d(center: (8.0, 0.0, 8.0), half_extents: (4.0, 2.0, 4.0)),
+            op: Flatten(target_y: 1.5, falloff: 1.0),
+        ),
+    ],
+)"#;
+        let engine_ron = r#"(
+    title: "VirtualBrowserDev",
+    chunk_size: 32,
+    tick_hz: 60,
+    sim_radius: 1,
+    render_radius: 2,
+    world_seed: 99,
+)"#;
+        let wgsl = "fn material_surface(s: MaterialSurface) -> MaterialSurface { return s; }";
+
+        let encode = |s: &str| Some(base64::engine::general_purpose::STANDARD.encode(s.as_bytes()));
+        let diags = rt.apply_dev_content_files(vec![
+            ContentFile {
+                path: "world/prefabs/crate.prefab.ron".to_string(),
+                bytes_base64: encode(prefab_ron),
+            },
+            ContentFile {
+                path: "world/regions/yard.region.ron".to_string(),
+                bytes_base64: encode(region_ron),
+            },
+            ContentFile {
+                path: "engine.ron".to_string(),
+                bytes_base64: encode(engine_ron),
+            },
+            ContentFile {
+                path: "shaders/custom.wgsl".to_string(),
+                bytes_base64: encode(wgsl),
+            },
+        ]);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert_eq!(rt.virtual_files.len(), 4);
+        assert_eq!(rt.pending_virtual_assets.len(), 4);
+
+        let before_gen = rt.input_config_generation;
+        let errs = rt.reload_changed_files(&[
+            "world/prefabs/crate.prefab.ron".to_string(),
+            "world/regions/yard.region.ron".to_string(),
+            "engine.ron".to_string(),
+            "shaders/custom.wgsl".to_string(),
+        ]);
+        assert!(errs.is_empty(), "virtual reload failed: {errs:?}");
+        assert!(rt.world_manager.prefabs.get("virtual_crate").is_some());
+        assert!(rt.streaming_enabled);
+        assert_eq!(rt.manifest.title, "VirtualBrowserDev");
+        assert_eq!(rt.input_config_generation, before_gen + 1);
+        assert_eq!(rt.dirty_shaders, vec!["shaders/custom.wgsl".to_string()]);
+        assert_eq!(
+            rt.collect_initial_shader_paths(),
+            vec!["shaders/custom.wgsl".to_string()]
+        );
+        assert_eq!(
+            rt.read_project_text("shaders/custom.wgsl").as_deref(),
+            Some(wgsl)
+        );
+
+        #[cfg(feature = "client")]
+        {
+            let mut assets = mycelium_render::AssetSource::new();
+            for (path, maybe_bytes) in rt.pending_virtual_assets.drain(..) {
+                if let Some(bytes) = maybe_bytes {
+                    assets.insert_virtual(&path, bytes);
+                }
+            }
+            assert!(assets.exists_path("shaders/custom.wgsl"));
+            let id = assets.register_path("shaders/custom.wgsl");
+            assert_eq!(assets.load_utf8(id).unwrap(), wgsl);
+        }
     }
 }

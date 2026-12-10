@@ -62,7 +62,10 @@ pub use clip_recorder::{ClipCaptureReport, encode_clip_artifacts};
 pub use decal_atlas::{DecalAtlasRegistry, DecalSamplingMask};
 #[cfg(feature = "render-3d")]
 pub use deform::{DeformationDirtyTracker, LayerPlaybackCursor, PoseAnimator};
-pub use device::{RenderDevice, device_descriptor, new_instance, select_non_srgb_surface_format};
+pub use device::{
+    RenderDevice, device_descriptor, new_instance, resolve_window_physical_size,
+    select_non_srgb_surface_format,
+};
 #[cfg(feature = "render-3d")]
 pub use extract::SceneExtractor;
 #[cfg(feature = "render-3d")]
@@ -92,8 +95,9 @@ pub use primitives::BuiltinPrimitiveModels;
 pub use shaders::compile_scene_pipelines_slice;
 #[cfg(feature = "render-3d")]
 pub use shaders::{
-    CompileStats, PipelinePrecompiler, PrecompileMode, PrecompileProgress, ShaderCompileDiagnostic,
-    ShaderRegistry,
+    CompileStats, DEFAULT_WASM_COMPILE_JOBS_PER_FRAME, MAX_WASM_COMPILE_JOBS_PER_FRAME,
+    MIN_WASM_COMPILE_JOBS_PER_FRAME, PipelinePrecompiler, PrecompileMode, PrecompileProgress,
+    ShaderCompileDiagnostic, ShaderRegistry,
 };
 #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
 pub use shaders::{CompileWorkerPool, compile_scene_pipelines};

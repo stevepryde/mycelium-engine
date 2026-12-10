@@ -217,15 +217,45 @@ pub enum PrecompileMode {
     BackgroundWarm,
 }
 
+/// Minimum WebGPU pipeline compile jobs executed per browser frame (`D-25`, `REN-8`).
+pub const MIN_WASM_COMPILE_JOBS_PER_FRAME: usize = 4;
+/// Default WebGPU pipeline compile jobs executed per browser frame (`D-25`, `REN-8`).
+pub const DEFAULT_WASM_COMPILE_JOBS_PER_FRAME: usize = 8;
+/// Maximum WebGPU pipeline compile jobs executed per browser frame (`D-25`, `REN-8`).
+pub const MAX_WASM_COMPILE_JOBS_PER_FRAME: usize = 16;
+
 /// Live precompilation progress surfaced via `RenderStatus` (`REN-8`).
 #[derive(Clone, Debug, Default)]
 pub struct PrecompileProgress {
     pub active: bool,
     pub mode: Option<PrecompileMode>,
     pub jobs_dispatched: usize,
+    pub total_jobs_seen: usize,
     pub pending: usize,
     pub last_label: Option<String>,
     pub errors: Vec<CompileError>,
+}
+
+impl PrecompileProgress {
+    /// Number of compile jobs completed so far in the current pass.
+    #[must_use]
+    pub fn completed_jobs(&self) -> usize {
+        self.total_jobs_seen.saturating_sub(self.pending)
+    }
+
+    /// Monotonic completion ratio in `[0.0, 1.0]` for loading progress bars.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        if self.total_jobs_seen == 0 {
+            if self.active && self.pending > 0 {
+                0.0
+            } else {
+                1.0
+            }
+        } else {
+            (self.completed_jobs() as f32 / self.total_jobs_seen as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// Persistent native background worker pool executing `sgl_3d::CompileJob`s without per-frame
@@ -363,16 +393,30 @@ impl PipelinePrecompiler {
             workers: CompileWorkerPool::new(),
             #[cfg(target_arch = "wasm32")]
             wasm_queue: VecDeque::new(),
-            wasm_jobs_per_frame: 8,
+            wasm_jobs_per_frame: DEFAULT_WASM_COMPILE_JOBS_PER_FRAME,
             scratch: None,
             progress: PrecompileProgress::default(),
         }
+    }
+
+    /// Configure the per-frame `wasm32` compile job budget, clamped to `4..=16` (`D-25`).
+    pub fn set_wasm_jobs_per_frame(&mut self, jobs: usize) {
+        self.wasm_jobs_per_frame = jobs.clamp(
+            MIN_WASM_COMPILE_JOBS_PER_FRAME,
+            MAX_WASM_COMPILE_JOBS_PER_FRAME,
+        );
     }
 
     /// Schedule incremental precompilation in `mode`.
     pub fn request(&mut self, mode: PrecompileMode) {
         if self.progress.active && self.progress.mode == Some(PrecompileMode::LoadingGate) {
             return;
+        }
+        if !self.progress.active || mode == PrecompileMode::LoadingGate {
+            self.progress.jobs_dispatched = 0;
+            self.progress.total_jobs_seen = 0;
+            self.progress.pending = 0;
+            self.progress.last_label = None;
         }
         self.progress.active = true;
         self.progress.mode = Some(mode);
@@ -495,7 +539,10 @@ impl PipelinePrecompiler {
     ) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
-            let budget = self.wasm_jobs_per_frame.clamp(1, 32);
+            let budget = self.wasm_jobs_per_frame.clamp(
+                MIN_WASM_COMPILE_JOBS_PER_FRAME,
+                MAX_WASM_COMPILE_JOBS_PER_FRAME,
+            );
             let mut ran = 0usize;
             while ran < budget {
                 let Some(job) = self.wasm_queue.pop_front() else {
@@ -506,29 +553,14 @@ impl PipelinePrecompiler {
                 self.progress.jobs_dispatched += 1;
                 ran += 1;
             }
-            if !self.wasm_queue.is_empty() {
-                self.progress.pending = self.wasm_queue.len();
-                return false;
-            }
-        }
 
-        let compilation = renderer.compile(device, queue, scene, views);
-        self.progress.errors.extend(compilation.errors);
+            // `sgl_3d::Renderer::compile` is O(1) while `outstanding > 0` (returns `jobs: []`,
+            // `pending: outstanding`, plus any completed shader compile errors). When `wasm_queue`
+            // is empty and `outstanding == 0`, it discovers the next wave of jobs.
+            let compilation = renderer.compile(device, queue, scene, views);
+            self.progress.total_jobs_seen += compilation.jobs.len();
+            self.progress.errors.extend(compilation.errors);
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            for job in compilation.jobs {
-                self.progress.last_label = Some(job.label().to_owned());
-                self.workers.submit(job);
-                self.progress.jobs_dispatched += 1;
-            }
-            self.progress.pending = compilation.pending;
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let budget = self.wasm_jobs_per_frame.clamp(1, 32);
-            let mut ran = 0usize;
             for job in compilation.jobs {
                 if ran < budget {
                     self.progress.last_label = Some(job.label().to_owned());
@@ -539,7 +571,39 @@ impl PipelinePrecompiler {
                     self.wasm_queue.push_back(job);
                 }
             }
-            self.progress.pending = compilation.pending.max(self.wasm_queue.len());
+
+            // Every `CompileJob` created by `renderer.compile` already incremented `sgl-3d`'s
+            // internal `outstanding` counter; after running `ran` jobs on `wasm32` (some async,
+            // some immediate), `compilation.pending.max(self.wasm_queue.len())` upper-bounds
+            // remaining work, and when `wasm_queue` drains, one follow-up `renderer.compile`
+            // confirms `pending == 0` (queuing any newly discovered wave for the next frame).
+            self.progress.pending = if !self.wasm_queue.is_empty() {
+                compilation.pending.max(self.wasm_queue.len())
+            } else if ran > 0 {
+                let follow_up = renderer.compile(device, queue, scene, views);
+                self.progress.total_jobs_seen += follow_up.jobs.len();
+                self.progress.errors.extend(follow_up.errors);
+                for job in follow_up.jobs {
+                    self.wasm_queue.push_back(job);
+                }
+                follow_up.pending.max(self.wasm_queue.len())
+            } else {
+                compilation.pending
+            };
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let compilation = renderer.compile(device, queue, scene, views);
+            self.progress.total_jobs_seen += compilation.jobs.len();
+            self.progress.errors.extend(compilation.errors);
+
+            for job in compilation.jobs {
+                self.progress.last_label = Some(job.label().to_owned());
+                self.workers.submit(job);
+                self.progress.jobs_dispatched += 1;
+            }
+            self.progress.pending = compilation.pending;
         }
 
         if self.progress.pending == 0 {
@@ -587,6 +651,7 @@ impl PipelinePrecompiler {
             }
 
             let job_count = compilation.jobs.len();
+            self.progress.total_jobs_seen += job_count;
             stats.jobs_run += job_count;
             for job in compilation.jobs {
                 self.progress.last_label = Some(job.label().to_owned());
@@ -633,7 +698,10 @@ pub fn compile_scene_pipelines_slice(
     let compilation = renderer.compile(device, queue, scene, views);
     stats.errors = compilation.errors;
     stats.ready = compilation.pending == 0;
-    let limit = max_jobs_per_slice.clamp(1, 32);
+    let limit = max_jobs_per_slice.clamp(
+        MIN_WASM_COMPILE_JOBS_PER_FRAME,
+        MAX_WASM_COMPILE_JOBS_PER_FRAME,
+    );
     for (idx, job) in compilation.jobs.into_iter().enumerate() {
         if idx < limit {
             job.run();
@@ -643,4 +711,48 @@ pub fn compile_scene_pipelines_slice(
         }
     }
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_compile_budget_clamps_to_4_through_16_and_progress_is_monotonic() {
+        let mut pre = PipelinePrecompiler::new();
+        assert_eq!(pre.wasm_jobs_per_frame, DEFAULT_WASM_COMPILE_JOBS_PER_FRAME);
+
+        pre.set_wasm_jobs_per_frame(0);
+        assert_eq!(pre.wasm_jobs_per_frame, MIN_WASM_COMPILE_JOBS_PER_FRAME);
+        pre.set_wasm_jobs_per_frame(1);
+        assert_eq!(pre.wasm_jobs_per_frame, 4);
+        pre.set_wasm_jobs_per_frame(8);
+        assert_eq!(pre.wasm_jobs_per_frame, 8);
+        pre.set_wasm_jobs_per_frame(64);
+        assert_eq!(pre.wasm_jobs_per_frame, MAX_WASM_COMPILE_JOBS_PER_FRAME);
+
+        pre.request(PrecompileMode::LoadingGate);
+        assert!(pre.is_loading_gate_active());
+        assert_eq!(pre.progress().total_jobs_seen, 0);
+
+        let mut progress = PrecompileProgress {
+            active: true,
+            mode: Some(PrecompileMode::LoadingGate),
+            jobs_dispatched: 0,
+            total_jobs_seen: 20,
+            pending: 20,
+            last_label: Some("pbr_opaque".to_string()),
+            errors: Vec::new(),
+        };
+        assert_eq!(progress.completed_jobs(), 0);
+        assert!((progress.fraction() - 0.0).abs() < 1e-6);
+
+        progress.pending = 12;
+        assert_eq!(progress.completed_jobs(), 8);
+        assert!((progress.fraction() - 0.4).abs() < 1e-6);
+
+        progress.pending = 0;
+        assert_eq!(progress.completed_jobs(), 20);
+        assert!((progress.fraction() - 1.0).abs() < 1e-6);
+    }
 }

@@ -1,7 +1,7 @@
 //! Core `EngineRuntime`, dual-linkage `LogicHolder`, `WorldManager` + `SimRunner` orchestration,
 //! and live `.ron` / `.wgsl` / `cdylib` hot-reload (`HOT-1`..`HOT-4`, `WORLD-1`..`WORLD-5`, `PG-1`..`PG-4`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -181,8 +181,14 @@ pub struct EngineRuntime {
     pub net_client: Option<mycelium_sim::NetClient>,
     pub net_now_ms: u64,
     anchor_scratch: Vec<ChunkCoord>,
+    #[cfg(all(feature = "client", feature = "render-3d"))]
+    resident_chunks_scratch: Vec<ChunkCoord>,
+    #[cfg(all(feature = "client", feature = "render-3d"))]
+    stale_chunks_scratch: Vec<ChunkCoord>,
     #[cfg(feature = "dev")]
-    pub pending_virtual_assets: Vec<(String, Option<Vec<u8>>)>,
+    pub virtual_files: BTreeMap<String, Arc<[u8]>>,
+    #[cfg(feature = "dev")]
+    pub pending_virtual_assets: Vec<(String, Option<Arc<[u8]>>)>,
     #[cfg(feature = "dev")]
     pub forks: BTreeMap<String, World>,
     #[cfg(feature = "dev")]
@@ -235,6 +241,26 @@ impl EngineRuntime {
         manifest: RuntimeManifest,
         bundle_bytes: Option<Vec<u8>>,
     ) -> Result<Self, String> {
+        Self::with_manifest_and_bundle_and_virtual(
+            vtable,
+            role,
+            project_root,
+            manifest,
+            bundle_bytes,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Construct a new `EngineRuntime` with an explicit `RuntimeManifest`, optional `game.bundle`
+    /// bytes, and initial dev-host virtual files (`PROJ-6`, `ARCH-10`).
+    pub fn with_manifest_and_bundle_and_virtual(
+        vtable: &'static LogicVTable,
+        role: SimRole,
+        project_root: PathBuf,
+        manifest: RuntimeManifest,
+        bundle_bytes: Option<Vec<u8>>,
+        initial_virtual_files: BTreeMap<String, Arc<[u8]>>,
+    ) -> Result<Self, String> {
         let tick_hz = manifest.tick_hz.max(1);
         let chunk_size = (manifest.chunk_size.max(8)) as f32;
         let mut world = World::new(manifest.world_seed, tick_hz, role);
@@ -254,23 +280,30 @@ impl EngineRuntime {
             .as_ref()
             .and_then(|arc| mycelium_schema::BundleReader::from_arc(Arc::clone(arc)).ok());
         let (has_world_content, content_manifest_hash) =
-            crate::net_bundle::load_world_content_and_hash(
+            crate::net_bundle::load_world_content_and_hash_with_virtual(
                 &project_root,
                 bundle_arc.as_deref(),
+                &initial_virtual_files,
                 &mut world_manager,
             )?;
         let streaming_enabled = !vtable.procgen_stages.is_empty() || has_world_content;
 
-        let clock = if role == SimRole::Server {
-            FixedClock::with_catch_up(
+        let clock = match role {
+            SimRole::Server => FixedClock::with_catch_up(
                 tick_hz as f32,
                 CatchUp {
                     max_steps_per_frame: 8,
                     max_debt_steps: 16,
                 },
-            )
-        } else {
-            FixedClock::with_hz(tick_hz as f32)
+            ),
+            SimRole::Client => FixedClock::with_catch_up(
+                tick_hz as f32,
+                CatchUp {
+                    max_steps_per_frame: 4,
+                    max_debt_steps: 8,
+                },
+            ),
+            SimRole::Standalone => FixedClock::with_hz(tick_hz as f32),
         };
         let sim = SimRunner::with_clock(clock);
 
@@ -278,6 +311,9 @@ impl EngineRuntime {
         if cfg!(feature = "dev") {
             rewind.record_keyframe(world.snapshot());
         }
+
+        #[cfg(not(feature = "dev"))]
+        let _ = initial_virtual_files;
 
         Ok(Self {
             manifest,
@@ -302,6 +338,12 @@ impl EngineRuntime {
             net_client: None,
             net_now_ms: 0,
             anchor_scratch: Vec::new(),
+            #[cfg(all(feature = "client", feature = "render-3d"))]
+            resident_chunks_scratch: Vec::new(),
+            #[cfg(all(feature = "client", feature = "render-3d"))]
+            stale_chunks_scratch: Vec::new(),
+            #[cfg(feature = "dev")]
+            virtual_files: initial_virtual_files,
             #[cfg(feature = "dev")]
             pending_virtual_assets: Vec::new(),
             #[cfg(feature = "dev")]
@@ -584,14 +626,39 @@ impl EngineRuntime {
         Ok(report)
     }
 
-    /// Reload changed `.prefab.ron`, `.region.ron`, and `.wgsl` files on disk (`WORLD-4`, `PG-4`, `REN-9`).
+    /// Pump completed background / `wasm32` chunk generation jobs without advancing gameplay ticks
+    /// (used while waiting for initial anchor chunks behind a startup loading gate).
+    pub fn pump_streaming_without_tick(&mut self) {
+        if self.streaming_enabled {
+            self.world_manager.pump_completed_jobs(&mut self.world);
+        }
+    }
+
+    /// Drain inbound `NetClient` handshake/AOI packets without stepping gameplay simulation ticks
+    /// so browser WebSocket joins complete concurrently with startup shader compilation.
+    pub fn poll_net_during_loading(&mut self, dt_seconds: f32) {
+        let delta_ms = (dt_seconds.max(0.0) * 1000.0).round() as u64;
+        self.net_now_ms = self.net_now_ms.saturating_add(delta_ms.max(1));
+        if let Some(mut client) = self.net_client.take() {
+            client.poll_handshake_and_flush(
+                self.net_now_ms,
+                &mut self.sim,
+                &mut self.world,
+                &self.world_manager,
+                &self.world_manager,
+            );
+            self.net_client = Some(client);
+        }
+    }
+
+    /// Reload changed `.prefab.ron`, `.region.ron`, `engine.ron`, `.wgsl`, and hot-reloadable asset
+    /// files from virtual overrides, loose disk, or `game.bundle` (`WORLD-4`, `PG-4`, `REN-9`).
     pub fn reload_changed_files(&mut self, paths: &[String]) -> Vec<String> {
         let mut errors = Vec::new();
         for rel in paths {
-            let full = self.project_root.join(rel);
             if rel.ends_with(".prefab.ron") {
-                match std::fs::read_to_string(&full) {
-                    Ok(text) => {
+                match self.read_project_text(rel) {
+                    Some(text) => {
                         if let Err(e) = self.world_manager.prefabs.reload_prefab_ron(
                             rel,
                             &text,
@@ -601,21 +668,21 @@ impl EngineRuntime {
                             errors.push(e.to_string());
                         }
                     }
-                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                    None => errors.push(format!("reading {rel}: file not found")),
                 }
             } else if rel.ends_with(".region.ron") {
-                match std::fs::read_to_string(&full) {
-                    Ok(text) => match self.world_manager.reload_region_ron(rel, &text) {
+                match self.read_project_text(rel) {
+                    Some(text) => match self.world_manager.reload_region_ron(rel, &text) {
                         Ok(_) => self.streaming_enabled = true,
                         Err(e) => errors.push(e.to_string()),
                     },
-                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                    None => errors.push(format!("reading {rel}: file not found")),
                 }
             } else if rel.ends_with(".wgsl") {
                 self.dirty_shaders.push(rel.clone());
             } else if rel == "engine.ron" || rel.ends_with("/engine.ron") {
-                match std::fs::read_to_string(&full) {
-                    Ok(text) => match ron::from_str::<RuntimeManifest>(&text) {
+                match self.read_project_text(rel) {
+                    Some(text) => match ron::from_str::<RuntimeManifest>(&text) {
                         Ok(new_manifest) => {
                             if let Err(e) = validate_action_bindings(&new_manifest.actions) {
                                 errors.push(format!("engine.ron: {e}"));
@@ -627,7 +694,7 @@ impl EngineRuntime {
                         }
                         Err(e) => errors.push(format!("parsing {rel}: {e}")),
                     },
-                    Err(e) => errors.push(format!("reading {rel}: {e}")),
+                    None => errors.push(format!("reading {rel}: file not found")),
                 }
             } else if is_hot_reloadable_asset(rel) {
                 self.dirty_assets.push(rel.clone());
@@ -636,12 +703,80 @@ impl EngineRuntime {
         errors
     }
 
-    /// Bind this runtime's project root and shared zero-copy `game.bundle` onto `bridge.assets` (`PROJ-6`).
+    /// Enumerate initial `shaders/**/*.wgsl` paths across virtual dev overrides, `game.bundle`,
+    /// and loose disk `shaders/` so startup `LoadingGate` precompiles custom shaders (`REN-9`).
+    #[must_use]
+    pub fn collect_initial_shader_paths(&self) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        #[cfg(feature = "dev")]
+        for key in self.virtual_files.keys() {
+            if key.starts_with("shaders/") && key.ends_with(".wgsl") {
+                paths.insert(key.clone());
+            }
+        }
+        if let Some(ref reader) = self.bundle_reader {
+            for entry in reader.entries() {
+                if entry.path.starts_with("shaders/") && entry.path.ends_with(".wgsl") {
+                    paths.insert(entry.path.clone());
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        collect_loose_wgsl(
+            &self.project_root,
+            &self.project_root.join("shaders"),
+            &mut paths,
+        );
+        paths.into_iter().collect()
+    }
+
+    /// Bind this runtime's project root, shared zero-copy `game.bundle`, dev virtual files,
+    /// and initial custom WGSL shaders onto `bridge` (`PROJ-6`, `REN-9`).
     #[cfg(feature = "client")]
-    pub fn configure_render_bridge(&self, bridge: &mut mycelium_render::RenderBridge) {
+    pub fn configure_render_bridge(&mut self, bridge: &mut mycelium_render::RenderBridge) {
         bridge.assets.set_project_root(&self.project_root);
         if let Some(ref reader) = self.bundle_reader {
             bridge.assets.set_bundle(reader.clone());
+        }
+        #[cfg(feature = "dev")]
+        {
+            for (path, bytes) in &self.virtual_files {
+                bridge.assets.insert_virtual(path, Arc::clone(bytes));
+            }
+            for (path, maybe_bytes) in self.pending_virtual_assets.drain(..) {
+                if let Some(bytes) = maybe_bytes {
+                    bridge.assets.insert_virtual(&path, bytes);
+                } else {
+                    bridge.assets.remove_virtual(&path);
+                }
+            }
+        }
+        #[cfg(feature = "render-3d")]
+        for rel in self.collect_initial_shader_paths() {
+            let asset = bridge.assets.register_path(&rel);
+            let wgsl = bridge
+                .assets
+                .load_utf8(asset)
+                .ok()
+                .or_else(|| self.read_project_text(&rel));
+            if let Some(wgsl) = wgsl {
+                if wgsl.contains("fn hdr_effect") {
+                    let _ = bridge.shaders.register_or_reload_hdr_effect(
+                        &mut bridge.scene,
+                        asset,
+                        &rel,
+                        &wgsl,
+                    );
+                } else {
+                    let _ = bridge.shaders.register_or_reload_surface_shader(
+                        &mut bridge.scene,
+                        &bridge.device.queue,
+                        asset,
+                        &rel,
+                        &wgsl,
+                    );
+                }
+            }
         }
     }
 
@@ -650,7 +785,7 @@ impl EngineRuntime {
     pub fn sync_dirty_assets_to_bridge(&mut self, bridge: &mut mycelium_render::RenderBridge) {
         #[cfg(feature = "dev")]
         if !self.pending_virtual_assets.is_empty() {
-            for (path, maybe_bytes) in std::mem::take(&mut self.pending_virtual_assets) {
+            for (path, maybe_bytes) in self.pending_virtual_assets.drain(..) {
                 if let Some(bytes) = maybe_bytes {
                     bridge.assets.insert_virtual(&path, bytes);
                 } else {
@@ -659,13 +794,13 @@ impl EngineRuntime {
             }
         }
         if !self.dirty_assets.is_empty() {
-            let changed = std::mem::take(&mut self.dirty_assets);
-            bridge.assets.notify_paths_changed(&changed);
+            bridge.assets.notify_paths_changed(&self.dirty_assets);
+            self.dirty_assets.clear();
         }
     }
 
     /// Queue newly generated chunk visual meshes, forward hot-reloaded assets/shaders, and evict
-    /// unloaded chunks on `RenderBridge` (`REN-4`, `REN-8`, `REN-9`).
+    /// unloaded chunks on `RenderBridge` with zero steady-state allocations (`ARCH-4`, `REN-4`, `REN-8`, `REN-9`).
     #[cfg(all(feature = "client", feature = "render-3d"))]
     pub fn sync_chunks_to_render_bridge(
         &mut self,
@@ -674,35 +809,49 @@ impl EngineRuntime {
         self.sync_dirty_assets_to_bridge(bridge);
         bridge.sync_assets_and_dirty(&self.world);
 
-        for rel in std::mem::take(&mut self.dirty_shaders) {
-            let asset = bridge.assets.register_path(&rel);
-            let wgsl = bridge
-                .assets
-                .load_utf8(asset)
-                .ok()
-                .or_else(|| self.read_project_text(&rel));
-            if let Some(wgsl) = wgsl
-                && bridge
-                    .shaders
-                    .register_or_reload_surface_shader(
-                        &mut bridge.scene,
-                        &bridge.device.queue,
-                        asset,
-                        &rel,
-                        &wgsl,
-                    )
-                    .is_ok()
-            {
-                bridge
-                    .precompiler
-                    .request(mycelium_render::PrecompileMode::BackgroundWarm);
+        if !self.dirty_shaders.is_empty() {
+            let mut dirty = std::mem::take(&mut self.dirty_shaders);
+            for rel in dirty.drain(..) {
+                let asset = bridge.assets.register_path(&rel);
+                let wgsl = bridge
+                    .assets
+                    .load_utf8(asset)
+                    .ok()
+                    .or_else(|| self.read_project_text(&rel));
+                if let Some(wgsl) = wgsl {
+                    let ok = if wgsl.contains("fn hdr_effect") {
+                        bridge
+                            .shaders
+                            .register_or_reload_hdr_effect(&mut bridge.scene, asset, &rel, &wgsl)
+                            .is_ok()
+                    } else {
+                        bridge
+                            .shaders
+                            .register_or_reload_surface_shader(
+                                &mut bridge.scene,
+                                &bridge.device.queue,
+                                asset,
+                                &rel,
+                                &wgsl,
+                            )
+                            .is_ok()
+                    };
+                    if ok {
+                        bridge
+                            .precompiler
+                            .request(mycelium_render::PrecompileMode::BackgroundWarm);
+                    }
+                }
             }
+            self.dirty_shaders = dirty;
         }
 
-        let resident = self.world_manager.resident_chunks();
+        self.world_manager
+            .collect_resident_chunks_into(&mut self.resident_chunks_scratch);
         let default_mat = bridge.chunks.default_material();
         let ray_data = bridge.scene.ray_data();
-        for &chunk in &resident {
+        for idx in 0..self.resident_chunks_scratch.len() {
+            let chunk = self.resident_chunks_scratch[idx];
             let Some(meshes) = self.world_manager.chunk_visuals(chunk) else {
                 continue;
             };
@@ -743,13 +892,14 @@ impl EngineRuntime {
             }
         }
 
-        let stale: Vec<ChunkCoord> = self
-            .synced_chunk_visuals
-            .keys()
-            .copied()
-            .filter(|c| !resident.contains(c))
-            .collect();
-        for chunk in stale {
+        self.stale_chunks_scratch.clear();
+        for &chunk in self.synced_chunk_visuals.keys() {
+            if self.world_manager.chunk_state(chunk) != mycelium_world::ChunkState::Resident {
+                self.stale_chunks_scratch.push(chunk);
+            }
+        }
+        for idx in 0..self.stale_chunks_scratch.len() {
+            let chunk = self.stale_chunks_scratch[idx];
             self.synced_chunk_visuals.remove(&chunk);
             let _ = bridge.chunks.evict_chunk(&mut bridge.scene, chunk);
         }
@@ -796,6 +946,33 @@ impl EngineRuntime {
                 rule_tag: rule_tag.clone(),
                 instance_seed: *instance_seed,
             },
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_loose_wgsl(project_root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_loose_wgsl(project_root, &path, out);
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".wgsl"))
+        {
+            let rel = path
+                .strip_prefix(project_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.insert(rel);
         }
     }
 }

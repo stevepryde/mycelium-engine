@@ -157,7 +157,8 @@ impl RenderBridge {
         vsync: bool,
         chunk_size: f32,
     ) -> Result<Self, String> {
-        let device_scale = window.scale_factor() as f32;
+        let (_, _, device_scale) =
+            crate::device::resolve_window_physical_size(&window, (1280, 720));
         let (device, surface, config, capabilities) =
             RenderDevice::new_for_surface_async(window, vsync).await?;
         let width = config.width;
@@ -275,7 +276,7 @@ impl RenderBridge {
                 decal_atlas: DecalAtlasRegistry::new(),
                 glb_models: GlbModelRegistry::new(),
                 precompiler: PipelinePrecompiler::new(),
-                gate_on_compile: false,
+                gate_on_compile: cfg!(target_arch = "wasm32"),
                 gpu_timing: None,
                 gpu_timing_enabled: false,
                 surface_state,
@@ -420,6 +421,14 @@ impl RenderBridge {
         {
             true
         }
+    }
+
+    /// Current configured surface physical `(width, height)`, or `None` when headless.
+    #[must_use]
+    pub fn surface_physical_size(&self) -> Option<(u32, u32)> {
+        self.surface_state
+            .as_ref()
+            .map(|ss| (ss.config.width, ss.config.height))
     }
 
     /// Logical viewport size `(width, height)` in UI points and `device_scale` for the primary view.
@@ -724,18 +733,63 @@ impl RenderBridge {
 
         #[cfg(not(feature = "render-3d"))]
         {
-            let _ = (alpha, device_scale);
-            let gpu_2d = self.device.to_sgl_2d_gpu();
-            self.canvas_2d.set_target_size(&gpu_2d, width, height);
-            self.extract_2d_sprites(world);
-            let cam_2d = sgl_2d::canvas::Camera::new(width, height);
-            self.canvas_2d.render_scene(
-                &gpu_2d,
+            let _ = alpha;
+            let ui_scale = device_scale.max(0.25);
+            let logical_viewport =
+                glam::Vec2::new(width.max(1) as f32, height.max(1) as f32) / ui_scale;
+            self.hud_2d.extract_game_2d_surface(
+                world,
+                &mut self.assets,
+                &mut self.assets_2d,
+                self.white_tex_2d,
+                &self.device.device,
+                &self.device.queue,
+                logical_viewport,
+                device_scale,
                 &mut self.draw_list_2d,
-                &cam_2d,
-                &sgl_2d::canvas::LightFrame::default(),
             );
-            let _ = &frame_view;
+            self.hud_2d
+                .append_director_overlay_into(&mut self.draw_list_2d);
+            let mut encoder =
+                self.device
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mycelium 2d surface frame"),
+                    });
+            {
+                let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mycelium 2d surface clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &frame_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.05,
+                                g: 0.05,
+                                b: 0.08,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            self.hud_2d.encode_primary_overlay(
+                &self.device.device,
+                &self.device.queue,
+                &mut encoder,
+                &frame_view,
+                !self.hud_2d.primary_format().is_srgb(),
+                (width, height),
+                device_scale,
+                &mut self.draw_list_2d,
+            );
+            self.device.queue.submit(Some(encoder.finish()));
         }
 
         self.device.queue.present(surface_tex);

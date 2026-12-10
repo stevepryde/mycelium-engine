@@ -22,39 +22,93 @@ use crate::notices::{
 };
 
 pub const EXPORT_DIR: &str = "export";
+pub const WEB_HEADERS_FILENAME: &str = "_headers";
 
 const WEB_HTML_TEMPLATE: &str = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <link rel="icon" href="data:," />
   <title>{{title}}</title>
   <style>
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0f141e; overflow: hidden; }
-    canvas { display: block; width: 100%; height: 100%; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #0a0d14; color: #e2e8f0; overflow: hidden;
+      font-family: system-ui, -apple-system, sans-serif;
+      user-select: none; -webkit-user-select: none;
+    }
+    #mycelium-canvas {
+      display: block; width: 100%; height: 100%;
+      outline: none; touch-action: none;
+    }
+    #mycelium-boot-overlay {
+      position: fixed; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 12px;
+      background: #0a0d14; pointer-events: none; z-index: 10;
+    }
+    #mycelium-boot-overlay[hidden] { display: none; }
+    #mycelium-boot-overlay.error { pointer-events: auto; padding: 24px; text-align: center; }
+    #mycelium-boot-overlay.error #mycelium-boot-status {
+      color: #fda4af; max-width: 640px; line-height: 1.5; white-space: pre-wrap;
+    }
+    #mycelium-boot-spinner {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 2px solid rgba(76, 201, 240, 0.2); border-top-color: #4cc9f0;
+      animation: mycelium-spin 0.8s linear infinite;
+    }
+    #mycelium-boot-overlay.error #mycelium-boot-spinner { display: none; }
+    #mycelium-boot-status { font-size: 14px; color: #94a3b8; letter-spacing: 0.01em; }
+    @keyframes mycelium-spin { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
-  <canvas id="mycelium-canvas"></canvas>
+  <canvas id="mycelium-canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="mycelium-boot-overlay" role="status" aria-live="polite">
+    <div id="mycelium-boot-spinner"></div>
+    <div id="mycelium-boot-status">Loading WebAssembly &amp; game bundle…</div>
+  </div>
   <script type="module">
     import init from "./game.js";
-    async function boot() {
-      globalThis.__MYCELIUM_CONNECT =
-        new URLSearchParams(window.location.search).get("connect") || "";
-      try {
-        const resp = await fetch("./game.bundle");
-        if (resp.ok) {
-          globalThis.__MYCELIUM_BUNDLE_BYTES = new Uint8Array(await resp.arrayBuffer());
-        }
-      } catch (_) {
-        // Dev-mode browser pages stream content over WebSocket without game.bundle.
+    const overlay = document.getElementById("mycelium-boot-overlay");
+    const statusEl = document.getElementById("mycelium-boot-status");
+    function fail(msg) {
+      globalThis.__MYCELIUM_BOOT_ERROR = String(msg);
+      if (overlay) {
+        overlay.hidden = false;
+        overlay.classList.add("error");
+        overlay.setAttribute("role", "alert");
       }
-      await init();
+      if (statusEl) statusEl.textContent = String(msg);
+      console.error("Mycelium boot failed:", msg);
     }
-    boot().catch((err) => console.error("Mycelium WASM init failed:", err));
+    if (!("gpu" in navigator)) {
+      fail("WebGPU is not supported or enabled in this browser. Please open in Chromium 113+, Edge 113+, Firefox 141+, or Safari 26+.");
+    } else {
+      const params = new URLSearchParams(window.location.search);
+      globalThis.__MYCELIUM_CONNECT = params.get("connect") || "";
+      // Kick off game.bundle HTTP fetch concurrently with streaming .wasm compilation.
+      globalThis.__MYCELIUM_BUNDLE_PROMISE = fetch("./game.bundle");
+      init().catch((err) => fail(err?.message || err));
+    }
   </script>
 </body>
 </html>
+"#;
+
+const WEB_HEADERS_TEMPLATE: &str = r#"/*
+  X-Content-Type-Options: nosniff
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: credentialless
+
+/*.wasm
+  Content-Type: application/wasm
+
+/*.js
+  Content-Type: text/javascript; charset=utf-8
+
+/*.bundle
+  Content-Type: application/octet-stream
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,12 +170,13 @@ pub fn export_target(
     match target {
         ExportTarget::Native => {
             let pkg = client_package(config);
+            let features = detect_client_export_features(project_root, &pkg);
             let exe = build_cargo_bin(
                 project_root,
                 "release",
                 &pkg,
                 None,
-                &["--no-default-features", "--features", "client,render-3d"],
+                &["--no-default-features", "--features", features],
             )?;
             let exe_name = exe
                 .file_name()
@@ -135,12 +190,13 @@ pub fn export_target(
         }
         ExportTarget::MacosApp => {
             let pkg = client_package(config);
+            let features = detect_client_export_features(project_root, &pkg);
             let exe = build_cargo_bin(
                 project_root,
                 "release",
                 &pkg,
                 None,
-                &["--no-default-features", "--features", "client,render-3d"],
+                &["--no-default-features", "--features", features],
             )?;
             let exe_name = exe
                 .file_name()
@@ -177,13 +233,16 @@ pub fn export_target(
         }
         ExportTarget::Web => {
             let pkg = client_package(config);
+            let features = detect_client_export_features(project_root, &pkg);
             let wasm = build_cargo_wasm(
                 project_root,
                 "web",
                 &pkg,
-                &["--no-default-features", "--features", "client,render-3d"],
+                &["--no-default-features", "--features", features],
             )?;
             emit_web_page(&wasm, &config.title, true, &out_dir)?;
+            std::fs::write(out_dir.join(WEB_HEADERS_FILENAME), WEB_HEADERS_TEMPLATE)
+                .map_err(|e| format!("writing {WEB_HEADERS_FILENAME}: {e}"))?;
             pack_bundle(project_root, &out_dir.join(BUNDLE_FILENAME), false)?;
             write_notices(&out_dir.join(NOTICES_FILENAME), &notices)?;
         }
@@ -282,6 +341,45 @@ pub(crate) fn render_web_html(title: &str) -> String {
         title
     };
     WEB_HTML_TEMPLATE.replace("{{title}}", &xml_escape(display))
+}
+
+#[cfg(test)]
+pub(crate) const fn web_headers_template() -> &'static str {
+    WEB_HEADERS_TEMPLATE
+}
+
+/// Inspect `shells/<pkg>/Cargo.toml` (falling back to `shells/client/Cargo.toml`) to determine
+/// whether the client shell defaults to 3D (`"client,render-3d"`) or 2D-only (`"client"`),
+/// always stripping `dev` for release exports (`ARCH-7`).
+pub(crate) fn detect_client_export_features(project_root: &Path, pkg: &str) -> &'static str {
+    let candidates = [
+        project_root.join("shells").join(pkg).join("Cargo.toml"),
+        project_root.join("shells/client/Cargo.toml"),
+    ];
+    for manifest_path in candidates {
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let mut in_features = false;
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                in_features = line == "[features]";
+                continue;
+            }
+            if in_features
+                && let Some(rhs) = line.strip_prefix("default")
+                && let Some(rest) = rhs.trim_start().strip_prefix('=')
+            {
+                return if rest.contains("\"render-3d\"") {
+                    "client,render-3d"
+                } else {
+                    "client"
+                };
+            }
+        }
+    }
+    "client,render-3d"
 }
 
 pub(crate) fn ingest_assets_for_export(project_root: &Path) -> Result<(), String> {

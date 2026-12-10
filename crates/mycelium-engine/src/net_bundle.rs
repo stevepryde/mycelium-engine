@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::path::Path;
+use std::sync::Arc;
 
 use mycelium_api::WorldTransform3d;
 use mycelium_schema::ChunkCoord;
@@ -15,6 +16,169 @@ use mycelium_world::BUNDLE_FILENAME;
 use mycelium_world::{BundleReader, WorldManager};
 
 use crate::runtime::{EngineRuntime, RuntimeManifest};
+
+/// Parsed browser query parameters from `window.location.search` (`PROJ-7`, `NET-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserQueryParams {
+    pub connect: Option<String>,
+    pub player_name: Option<String>,
+    pub compile_jobs: Option<usize>,
+    pub has_dev_control: bool,
+}
+
+/// Percent-decode a single URL query component (`%XX` UTF-8 bytes and `+` -> `' '`).
+#[must_use]
+pub fn percent_decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse and percent-decode `?connect=...`, `?name=...`, `?compile_jobs=...`, and `?control=...`.
+#[must_use]
+pub fn parse_browser_query_params(search: &str) -> BrowserQueryParams {
+    let mut out = BrowserQueryParams::default();
+    let trimmed = search.trim_start_matches('?');
+    let trimmed = trimmed.split('#').next().unwrap_or(trimmed);
+    for pair in trimmed.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = percent_decode_query_component(raw_k);
+        let val = percent_decode_query_component(raw_v);
+        let val_trimmed = val.trim();
+        match key.as_str() {
+            "connect" if !val_trimmed.is_empty() => {
+                out.connect = Some(val_trimmed.to_string());
+            }
+            "name" if !val_trimmed.is_empty() => {
+                out.player_name = Some(val_trimmed.to_string());
+            }
+            "compile_jobs" if !val_trimmed.is_empty() => {
+                out.compile_jobs = val_trimmed.parse::<usize>().ok();
+            }
+            "control" if !val_trimmed.is_empty() => {
+                out.has_dev_control = true;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Normalize a user-supplied WebSocket endpoint (`127.0.0.1:8802`, `ws://127.0.0.1:8802`,
+/// `ws://127.0.0.1:8802/`, `wss://play.example.com/custom/ws`) into a valid WebSocket URL.
+///
+/// Rules (`NET-2`):
+/// 1. Trim whitespace; choose default scheme `"wss"` if `page_is_https` else `"ws"` when
+///    `ws://` / `wss://` is omitted.
+/// 2. Split optional `?query` / `#fragment`.
+/// 3. Inspect the authority + path portion after `scheme://`:
+///    - If path is empty or `"/"`, append `"/game/ws"` (`sgl_net::websocket::GAME_PATH`).
+///    - If an explicit non-root path is provided (e.g. `"/game/ws"` or `"/proxy/ws"`), preserve it verbatim.
+/// 4. Re-attach any `?query`.
+#[must_use]
+pub fn normalize_ws_url_for_protocol(raw: &str, page_is_https: bool) -> String {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(after) = trimmed.strip_prefix("ws://") {
+        ("ws", after)
+    } else if let Some(after) = trimmed.strip_prefix("wss://") {
+        ("wss", after)
+    } else {
+        (if page_is_https { "wss" } else { "ws" }, trimmed)
+    };
+    let (before_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority_and_path, query) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (before_frag, None),
+    };
+    let (authority, path) = match authority_and_path.find('/') {
+        None => (authority_and_path, "/game/ws"),
+        Some(idx) => {
+            let auth = &authority_and_path[..idx];
+            let p = &authority_and_path[idx..];
+            if p.is_empty() || p == "/" {
+                (auth, "/game/ws")
+            } else {
+                (auth, p)
+            }
+        }
+    };
+    match query {
+        Some(q) => format!("{scheme}://{authority}{path}?{q}"),
+        None => format!("{scheme}://{authority}{path}"),
+    }
+}
+
+/// Returns `true` on `wasm32` when `?connect=<non-empty>` or `globalThis.__MYCELIUM_CONNECT` is set.
+#[cfg(target_arch = "wasm32")]
+#[must_use]
+pub fn browser_url_has_connect() -> bool {
+    if let Some(win) = web_sys::window()
+        && let Ok(search) = win.location().search()
+        && parse_browser_query_params(&search).connect.is_some()
+    {
+        return true;
+    }
+    js_sys::Reflect::get(&js_sys::global(), &"__MYCELIUM_CONNECT".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Load `RuntimeManifest` from virtual files first, then `"engine.ron"` packed inside `bundle_bytes`,
+/// falling back to `RuntimeManifest::default()`.
+pub fn load_manifest_from_bundle_or_virtual(
+    bundle_bytes: Option<&[u8]>,
+    virtual_files: &BTreeMap<String, Arc<[u8]>>,
+) -> Result<RuntimeManifest, String> {
+    if let Some(bytes) = virtual_files.get("engine.ron") {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| format!("virtual engine.ron is not valid UTF-8: {e}"))?;
+        return RuntimeManifest::from_ron_str(text).map_err(|e| format!("virtual {e}"));
+    }
+    if let Some(bytes) = bundle_bytes {
+        let reader = BundleReader::from_slice(bytes)?;
+        if let Some(text) = reader.get_str("engine.ron")? {
+            return RuntimeManifest::from_ron_str(text).map_err(|e| format!("bundled {e}"));
+        }
+    }
+    Ok(RuntimeManifest::default())
+}
 
 /// Discover `game.bundle` bytes from the working directory, adjacent to the executable
 /// (`export/native` & `export/server`), inside macOS `.app/Contents/Resources/game.bundle`,
@@ -84,6 +248,22 @@ pub fn load_world_content_and_hash(
     bundle_bytes: Option<&[u8]>,
     world_manager: &mut WorldManager,
 ) -> Result<(bool, [u8; 32]), String> {
+    load_world_content_and_hash_with_virtual(
+        project_root,
+        bundle_bytes,
+        &BTreeMap::new(),
+        world_manager,
+    )
+}
+
+/// Load initial `world/prefabs/*.prefab.ron` and `world/regions/*.region.ron` from loose disk,
+/// virtual dev-host overrides, or `game.bundle`, returning `(loaded_any, content_manifest_hash)`.
+pub fn load_world_content_and_hash_with_virtual(
+    project_root: &Path,
+    bundle_bytes: Option<&[u8]>,
+    virtual_files: &BTreeMap<String, Arc<[u8]>>,
+    world_manager: &mut WorldManager,
+) -> Result<(bool, [u8; 32]), String> {
     let mut prefabs: BTreeMap<String, String> = BTreeMap::new();
     let mut regions: BTreeMap<String, String> = BTreeMap::new();
 
@@ -99,6 +279,21 @@ pub fn load_world_content_and_hash(
         ".region.ron",
         &mut regions,
     )?;
+
+    if !virtual_files.is_empty() {
+        for (path, bytes) in virtual_files {
+            if path.starts_with("world/prefabs/") && path.ends_with(".prefab.ron") {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    prefabs.insert(path.clone(), text.to_string());
+                }
+            } else if path.starts_with("world/regions/")
+                && path.ends_with(".region.ron")
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                regions.insert(path.clone(), text.to_string());
+            }
+        }
+    }
 
     if prefabs.is_empty()
         && regions.is_empty()
@@ -179,8 +374,15 @@ fn collect_loose_ron(
 }
 
 impl EngineRuntime {
-    /// Read a shader or asset file from loose disk first, falling back to `self.bundle_reader` (`PROJ-6`).
+    /// Read a shader, RON, or asset text file from dev virtual overrides first, then loose disk,
+    /// falling back to `self.bundle_reader` (`PROJ-6`).
     pub fn read_project_text(&self, rel_path: &str) -> Option<String> {
+        #[cfg(feature = "dev")]
+        if let Some(bytes) = self.virtual_files.get(rel_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return Some(text.to_string());
+        }
         let full = self.project_root.join(rel_path);
         if let Ok(text) = std::fs::read_to_string(&full) {
             return Some(text);
@@ -240,7 +442,8 @@ impl EngineRuntime {
             ..NetClientConfig::default()
         };
         if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
-            let ws = mycelium_sim::connect_ws_client(endpoint, self.net_now_ms)?;
+            let url = normalize_ws_url_for_protocol(endpoint, false);
+            let ws = mycelium_sim::connect_ws_client(&url, self.net_now_ms)?;
             self.attach_net_client(Box::new(ws), cfg);
             return Ok(());
         }
@@ -262,12 +465,13 @@ impl EngineRuntime {
         Ok(())
     }
 
-    /// On `wasm32`, inspect `explicit_endpoint`, `?connect=<host:port>`, or `globalThis.__MYCELIUM_CONNECT`
-    /// and connect over `BrowserWebSocketClient` when present (`PROJ-7`, `NET-2`).
+    /// On `wasm32`, inspect `explicit_endpoint`, `?connect=<host:port|ws-url>`, or
+    /// `globalThis.__MYCELIUM_CONNECT` and connect over `BrowserWebSocketClient` when present (`PROJ-7`, `NET-2`).
     #[cfg(target_arch = "wasm32")]
     pub fn detect_and_connect_browser_ws(
         &mut self,
         explicit_endpoint: Option<&str>,
+        player_name: Option<&str>,
     ) -> Result<bool, String> {
         let Some(raw) = explicit_endpoint
             .map(str::to_string)
@@ -276,11 +480,18 @@ impl EngineRuntime {
         else {
             return Ok(false);
         };
-        let url = normalize_ws_url(&raw);
+        let page_is_https = web_sys::window()
+            .and_then(|w| w.location().protocol().ok())
+            .is_some_and(|p| p == "https:");
+        let url = normalize_ws_url_for_protocol(&raw, page_is_https);
         let ws = mycelium_sim::connect_browser_ws_client(&url, self.net_now_ms)?;
+        let resolved_name = player_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("web-player");
         let cfg = NetClientConfig {
             content_manifest_hash: self.content_manifest_hash,
-            player_name: "web-player".to_string(),
+            player_name: resolved_name.to_string(),
             dev_auto_rejoin: cfg!(feature = "dev"),
             ..NetClientConfig::default()
         };
@@ -320,33 +531,63 @@ impl EngineRuntime {
 fn read_browser_connect_param() -> Option<String> {
     if let Some(win) = web_sys::window()
         && let Ok(search) = win.location().search()
+        && let Some(connect) = parse_browser_query_params(&search).connect
     {
-        for pair in search.trim_start_matches('?').split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "connect"
-                && !v.is_empty()
-            {
-                return Some(v.to_string());
-            }
-        }
+        return Some(connect);
     }
     let global = js_sys::global();
     let val = js_sys::Reflect::get(&global, &"__MYCELIUM_CONNECT".into()).ok()?;
-    val.as_string().filter(|s| !s.is_empty())
+    val.as_string()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
-#[cfg(target_arch = "wasm32")]
-fn normalize_ws_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        return trimmed.to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_browser_query_params_decodes_percent_encoded_connect_and_options() {
+        let parsed = parse_browser_query_params(
+            "?connect=ws%3A%2F%2F127.0.0.1%3A8802&name=Alice+Smith&compile_jobs=12&control=ws%3A%2F%2F127.0.0.1%3A7778",
+        );
+        assert_eq!(parsed.connect.as_deref(), Some("ws://127.0.0.1:8802"));
+        assert_eq!(parsed.player_name.as_deref(), Some("Alice Smith"));
+        assert_eq!(parsed.compile_jobs, Some(12));
+        assert!(parsed.has_dev_control);
+
+        let empty_connect = parse_browser_query_params("?connect=&name=%20%20");
+        assert_eq!(empty_connect.connect, None);
+        assert_eq!(empty_connect.player_name, None);
+        assert_eq!(empty_connect.compile_jobs, None);
+        assert!(!empty_connect.has_dev_control);
     }
-    let scheme = web_sys::window()
-        .and_then(|w| w.location().protocol().ok())
-        .map_or("ws", |p| if p == "https:" { "wss" } else { "ws" });
-    if trimmed.contains('/') {
-        format!("{scheme}://{trimmed}")
-    } else {
-        format!("{scheme}://{trimmed}/game/ws")
+
+    #[test]
+    fn normalize_ws_url_appends_game_ws_when_path_missing() {
+        assert_eq!(
+            normalize_ws_url_for_protocol("127.0.0.1:8802", false),
+            "ws://127.0.0.1:8802/game/ws"
+        );
+        assert_eq!(
+            normalize_ws_url_for_protocol("127.0.0.1:8802", true),
+            "wss://127.0.0.1:8802/game/ws"
+        );
+        assert_eq!(
+            normalize_ws_url_for_protocol("ws://127.0.0.1:8802", false),
+            "ws://127.0.0.1:8802/game/ws"
+        );
+        assert_eq!(
+            normalize_ws_url_for_protocol("ws://127.0.0.1:8802/", true),
+            "ws://127.0.0.1:8802/game/ws"
+        );
+        assert_eq!(
+            normalize_ws_url_for_protocol("wss://play.example.com/custom/ws?token=1", false),
+            "wss://play.example.com/custom/ws?token=1"
+        );
+        assert_eq!(
+            normalize_ws_url_for_protocol("  ws://127.0.0.1:8802/game/ws#frag ", false),
+            "ws://127.0.0.1:8802/game/ws"
+        );
     }
 }

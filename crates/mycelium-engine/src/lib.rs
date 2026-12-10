@@ -1,5 +1,7 @@
 //! Mycelium Engine facade crate (`mycelium-engine`, `ARCH-6`, `ARCH-7`, `D-27`).
 
+#[cfg(all(target_arch = "wasm32", feature = "client"))]
+pub mod browser;
 #[cfg(feature = "dev")]
 pub mod control;
 pub mod net_bundle;
@@ -39,7 +41,7 @@ pub fn run_client(vtable: &'static LogicVTable) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has_connect_flag = parse_str_flag(&args, "--connect").is_some();
     #[cfg(target_arch = "wasm32")]
-    let browser_has_connect = has_connect_flag || browser_url_has_connect();
+    let browser_has_connect = has_connect_flag || net_bundle::browser_url_has_connect();
     #[cfg(not(target_arch = "wasm32"))]
     let browser_has_connect = has_connect_flag;
 
@@ -75,6 +77,9 @@ pub fn run_with_args(
     role: SimRole,
     args: &[String],
 ) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    console_error_panic_hook::set_once();
+
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let max_ticks = parse_ticks_flag(args);
     let smoke_only = args.iter().any(|a| a == "--smoke");
@@ -85,6 +90,12 @@ pub fn run_with_args(
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
+    #[cfg(all(target_arch = "wasm32", feature = "client"))]
+    if !smoke_only && !force_headless && web_sys::window().is_some() {
+        browser::spawn_browser_client(vtable, role, args.to_vec());
+        return Ok(());
+    }
+
     let mut runtime = EngineRuntime::new(vtable, role, project_root)?;
     if smoke_only {
         let _ = runtime.step_once();
@@ -92,19 +103,31 @@ pub fn run_with_args(
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if role == SimRole::Server
-        && let Some(listen_raw) = parse_str_flag(args, "--listen")
-    {
-        let udp_addr: std::net::SocketAddr = listen_raw
-            .parse()
-            .map_err(|e| format!("invalid `--listen` address `{listen_raw}`: {e}"))?;
-        let ws_addr: std::net::SocketAddr = match parse_str_flag(args, "--ws-listen") {
-            Some(ws_raw) => ws_raw
-                .parse()
-                .map_err(|e| format!("invalid `--ws-listen` address `{ws_raw}`: {e}"))?,
-            None => std::net::SocketAddr::new(udp_addr.ip(), udp_addr.port().saturating_add(1)),
+    if role == SimRole::Server {
+        let listen_addr: Option<std::net::SocketAddr> = match parse_str_flag(args, "--listen") {
+            Some(raw) => Some(
+                raw.parse()
+                    .map_err(|e| format!("invalid `--listen` address `{raw}`: {e}"))?,
+            ),
+            None => match parse_str_flag(args, "--port") {
+                Some(port_raw) => {
+                    let port: u16 = port_raw
+                        .parse()
+                        .map_err(|e| format!("invalid `--port` `{port_raw}`: {e}"))?;
+                    Some(std::net::SocketAddr::from(([0, 0, 0, 0], port)))
+                }
+                None => None,
+            },
         };
-        let _ = runtime.bind_dual_net_server(udp_addr, ws_addr, [0x4D; 32])?;
+        if let Some(udp_addr) = listen_addr {
+            let ws_addr: std::net::SocketAddr = match parse_str_flag(args, "--ws-listen") {
+                Some(ws_raw) => ws_raw
+                    .parse()
+                    .map_err(|e| format!("invalid `--ws-listen` address `{ws_raw}`: {e}"))?,
+                None => std::net::SocketAddr::new(udp_addr.ip(), udp_addr.port().saturating_add(1)),
+            };
+            let _ = runtime.bind_dual_net_server(udp_addr, ws_addr, [0x4D; 32])?;
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -117,7 +140,10 @@ pub fn run_with_args(
 
     #[cfg(target_arch = "wasm32")]
     if role == SimRole::Client {
-        let _ = runtime.detect_and_connect_browser_ws(parse_str_flag(args, "--connect"))?;
+        let _ = runtime.detect_and_connect_browser_ws(
+            parse_str_flag(args, "--connect"),
+            parse_str_flag(args, "--name"),
+        )?;
     }
 
     #[cfg(feature = "dev")]
@@ -221,7 +247,7 @@ fn parse_ticks_flag(args: &[String]) -> Option<u64> {
     parse_str_flag(args, "--ticks").and_then(|v| v.parse::<u64>().ok())
 }
 
-fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let prefix = format!("{flag}=");
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -235,25 +261,8 @@ fn parse_str_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     None
 }
 
-#[cfg(target_arch = "wasm32")]
-fn browser_url_has_connect() -> bool {
-    if let Some(win) = web_sys::window()
-        && let Ok(search) = win.location().search()
-        && search
-            .trim_start_matches('?')
-            .split('&')
-            .any(|p| p.starts_with("connect=") && p.len() > "connect=".len())
-    {
-        return true;
-    }
-    js_sys::Reflect::get(&js_sys::global(), &"__MYCELIUM_CONNECT".into())
-        .ok()
-        .and_then(|v| v.as_string())
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
 #[cfg(feature = "dev")]
-const fn role_name(role: SimRole) -> &'static str {
+pub(crate) const fn role_name(role: SimRole) -> &'static str {
     match role {
         SimRole::Standalone => "standalone",
         SimRole::Server => "server",

@@ -124,13 +124,12 @@ impl AudioBridge {
         self.user_gesture_unlocked
     }
 
-    /// Attempt to unlock and resume the browser Web Audio `AudioContext` on the first user gesture
-    /// (`CAP-4`, `ARCH-10`). Idempotent after first unlock; no-op on native and headless builds.
+    /// Attempt to unlock and resume the browser Web Audio `AudioContext` on qualifying user
+    /// gestures (`CAP-4`, `ARCH-10`). Forwards `AudioEngine::resume()` on every qualifying gesture
+    /// (a fast no-op once running) so rejected first attempts or background suspensions recover.
     pub fn unlock_web_audio(&mut self) {
-        if !self.user_gesture_unlocked {
-            self.user_gesture_unlocked = true;
-            self.engine.resume();
-        }
+        self.user_gesture_unlocked = true;
+        self.engine.resume();
     }
 
     /// Register and decode an audio clip manually under both `asset` and `clip_name`.

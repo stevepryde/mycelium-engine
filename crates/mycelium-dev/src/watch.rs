@@ -308,10 +308,20 @@ pub(crate) fn diff_stamps(
 }
 
 pub(crate) fn build_content_files(project_root: &Path, paths: &[String]) -> Vec<ContentFile> {
+    let cache_root = project_root.join(".mycelium/cache");
     paths
         .iter()
         .map(|rel| {
-            let full = project_root.join(rel);
+            let full = if rel.starts_with("assets/") {
+                let cached = cache_root.join(rel);
+                if cached.is_file() {
+                    cached
+                } else {
+                    project_root.join(rel)
+                }
+            } else {
+                project_root.join(rel)
+            };
             let bytes_base64 = match std::fs::read(&full) {
                 Ok(bytes) if bytes.len() <= MAX_BROWSER_CONTENT_BYTES => Some(BASE64.encode(bytes)),
                 _ => None,

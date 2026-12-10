@@ -177,6 +177,20 @@ impl GlbModelRegistry {
         }
     }
 
+    /// Total number of asynchronous browser glTF/GLB decode tasks currently in flight (`0` on native).
+    #[inline]
+    #[must_use]
+    pub fn pending_async_count(&self) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.in_flight_total
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            0
+        }
+    }
+
     /// Resolve `asset` from the loaded cache, or trigger a lazy load from `assets` on first sight.
     ///
     /// Executes a single `FxHashMap::get` with zero heap allocations and zero filesystem syscalls

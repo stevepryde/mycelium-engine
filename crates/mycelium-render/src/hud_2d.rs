@@ -5,6 +5,7 @@
 //! `LoadOp::Load` on the same `wgpu::CommandEncoder` with exact `View::output_encodes_srgb()`
 //! color-space parity.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use glam::{Mat4, Vec2};
@@ -18,7 +19,7 @@ use sgl_2d::assets::{Assets, Handle, Texture};
 use sgl_2d::canvas::sprite::SpritePass;
 use sgl_2d::canvas::text::{HAlign, TextChannel, TextRenderer, TextStyle, VAlign};
 use sgl_2d::canvas::{
-    Camera, DrawList, LightingSpace, Rect, SpriteInstance, WorldUnits, srgb_to_linear,
+    Camera, DrawList, LightingSpace, Rect, Shape, SpriteInstance, WorldUnits, srgb_to_linear,
 };
 
 use crate::asset_source::{AssetRevision, AssetSource};
@@ -275,6 +276,7 @@ pub struct Hud2dCompositor {
     missing_textures: FxHashMap<AssetId, (AssetRevision, bool)>,
     pub director_draw_list: DrawList,
     pub agent_draw_list: DrawList,
+    loading_status_buf: String,
     comp_ids: HudCompIds,
 }
 
@@ -320,6 +322,7 @@ impl Hud2dCompositor {
             missing_textures: FxHashMap::default(),
             director_draw_list: DrawList::new(),
             agent_draw_list: DrawList::new(),
+            loading_status_buf: String::with_capacity(192),
             comp_ids: HudCompIds::default(),
         }
     }
@@ -409,6 +412,36 @@ impl Hud2dCompositor {
     ) {
         self.extract_game_hud_with_fonts(
             false,
+            None,
+            world,
+            asset_source,
+            assets_2d,
+            white_tex_2d,
+            device,
+            queue,
+            device_scale,
+            draw_list,
+        );
+    }
+
+    /// Extract all visible 2D-only game `Sprite2d` and `Text2d` entities (both screen-space and
+    /// world-space centered in `logical_viewport`) into `draw_list` (`ARCH-10`, `ARCH-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_game_2d_surface(
+        &mut self,
+        world: &World,
+        asset_source: &mut AssetSource,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        logical_viewport: Vec2,
+        device_scale: f32,
+        draw_list: &mut DrawList,
+    ) {
+        self.extract_game_hud_with_fonts(
+            false,
+            Some(logical_viewport * 0.5),
             world,
             asset_source,
             assets_2d,
@@ -424,6 +457,7 @@ impl Hud2dCompositor {
     fn extract_game_hud_with_fonts(
         &mut self,
         use_agent_fonts: bool,
+        world_2d_center: Option<Vec2>,
         world: &World,
         asset_source: &mut AssetSource,
         assets_2d: &mut Assets<Texture>,
@@ -466,11 +500,16 @@ impl Hud2dCompositor {
                     }
                     let sp =
                         Sprite2d::read_component_bytes(&cols[0][row * sp_sz..(row + 1) * sp_sz]);
-                    if !sp.visible || !sp.screen_space {
+                    if !sp.visible || (!sp.screen_space && world_2d_center.is_none()) {
                         continue;
                     }
                     let tr =
                         Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
+                    let pos = if sp.screen_space {
+                        tr.position
+                    } else {
+                        tr.position + world_2d_center.unwrap_or(Vec2::ZERO)
+                    };
 
                     let (handle, scale) = if sp.texture.is_none() {
                         (white_tex_2d, sp.size * tr.scale)
@@ -489,7 +528,7 @@ impl Hud2dCompositor {
                         continue;
                     };
 
-                    let mut inst = SpriteInstance::new(handle, tr.position);
+                    let mut inst = SpriteInstance::new(handle, pos);
                     inst.scale = scale;
                     inst.rot = tr.rotation;
                     inst.z = tr.z_order;
@@ -524,7 +563,7 @@ impl Hud2dCompositor {
                     let t2d =
                         Text2d::read_component_bytes(&cols[0][row * txt_sz..(row + 1) * txt_sz]);
                     if !t2d.visible
-                        || !t2d.screen_space
+                        || (!t2d.screen_space && world_2d_center.is_none())
                         || t2d.text == SymbolId::EMPTY
                         || !t2d.font_size.is_finite()
                         || t2d.font_size <= 0.0
@@ -539,6 +578,11 @@ impl Hud2dCompositor {
                     }
                     let tr =
                         Transform2d::read_component_bytes(&cols[1][row * tr_sz..(row + 1) * tr_sz]);
+                    let pos = if t2d.screen_space {
+                        tr.position
+                    } else {
+                        tr.position + world_2d_center.unwrap_or(Vec2::ZERO)
+                    };
                     let px = if (tr.scale.y - 1.0).abs() <= 1e-6 {
                         t2d.font_size
                     } else {
@@ -569,7 +613,7 @@ impl Hud2dCompositor {
                             };
                             renderer.draw_in_rect(
                                 label,
-                                Rect::new(tr.position.x, tr.position.y, 0.0, 0.0),
+                                Rect::new(pos.x, pos.y, 0.0, 0.0),
                                 h_align,
                                 VAlign::Top,
                                 &style,
@@ -577,13 +621,7 @@ impl Hud2dCompositor {
                                 TextChannel::Screen,
                             );
                         } else {
-                            renderer.draw(
-                                label,
-                                tr.position,
-                                &style,
-                                tr.z_order,
-                                TextChannel::Screen,
-                            );
+                            renderer.draw(label, pos, &style, tr.z_order, TextChannel::Screen);
                         }
                     } else {
                         let x_off = match t2d.align {
@@ -593,8 +631,8 @@ impl Hud2dCompositor {
                         };
                         renderer.draw_rotated(
                             label,
-                            Vec2::new(tr.position.x + x_off, tr.position.y),
-                            tr.position,
+                            Vec2::new(pos.x + x_off, pos.y),
+                            pos,
                             tr.rotation,
                             &style,
                             tr.z_order,
@@ -656,6 +694,7 @@ impl Hud2dCompositor {
         let mut list = std::mem::take(&mut self.agent_draw_list);
         self.extract_game_hud_with_fonts(
             true,
+            None,
             world,
             asset_source,
             assets_2d,
@@ -742,6 +781,181 @@ impl Hud2dCompositor {
             inst.z += z_base;
             target.push_screen(inst);
         }
+    }
+
+    /// Populate `draw_list.screen` with the paced shader-compilation progress overlay using
+    /// `self.loading_status_buf` for zero steady-state heap allocations (`D-25`, `ARCH-4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_loading_overlay(
+        &mut self,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        physical_size: (u32, u32),
+        device_scale: f32,
+        completed: usize,
+        total: usize,
+        last_label: Option<&str>,
+        draw_list: &mut DrawList,
+    ) {
+        draw_list.clear();
+        let ui_scale = device_scale.max(0.25);
+        let logical =
+            Vec2::new(physical_size.0.max(1) as f32, physical_size.1.max(1) as f32) / ui_scale;
+        let center = logical * 0.5;
+        let track_w = 320.0_f32.min((logical.x - 32.0).max(48.0));
+        let track_h = 8.0_f32;
+        let denom = total.max(1);
+        let clamped_completed = completed.min(denom);
+        let fraction = if total == 0 {
+            0.15
+        } else {
+            (clamped_completed as f32 / denom as f32).clamp(0.0, 1.0)
+        };
+        let fill_w = (track_w * fraction).clamp(12.0_f32.min(track_w), track_w);
+
+        let pill = Shape {
+            radius: 4.0,
+            border: 0.0,
+            border_color: [0.0; 4],
+        };
+        let mut track = SpriteInstance::new(white_tex_2d, center);
+        track.scale = Vec2::new(track_w, track_h);
+        track.color = [
+            0x1e as f32 / 255.0,
+            0x26 as f32 / 255.0,
+            0x36 as f32 / 255.0,
+            1.0,
+        ];
+        track.z = 1.0;
+        track.shape = Some(pill);
+        draw_list.push_screen(track);
+
+        let fill_center = Vec2::new(center.x - (track_w - fill_w) * 0.5, center.y);
+        let mut fill = SpriteInstance::new(white_tex_2d, fill_center);
+        fill.scale = Vec2::new(fill_w, track_h);
+        fill.color = [
+            0x4c as f32 / 255.0,
+            0xc9 as f32 / 255.0,
+            0xf0 as f32 / 255.0,
+            1.0,
+        ];
+        fill.z = 2.0;
+        fill.shape = Some(pill);
+        draw_list.push_screen(fill);
+
+        self.primary_fonts.default_text.set_pixel_scale(ui_scale);
+        let title_style = TextStyle::new(
+            15.0,
+            [
+                0xe2 as f32 / 255.0,
+                0xe8 as f32 / 255.0,
+                0xf0 as f32 / 255.0,
+                1.0,
+            ],
+        );
+        self.primary_fonts.default_text.draw_in_rect(
+            "Compiling WebGPU pipelines…",
+            Rect::new(center.x, center.y - 30.0, 0.0, 0.0),
+            HAlign::Center,
+            VAlign::Top,
+            &title_style,
+            3.0,
+            TextChannel::Screen,
+        );
+
+        self.loading_status_buf.clear();
+        if let Some(label) = last_label.filter(|s| !s.is_empty()) {
+            let trimmed = truncate_utf8_prefix(label, 64);
+            let _ = write!(
+                &mut self.loading_status_buf,
+                "{clamped_completed} / {total}  •  {trimmed}"
+            );
+        } else {
+            let _ = write!(
+                &mut self.loading_status_buf,
+                "{clamped_completed} / {total}"
+            );
+        }
+        let sub_style = TextStyle::new(
+            12.0,
+            [
+                0x94 as f32 / 255.0,
+                0xa3 as f32 / 255.0,
+                0xb8 as f32 / 255.0,
+                1.0,
+            ],
+        );
+        self.primary_fonts.default_text.draw_in_rect(
+            &self.loading_status_buf,
+            Rect::new(center.x, center.y + 14.0, 0.0, 0.0),
+            HAlign::Center,
+            VAlign::Top,
+            &sub_style,
+            3.0,
+            TextChannel::Screen,
+        );
+
+        let dirty = self
+            .primary_fonts
+            .default_text
+            .end_frame(assets_2d, draw_list);
+        if !dirty.is_empty() {
+            upload_handles_to_passes(
+                dirty,
+                &mut self.primary_pass,
+                &mut self.offscreen_rgba8_pass,
+                &mut self.uploaded_handles,
+                &mut self.uploaded_set,
+                assets_2d,
+                device,
+                queue,
+            );
+        }
+    }
+
+    /// Encode the visual `sgl-2d` pipeline-compilation loading overlay onto `target_view` using
+    /// `LoadOp::Load` on the caller's `CommandEncoder` (`D-25`, `REN-8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_loading_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        output_encodes_srgb: bool,
+        physical_size: (u32, u32),
+        device_scale: f32,
+        completed: usize,
+        total: usize,
+        last_label: Option<&str>,
+        draw_list: &mut DrawList,
+    ) {
+        self.build_loading_overlay(
+            assets_2d,
+            white_tex_2d,
+            device,
+            queue,
+            physical_size,
+            device_scale,
+            completed,
+            total,
+            last_label,
+            draw_list,
+        );
+        self.encode_primary_overlay(
+            device,
+            queue,
+            encoder,
+            target_view,
+            output_encodes_srgb,
+            physical_size,
+            device_scale,
+            draw_list,
+        );
     }
 
     /// Encode `draw_list.screen` onto the primary target using `self.primary_pass`.
@@ -919,6 +1133,18 @@ impl Hud2dCompositor {
             }
         }
     }
+}
+
+#[inline]
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[allow(clippy::too_many_arguments)]

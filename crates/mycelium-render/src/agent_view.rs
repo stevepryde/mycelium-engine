@@ -490,19 +490,19 @@ fn render_3d_multiview_pass(
                     .device
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mycelium loading gate clear"),
+                        label: Some("mycelium loading gate"),
                     });
             let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mycelium loading gate pass"),
+                label: Some("mycelium loading gate clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: primary_output_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.04,
-                            g: 0.04,
-                            b: 0.06,
+                            r: 0.0392,
+                            g: 0.0510,
+                            b: 0.0784,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -514,6 +514,25 @@ fn render_3d_multiview_pass(
                 multiview_mask: None,
             });
             drop(_pass);
+            let progress = bridge.precompiler.progress();
+            let completed = progress.completed_jobs();
+            let total = progress.total_jobs_seen;
+            let last_label = progress.last_label.as_deref();
+            bridge.hud_2d.encode_loading_overlay(
+                &bridge.device.device,
+                &bridge.device.queue,
+                &mut bridge.assets_2d,
+                bridge.white_tex_2d,
+                &mut encoder,
+                primary_output_view,
+                bridge.primary_view.output_encodes_srgb(),
+                (width, height),
+                device_scale,
+                completed,
+                total,
+                last_label,
+                &mut bridge.draw_list_2d,
+            );
             bridge.device.queue.submit(Some(encoder.finish()));
             return Ok(None);
         }

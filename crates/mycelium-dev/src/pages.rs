@@ -22,6 +22,18 @@ async fn file(State(host): State<DevHost>, Path((role, file)): Path<(String, Str
     serve(&host, &role, &file).await
 }
 
+pub(crate) fn content_type_for_file(file: &str) -> Option<&'static str> {
+    match file.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => Some("text/html; charset=utf-8"),
+        Some("js" | "mjs") => Some("text/javascript; charset=utf-8"),
+        Some("wasm") => Some("application/wasm"),
+        Some("bundle") => Some("application/octet-stream"),
+        Some("txt") => Some("text/plain; charset=utf-8"),
+        Some("json") => Some("application/json; charset=utf-8"),
+        _ => None,
+    }
+}
+
 async fn serve(host: &DevHost, role: &str, file: &str) -> Response {
     let not_found = || StatusCode::NOT_FOUND.into_response();
     let Some(dir) = host.page_dir(role) else {
@@ -32,11 +44,8 @@ async fn serve(host: &DevHost, role: &str, file: &str) -> Response {
     if file.split('/').any(unsafe_segment) {
         return not_found();
     }
-    let content_type = match file.rsplit_once('.').map(|(_, ext)| ext) {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("wasm") => "application/wasm",
-        _ => return not_found(),
+    let Some(content_type) = content_type_for_file(file) else {
+        return not_found();
     };
     match tokio::fs::read(dir.join(file)).await {
         Ok(bytes) => (
