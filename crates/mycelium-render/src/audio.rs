@@ -235,11 +235,6 @@ impl AudioBridge {
     ) {
         if let Some(src) = assets.as_deref_mut() {
             src.sync_arena_symbols(world.arena());
-            if src.has_dirty() {
-                for id in src.drain_dirty() {
-                    self.invalidate_single_dirty(id);
-                }
-            }
         }
 
         self.resolve_component_ids(world);
@@ -382,6 +377,9 @@ impl AudioBridge {
         });
         for idx in 0..self.sound_drain_scratch.len() {
             let ev = self.sound_drain_scratch[idx];
+            if ev.spatial && ev.range.is_nan() {
+                continue;
+            }
             if ensure_clip_inner(
                 &mut self.engine,
                 &mut self.clips,

@@ -161,7 +161,6 @@ fn audio_bridge_auto_loads_disk_and_bundle_clips_hot_reloads_and_plays_sound_eve
 
     let mut assets = AssetSource::with_project_root(tmp.path());
     assets.set_bundle(bundle);
-    assets.register_path("assets/sfx/boom.wav");
 
     let mut world = World::new(10, 60, SimRole::Standalone);
     let far_chunk = ChunkCoord::new(50_000, 0, -50_000);

@@ -185,6 +185,9 @@ impl NetServer {
             }
             self.client_sound_scratch.clear();
             for &ev in &self.sound_scratch {
+                if ev.spatial && ev.range.is_nan() {
+                    continue;
+                }
                 let in_aoi = !ev.spatial
                     || ev.range <= 0.0
                     || !ev.range.is_finite()

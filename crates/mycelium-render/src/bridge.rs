@@ -540,6 +540,8 @@ impl RenderBridge {
         let w = width.max(1);
         let h = height.max(1);
         self.sync_assets_and_dirty(world);
+        #[cfg(feature = "render-3d")]
+        let _ = self.sync_origin_from_world(world)?;
         self.audio
             .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
 
@@ -704,6 +706,8 @@ impl RenderBridge {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         self.sync_assets_and_dirty(world);
+        #[cfg(feature = "render-3d")]
+        let _ = self.sync_origin_from_world(world)?;
         self.audio
             .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
 
@@ -884,7 +888,7 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    pub(crate) fn sync_3d_world(&mut self, world: &World) -> Result<(), String> {
+    pub(crate) fn sync_origin_from_world(&mut self, world: &World) -> Result<ChunkCoord, String> {
         let cam_chunk = self.extractor.find_primary_camera_chunk(world);
         if let Some(delta) = self.origin.update(cam_chunk) {
             self.scene
@@ -892,6 +896,12 @@ impl RenderBridge {
                 .map_err(|err| format!("Scene::move_origin failed: {err}"))?;
             self.extractor.on_origin_moved(delta);
         }
+        Ok(cam_chunk)
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn sync_3d_world(&mut self, world: &World) -> Result<(), String> {
+        let cam_chunk = self.sync_origin_from_world(world)?;
         self.chunks.flush(
             &mut self.scene,
             &self.device.device,

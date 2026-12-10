@@ -17,10 +17,7 @@ use mycelium_schema::ChunkCoord;
 #[cfg(feature = "render-3d")]
 use mycelium_schema::EntityId;
 use serde_json::Value as Json;
-#[cfg(any(
-    feature = "render-3d",
-    all(feature = "client", not(target_arch = "wasm32"))
-))]
+#[cfg(feature = "render-3d")]
 use serde_json::json;
 
 use crate::runtime::EngineRuntime;
@@ -262,6 +259,8 @@ impl EngineRuntime {
             if let Some(mut bridge) = self.headless_render.take() {
                 #[cfg(feature = "render-3d")]
                 let _ = self.sync_chunks_to_render_bridge(&mut bridge);
+                #[cfg(not(feature = "render-3d"))]
+                self.sync_dirty_assets_to_bridge(&mut bridge);
                 self.headless_render = Some(bridge);
             }
 
@@ -271,7 +270,6 @@ impl EngineRuntime {
             if let Some(ref reader) = self.bundle_reader {
                 audio_assets.set_bundle(reader.clone());
             }
-            register_project_audio_files(&self.project_root, &mut audio_assets);
 
             let mut bouncer = OfflineAudioMixer::new();
             let mut rgba_frames = Vec::new();
@@ -383,41 +381,6 @@ impl EngineRuntime {
         {
             let _ = args;
             Err("capture_clip requires native `client` feature".into())
-        }
-    }
-}
-
-#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-fn register_project_audio_files(
-    project_root: &std::path::Path,
-    assets: &mut mycelium_render::AssetSource,
-) {
-    let assets_dir = project_root.join("assets");
-    if !assets_dir.is_dir() {
-        return;
-    }
-    let mut stack = vec![assets_dir];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "wav" | "mp3" | "ogg" | "flac"
-            ) && let Ok(rel) = path.strip_prefix(project_root)
-                && let Some(rel_str) = rel.to_str()
-            {
-                let _ = assets.register_path(rel_str);
-            }
         }
     }
 }

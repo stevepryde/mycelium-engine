@@ -142,7 +142,6 @@ impl OfflineAudioBouncer {
         let Some(src) = assets else {
             return;
         };
-        self.drain_dirty_assets(src);
         let current_rev = src.revision(asset);
         if let Some(&loaded_rev) = self.loaded_revisions.get(&asset)
             && (loaded_rev == MANUAL_WAVEFORM_REV || loaded_rev == current_rev)
@@ -192,7 +191,6 @@ impl OfflineAudioBouncer {
     ) {
         if let Some(src) = assets.as_deref_mut() {
             src.sync_arena_symbols(world.arena());
-            self.drain_dirty_assets(src);
         }
 
         let (listener, listener_chunk) = resolve_world_listener(world);
@@ -200,7 +198,7 @@ impl OfflineAudioBouncer {
         // 1. Drain newly emitted `PlaySoundEvent` one-shots from `world`'s non-destructive ring.
         self.oneshot_scratch.clear();
         self.last_sound_seq = world.read_sounds_since(self.last_sound_seq, |ev| {
-            if !ev.clip.is_none() {
+            if !ev.clip.is_none() && !(ev.spatial && ev.range.is_nan()) {
                 self.oneshot_scratch
                     .push((ev.clip, ev.world_pos(), ev.range, ev.volume));
             }
@@ -243,18 +241,6 @@ impl OfflineAudioBouncer {
             &oneshots,
         );
         self.oneshot_scratch = oneshots;
-    }
-
-    fn drain_dirty_assets(&mut self, src: &mut AssetSource) {
-        if !src.has_dirty() {
-            return;
-        }
-        for id in src.drain_dirty() {
-            self.missing_revisions.remove(&id);
-            if self.loaded_revisions.get(&id).copied() != Some(MANUAL_WAVEFORM_REV) {
-                self.loaded_revisions.remove(&id);
-            }
-        }
     }
 
     /// Interleaved stereo `f32` samples accumulated so far (`[L0, R0, L1, R1, ...]`).

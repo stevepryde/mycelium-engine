@@ -183,7 +183,10 @@ impl RenderBridge {
         alpha: f32,
     ) -> Result<(Vec<u8>, Option<u64>), String> {
         let (w, h) = (width.max(1), height.max(1));
-        self.audio.sync_from_world(world, &self.origin);
+        self.sync_assets_and_dirty(world);
+        let _ = self.sync_origin_from_world(world)?;
+        self.audio
+            .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
         if self
             .offscreen
             .as_ref()

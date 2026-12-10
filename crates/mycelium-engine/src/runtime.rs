@@ -818,6 +818,7 @@ fn is_hot_reloadable_asset(rel: &str) -> bool {
             | "glb"
             | "gltf"
             | "wav"
+            | "mp3"
             | "ogg"
             | "flac"
             | "ttf"

@@ -26,7 +26,7 @@ pub const SOUND_EVENT_RING_CAP: usize = 256;
 /// allocating heap memory in steady state.
 #[derive(Clone, Debug)]
 pub struct SoundEventRing {
-    slots: Box<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]>,
+    slots: Arc<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]>,
     next_seq: u64,
 }
 
@@ -39,19 +39,24 @@ impl Default for SoundEventRing {
 impl SoundEventRing {
     #[must_use]
     pub fn new() -> Self {
-        let slots: Box<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]> =
+        let boxed: Box<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]> =
             vec![(0_u64, mycelium_api::PlaySoundEvent::default()); SOUND_EVENT_RING_CAP]
                 .into_boxed_slice()
                 .try_into()
                 .expect("exact ring capacity");
-        Self { slots, next_seq: 1 }
+        Self {
+            slots: Arc::from(boxed),
+            next_seq: 1,
+        }
     }
 
-    /// Push a sound event into the ring, overwriting the oldest slot when full with zero allocations.
+    /// Push a sound event into the ring, overwriting the oldest slot when full with zero allocations
+    /// when uniquely owned (CoW `Arc` makes silent-tick `World::snapshot()` O(1) and allocation-free).
     #[inline]
     pub fn push(&mut self, ev: mycelium_api::PlaySoundEvent) {
         let seq = self.next_seq;
-        self.slots[(seq as usize) % SOUND_EVENT_RING_CAP] = (seq, ev);
+        let slots = Arc::make_mut(&mut self.slots);
+        slots[(seq as usize) % SOUND_EVENT_RING_CAP] = (seq, ev);
         self.next_seq = self.next_seq.saturating_add(1);
     }
 

@@ -357,7 +357,13 @@ pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
             data_slice = Some(&bytes[payload_start..payload_end]);
             break;
         }
-        offset = payload_start + chunk_len + (chunk_len & 1);
+        offset = match payload_start
+            .checked_add(chunk_len)
+            .and_then(|end| end.checked_add(chunk_len & 1))
+        {
+            Some(next) => next,
+            None => break,
+        };
     }
     let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
     let bytes_per_sample = match (format_tag, bits_per_sample) {
@@ -416,7 +422,10 @@ pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
         }
         mono.push(sum / (ch as f32));
     }
-    if mono.is_empty() || sample_rate == SAMPLE_RATE_HZ {
+    if mono.is_empty() {
+        return Err("WAV data chunk contains zero audio frames".into());
+    }
+    if sample_rate == SAMPLE_RATE_HZ {
         return Ok(mono);
     }
     Ok(resample_mono_linear(&mono, sample_rate, SAMPLE_RATE_HZ))
