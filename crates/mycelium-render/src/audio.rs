@@ -1,13 +1,11 @@
 //! Live/headless spatial audio bridge wrapping `sgl_audio::AudioEngine` (`CAP-4`, `ARCH-4`).
 
-use std::collections::HashSet;
-
 use glam::{Quat, Vec3};
 use mycelium_api::{AudioEmitter3d, Camera3d, Component, WorldHost, WorldPos3d, WorldTransform3d};
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ComponentId, EntityId};
 use rustc_hash::FxHashMap;
-use sgl_audio::{AudioEngine, AudioError, EmitterState, Listener3d, SpatialMix};
+use sgl_audio::{AudioEngine, AudioError, ClipId, EmitterState, Listener3d, SpatialMix};
 
 use crate::origin::{FloatingOriginTracker, normalize_quat_or_identity};
 
@@ -38,10 +36,8 @@ struct AudioCompIds {
 /// chunk-relative coordinates and zero steady-state heap allocations (`CAP-4`, `ARCH-4`).
 pub struct AudioBridge {
     engine: AudioEngine,
-    clip_names: FxHashMap<AssetId, String>,
+    clip_ids: FxHashMap<AssetId, ClipId>,
     tracked_emitters: FxHashMap<u64, TrackedEmitterEntry>,
-    keep_scratch: HashSet<u64>,
-    stale_scratch: Vec<u64>,
     last_listener: Option<Listener3d>,
     comp_ids: AudioCompIds,
     seen_mark: u64,
@@ -63,10 +59,8 @@ impl AudioBridge {
     pub fn from_engine(engine: AudioEngine) -> Self {
         Self {
             engine,
-            clip_names: FxHashMap::default(),
+            clip_ids: FxHashMap::default(),
             tracked_emitters: FxHashMap::default(),
-            keep_scratch: HashSet::new(),
-            stale_scratch: Vec::new(),
             last_listener: None,
             comp_ids: AudioCompIds::default(),
             seen_mark: 0,
@@ -83,10 +77,10 @@ impl AudioBridge {
     }
 
     /// Register and decode an audio clip once under both `asset` and `clip_name`.
-    pub fn load_clip(&mut self, asset: AssetId, clip_name: impl Into<String>, bytes: Vec<u8>) {
-        let name = clip_name.into();
-        self.engine.load_clip(name.clone(), bytes);
-        self.clip_names.insert(asset, name);
+    pub fn load_clip(&mut self, asset: AssetId, clip_name: impl AsRef<str>, bytes: Vec<u8>) -> ClipId {
+        let id = self.engine.load_clip(clip_name, bytes);
+        self.clip_ids.insert(asset, id);
+        id
     }
 
     /// Update the 3D listener directly from a render-origin-relative camera pose.
@@ -111,11 +105,11 @@ impl AudioBridge {
         spatial: Option<(WorldPos3d, f32)>,
         origin: &FloatingOriginTracker,
     ) -> bool {
-        let Some(name) = self.clip_names.get(&clip) else {
+        let Some(&clip_id) = self.clip_ids.get(&clip) else {
             return false;
         };
         let rel = spatial.map(|(pos, range)| (origin.relative_pos(pos), range));
-        self.engine.play_oneshot(name, volume, rel)
+        self.engine.play_oneshot(clip_id, volume, rel)
     }
 
     /// Return the latest spatial mix for emitter `entity`, if tracked.
@@ -175,7 +169,7 @@ impl AudioBridge {
         // 2. Sync AudioEmitter3d entities using chunk-relative positions.
         if let Some(emitter_cid) = self.comp_ids.emitter {
             let required = [emitter_cid, transform_cid];
-            let clip_names = &self.clip_names;
+            let clip_ids = &self.clip_ids;
             let tracked_emitters = &mut self.tracked_emitters;
             let engine = &mut self.engine;
 
@@ -218,18 +212,19 @@ impl AudioBridge {
                             },
                         );
                     }
-                    let Some(clip_name) = clip_names.get(&em.clip) else {
+                    let Some(&clip_id) = clip_ids.get(&em.clip) else {
                         continue;
                     };
                     engine.sync_emitter(
                         id,
                         EmitterState {
-                            clip: clip_name.clone(),
+                            clip: clip_id,
                             position,
                             range: em.range,
                             volume: em.volume,
                             playing: em.playing,
                             looping: em.looping,
+                            ..EmitterState::default()
                         },
                     );
                 }
@@ -245,19 +240,10 @@ impl AudioBridge {
             }
         }
         if any_stale {
-            self.keep_scratch.clear();
-            self.stale_scratch.clear();
-            for (&id, entry) in &self.tracked_emitters {
-                if entry.seen_mark == mark {
-                    self.keep_scratch.insert(id);
-                } else {
-                    self.stale_scratch.push(id);
-                }
-            }
-            for &id in &self.stale_scratch {
-                self.tracked_emitters.remove(&id);
-            }
-            self.engine.retain_emitters(&self.keep_scratch);
+            self.tracked_emitters
+                .retain(|_, entry| entry.seen_mark == mark);
+            let tracked = &self.tracked_emitters;
+            self.engine.retain_emitters_by(|id| tracked.contains_key(&id));
         }
 
         self.engine.update();

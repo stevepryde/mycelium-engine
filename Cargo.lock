@@ -3148,8 +3148,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-2d"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9879fefd99411a28cfbf9c23af52497a1fc50326c2926a5288cc2ff4022d88e2"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3172,8 +3173,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-3d"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "141996128c080ab055a839431c25b662d01b64a3462b19d10362e06019bc8956"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3200,8 +3202,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-audio"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b33b323496dbba6b72cc5c71a804fb28481d809867d245e823fe8a88d015d073"
 dependencies = [
  "glam",
  "js-sys",
@@ -3213,8 +3216,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-core"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac61159379b9cc349b3c4ce97b80d5b5a329bee999224517cadc62aedbd112c9"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3223,19 +3227,24 @@ dependencies = [
 
 [[package]]
 name = "sgl-input"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9703f514a2a66f09d54049133986d2620ca1e8dac7debb38ad37efffe2946c59"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
+ "js-sys",
  "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "objc2-game-controller",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "sgl-net"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b64d418fbbaefe916b30827b6412366bd42a5fd55ef4c4951e0a691a3063ba5"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -3248,16 +3257,18 @@ dependencies = [
 
 [[package]]
 name = "sgl-physics"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527f31d6818ea1601f6c2ca349b3b174d45afa48691da8cef979961e3c155df1"
 dependencies = [
  "sgl-core",
 ]
 
 [[package]]
 name = "sgl-post-fx"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b309ef1b8f13086a2cbdf97be6776a7d60eb7c4a68d90de102567635f48ee191"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3265,8 +3276,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-webgpu"
-version = "0.16.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce#8e0e9d4f3ed2a8be1c6b3ea83cfa0dba49bd29ce"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "504a37b7a1a467626a09fe08a85c0bed8a3d606c59d2b7accdaf768b50ffdec7"
 dependencies = [
  "js-sys",
  "log",
