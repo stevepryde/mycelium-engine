@@ -16,6 +16,78 @@ use crate::arena::Arena;
 /// Default cap on events emitted in a single fixed simulation step (`ECS-11`).
 pub const DEFAULT_MAX_EVENTS_PER_STEP: usize = 65_536;
 
+/// Fixed capacity of the non-destructive [`SoundEventRing`] (`CAP-4`, `CAP-5`, `ARCH-4`).
+pub const SOUND_EVENT_RING_CAP: usize = 256;
+
+/// Bounded, non-destructive, zero-allocation ring buffer of [`mycelium_api::PlaySoundEvent`] cues.
+///
+/// Multiple read-only consumers (`AudioBridge`, `NetServer`, `OfflineAudioBouncer`) track their
+/// own sequence cursor via [`Self::read_since`] without stealing events from one another or
+/// allocating heap memory in steady state.
+#[derive(Clone, Debug)]
+pub struct SoundEventRing {
+    slots: Box<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]>,
+    next_seq: u64,
+}
+
+impl Default for SoundEventRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoundEventRing {
+    #[must_use]
+    pub fn new() -> Self {
+        let slots: Box<[(u64, mycelium_api::PlaySoundEvent); SOUND_EVENT_RING_CAP]> =
+            vec![(0_u64, mycelium_api::PlaySoundEvent::default()); SOUND_EVENT_RING_CAP]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact ring capacity");
+        Self { slots, next_seq: 1 }
+    }
+
+    /// Push a sound event into the ring, overwriting the oldest slot when full with zero allocations.
+    #[inline]
+    pub fn push(&mut self, ev: mycelium_api::PlaySoundEvent) {
+        let seq = self.next_seq;
+        self.slots[(seq as usize) % SOUND_EVENT_RING_CAP] = (seq, ev);
+        self.next_seq = self.next_seq.saturating_add(1);
+    }
+
+    /// Sequence number of the latest pushed event (`0` if none pushed yet).
+    #[inline]
+    #[must_use]
+    pub fn head_seq(&self) -> u64 {
+        self.next_seq.saturating_sub(1)
+    }
+
+    /// Visit all sound events with sequence strictly greater than `after_seq` in FIFO order,
+    /// returning the updated cursor (`head_seq`).
+    ///
+    /// If `after_seq >= head_seq` (caught up, or `World` rewound to an earlier snapshot), no
+    /// events are visited and `head_seq` is returned so the caller's cursor stays synchronized.
+    pub fn read_since(
+        &self,
+        after_seq: u64,
+        mut visit: impl FnMut(mycelium_api::PlaySoundEvent),
+    ) -> u64 {
+        let head = self.head_seq();
+        if head == 0 || after_seq >= head {
+            return head;
+        }
+        let earliest = head.saturating_sub(SOUND_EVENT_RING_CAP as u64 - 1).max(1);
+        let start = after_seq.saturating_add(1).max(earliest);
+        for seq in start..=head {
+            let (slot_seq, ev) = self.slots[(seq as usize) % SOUND_EVENT_RING_CAP];
+            if slot_seq == seq {
+                visit(ev);
+            }
+        }
+        head
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EventQueue {
     schema: SchemaDescriptor,

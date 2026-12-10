@@ -122,6 +122,123 @@ fn steady_state_origin_pose_and_moving_audio_sync_allocate_zero_bytes() {
     );
 }
 
+#[test]
+fn steady_state_audio_bridge_with_assets_and_play_sound_events_allocates_zero_bytes() {
+    use mycelium_api::{PlaySoundEvent, SystemCtx, WorldPos3d};
+
+    let mut world = World::new(3, 60, SimRole::Standalone);
+    let cam = world.reserve_entity();
+    world.queue_spawn(cam, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    let emitter = world.reserve_entity();
+    world.queue_spawn(emitter, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    world.flush_commands();
+
+    let mut assets = AssetSource::new();
+    let loop_clip = assets.insert_virtual("assets/sfx/loop.wav", vec![1, 2, 3, 4]);
+    let hit_clip = assets.insert_virtual("assets/sfx/hit.wav", vec![5, 6, 7, 8]);
+
+    let far_chunk = ChunkCoord::new(20, 0, -20);
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                chunk: far_chunk,
+                local_position: Vec3::new(4.0, 2.0, 8.0),
+                rotation: Quat::IDENTITY,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    world
+        .insert_component(
+            emitter,
+            WorldTransform3d {
+                chunk: far_chunk,
+                local_position: Vec3::new(9.0, 2.0, 8.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            emitter,
+            AudioEmitter3d {
+                clip: loop_clip,
+                volume: 0.8,
+                range: 25.0,
+                looping: true,
+                playing: true,
+            },
+        )
+        .unwrap();
+
+    let origin = FloatingOriginTracker::new(far_chunk, 32.0);
+    let mut audio = AudioBridge::new_headless();
+
+    // Warm up lazy clip loads, emitter tracking, and PlaySoundEvent ring/scratch buffers.
+    for _ in 0..3 {
+        world.step();
+        {
+            let mut ctx = SystemCtx::new(&mut world);
+            ctx.emit(PlaySoundEvent::spatial(
+                hit_clip,
+                WorldPos3d::new(far_chunk, Vec3::new(6.0, 2.0, 8.0)),
+                20.0,
+                0.7,
+            ));
+        }
+        audio.sync_from_world_with_assets(&world, &origin, Some(&mut assets));
+    }
+
+    let wt_cid = world
+        .component_id_by_slug(<WorldTransform3d as mycelium_api::Component>::SCHEMA.slug)
+        .unwrap();
+    let mut wt_buf = [0u8; core::mem::size_of::<WorldTransform3d>()];
+    let before_oneshots = audio.oneshots_played();
+
+    let allocs = count_allocations(|| {
+        for i in 0..100_u32 {
+            // Step world + emit a PlaySoundEvent + move emitter + sync with AssetSource.
+            world.step();
+            {
+                let mut ctx = SystemCtx::new(&mut world);
+                ctx.emit(PlaySoundEvent::spatial(
+                    hit_clip,
+                    WorldPos3d::new(far_chunk, Vec3::new(6.0 + (i as f32) * 0.02, 2.0, 8.0)),
+                    20.0,
+                    0.7,
+                ));
+            }
+            let moved_wt = WorldTransform3d {
+                chunk: far_chunk,
+                local_position: Vec3::new(9.0 + (i as f32) * 0.05, 2.0, 8.0),
+                ..Default::default()
+            };
+            <WorldTransform3d as mycelium_api::Component>::write_component_bytes(
+                &moved_wt,
+                &mut wt_buf,
+            );
+            world.for_each_write_single_pages(wt_cid, &[], &[], &mut |ids, bytes, _| {
+                let sz = core::mem::size_of::<WorldTransform3d>();
+                for (row, &eid) in ids.iter().enumerate() {
+                    if eid == emitter {
+                        bytes[row * sz..(row + 1) * sz].copy_from_slice(&wt_buf);
+                    }
+                }
+            });
+            audio.sync_from_world_with_assets(&world, &origin, Some(&mut assets));
+        }
+    });
+
+    assert_eq!(audio.oneshots_played() - before_oneshots, 100);
+    assert_eq!(
+        allocs, 0,
+        "steady-state AudioBridge::sync_from_world_with_assets + PlaySoundEvent must allocate 0 bytes, got {allocs}"
+    );
+}
+
 #[cfg(feature = "render-3d")]
 #[test]
 fn steady_state_asset_sync_graphics_frame_input_and_glow_builder_allocate_zero_bytes() {

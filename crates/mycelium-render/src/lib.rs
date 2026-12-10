@@ -82,7 +82,8 @@ pub use materials::{
     ResolvedMaterialInfo, validate_and_fix_normal_map,
 };
 pub use offline_audio::{
-    AudioTelemetry, OfflineAudioBouncer, SAMPLE_RATE_HZ, SilentStretch, VoiceEventLog,
+    AudioTelemetry, OfflineAudioBouncer, OfflineAudioMixer, SAMPLE_RATE_HZ, SilentStretch,
+    VoiceEventLog,
 };
 pub use origin::{FloatingOriginTracker, InterpolatedPose, PoseInterpolator};
 #[cfg(feature = "render-3d")]

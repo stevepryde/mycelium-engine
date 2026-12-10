@@ -15,7 +15,8 @@ use sgl_core::{Digest, SplitMix64, StateHasher};
 use crate::arena::Arena;
 use crate::entity::{EntityDirectory, EntitySlot};
 use crate::events::{
-    CommandBuffer, EventRegistry, PlayerActionFrame, PlayerInputState, TunerRegistry,
+    CommandBuffer, EventRegistry, PlayerActionFrame, PlayerInputState, SoundEventRing,
+    TunerRegistry,
 };
 use crate::host::HostWithBackends;
 use crate::migration::apply_logic_module_impl;
@@ -63,6 +64,7 @@ pub struct World {
     pub(crate) authored_baselines: AuthoredBaselineStore,
     pub(crate) components: ComponentRegistry,
     pub(crate) events: EventRegistry,
+    pub(crate) sound_ring: SoundEventRing,
     pub(crate) tuners: TunerRegistry,
     pub(crate) intents: IntentRegistry,
     pub(crate) inputs: PlayerInputState,
@@ -118,6 +120,7 @@ impl World {
             authored_baselines: AuthoredBaselineStore::default(),
             components,
             events,
+            sound_ring: SoundEventRing::new(),
             tuners: TunerRegistry::default(),
             intents: IntentRegistry::default(),
             inputs: PlayerInputState::default(),
@@ -217,6 +220,30 @@ impl World {
     #[must_use]
     pub fn events(&self) -> &EventRegistry {
         &self.events
+    }
+
+    /// Latest sequence cursor of the non-destructive [`SoundEventRing`] (`CAP-4`, `CAP-5`).
+    #[inline]
+    #[must_use]
+    pub fn sound_head_seq(&self) -> u64 {
+        self.sound_ring.head_seq()
+    }
+
+    /// Visit all [`mycelium_api::PlaySoundEvent`] entries pushed after `after_seq` with zero allocations.
+    pub fn read_sounds_since(
+        &self,
+        after_seq: u64,
+        visit: impl FnMut(mycelium_api::PlaySoundEvent),
+    ) -> u64 {
+        self.sound_ring.read_since(after_seq, visit)
+    }
+
+    /// Enqueue a server-authoritative sound cue received over the network on a client (`CAP-4`).
+    pub fn push_replicated_sound(&mut self, mut ev: mycelium_api::PlaySoundEvent) {
+        ev.replicated = false;
+        if !ev.clip.is_none() {
+            self.sound_ring.push(ev);
+        }
     }
 
     #[must_use]
@@ -397,6 +424,7 @@ impl World {
             arena: self.arena.clone(),
             components: self.components.clone(),
             events: self.events.clone(),
+            sound_ring: self.sound_ring.clone(),
             tuners: self.tuners.clone(),
             intents: self.intents.clone(),
             inputs: self.inputs.clone(),
@@ -413,6 +441,7 @@ impl World {
         self.arena = snap.arena.clone();
         self.components = snap.components.clone();
         self.events = snap.events.clone();
+        self.sound_ring = snap.sound_ring.clone();
         self.tuners = snap.tuners.clone();
         self.intents = snap.intents.clone();
         self.inputs = snap.inputs.clone();
@@ -444,6 +473,7 @@ impl World {
             authored_baselines: self.authored_baselines.clone(),
             components: self.components.clone(),
             events: self.events.clone(),
+            sound_ring: self.sound_ring.clone(),
             tuners: self.tuners.clone(),
             intents: self.intents.clone(),
             inputs: self.inputs.clone(),

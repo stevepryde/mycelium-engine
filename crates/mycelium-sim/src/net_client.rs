@@ -206,6 +206,7 @@ impl NetClient {
         let mut spawns = Vec::new();
         let mut deltas = Vec::new();
         let mut exits = Vec::new();
+        let mut sounds = Vec::new();
 
         for event in self.io.poll(now_ms) {
             match event {
@@ -247,6 +248,7 @@ impl NetClient {
                             revision,
                             payload,
                         }),
+                        ServerWireMsg::SoundEvents(list) => sounds.extend(list),
                     }
                 }
             }
@@ -266,6 +268,11 @@ impl NetClient {
         }
         if !exits.is_empty() {
             self.rep.apply_aoi_exit(&exits, world);
+        }
+        // Push server-authoritative sound cues *after* delta reconciliation so `reconcile_avatar`'s
+        // `restore_snapshot` cannot overwrite newly arrived network audio events.
+        for ev in sounds {
+            world.push_replicated_sound(ev);
         }
         applied_delta
     }

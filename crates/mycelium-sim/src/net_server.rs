@@ -2,7 +2,9 @@
 //! (`NET-3`, `NET-4`, `NET-5`, `NET-7`, `NET-8`).
 
 use glam::Vec3;
-use mycelium_api::{Mover3d, NavQueryBackend, SpatialQueryBackend, WorldTransform3d};
+use mycelium_api::{
+    Mover3d, NavQueryBackend, PlaySoundEvent, SpatialQueryBackend, WorldTransform3d,
+};
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, EntityFlags, EntityId, LineageId};
 use rustc_hash::FxHashMap;
@@ -15,8 +17,9 @@ use crate::net_aoi::{
     pack_and_send_deltas, queue_or_send_reliable,
 };
 use crate::net_wire::{
-    ClientHello, ClientWireMsg, LANE_BULK, LANE_CONTROL, MYCELIUM_NET_PROTOCOL_VERSION,
-    ServerRefused, ServerWelcome, ServerWireMsg, decode_client_msg, encode_server_msg,
+    ClientHello, ClientWireMsg, LANE_BULK, LANE_CONTROL, LANE_WORLD_STATE,
+    MYCELIUM_NET_PROTOCOL_VERSION, ServerRefused, ServerWelcome, ServerWireMsg, decode_client_msg,
+    encode_server_msg,
 };
 use crate::runner::SimRunner;
 
@@ -68,6 +71,9 @@ pub struct NetServer {
     avatar_spawner: Option<AvatarSpawner>,
     spatial_index: AoiSpatialIndex,
     aoi_scratch: AoiScratch,
+    last_sound_seq: u64,
+    sound_scratch: Vec<PlaySoundEvent>,
+    client_sound_scratch: Vec<PlaySoundEvent>,
     telemetry: NetServerTelemetry,
 }
 
@@ -83,6 +89,9 @@ impl NetServer {
             avatar_spawner: None,
             spatial_index: AoiSpatialIndex::default(),
             aoi_scratch: AoiScratch::default(),
+            last_sound_seq: 0,
+            sound_scratch: Vec::new(),
+            client_sound_scratch: Vec::new(),
             telemetry: NetServerTelemetry::default(),
         }
     }
@@ -150,9 +159,57 @@ impl NetServer {
         let chunk_size = spatial.chunk_size();
         self.spatial_index.rebuild(world);
         self.replicate_all_clients(world, chunk_size);
+        self.replicate_sound_events(world);
         self.flush_reliable_queues();
         self.io.flush(now_ms);
         self.telemetry.connected_players = self.sessions.values().filter(|s| s.joined).count();
+    }
+
+    fn replicate_sound_events(&mut self, world: &World) {
+        self.sound_scratch.clear();
+        self.last_sound_seq = world.read_sounds_since(self.last_sound_seq, |ev| {
+            if ev.replicated && !ev.clip.is_none() {
+                self.sound_scratch.push(ev);
+            }
+        });
+        if self.sound_scratch.is_empty() {
+            return;
+        }
+        let radius = self.config.net_aoi_radius.max(0);
+        for &conn in &self.session_order {
+            let Some(session) = self.sessions.get_mut(&conn) else {
+                continue;
+            };
+            if !session.joined {
+                continue;
+            }
+            self.client_sound_scratch.clear();
+            for &ev in &self.sound_scratch {
+                let in_aoi = !ev.spatial
+                    || ev.range <= 0.0
+                    || !ev.range.is_finite()
+                    || (ev.chunk.to_ivec3() - session.anchor_chunk.to_ivec3())
+                        .abs()
+                        .max_element()
+                        <= radius;
+                if in_aoi {
+                    self.client_sound_scratch.push(ev);
+                }
+            }
+            if !self.client_sound_scratch.is_empty()
+                && let Ok(bytes) = encode_server_msg(&ServerWireMsg::SoundEvents(
+                    self.client_sound_scratch.clone(),
+                ))
+            {
+                queue_or_send_reliable(
+                    &mut *self.io,
+                    session,
+                    LANE_WORLD_STATE,
+                    bytes,
+                    &mut self.telemetry.bytes_sent_per_client,
+                );
+            }
+        }
     }
 
     /// Broadcast a dynamic chunk/region delta on `Reliable(LANE_BULK)` to every joined client

@@ -7,7 +7,9 @@ use sgl_core::SplitMix64;
 
 use crate::arena::Arena;
 use crate::entity::EntityDirectory;
-use crate::events::{EventRegistry, PlayerActionFrame, PlayerInputState, TunerRegistry};
+use crate::events::{
+    EventRegistry, PlayerActionFrame, PlayerInputState, SoundEventRing, TunerRegistry,
+};
 use crate::net_support::IntentRegistry;
 use crate::query::{ArchetypeStorage, AuthoredBaselineStore};
 use crate::schedule::ComponentRegistry;
@@ -30,6 +32,7 @@ pub struct WorldSnapshot {
     pub arena: Arena,
     pub components: ComponentRegistry,
     pub events: EventRegistry,
+    pub sound_ring: SoundEventRing,
     pub tuners: TunerRegistry,
     pub intents: IntentRegistry,
     pub inputs: PlayerInputState,

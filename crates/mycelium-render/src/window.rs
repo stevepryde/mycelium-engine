@@ -10,7 +10,7 @@ use std::sync::Arc;
 use web_time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -415,6 +415,11 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if is_audio_unlock_gesture(&event)
+            && let Some(bridge) = &mut self.bridge
+        {
+            bridge.unlock_web_audio();
+        }
         if let Some(window) = &self.window {
             #[cfg(target_arch = "wasm32")]
             {
@@ -525,6 +530,24 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
             window.request_redraw();
         }
     }
+}
+
+/// Returns `true` when `event` represents a browser user-activation gesture that can unlock
+/// Web Audio (`KeyboardInput` press, `MouseInput` press, or `TouchPhase::Started`) (`CAP-4`).
+fn is_audio_unlock_gesture(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { event: key_ev, .. } if key_ev.state.is_pressed()
+    ) || matches!(
+        event,
+        WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            ..
+        }
+    ) || matches!(
+        event,
+        WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started
+    )
 }
 
 /// Create and run a native interactive winit event loop using [`WindowRunner`].

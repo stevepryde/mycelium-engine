@@ -272,6 +272,7 @@ pub enum ServerWireMsg {
         revision: u64,
         payload: Vec<u8>,
     },
+    SoundEvents(Vec<mycelium_api::PlaySoundEvent>),
 }
 
 /// Encode a [`ClientWireMsg`] with the client-direction magic prefix.

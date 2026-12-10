@@ -990,3 +990,88 @@ impl Default for BoneAttachment3d {
         }
     }
 }
+
+/// Built-in one-shot 2D or 3D spatial sound cue event (`CAP-4`, `CAP-5`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, Event)]
+#[event(slug = "play_sound")]
+#[repr(C)]
+pub struct PlaySoundEvent {
+    pub clip: AssetId,
+    pub chunk: ChunkCoord,
+    pub local_position: Vec3,
+    pub volume: f32,
+    pub range: f32,
+    pub spatial: bool,
+    pub replicated: bool,
+}
+
+impl Default for PlaySoundEvent {
+    fn default() -> Self {
+        Self {
+            clip: AssetId::NONE,
+            chunk: ChunkCoord::ZERO,
+            local_position: Vec3::ZERO,
+            volume: 1.0,
+            range: 20.0,
+            spatial: false,
+            replicated: false,
+        }
+    }
+}
+
+impl PlaySoundEvent {
+    /// Non-spatial 2D UI / ambient one-shot cue (defaults to local `replicated: false`).
+    #[must_use]
+    pub const fn global_2d(clip: AssetId, volume: f32) -> Self {
+        Self {
+            clip,
+            chunk: ChunkCoord::ZERO,
+            local_position: Vec3::ZERO,
+            volume,
+            range: 0.0,
+            spatial: false,
+            replicated: false,
+        }
+    }
+
+    /// Authoritative 3D spatialized gameplay cue (`replicated: true` by default).
+    #[must_use]
+    pub const fn spatial(clip: AssetId, pos: crate::WorldPos3d, range: f32, volume: f32) -> Self {
+        Self {
+            clip,
+            chunk: pos.chunk,
+            local_position: pos.local,
+            volume,
+            range,
+            spatial: true,
+            replicated: true,
+        }
+    }
+
+    /// Local-only 3D spatialized presentation cue (`replicated: false`).
+    #[must_use]
+    pub const fn local_spatial(
+        clip: AssetId,
+        pos: crate::WorldPos3d,
+        range: f32,
+        volume: f32,
+    ) -> Self {
+        Self {
+            replicated: false,
+            ..Self::spatial(clip, pos, range, volume)
+        }
+    }
+
+    #[must_use]
+    pub const fn with_replicated(mut self, replicated: bool) -> Self {
+        self.replicated = replicated;
+        self
+    }
+
+    /// Resolved chunked 3D position, or `None` when 2D (`!spatial || range <= 0.0`).
+    #[must_use]
+    pub fn world_pos(&self) -> Option<crate::WorldPos3d> {
+        (self.spatial && self.range > 0.0 && self.range.is_finite())
+            .then(|| crate::WorldPos3d::new(self.chunk, self.local_position))
+    }
+}

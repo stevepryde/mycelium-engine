@@ -1209,7 +1209,11 @@ pub fn builtin_tuner_bindings() -> &'static [TunerBinding] {
 /// Returns the built-in engine event descriptors registered automatically in every `World`.
 #[must_use]
 pub fn builtin_event_schemas() -> &'static [SchemaDescriptor] {
-    use crate::builtins::{CollisionEvent3d, CrushEvent3d};
-    static EVENTS: &[SchemaDescriptor] = &[CollisionEvent3d::SCHEMA, CrushEvent3d::SCHEMA];
+    use crate::builtins::{CollisionEvent3d, CrushEvent3d, PlaySoundEvent};
+    static EVENTS: &[SchemaDescriptor] = &[
+        CollisionEvent3d::SCHEMA,
+        CrushEvent3d::SCHEMA,
+        PlaySoundEvent::SCHEMA,
+    ];
     EVENTS
 }

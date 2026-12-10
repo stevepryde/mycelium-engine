@@ -3,17 +3,27 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
-use mycelium_api::{AudioEmitter3d, Component, WorldHost, WorldPos3d, WorldTransform3d};
+use glam::Vec3;
+use mycelium_api::{AudioEmitter3d, Camera3d, Component, WorldHost, WorldPos3d, WorldTransform3d};
 use mycelium_ecs::World;
-use mycelium_schema::{AssetId, ChunkCoord};
+use mycelium_schema::{AssetId, ChunkCoord, EntityId};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use sgl_audio::{Listener3d, SpatialMix, spatialize};
 
+use crate::asset_source::{AssetRevision, AssetSource};
+use crate::clip_recorder::{
+    decode_encoded_audio_mono_48k, decode_wav_mono_f32, detect_silent_stretches,
+};
+use crate::origin::normalize_quat_or_identity;
+
 /// Fixed offline bounce sample rate (`48 kHz`, `CAP-5`).
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 
-use crate::clip_recorder::{decode_wav_mono_f32, detect_silent_stretches};
+/// Public alias for [`OfflineAudioBouncer`] (`CAP-5`).
+pub type OfflineAudioMixer = OfflineAudioBouncer;
+
+const MANUAL_WAVEFORM_REV: AssetRevision = AssetRevision(u64::MAX);
 /// Sliding window duration (`200 ms`) for machine-gun audio spam detection (`CAP-5`).
 const SPAM_WINDOW_SEC: f64 = 0.200;
 /// Trigger count threshold (`> 8` triggers in `200 ms`) that raises `spam_warning`.
@@ -72,6 +82,8 @@ struct ActiveEmitterState {
 pub struct OfflineAudioBouncer {
     waveforms: FxHashMap<AssetId, Vec<f32>>,
     synthetic_cache: FxHashMap<AssetId, Vec<f32>>,
+    loaded_revisions: FxHashMap<AssetId, AssetRevision>,
+    missing_revisions: FxHashMap<AssetId, AssetRevision>,
     active_emitters: FxHashMap<u64, ActiveEmitterState>,
     active_oneshots: Vec<ActiveOneshot>,
     samples: Vec<f32>,
@@ -80,6 +92,9 @@ pub struct OfflineAudioBouncer {
     spam_assets_reported: FxHashMap<AssetId, usize>,
     spam_warning: bool,
     spam_details: Vec<String>,
+    last_sound_seq: u64,
+    oneshot_scratch: Vec<(AssetId, Option<WorldPos3d>, f32, f32)>,
+    emitter_clip_scratch: Vec<AssetId>,
 }
 
 impl OfflineAudioBouncer {
@@ -89,16 +104,157 @@ impl OfflineAudioBouncer {
         Self::default()
     }
 
+    /// Synchronize the internal `PlaySoundEvent` cursor to `world`'s current head so events
+    /// emitted before the capture window began are skipped.
+    pub fn sync_cursor_to_world(&mut self, world: &World) {
+        self.last_sound_seq = world.sound_head_seq();
+    }
+
     /// Register a mono `f32` PCM waveform (at `48 kHz`) for `asset`.
     pub fn register_waveform(&mut self, asset: AssetId, mono_samples: Vec<f32>) {
         self.waveforms.insert(asset, mono_samples);
+        self.synthetic_cache.remove(&asset);
+        self.missing_revisions.remove(&asset);
+        self.loaded_revisions.insert(asset, MANUAL_WAVEFORM_REV);
     }
 
-    /// Decode a PCM16 RIFF/WAVE buffer (mono or stereo) into mono `f32` samples for `asset`.
+    /// Decode a RIFF/WAVE buffer (mono or stereo, resampled to 48 kHz) into mono `f32` samples for `asset`.
     pub fn register_wav_bytes(&mut self, asset: AssetId, wav_bytes: &[u8]) -> Result<(), String> {
         let mono = decode_wav_mono_f32(wav_bytes)?;
-        self.waveforms.insert(asset, mono);
+        self.register_waveform(asset, mono);
         Ok(())
+    }
+
+    /// Decode encoded audio bytes (WAV on all targets; MP3/compressed WAV via `rodio` on native)
+    /// into 48 kHz mono `f32` samples for `asset`.
+    pub fn register_clip_bytes(&mut self, asset: AssetId, bytes: &[u8]) -> Result<(), String> {
+        let mono = decode_encoded_audio_mono_48k(bytes)?;
+        self.register_waveform(asset, mono);
+        Ok(())
+    }
+
+    /// Lazily load or hot-reload `asset` from `assets`, falling back to deterministic synthetic
+    /// waveforms when the asset is missing or undecodable (`CAP-5`).
+    pub fn ensure_asset_loaded(&mut self, asset: AssetId, assets: Option<&mut AssetSource>) {
+        if asset.is_none() {
+            return;
+        }
+        let Some(src) = assets else {
+            return;
+        };
+        self.drain_dirty_assets(src);
+        let current_rev = src.revision(asset);
+        if let Some(&loaded_rev) = self.loaded_revisions.get(&asset)
+            && (loaded_rev == MANUAL_WAVEFORM_REV || loaded_rev == current_rev)
+        {
+            return;
+        }
+        if src.resolve_path(asset).is_none() {
+            return;
+        }
+        if self.missing_revisions.get(&asset).copied() == Some(current_rev) {
+            return;
+        }
+        match src.load_bytes(asset) {
+            Ok(bytes) => {
+                let decoded = decode_encoded_audio_mono_48k(bytes.as_slice());
+                let loaded_rev = src.revision(asset);
+                match decoded {
+                    Ok(mono) => {
+                        self.waveforms.insert(asset, mono);
+                        self.synthetic_cache.remove(&asset);
+                        self.missing_revisions.remove(&asset);
+                        self.loaded_revisions.insert(asset, loaded_rev);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "OfflineAudioBouncer: failed decoding audio clip {asset:?}: {err}"
+                        );
+                        self.missing_revisions.insert(asset, loaded_rev);
+                    }
+                }
+            }
+            Err(_) => {
+                self.missing_revisions.insert(asset, current_rev);
+            }
+        }
+    }
+
+    /// Resolve the active `Camera3d` listener, drain new `PlaySoundEvent`s from `world`, lazily
+    /// load/hot-reload clips from `assets`, and mix one fixed simulation tick (`CAP-5`).
+    pub fn mix_world_tick(
+        &mut self,
+        tick: u64,
+        tick_hz: u32,
+        world: &World,
+        chunk_size: f32,
+        mut assets: Option<&mut AssetSource>,
+    ) {
+        if let Some(src) = assets.as_deref_mut() {
+            src.sync_arena_symbols(world.arena());
+            self.drain_dirty_assets(src);
+        }
+
+        let (listener, listener_chunk) = resolve_world_listener(world);
+
+        // 1. Drain newly emitted `PlaySoundEvent` one-shots from `world`'s non-destructive ring.
+        self.oneshot_scratch.clear();
+        self.last_sound_seq = world.read_sounds_since(self.last_sound_seq, |ev| {
+            if !ev.clip.is_none() {
+                self.oneshot_scratch
+                    .push((ev.clip, ev.world_pos(), ev.range, ev.volume));
+            }
+        });
+        if assets.is_some() {
+            for idx in 0..self.oneshot_scratch.len() {
+                let clip = self.oneshot_scratch[idx].0;
+                self.ensure_asset_loaded(clip, assets.as_deref_mut());
+            }
+
+            // 2. Pre-load any active `AudioEmitter3d` clip assets before mixing.
+            self.emitter_clip_scratch.clear();
+            if let Some(em_cid) = world.component_id_by_slug(AudioEmitter3d::SCHEMA.slug) {
+                world.for_each_read_pages(&[em_cid], &[], &mut |entities, cols| {
+                    let em_sz = AudioEmitter3d::SCHEMA.size;
+                    for row in 0..entities.len() {
+                        let em = AudioEmitter3d::read_component_bytes(
+                            &cols[0][row * em_sz..(row + 1) * em_sz],
+                        );
+                        if em.playing && !em.clip.is_none() {
+                            self.emitter_clip_scratch.push(em.clip);
+                        }
+                    }
+                });
+            }
+            for idx in 0..self.emitter_clip_scratch.len() {
+                let clip = self.emitter_clip_scratch[idx];
+                self.ensure_asset_loaded(clip, assets.as_deref_mut());
+            }
+        }
+
+        let oneshots = std::mem::take(&mut self.oneshot_scratch);
+        self.mix_tick(
+            tick,
+            tick_hz,
+            &listener,
+            listener_chunk,
+            chunk_size,
+            world,
+            &oneshots,
+        );
+        self.oneshot_scratch = oneshots;
+    }
+
+    fn drain_dirty_assets(&mut self, src: &mut AssetSource) {
+        if !src.has_dirty() {
+            return;
+        }
+        for id in src.drain_dirty() {
+            self.missing_revisions.remove(&id);
+            if self.loaded_revisions.get(&id).copied() != Some(MANUAL_WAVEFORM_REV) {
+                self.loaded_revisions.remove(&id);
+            }
+        }
     }
 
     /// Interleaved stereo `f32` samples accumulated so far (`[L0, R0, L1, R1, ...]`).
@@ -449,6 +605,58 @@ impl OfflineAudioBouncer {
             out.extend_from_slice(&pcm.to_le_bytes());
         }
         out
+    }
+}
+
+fn resolve_world_listener(world: &World) -> (Listener3d, ChunkCoord) {
+    let (Some(cam_cid), Some(wt_cid)) = (
+        world.component_id_by_slug(Camera3d::SCHEMA.slug),
+        world.component_id_by_slug(WorldTransform3d::SCHEMA.slug),
+    ) else {
+        return (Listener3d::default(), ChunkCoord::ZERO);
+    };
+
+    let mut best_priority = i32::MIN;
+    let mut best_entity: Option<EntityId> = None;
+    let mut best_wt: Option<WorldTransform3d> = None;
+
+    world.for_each_read_pages(&[cam_cid, wt_cid], &[], &mut |entities, cols| {
+        let cam_sz = Camera3d::SCHEMA.size;
+        let wt_sz = WorldTransform3d::SCHEMA.size;
+        for (row, &entity) in entities.iter().enumerate() {
+            let cam = Camera3d::read_component_bytes(&cols[0][row * cam_sz..(row + 1) * cam_sz]);
+            if !cam.active {
+                continue;
+            }
+            let better = match best_entity {
+                None => true,
+                Some(prev) => {
+                    cam.priority > best_priority || (cam.priority == best_priority && entity < prev)
+                }
+            };
+            if better {
+                let wt = WorldTransform3d::read_component_bytes(
+                    &cols[1][row * wt_sz..(row + 1) * wt_sz],
+                );
+                best_priority = cam.priority;
+                best_entity = Some(entity);
+                best_wt = Some(wt);
+            }
+        }
+    });
+
+    if let Some(wt) = best_wt {
+        let rot = normalize_quat_or_identity(wt.rotation);
+        (
+            Listener3d {
+                position: wt.local_position,
+                forward: rot * Vec3::NEG_Z,
+                up: rot * Vec3::Y,
+            },
+            wt.chunk,
+        )
+    } else {
+        (Listener3d::default(), ChunkCoord::ZERO)
     }
 }
 

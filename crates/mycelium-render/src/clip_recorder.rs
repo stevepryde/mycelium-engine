@@ -7,7 +7,7 @@ use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
 
-use crate::offline_audio::{AudioTelemetry, OfflineAudioBouncer, SilentStretch};
+use crate::offline_audio::{AudioTelemetry, OfflineAudioBouncer, SAMPLE_RATE_HZ, SilentStretch};
 
 const CONTACT_SHEET_COLS: u32 = 4;
 const MAX_KEYFRAMES: usize = 12;
@@ -338,8 +338,8 @@ pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("invalid RIFF/WAVE header".into());
     }
-    let (mut offset, mut channels, mut bits_per_sample, mut format_tag) =
-        (12usize, 1_u16, 16_u16, 1_u16);
+    let (mut offset, mut channels, mut sample_rate, mut bits_per_sample, mut format_tag) =
+        (12usize, 1_u16, SAMPLE_RATE_HZ, 16_u16, 1_u16);
     let mut data_slice: Option<&[u8]> = None;
     while offset + 8 <= bytes.len() {
         let chunk_id = &bytes[offset..offset + 4];
@@ -351,6 +351,7 @@ pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
             let p = &bytes[payload_start..payload_end];
             format_tag = u16::from_le_bytes([p[0], p[1]]);
             channels = u16::from_le_bytes([p[2], p[3]]).max(1);
+            sample_rate = u32::from_le_bytes([p[4], p[5], p[6], p[7]]).max(1);
             bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
         } else if chunk_id == b"data" {
             data_slice = Some(&bytes[payload_start..payload_end]);
@@ -359,19 +360,114 @@ pub(crate) fn decode_wav_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
         offset = payload_start + chunk_len + (chunk_len & 1);
     }
     let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
-    if format_tag != 1 || bits_per_sample != 16 {
-        return Err(format!(
-            "unsupported WAV format tag={format_tag} bits={bits_per_sample} (expected PCM16)"
-        ));
-    }
+    let bytes_per_sample = match (format_tag, bits_per_sample) {
+        (1, 8) => 1usize,
+        (1, 16) => 2usize,
+        (1, 24) => 3usize,
+        (1 | 3, 32) => 4usize,
+        _ => {
+            return Err(format!(
+                "unsupported WAV format tag={format_tag} bits={bits_per_sample}"
+            ));
+        }
+    };
     let ch = usize::from(channels);
-    let frame_bytes = ch * 2;
-    let mut out = Vec::with_capacity(data.len() / frame_bytes);
-    for frame in data.chunks_exact(frame_bytes) {
-        let sum: f32 = (0..ch)
-            .map(|c| f32::from(i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]])) / 32768.0)
-            .sum();
-        out.push(sum / (ch as f32));
+    let frame_bytes = ch * bytes_per_sample;
+    if frame_bytes == 0 {
+        return Err("invalid WAV frame stride".into());
     }
-    Ok(out)
+    let mut mono = Vec::with_capacity(data.len() / frame_bytes);
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut sum = 0.0_f32;
+        for c in 0..ch {
+            let off = c * bytes_per_sample;
+            let sample = match (format_tag, bits_per_sample) {
+                (1, 8) => (f32::from(frame[off]) - 128.0) / 128.0,
+                (1, 16) => f32::from(i16::from_le_bytes([frame[off], frame[off + 1]])) / 32768.0,
+                (1, 24) => {
+                    let raw = (i32::from(frame[off])
+                        | (i32::from(frame[off + 1]) << 8)
+                        | (i32::from(frame[off + 2]) << 16))
+                        << 8
+                        >> 8;
+                    (raw as f32) / 8_388_608.0
+                }
+                (1, 32) => {
+                    let raw = i32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    (f64::from(raw) / 2_147_483_648.0) as f32
+                }
+                (3, 32) => {
+                    let v = f32::from_le_bytes([
+                        frame[off],
+                        frame[off + 1],
+                        frame[off + 2],
+                        frame[off + 3],
+                    ]);
+                    if v.is_finite() { v } else { 0.0 }
+                }
+                _ => 0.0,
+            };
+            sum += sample;
+        }
+        mono.push(sum / (ch as f32));
+    }
+    if mono.is_empty() || sample_rate == SAMPLE_RATE_HZ {
+        return Ok(mono);
+    }
+    Ok(resample_mono_linear(&mono, sample_rate, SAMPLE_RATE_HZ))
+}
+
+fn resample_mono_linear(input: &[f32], src_hz: u32, dst_hz: u32) -> Vec<f32> {
+    if input.is_empty() || src_hz == dst_hz || src_hz == 0 || dst_hz == 0 {
+        return input.to_vec();
+    }
+    let out_len = ((input.len() as u64).saturating_mul(u64::from(dst_hz)) / u64::from(src_hz))
+        .max(1) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let ratio = f64::from(src_hz) / f64::from(dst_hz);
+    let last = input.len() - 1;
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx0 = (pos.floor() as usize).min(last);
+        let idx1 = (idx0 + 1).min(last);
+        let frac = (pos - (idx0 as f64)) as f32;
+        out.push(input[idx0] + (input[idx1] - input[idx0]) * frac);
+    }
+    out
+}
+
+/// Decode WAV (all targets) or MP3/compressed WAV via `rodio` (native targets) into mono 48 kHz `f32` PCM.
+pub(crate) fn decode_encoded_audio_mono_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if let Ok(mono) = decode_wav_mono_f32(bytes) {
+        return Ok(mono);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Cursor;
+        use std::num::NonZero;
+
+        use rodio::source::UniformSourceIterator;
+
+        let decoder = rodio::Decoder::new(Cursor::new(bytes.to_vec()))
+            .map_err(|err| format!("audio decode failed: {err}"))?;
+        let mono_48k: Vec<f32> = UniformSourceIterator::new(
+            decoder,
+            NonZero::new(1).expect("non-zero channel count"),
+            NonZero::new(SAMPLE_RATE_HZ).expect("non-zero sample rate"),
+        )
+        .collect();
+        if mono_48k.is_empty() {
+            return Err("decoded audio stream contained 0 samples".into());
+        }
+        Ok(mono_48k)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        decode_wav_mono_f32(bytes)
+    }
 }

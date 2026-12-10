@@ -6,9 +6,7 @@ use glam::Vec3;
 #[cfg(feature = "render-3d")]
 use mycelium_api::WorldHost;
 use mycelium_ecs::World;
-#[cfg(feature = "render-3d")]
-use mycelium_schema::AssetId;
-use mycelium_schema::ChunkCoord;
+use mycelium_schema::{AssetId, ChunkCoord};
 use winit::window::Window;
 
 use crate::asset_source::AssetSource;
@@ -22,9 +20,9 @@ use crate::device::RenderDevice;
 use crate::device::surface_configuration;
 #[cfg(feature = "render-3d")]
 use crate::extract::SceneExtractor;
-use crate::hud_2d::Hud2dCompositor;
 #[cfg(feature = "render-3d")]
 use crate::glb_loader::GlbModelRegistry;
+use crate::hud_2d::Hud2dCompositor;
 #[cfg(feature = "render-3d")]
 use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 #[cfg(feature = "render-3d")]
@@ -122,7 +120,6 @@ pub struct RenderBridge {
     pub(crate) offscreen: Option<OffscreenTarget>,
     #[cfg(feature = "render-3d")]
     pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
-    #[cfg(feature = "render-3d")]
     dirty_assets_scratch: Vec<AssetId>,
     #[cfg(feature = "render-3d")]
     invalidated_materials_scratch: rustc_hash::FxHashSet<AssetId>,
@@ -310,6 +307,7 @@ impl RenderBridge {
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 surface_state,
+                dirty_assets_scratch: Vec::new(),
             })
         }
     }
@@ -406,6 +404,11 @@ impl RenderBridge {
         );
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
         Ok(stats)
+    }
+
+    /// Attempt to unlock browser Web Audio on the first user gesture (`CAP-4`, `ARCH-10`).
+    pub fn unlock_web_audio(&mut self) {
+        self.audio.unlock_web_audio();
     }
 
     /// Whether the primary view expects sRGB-encoded values when compositing 2D HUD overlays (`REN-1`).
@@ -538,7 +541,9 @@ impl RenderBridge {
     ) -> Result<Vec<u8>, String> {
         let w = width.max(1);
         let h = height.max(1);
-        self.audio.sync_from_world(world, &self.origin);
+        self.sync_assets_and_dirty(world);
+        self.audio
+            .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
 
         #[cfg(feature = "render-3d")]
         {
@@ -700,7 +705,9 @@ impl RenderBridge {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.audio.sync_from_world(world, &self.origin);
+        self.sync_assets_and_dirty(world);
+        self.audio
+            .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
 
         #[cfg(feature = "render-3d")]
         crate::agent_view::render_3d_surface_pass(
@@ -733,10 +740,9 @@ impl RenderBridge {
         Ok(())
     }
 
-    #[cfg(feature = "render-3d")]
     pub fn sync_assets_and_dirty(&mut self, world: &World) {
         self.assets.sync_arena_symbols(world.arena());
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(feature = "render-3d", target_arch = "wasm32"))]
         {
             self.glb_models.flush_async_loads(
                 &mut self.scene,
@@ -751,44 +757,49 @@ impl RenderBridge {
         if self.assets.has_dirty() {
             self.dirty_assets_scratch.clear();
             self.dirty_assets_scratch.extend(self.assets.drain_dirty());
-            self.decal_atlas.reload_dirty(
-                &mut self.scene,
-                &mut self.assets,
-                &self.dirty_assets_scratch,
-            );
-            self.glb_models.reload_dirty(
-                &mut self.scene,
-                &self.device.device,
-                &self.device.queue,
-                &mut self.assets,
-                &self.dirty_assets_scratch,
-                |scene, device, queue, event| {
-                    self.extractor
-                        .handle_glb_reload_event(scene, device, queue, event);
-                },
-            );
-            self.invalidated_materials_scratch.clear();
-            self.materials.invalidate_dirty_assets(
-                &self.assets,
-                &self.dirty_assets_scratch,
-                &mut self.invalidated_materials_scratch,
-            );
-            if !self.invalidated_materials_scratch.is_empty()
-                && let Err(err) = self.chunks.rebuild_chunks_for_materials(
-                    &self.invalidated_materials_scratch,
-                    &mut self.materials,
+            self.audio.invalidate_dirty(&self.dirty_assets_scratch);
+            #[cfg(feature = "render-3d")]
+            {
+                self.decal_atlas.reload_dirty(
+                    &mut self.scene,
                     &mut self.assets,
+                    &self.dirty_assets_scratch,
+                );
+                self.glb_models.reload_dirty(
                     &mut self.scene,
                     &self.device.device,
                     &self.device.queue,
-                )
-            {
-                log::warn!("chunk material hot-reload rebuild failed: {err}");
+                    &mut self.assets,
+                    &self.dirty_assets_scratch,
+                    |scene, device, queue, event| {
+                        self.extractor
+                            .handle_glb_reload_event(scene, device, queue, event);
+                    },
+                );
+                self.invalidated_materials_scratch.clear();
+                self.materials.invalidate_dirty_assets(
+                    &self.assets,
+                    &self.dirty_assets_scratch,
+                    &mut self.invalidated_materials_scratch,
+                );
+                if !self.invalidated_materials_scratch.is_empty()
+                    && let Err(err) = self.chunks.rebuild_chunks_for_materials(
+                        &self.invalidated_materials_scratch,
+                        &mut self.materials,
+                        &mut self.assets,
+                        &mut self.scene,
+                        &self.device.device,
+                        &self.device.queue,
+                    )
+                {
+                    log::warn!("chunk material hot-reload rebuild failed: {err}");
+                }
             }
             self.hud_2d.mark_dirty(&self.dirty_assets_scratch);
         }
         // Pre-resolve any newly referenced `.glb` models so secondary `AgentView` passes
         // (e.g. `observe_view`) see them even before the first primary frame.
+        #[cfg(feature = "render-3d")]
         if let Some(mesh_cid) = self.extractor.mesh_component_id(world) {
             let mesh_sz = <mycelium_api::Mesh3d as mycelium_api::Component>::SCHEMA.size;
             world.for_each_read_pages(&[mesh_cid], &[], &mut |_entities, cols| {

@@ -168,3 +168,190 @@ fn offline_audio_detects_silent_stretches_and_encodes_clip_artifacts() {
         assert!(std::fs::metadata(mp4).unwrap().len() > 0);
     }
 }
+
+fn build_test_wav_pcm16(sample_rate: u32, freq_hz: f32, frames: usize) -> Vec<u8> {
+    let data_bytes = (frames * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36_u32 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let t = (i as f32) / (sample_rate as f32);
+        let s = (t * freq_hz * std::f32::consts::TAU).sin() * 0.6;
+        out.extend_from_slice(&((s * 32767.0).round() as i16).to_le_bytes());
+    }
+    out
+}
+
+fn build_test_wav_f32(sample_rate: u32, freq_hz: f32, frames: usize) -> Vec<u8> {
+    let data_bytes = (frames * 4) as u32;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36_u32 + data_bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&3_u16.to_le_bytes()); // IEEE float
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4_u16.to_le_bytes());
+    out.extend_from_slice(&32_u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let t = (i as f32) / (sample_rate as f32);
+        let s = (t * freq_hz * std::f32::consts::TAU).sin() * 0.6;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn offline_audio_mixer_mix_world_tick_drains_play_sound_events_loads_wavs_and_detects_spam() {
+    use glam::Quat;
+    use mycelium_api::{Camera3d, PlaySoundEvent, SystemCtx};
+    use mycelium_render::{AssetSource, OfflineAudioMixer};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(tmp.path().join("assets/sfx")).unwrap();
+    // 22.05 kHz PCM16 WAV (tests resampling to 48 kHz) and 48 kHz IEEE float32 WAV.
+    let loop_wav = build_test_wav_pcm16(22_050, 330.0, 5_512);
+    let shot_wav = build_test_wav_f32(48_000, 660.0, 4_800);
+    std::fs::write(tmp.path().join("assets/sfx/loop_hum.wav"), &loop_wav).unwrap();
+    std::fs::write(tmp.path().join("assets/sfx/shot.wav"), &shot_wav).unwrap();
+
+    let mut assets = AssetSource::with_project_root(tmp.path());
+    assets.register_path("assets/sfx/loop_hum.wav");
+    assets.register_path("assets/sfx/shot.wav");
+
+    let loop_id = AssetId::from_path("sfx/loop_hum.wav");
+    let shot_id = AssetId::from_path("sfx/shot.wav");
+
+    let mut world = World::new(77, 60, SimRole::Standalone);
+    let cam = world.reserve_entity();
+    world.queue_spawn(cam, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    let emitter = world.reserve_entity();
+    world.queue_spawn(emitter, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    world.flush_commands();
+
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    world
+        .insert_component(
+            emitter,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(5.0, 0.0, 0.0), // right side (+X)
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            emitter,
+            AudioEmitter3d {
+                clip: loop_id,
+                volume: 0.7,
+                range: 25.0,
+                looping: true,
+                playing: true,
+            },
+        )
+        .unwrap();
+
+    // Emit one pre-capture sound that `sync_cursor_to_world` must skip.
+    {
+        let mut ctx = SystemCtx::new(&mut world);
+        ctx.emit(PlaySoundEvent::global_2d(AssetId(999), 1.0));
+    }
+
+    let mut mixer = OfflineAudioMixer::new();
+    mixer.sync_cursor_to_world(&world);
+
+    for tick in 1..=30_u64 {
+        if tick == 5 {
+            let mut ctx = SystemCtx::new(&mut world);
+            ctx.emit(PlaySoundEvent::spatial(
+                shot_id,
+                WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(6.0, 0.0, 0.0)),
+                25.0,
+                0.9,
+            ));
+        }
+        mixer.mix_world_tick(tick, 60, &world, 32.0, Some(&mut assets));
+    }
+
+    let report = mixer.finalize();
+    assert!(
+        report
+            .voice_events
+            .iter()
+            .any(|v| v.entity == Some(emitter.raw())),
+        "voice_events must log active AudioEmitter3d entity"
+    );
+    assert!(
+        report
+            .voice_events
+            .iter()
+            .any(|v| v.entity.is_none() && v.clip_id == shot_id.0),
+        "voice_events must log PlaySoundEvent one-shot with entity: None"
+    );
+    assert!(
+        report.voice_events.iter().all(|v| v.clip_id != 999),
+        "pre-capture sound must be skipped after sync_cursor_to_world"
+    );
+    assert!(
+        report.peak_dbfs > -40.0,
+        "got peak_dbfs={}",
+        report.peak_dbfs
+    );
+    assert!(
+        report.stereo_balance > 0.5,
+        "right-side emitter + one-shot must pan right, got {}",
+        report.stereo_balance
+    );
+    assert!(!report.spam_warning);
+
+    // Spam test via PlaySoundEvent: >8 identical cues within 200 ms triggers spam_warning.
+    let mut spam_mixer = OfflineAudioMixer::new();
+    spam_mixer.sync_cursor_to_world(&world);
+    for tick in 1..=12_u64 {
+        {
+            let mut ctx = SystemCtx::new(&mut world);
+            ctx.emit(PlaySoundEvent::spatial(
+                shot_id,
+                WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(4.0, 0.0, 0.0)),
+                20.0,
+                0.7,
+            ));
+        }
+        spam_mixer.mix_world_tick(tick, 60, &world, 32.0, Some(&mut assets));
+    }
+    let spam_report = spam_mixer.finalize();
+    assert!(
+        spam_report.spam_warning,
+        "12 identical PlaySoundEvents in 200 ms must trigger spam_warning"
+    );
+}

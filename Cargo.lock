@@ -1913,6 +1913,7 @@ dependencies = [
  "mycelium-schema",
  "mycelium-test-alloc",
  "pollster",
+ "rodio",
  "ron",
  "rustc-hash",
  "serde",

@@ -20,9 +20,9 @@ pub use sgl_physics;
 pub use builtins::{
     AnimationClipLayer3d, AnimationState3d, AudioEmitter3d, BoneAttachment3d, Camera3d, Collider3d,
     CollisionEvent3d, ColorGradingSection3d, CrushEvent3d, DirectionalLight3d, Environment3d,
-    MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d, Sprite2d,
-    TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d, Transform2d, Transform3d,
-    WorldTransform3d,
+    MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, PlaySoundEvent, PointSpotLight3d,
+    Sprite2d, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d, Transform2d,
+    Transform3d, WorldTransform3d,
 };
 pub use graphics::*;
 pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
@@ -55,11 +55,12 @@ pub mod prelude {
         CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d, DirectionalLight3d,
         EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR, LAYER_ALL,
         LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT, LAYER_WORLD_SOLID, LineageId, MAX_AIM_PITCH_RAD,
-        MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PlayerAim,
-        PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor, RayHit3d,
-        SchemaValue, SimRole, SphereCastHit3d, Sprite2d, SymbolId, SystemCtx, SystemDescriptor,
-        SystemDomain, SystemPhase, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d,
-        Transform2d, Transform3d, Tune, WorldPos3d, WorldTransform3d, export_game,
+        MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d, OverlapHit3d, PlaySoundEvent,
+        PlayerAim, PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor,
+        RayHit3d, SchemaValue, SimRole, SphereCastHit3d, Sprite2d, SymbolId, SystemCtx,
+        SystemDescriptor, SystemDomain, SystemPhase, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT,
+        TEXT_ALIGN_RIGHT, Text2d, Transform2d, Transform3d, Tune, WorldPos3d, WorldTransform3d,
+        export_game,
     };
 }
 

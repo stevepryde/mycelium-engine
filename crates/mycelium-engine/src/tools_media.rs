@@ -12,10 +12,7 @@ use mycelium_ecs::World;
 #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
 use mycelium_protocol::ToolContent;
 use mycelium_protocol::ToolOutcome;
-#[cfg(any(
-    feature = "render-3d",
-    all(feature = "client", not(target_arch = "wasm32"))
-))]
+#[cfg(feature = "render-3d")]
 use mycelium_schema::ChunkCoord;
 #[cfg(feature = "render-3d")]
 use mycelium_schema::EntityId;
@@ -221,7 +218,9 @@ impl EngineRuntime {
     pub(crate) fn tool_capture_clip(&mut self, args: &Json) -> Result<ToolOutcome, String> {
         #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
         {
-            use mycelium_render::{OfflineAudioBouncer, RenderBridge, encode_clip_artifacts};
+            use mycelium_render::{
+                AssetSource, OfflineAudioMixer, RenderBridge, encode_clip_artifacts,
+            };
 
             let target = args.get("target").and_then(Json::as_str);
             let duration_ticks = args
@@ -266,10 +265,28 @@ impl EngineRuntime {
                 self.headless_render = Some(bridge);
             }
 
-            let mut bouncer = OfflineAudioBouncer::new();
-            let listener = sgl_audio::Listener3d::default();
+            // Build a dedicated AssetSource for offline audio bouncing so audio clips load
+            // from project disk or `game.bundle` even in CI environments with no GPU adapter.
+            let mut audio_assets = AssetSource::with_project_root(&self.project_root);
+            if let Some(ref reader) = self.bundle_reader {
+                audio_assets.set_bundle(reader.clone());
+            }
+            register_project_audio_files(&self.project_root, &mut audio_assets);
+
+            let mut bouncer = OfflineAudioMixer::new();
             let mut rgba_frames = Vec::new();
             let is_live = target.is_none() || target == Some("live");
+
+            if is_live {
+                bouncer.sync_cursor_to_world(&self.world);
+            } else {
+                let fork_id = target.expect("checked not live");
+                let fk = self
+                    .forks
+                    .get(fork_id)
+                    .ok_or_else(|| format!("unknown fork `{fork_id}`"))?;
+                bouncer.sync_cursor_to_world(fk);
+            }
 
             for step_i in 0..duration_ticks {
                 if is_live {
@@ -280,15 +297,12 @@ impl EngineRuntime {
                         let _ = bot(&mut ctx, t);
                     }
                     if include_audio {
-                        let anchor = self.primary_anchor_chunk();
-                        bouncer.mix_tick(
+                        bouncer.mix_world_tick(
                             self.world.tick(),
                             tick_hz,
-                            &listener,
-                            anchor,
-                            cs,
                             &self.world,
-                            &[],
+                            cs,
+                            Some(&mut audio_assets),
                         );
                     }
                     if step_i % frame_stride == 0 {
@@ -315,15 +329,7 @@ impl EngineRuntime {
                         let _ = bot(&mut ctx, t);
                     }
                     if include_audio {
-                        bouncer.mix_tick(
-                            fk.tick(),
-                            tick_hz,
-                            &listener,
-                            ChunkCoord::ZERO,
-                            cs,
-                            fk,
-                            &[],
-                        );
+                        bouncer.mix_world_tick(fk.tick(), tick_hz, fk, cs, Some(&mut audio_assets));
                     }
                     if step_i % frame_stride == 0 {
                         let frame = capture_frame_or_fallback(
@@ -377,6 +383,41 @@ impl EngineRuntime {
         {
             let _ = args;
             Err("capture_clip requires native `client` feature".into())
+        }
+    }
+}
+
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+fn register_project_audio_files(
+    project_root: &std::path::Path,
+    assets: &mut mycelium_render::AssetSource,
+) {
+    let assets_dir = project_root.join("assets");
+    if !assets_dir.is_dir() {
+        return;
+    }
+    let mut stack = vec![assets_dir];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav" | "mp3" | "ogg" | "flac"
+            ) && let Ok(rel) = path.strip_prefix(project_root)
+                && let Some(rel_str) = rel.to_str()
+            {
+                let _ = assets.register_path(rel_str);
+            }
         }
     }
 }

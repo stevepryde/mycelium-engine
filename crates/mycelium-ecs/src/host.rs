@@ -2,8 +2,8 @@
 
 use glam::Vec3;
 use mycelium_api::{
-    GroundHit3d, NavQueryBackend, OverlapHit3d, PlayerAim, RayHit3d, SimRole, SpatialQueryBackend,
-    SphereCastHit3d, SystemDomain, WorldHost, WorldPos3d,
+    Event, GroundHit3d, NavQueryBackend, OverlapHit3d, PlaySoundEvent, PlayerAim, RayHit3d,
+    SimRole, SpatialQueryBackend, SphereCastHit3d, SystemDomain, WorldHost, WorldPos3d,
 };
 use mycelium_schema::{
     BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId, SymbolId,
@@ -488,19 +488,35 @@ impl WorldHost for World {
     }
 
     fn emit_event_raw(&mut self, event_slug_hash: u64, bytes: &[u8]) {
-        if let Some(ev_sym) = self.events.emit_raw(event_slug_hash, bytes)
-            && self.trace.is_enabled()
-        {
-            self.trace.record(
-                self.tick,
-                self.current_phase,
-                TraceKind::EventEmitted,
-                self.current_system_slug,
-                None,
-                ev_sym,
-                None,
-                Some(bytes),
-            );
+        if let Some(ev_sym) = self.events.emit_raw(event_slug_hash, bytes) {
+            if !self.is_prediction_step
+                && event_slug_hash == PlaySoundEvent::SCHEMA.slug_hash
+                && bytes.len() == PlaySoundEvent::SCHEMA.size
+            {
+                let ev = PlaySoundEvent::read_event_bytes(bytes);
+                if !ev.clip.is_none() {
+                    let record = match self.role {
+                        SimRole::Standalone => true,
+                        SimRole::Server => ev.replicated,
+                        SimRole::Client => !ev.replicated,
+                    };
+                    if record {
+                        self.sound_ring.push(ev);
+                    }
+                }
+            }
+            if self.trace.is_enabled() {
+                self.trace.record(
+                    self.tick,
+                    self.current_phase,
+                    TraceKind::EventEmitted,
+                    self.current_system_slug,
+                    None,
+                    ev_sym,
+                    None,
+                    Some(bytes),
+                );
+            }
         }
     }
 

@@ -24,7 +24,8 @@ pub use arena::Arena;
 pub use entity::{EntityDirectory, EntitySlot, SLOT_PAGE_LEN};
 pub use events::{
     CommandBuffer, DEFAULT_MAX_EVENTS_PER_STEP, EventRegistry, PlayerActionEntry,
-    PlayerActionFrame, PlayerAimEntry, PlayerInputState, QueuedCommand, TunerEntry, TunerRegistry,
+    PlayerActionFrame, PlayerAimEntry, PlayerInputState, QueuedCommand, SOUND_EVENT_RING_CAP,
+    SoundEventRing, TunerEntry, TunerRegistry,
 };
 pub use host::HostWithBackends;
 pub use net_support::{IntentRegistry, RawClientIntent};
