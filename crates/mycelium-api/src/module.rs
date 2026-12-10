@@ -316,6 +316,9 @@ pub struct ProcMeshData {
     pub alpha_masked: bool,
     pub emits_into_gi: bool,
     pub walkable_collider: bool,
+    /// Whether `walkable_collider` triangles also contribute walkable surfaces during `NavTile` baking (`NAV-1`).
+    /// Defaults to `true`; set `false` on exterior shadow-sealing roofs or unplayable architectural caps.
+    pub nav_walkable: bool,
 }
 
 impl Default for ProcMeshData {
@@ -339,6 +342,7 @@ impl Default for ProcMeshData {
             alpha_masked: false,
             emits_into_gi: true,
             walkable_collider: false,
+            nav_walkable: true,
         }
     }
 }
@@ -1212,9 +1216,9 @@ impl TunerBinding {
 #[must_use]
 pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
     use crate::builtins::{
-        AnimationState3d, AudioEmitter3d, BoneAttachment3d, Camera3d, Collider3d,
-        DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d,
-        Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
+        AnimationState3d, AudioEmitter3d, AuditPlacement3d, BoneAttachment3d, Camera3d, Collider3d,
+        DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, NavLink3d,
+        PointSpotLight3d, Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
     };
     use crate::graphics::{Decal3d, Glow3d, GraphicsSettings3d, LiveSpecularProbe3d};
     static BUILTINS: &[ComponentBinding] = &[
@@ -1225,6 +1229,8 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         ComponentBinding::of::<Mover3d>(),
         ComponentBinding::of::<Collider3d>(),
         ComponentBinding::of::<NavAgent3d>(),
+        ComponentBinding::of::<NavLink3d>(),
+        ComponentBinding::of::<AuditPlacement3d>(),
         ComponentBinding::of::<Mesh3d>(),
         ComponentBinding::of::<AnimationState3d>(),
         ComponentBinding::of::<BoneAttachment3d>(),

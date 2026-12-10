@@ -303,6 +303,23 @@ impl EngineRuntime {
 
     /// Process all pending control-channel messages on the simulation thread (`DEV-2`, `HOT-2`, `HOT-5`).
     pub fn poll_control(&mut self, client: &ControlClient) -> ControlDirective {
+        self.poll_control_with_bridge(
+            client,
+            #[cfg(feature = "client")]
+            None,
+        )
+    }
+
+    /// Process all pending control-channel messages while optionally sharing the window's live
+    /// [`mycelium_render::RenderBridge`] for `observe_view`, `capture_clip`, and `audit_region`.
+    pub fn poll_control_with_bridge(
+        &mut self,
+        client: &ControlClient,
+        #[cfg(feature = "client")] mut live_bridge: Option<&mut mycelium_render::RenderBridge>,
+    ) -> ControlDirective {
+        for diag in self.shader_diagnostics.drain(..) {
+            client.send(GameMessage::Diagnostic(diag));
+        }
         while let Some(msg) = client.try_recv() {
             match msg {
                 HostMessage::Welcome => {}
@@ -322,6 +339,9 @@ impl EngineRuntime {
                         }));
                     }
                 }
+                HostMessage::BuildDiagnostics { error_count } => {
+                    self.host_compile_errors = error_count;
+                }
                 HostMessage::Refused { reason } => {
                     eprintln!("mycelium-engine: dev host refused connection: {reason}");
                     return ControlDirective::Shutdown;
@@ -337,6 +357,7 @@ impl EngineRuntime {
                     dylib_path,
                 } => match self.swap_logic_dylib(generation, Path::new(&dylib_path)) {
                     Ok(report) => {
+                        self.host_compile_errors = 0;
                         client.send(GameMessage::LogicSwapped {
                             generation,
                             tick: self.world.tick(),
@@ -355,7 +376,15 @@ impl EngineRuntime {
                     }
                 },
                 HostMessage::Request { id, tool, args } => {
-                    let outcome = self.handle_tool(&tool, &args);
+                    let outcome = self.handle_tool_with_bridge(
+                        &tool,
+                        &args,
+                        #[cfg(feature = "client")]
+                        live_bridge.as_deref_mut(),
+                    );
+                    for diag in self.shader_diagnostics.drain(..) {
+                        client.send(GameMessage::Diagnostic(diag));
+                    }
                     client.send(GameMessage::Response { id, outcome });
                 }
                 HostMessage::Restart => return ControlDirective::Restart,

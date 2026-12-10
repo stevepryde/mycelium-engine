@@ -8,7 +8,7 @@ use mycelium_api::builtins::{Collider3d, Mover2d, Transform2d, WorldTransform3d}
 use mycelium_api::{Component, LAYER_WORLD_SOLID, WorldHost, WorldPos3d};
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sgl_physics::{
     Collider, ColliderKind, ColliderSet, Convex, Cut, HeightField, Shape, TriangleSet, Unanswered,
     World as PhysicsWorld,
@@ -51,6 +51,9 @@ pub struct ChunkPhysicsData {
     pub chunk_size: f32,
     pub terrain_field: Option<Arc<HeightField>>,
     pub static_mesh: Option<Arc<TriangleSet>>,
+    pub nav_walkable_mesh: Option<Arc<TriangleSet>>,
+    pub has_custom_nav_mesh: bool,
+    pub static_mesh_bounds: Option<(Vec3, Vec3)>,
     pub terrain_layers: u32,
     pub static_mesh_layers: u32,
     pub terrain_lineage: LineageId,
@@ -72,6 +75,9 @@ impl ChunkPhysicsData {
             chunk_size,
             terrain_field: None,
             static_mesh: None,
+            nav_walkable_mesh: None,
+            has_custom_nav_mesh: false,
+            static_mesh_bounds: None,
             terrain_layers: LAYER_WORLD_SOLID,
             static_mesh_layers: LAYER_WORLD_SOLID,
             terrain_lineage: LineageId::DYNAMIC,
@@ -263,6 +269,11 @@ pub struct DynamicChunkBucket {
     pub colliders: ColliderSet<Vec3>,
     pub sensors: ColliderSet<Vec3>,
     pub owners: FxHashMap<u64, (EntityId, LineageId)>,
+    cached_colliders: FxHashMap<u64, Collider<Vec3>>,
+    cached_sensors: FxHashMap<u64, Collider<Vec3>>,
+    seen_colliders: FxHashSet<u64>,
+    seen_sensors: FxHashSet<u64>,
+    stale_ids: Vec<u64>,
 }
 
 impl Default for DynamicChunkBucket {
@@ -271,6 +282,11 @@ impl Default for DynamicChunkBucket {
             colliders: ColliderSet::new(COLLIDER_CELL_SIZE),
             sensors: ColliderSet::new(COLLIDER_CELL_SIZE),
             owners: FxHashMap::default(),
+            cached_colliders: FxHashMap::default(),
+            cached_sensors: FxHashMap::default(),
+            seen_colliders: FxHashSet::default(),
+            seen_sensors: FxHashSet::default(),
+            stale_ids: Vec::new(),
         }
     }
 }
@@ -538,6 +554,9 @@ pub struct PhysicsPartition {
     pub dynamic_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub static_ecs_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub world_2d: ColliderSet<Vec2>,
+    cached_2d: FxHashMap<u64, Collider<Vec2>>,
+    seen_2d: FxHashSet<u64>,
+    stale_2d: Vec<u64>,
     pub(crate) max_overhang: f32,
     static_max_overhang: f32,
     prev_kinematic_slots: Vec<PrevKinematicColliderSlot>,
@@ -556,6 +575,9 @@ impl PhysicsPartition {
             dynamic_3d: FxHashMap::default(),
             static_ecs_3d: FxHashMap::default(),
             world_2d: ColliderSet::new(chunk_size),
+            cached_2d: FxHashMap::default(),
+            seen_2d: FxHashSet::default(),
+            stale_2d: Vec::new(),
             max_overhang: 2.0,
             static_max_overhang: 2.0,
             prev_kinematic_slots: Vec::new(),
@@ -592,16 +614,16 @@ impl PhysicsPartition {
     /// Synchronize dynamic (and ECS-spawned static) `Collider3d` and 2D `Mover2d` colliders from `world`.
     pub fn sync_from_world(&mut self, world: &World) {
         for b in self.dynamic_3d.values_mut() {
-            b.colliders.clear();
-            b.sensors.clear();
             b.owners.clear();
+            b.seen_colliders.clear();
+            b.seen_sensors.clear();
         }
         for b in self.static_ecs_3d.values_mut() {
-            b.colliders.clear();
-            b.sensors.clear();
             b.owners.clear();
+            b.seen_colliders.clear();
+            b.seen_sensors.clear();
         }
-        self.world_2d.clear();
+        self.seen_2d.clear();
 
         let tick = world.tick();
         let dt = WorldHost::fixed_dt(world).max(1e-6);
@@ -731,13 +753,51 @@ impl PhysicsPartition {
                         let bucket = bucket_map.entry(wt.chunk).or_default();
                         bucket.owners.insert(entity.raw(), (entity, lineage));
                         if collider.kind == ColliderKind::Sensor {
-                            bucket.sensors.insert(collider);
+                            bucket.seen_sensors.insert(collider.id);
+                            upsert_collider3d(
+                                &mut bucket.sensors,
+                                &mut bucket.cached_sensors,
+                                collider,
+                            );
                         } else {
-                            bucket.colliders.insert(collider);
+                            bucket.seen_colliders.insert(collider.id);
+                            upsert_collider3d(
+                                &mut bucket.colliders,
+                                &mut bucket.cached_colliders,
+                                collider,
+                            );
                         }
                     }
                 }
             }
+        }
+        for b in self.dynamic_3d.values_mut() {
+            prune_unseen_colliders3d(
+                &mut b.colliders,
+                &mut b.cached_colliders,
+                &b.seen_colliders,
+                &mut b.stale_ids,
+            );
+            prune_unseen_colliders3d(
+                &mut b.sensors,
+                &mut b.cached_sensors,
+                &b.seen_sensors,
+                &mut b.stale_ids,
+            );
+        }
+        for b in self.static_ecs_3d.values_mut() {
+            prune_unseen_colliders3d(
+                &mut b.colliders,
+                &mut b.cached_colliders,
+                &b.seen_colliders,
+                &mut b.stale_ids,
+            );
+            prune_unseen_colliders3d(
+                &mut b.sensors,
+                &mut b.cached_sensors,
+                &b.seen_sensors,
+                &mut b.stale_ids,
+            );
         }
         self.max_overhang = overhang;
 
@@ -772,14 +832,120 @@ impl PhysicsPartition {
                                 half: m2.half_extents,
                             }
                         };
-                        self.world_2d.insert(
-                            Collider::new(entity.raw(), shape, t2.position)
-                                .with_layers(m2.collision_mask),
-                        );
+                        let col2d = Collider::new(entity.raw(), shape, t2.position)
+                            .with_layers(m2.collision_mask);
+                        self.seen_2d.insert(col2d.id);
+                        upsert_collider2d(&mut self.world_2d, &mut self.cached_2d, col2d);
                     }
                 }
             }
         }
+        prune_unseen_colliders2d(
+            &mut self.world_2d,
+            &mut self.cached_2d,
+            &self.seen_2d,
+            &mut self.stale_2d,
+        );
+    }
+}
+
+fn upsert_collider3d(
+    set: &mut ColliderSet<Vec3>,
+    cached: &mut FxHashMap<u64, Collider<Vec3>>,
+    collider: Collider<Vec3>,
+) {
+    if let Some(prev) = cached.get_mut(&collider.id) {
+        if prev.shape == collider.shape
+            && prev.kind == collider.kind
+            && prev.layers == collider.layers
+            && prev.cut == collider.cut
+            && prev.push == collider.push
+        {
+            if prev.position != collider.position {
+                set.set_position(collider.id, collider.position);
+            }
+            if prev.velocity != collider.velocity {
+                set.set_velocity(collider.id, collider.velocity);
+            }
+            *prev = collider;
+        } else {
+            set.insert(collider);
+            *prev = collider;
+        }
+    } else {
+        set.insert(collider);
+        cached.insert(collider.id, collider);
+    }
+}
+
+fn prune_unseen_colliders3d(
+    set: &mut ColliderSet<Vec3>,
+    cached: &mut FxHashMap<u64, Collider<Vec3>>,
+    seen: &FxHashSet<u64>,
+    stale_ids: &mut Vec<u64>,
+) {
+    if cached.len() == seen.len() {
+        return;
+    }
+    stale_ids.clear();
+    for &id in cached.keys() {
+        if !seen.contains(&id) {
+            stale_ids.push(id);
+        }
+    }
+    for id in stale_ids.drain(..) {
+        cached.remove(&id);
+        set.remove(id);
+    }
+}
+
+fn upsert_collider2d(
+    set: &mut ColliderSet<Vec2>,
+    cached: &mut FxHashMap<u64, Collider<Vec2>>,
+    collider: Collider<Vec2>,
+) {
+    if let Some(prev) = cached.get_mut(&collider.id) {
+        if prev.shape == collider.shape
+            && prev.kind == collider.kind
+            && prev.layers == collider.layers
+            && prev.cut == collider.cut
+            && prev.push == collider.push
+        {
+            if prev.position != collider.position {
+                set.set_position(collider.id, collider.position);
+            }
+            if prev.velocity != collider.velocity {
+                set.set_velocity(collider.id, collider.velocity);
+            }
+            *prev = collider;
+        } else {
+            set.insert(collider);
+            *prev = collider;
+        }
+    } else {
+        set.insert(collider);
+        cached.insert(collider.id, collider);
+    }
+}
+
+fn prune_unseen_colliders2d(
+    set: &mut ColliderSet<Vec2>,
+    cached: &mut FxHashMap<u64, Collider<Vec2>>,
+    seen: &FxHashSet<u64>,
+    stale_ids: &mut Vec<u64>,
+) {
+    if cached.len() == seen.len() {
+        return;
+    }
+    stale_ids.clear();
+    for &id in cached.keys() {
+        if !seen.contains(&id) {
+            stale_ids.push(id);
+        }
+    }
+    for id in stale_ids.drain(..) {
+        cached.remove(&id);
+        set.remove(id);
     }
 }
 

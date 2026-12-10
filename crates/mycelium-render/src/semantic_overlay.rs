@@ -1,16 +1,38 @@
 //! Offscreen 2D semantic annotation overlay (`CAP-2`, `CAP-3`).
 
-use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-use mycelium_api::SpatialQueryBackend;
-use mycelium_ecs::World;
+use std::f32::consts::TAU;
 
-use crate::agent_camera::{AgentCameraPose, ObservePinMarker};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
+use mycelium_api::{Component, Mover3d, SpatialQueryBackend, WorldHost, WorldTransform3d};
+use mycelium_ecs::World;
+use mycelium_schema::{ChunkCoord, EntityFlags, EntityId};
+use rustc_hash::FxHashSet;
+
+use crate::agent_camera::{AgentCameraPose, ObservePinMarker, ObserveZoneMarker};
+use crate::bitmap_font::{blend_pixel_rgba, fill_rect_rgba};
+pub use crate::bitmap_font::{draw_text_5x7, glyph_5x7};
 use crate::semantic_raster::{
     MeshPrimitiveProxy, entity_badge_color, gather_mesh_proxies, is_entity_occluded,
 };
 
+const BOX_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (1, 3),
+    (3, 2),
+    (2, 0),
+    (4, 5),
+    (5, 7),
+    (7, 6),
+    (6, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+
 /// Draw 1 m / 10 m ground grid ticks, `+X/+Y/+Z` compass, occlusion-culled AABB wireframes +
-/// `@<raw_entity_id>` badges, `@pin` markers, and optional metric scale bar onto `rgba` (`CAP-2`).
+/// `@<raw_entity_id>` badges, `Mover3d` velocity vectors, `@zone` wireframes, `@pin` markers,
+/// and optional metric scale bar onto `rgba` (`CAP-2`).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_annotated_overlay(
     rgba: &mut [u8],
@@ -21,6 +43,7 @@ pub fn draw_annotated_overlay(
     pose: &AgentCameraPose,
     chunk_size: f32,
     pins: &[ObservePinMarker],
+    zones: &[ObserveZoneMarker],
     draw_scale_bar: bool,
 ) -> Vec<u64> {
     let origin_chunk = pose.eye.chunk;
@@ -33,12 +56,14 @@ pub fn draw_annotated_overlay(
 
     let proxies = gather_mesh_proxies(world, origin_chunk, chunk_size);
     let mut visible_entities = Vec::new();
+    let mut occluded_entities = FxHashSet::default();
 
     for (idx, proxy) in proxies.iter().enumerate() {
         let Some((min_px, max_px, corners_px)) = project_proxy_box(proxy, vp, width, height) else {
             continue;
         };
         if is_entity_occluded(proxy, idx, &proxies, spatial, pose.eye, eye_rel, chunk_size) {
+            occluded_entities.insert(proxy.entity);
             continue;
         }
         visible_entities.push(proxy.entity.raw());
@@ -50,6 +75,19 @@ pub fn draw_annotated_overlay(
         let anchor_y = (min_px.y.round() as i32 - 12).max(2);
         draw_pill_badge(rgba, width, height, anchor_x, anchor_y, &badge, color);
     }
+
+    draw_mover_velocity_arrows(
+        rgba,
+        width,
+        height,
+        world,
+        origin_chunk,
+        chunk_size,
+        vp,
+        &occluded_entities,
+    );
+
+    draw_zone_markers(rgba, width, height, zones, origin_chunk, chunk_size, vp);
 
     for pin in pins {
         let rel = pin.pos.relative_to(origin_chunk, chunk_size);
@@ -77,6 +115,249 @@ pub fn draw_annotated_overlay(
     visible_entities
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_mover_velocity_arrows(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    world: &World,
+    origin_chunk: ChunkCoord,
+    chunk_size: f32,
+    vp: Mat4,
+    occluded_entities: &FxHashSet<EntityId>,
+) {
+    let (Some(mover_cid), Some(wt_cid)) = (
+        world.component_id_by_slug(Mover3d::SCHEMA.slug),
+        world.component_id_by_slug(WorldTransform3d::SCHEMA.slug),
+    ) else {
+        return;
+    };
+    const VEL_COLOR: [u8; 4] = [40, 240, 190, 255];
+    let required = [mover_cid, wt_cid];
+    world.for_each_read_pages(&required, &[], &mut |entities, cols| {
+        let m_sz = Mover3d::SCHEMA.size;
+        let wt_sz = WorldTransform3d::SCHEMA.size;
+        for (row, &entity) in entities.iter().enumerate() {
+            if occluded_entities.contains(&entity) {
+                continue;
+            }
+            let visible_flag = world
+                .entities()
+                .get(entity)
+                .is_none_or(|s| s.flags.contains(EntityFlags::VISIBLE));
+            if !visible_flag {
+                continue;
+            }
+            let mover = Mover3d::read_component_bytes(&cols[0][row * m_sz..(row + 1) * m_sz]);
+            if !mover.velocity.is_finite() || mover.velocity.length_squared() <= 0.05 {
+                continue;
+            }
+            let wt =
+                WorldTransform3d::read_component_bytes(&cols[1][row * wt_sz..(row + 1) * wt_sz]);
+            let start_rel = wt.relative_to_chunk(origin_chunk, chunk_size);
+            let end_rel = start_rel + mover.velocity * 0.35;
+            let (Some(p0), Some(p1)) = (
+                project_point(start_rel, vp, width, height),
+                project_point(end_rel, vp, width, height),
+            ) else {
+                continue;
+            };
+            let w_f = width as f32;
+            let h_f = height as f32;
+            let in_bounds =
+                |p: Vec2| p.x >= -64.0 && p.x <= w_f + 64.0 && p.y >= -64.0 && p.y <= h_f + 64.0;
+            if !in_bounds(p0) && !in_bounds(p1) {
+                continue;
+            }
+            let x0 = p0.x.round() as i32;
+            let y0 = p0.y.round() as i32;
+            let x1 = p1.x.round() as i32;
+            let y1 = p1.y.round() as i32;
+            draw_line(rgba, width, height, x0, y0, x1, y1, VEL_COLOR);
+
+            let delta = p1 - p0;
+            let len = delta.length();
+            if len >= 3.0 {
+                let dir2 = delta / len;
+                let perp = Vec2::new(-dir2.y, dir2.x);
+                let head = 5.0_f32.min(len * 0.45);
+                let b1 = p1 - dir2 * head + perp * (head * 0.6);
+                let b2 = p1 - dir2 * head - perp * (head * 0.6);
+                draw_line(
+                    rgba,
+                    width,
+                    height,
+                    x1,
+                    y1,
+                    b1.x.round() as i32,
+                    b1.y.round() as i32,
+                    VEL_COLOR,
+                );
+                draw_line(
+                    rgba,
+                    width,
+                    height,
+                    x1,
+                    y1,
+                    b2.x.round() as i32,
+                    b2.y.round() as i32,
+                    VEL_COLOR,
+                );
+            }
+        }
+    });
+}
+
+fn draw_zone_markers(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    zones: &[ObserveZoneMarker],
+    origin_chunk: ChunkCoord,
+    chunk_size: f32,
+    vp: Mat4,
+) {
+    const ZONE_COLOR: [u8; 4] = [255, 140, 40, 235];
+    let w_f = width as f32;
+    let h_f = height as f32;
+
+    for zone in zones {
+        let center_rel = zone.center.relative_to(origin_chunk, chunk_size);
+        let he = zone.half_extents.abs().max(Vec3::splat(0.05));
+        let mut min_p = Vec2::splat(f32::INFINITY);
+        let mut max_p = Vec2::splat(f32::NEG_INFINITY);
+        let mut any_point = false;
+
+        if zone.cylinder {
+            const SEGMENTS: usize = 16;
+            let r = he.x.max(he.z);
+            let mut bot_ring = [None; SEGMENTS];
+            let mut top_ring = [None; SEGMENTS];
+            for i in 0..SEGMENTS {
+                let angle = (i as f32 / SEGMENTS as f32) * TAU;
+                let (s, c) = angle.sin_cos();
+                let pb = project_point(
+                    Vec3::new(
+                        center_rel.x + c * r,
+                        center_rel.y - he.y,
+                        center_rel.z + s * r,
+                    ),
+                    vp,
+                    width,
+                    height,
+                );
+                let pt = project_point(
+                    Vec3::new(
+                        center_rel.x + c * r,
+                        center_rel.y + he.y,
+                        center_rel.z + s * r,
+                    ),
+                    vp,
+                    width,
+                    height,
+                );
+                for p in [pb, pt].into_iter().flatten() {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                    any_point = true;
+                }
+                bot_ring[i] = pb;
+                top_ring[i] = pt;
+            }
+            for i in 0..SEGMENTS {
+                let next = (i + 1) % SEGMENTS;
+                if let (Some(a), Some(b)) = (bot_ring[i], bot_ring[next]) {
+                    draw_line(
+                        rgba,
+                        width,
+                        height,
+                        a.x.round() as i32,
+                        a.y.round() as i32,
+                        b.x.round() as i32,
+                        b.y.round() as i32,
+                        ZONE_COLOR,
+                    );
+                }
+                if let (Some(a), Some(b)) = (top_ring[i], top_ring[next]) {
+                    draw_line(
+                        rgba,
+                        width,
+                        height,
+                        a.x.round() as i32,
+                        a.y.round() as i32,
+                        b.x.round() as i32,
+                        b.y.round() as i32,
+                        ZONE_COLOR,
+                    );
+                }
+            }
+            for i in [0, 4, 8, 12] {
+                if let (Some(a), Some(b)) = (bot_ring[i], top_ring[i]) {
+                    draw_line(
+                        rgba,
+                        width,
+                        height,
+                        a.x.round() as i32,
+                        a.y.round() as i32,
+                        b.x.round() as i32,
+                        b.y.round() as i32,
+                        ZONE_COLOR,
+                    );
+                }
+            }
+        } else {
+            let mut corners = [None; 8];
+            for (i, slot) in corners.iter_mut().enumerate() {
+                let sx = if (i & 1) == 0 { -he.x } else { he.x };
+                let sy = if (i & 2) == 0 { -he.y } else { he.y };
+                let sz = if (i & 4) == 0 { -he.z } else { he.z };
+                if let Some(p) =
+                    project_point(center_rel + Vec3::new(sx, sy, sz), vp, width, height)
+                {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                    any_point = true;
+                    *slot = Some(p);
+                }
+            }
+            for (a, b) in BOX_EDGES {
+                if let (Some(pa), Some(pb)) = (corners[a], corners[b]) {
+                    draw_line(
+                        rgba,
+                        width,
+                        height,
+                        pa.x.round() as i32,
+                        pa.y.round() as i32,
+                        pb.x.round() as i32,
+                        pb.y.round() as i32,
+                        ZONE_COLOR,
+                    );
+                }
+            }
+        }
+
+        if !any_point || max_p.x < 0.0 || max_p.y < 0.0 || min_p.x >= w_f || min_p.y >= h_f {
+            continue;
+        }
+        let anchor = project_point(center_rel + Vec3::Y * he.y, vp, width, height)
+            .unwrap_or_else(|| Vec2::new((min_p.x + max_p.x) * 0.5, min_p.y));
+        let label = if zone.label.starts_with('@') {
+            zone.label.clone()
+        } else {
+            format!("@{}", zone.label)
+        };
+        draw_pill_badge(
+            rgba,
+            width,
+            height,
+            anchor.x.round() as i32,
+            (anchor.y.round() as i32 - 12).max(2),
+            &label,
+            ZONE_COLOR,
+        );
+    }
+}
+
 /// Draw a metric scale bar in the bottom-right corner for `OrthoTopMap` (`CAP-3`).
 pub fn draw_metric_scale_bar(rgba: &mut [u8], width: u32, height: u32, ortho_height: f32) {
     if width < 40 || height < 24 {
@@ -98,7 +379,7 @@ pub fn draw_metric_scale_bar(rgba: &mut [u8], width: u32, height: u32, ortho_hei
     let x0 = (x1 - bar_px).max(4);
     let y_bar = (height as i32) - margin - 4;
 
-    fill_rect(
+    fill_rect_rgba(
         rgba,
         width,
         height,
@@ -109,7 +390,7 @@ pub fn draw_metric_scale_bar(rgba: &mut [u8], width: u32, height: u32, ortho_hei
         [12, 15, 22, 210],
     );
     let mid = (x0 + x1) / 2;
-    fill_rect(
+    fill_rect_rgba(
         rgba,
         width,
         height,
@@ -119,7 +400,7 @@ pub fn draw_metric_scale_bar(rgba: &mut [u8], width: u32, height: u32, ortho_hei
         y_bar + 3,
         [245, 245, 245, 255],
     );
-    fill_rect(
+    fill_rect_rgba(
         rgba,
         width,
         height,
@@ -185,21 +466,7 @@ fn project_proxy_box(
 }
 
 fn draw_aabb_wireframe(rgba: &mut [u8], width: u32, height: u32, c: &[Vec2; 8], color: [u8; 4]) {
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1),
-        (1, 3),
-        (3, 2),
-        (2, 0),
-        (4, 5),
-        (5, 7),
-        (7, 6),
-        (6, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ];
-    for (a, b) in EDGES {
+    for (a, b) in BOX_EDGES {
         draw_line(
             rgba,
             width,
@@ -284,7 +551,7 @@ fn draw_compass_widget(
 
     let cx = 24_i32;
     let cy = (height as i32) - 24;
-    fill_rect(
+    fill_rect_rgba(
         rgba,
         width,
         height,
@@ -317,7 +584,7 @@ fn draw_pill_badge(
     text: &str,
     border: [u8; 4],
 ) {
-    let text_w = (text.len() as i32) * 6;
+    let text_w = (text.chars().count() as i32) * 6;
     let pad_x = 3;
     let pill_w = text_w + pad_x * 2;
     let pill_h = 11;
@@ -326,7 +593,7 @@ fn draw_pill_badge(
     let x1 = x0 + pill_w;
     let y1 = y0 + pill_h;
 
-    fill_rect(rgba, width, height, x0, y0, x1, y1, [14, 18, 26, 225]);
+    fill_rect_rgba(rgba, width, height, x0, y0, x1, y1, [14, 18, 26, 225]);
     draw_line(rgba, width, height, x0, y0, x1, y0, border);
     draw_line(rgba, width, height, x0, y1, x1, y1, border);
     draw_line(rgba, width, height, x0, y0, x0, y1, border);
@@ -340,28 +607,6 @@ fn draw_pill_badge(
         text,
         [245, 248, 255, 255],
     );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fill_rect(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    color: [u8; 4],
-) {
-    let sx = x0.max(0);
-    let sy = y0.max(0);
-    let ex = x1.min(width as i32 - 1);
-    let ey = y1.min(height as i32 - 1);
-    for y in sy..=ey {
-        for x in sx..=ex {
-            blend_pixel(rgba, width, height, x, y, color);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,7 +626,7 @@ fn draw_line(
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     for _ in 0..4096 {
-        blend_pixel(rgba, width, height, x0, y0, color);
+        blend_pixel_rgba(rgba, width, height, x0, y0, color);
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -394,105 +639,5 @@ fn draw_line(
             err += dx;
             y0 += sy;
         }
-    }
-}
-
-#[inline]
-fn blend_pixel(rgba: &mut [u8], width: u32, height: u32, x: i32, y: i32, src: [u8; 4]) {
-    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
-        return;
-    }
-    let off = ((y as u32 * width + x as u32) as usize) * 4;
-    let a = f32::from(src[3]) / 255.0;
-    if a >= 0.999 {
-        rgba[off..off + 4].copy_from_slice(&src);
-    } else if a > 0.0 {
-        let inv = 1.0 - a;
-        for c in 0..3 {
-            rgba[off + c] = (f32::from(src[c]) * a + f32::from(rgba[off + c]) * inv).round() as u8;
-        }
-        rgba[off + 3] = 255;
-    }
-}
-
-fn draw_text_5x7(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    text: &str,
-    color: [u8; 4],
-) {
-    for (idx, ch) in text.chars().enumerate() {
-        let rows = glyph_5x7(ch);
-        let gx = x + (idx as i32) * 6;
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5 {
-                if (bits >> (4 - rx)) & 1 == 1 {
-                    blend_pixel(rgba, width, height, gx + rx, y + ry as i32, color);
-                }
-            }
-        }
-    }
-}
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        '0' => [
-            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-        ],
-        '1' => [
-            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        '2' => [
-            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
-        ],
-        '3' => [
-            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
-        ],
-        '4' => [
-            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-        ],
-        '5' => [
-            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
-        ],
-        '6' => [
-            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-        ],
-        '7' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-        ],
-        '8' => [
-            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-        ],
-        '9' => [
-            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-        ],
-        '@' => [
-            0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110,
-        ],
-        'X' | 'x' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
-        ],
-        'Y' | 'y' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
-        ],
-        'Z' | 'z' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
-        ],
-        'm' | 'M' => [
-            0b00000, 0b00000, 0b11010, 0b10101, 0b10101, 0b10001, 0b10001,
-        ],
-        'a'..='z' | 'A'..='Z' => [
-            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        '_' => [
-            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
-        ],
-        '-' => [
-            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
-        ],
-        _ => [0; 7],
     }
 }

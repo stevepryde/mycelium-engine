@@ -8,6 +8,7 @@ mod agent_observe;
 pub mod agent_view;
 pub mod asset_source;
 pub mod audio;
+pub mod bitmap_font;
 pub mod bridge;
 #[cfg(feature = "render-3d")]
 pub mod chunk_gpu;
@@ -45,19 +46,22 @@ pub mod window;
 
 #[cfg(feature = "render-3d")]
 pub use agent_view::{
-    AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset, PickedPixel,
-    pick_pixel,
+    AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset,
+    ObserveZoneMarker, PickedPixel, pick_pixel, pick_pixel_with_world,
 };
 pub use asset_source::{AssetBytes, AssetOrigin, AssetRevision, AssetSource, AssetSourceError};
 pub use audio::AudioBridge;
-pub use bridge::{RenderBridge, RenderStatus};
+pub use bitmap_font::{draw_text_5x7, glyph_5x7};
+pub use bridge::{AGENT_PIP_HEIGHT, AGENT_PIP_WIDTH, RenderBridge, RenderStatus};
 #[cfg(feature = "render-3d")]
 pub use chunk_gpu::{
     ChunkFlushStats, ChunkSceneTable, ChunkUploadBudget, MAX_CHUNK_TRIANGLES_PER_FRAME,
     PreparedChunkUpload, build_chunk_sgl_vertices, prepare_chunk_visual_mesh,
     prepare_chunk_visual_meshes,
 };
-pub use clip_recorder::{ClipCaptureReport, encode_clip_artifacts};
+pub use clip_recorder::{
+    ClipCaptureReport, build_contact_sheet, build_contact_sheet_stamped, encode_clip_artifacts,
+};
 #[cfg(feature = "render-3d")]
 pub use decal_atlas::{DecalAtlasRegistry, DecalSamplingMask};
 #[cfg(feature = "render-3d")]

@@ -48,6 +48,7 @@ pub struct NavPortal {
     pub rep_local: Vec3,
     pub neighbor_chunk: ChunkCoord,
     pub neighbor_portal: Option<u32>,
+    pub neighbor_portals: Vec<u32>,
     pub intra_edges: Vec<(u32, f32)>,
 }
 
@@ -298,6 +299,7 @@ impl NavTile {
                     rep_local,
                     neighbor_chunk,
                     neighbor_portal: None,
+                    neighbor_portals: Vec::new(),
                     intra_edges: Vec::new(),
                 });
             }

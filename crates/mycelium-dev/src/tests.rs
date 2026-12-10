@@ -232,11 +232,15 @@ async fn control_hub_handshake_origin_check_forwarding_and_director_focus() {
         name: "@1".to_string(),
         chunk: mycelium_schema::ChunkCoord::new(1, 0, -2),
         local_pos: [3.0, 1.5, 4.0].into(),
+        global_pos: None,
         normal: [0.0, 1.0, 0.0].into(),
         material: "stone".to_string(),
         entity: Some(99),
         lineage: LineageInfo::Dynamic,
         walkable: true,
+        nav_island: None,
+        world_aabb: None,
+        components: None,
         thumbnail_path: None,
     });
     ws.send(Message::text(
@@ -434,4 +438,63 @@ async fn dev_host_starts_mcp_control_and_web_listeners_and_shuts_down() {
     assert!(list.iter().any(|t| t.name == "audit_region"));
 
     running.stop_all().await;
+}
+
+#[tokio::test]
+async fn dev3_sync_before_tool_blocks_game_tools_after_watcher_consumes_failed_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = crate::start_dev_host(dir.path(), Some(0))
+        .await
+        .expect("start_dev_host");
+    running.host.inject_failed_build_for_test(vec![
+        mycelium_protocol::WireDiagnostic {
+            severity: mycelium_protocol::Severity::Error,
+            message: "expected `;`, found `}`".to_string(),
+            file: Some("crates/game-logic/src/lib.rs".to_string()),
+            line: Some(14),
+            column: Some(5),
+        },
+    ]);
+
+    // `sync_before_tool` must fail even when no new file mtime changes exist since the watcher's build.
+    let err = running
+        .host
+        .sync_before_tool()
+        .await
+        .expect_err("sync_before_tool must block while last_build_ok == false");
+    assert!(err.contains("crates/game-logic/src/lib.rs:14:5"));
+
+    // Meanwhile `build_status` remains inspectable so the agent can read structured diagnostics.
+    let status = running.host.build_status();
+    assert!(!status.last_build_ok);
+    assert_eq!(status.diagnostics.len(), 1);
+
+    running.stop_all().await;
+}
+
+#[test]
+fn watcher_wgsl_edit_validates_loop_budget_and_records_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("shaders")).unwrap();
+    let compiler = crate::compiler::Compiler::new(dir.path().to_path_buf());
+
+    // Write an over-budget loop WGSL shader after Compiler initialization.
+    std::fs::write(
+        dir.path().join("shaders/broken.wgsl"),
+        "fn surface() {\n    for (var i: i32 = 0; i < 1000; i = i + 1) {}\n}\n",
+    )
+    .unwrap();
+
+    let report = compiler.sync_changes_detailed();
+    assert!(
+        report.content.is_none(),
+        "invalid WGSL must not be broadcast as a valid content reload"
+    );
+    let status = compiler.status();
+    assert_eq!(status.runtime_diagnostics.len(), 1);
+    assert_eq!(
+        status.runtime_diagnostics[0].file.as_deref(),
+        Some("shaders/broken.wgsl")
+    );
+    assert!(status.runtime_diagnostics[0].line.is_some());
 }

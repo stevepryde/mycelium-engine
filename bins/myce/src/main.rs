@@ -62,6 +62,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
 
 fn cmd_dev(args: &[&str]) -> Result<(), String> {
     let mut port_override: Option<u16> = None;
+    let mut headless = false;
+    let mut no_open = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -75,7 +77,12 @@ fn cmd_dev(args: &[&str]) -> Result<(), String> {
                 );
                 i += 2;
             }
-            "--headless" | "--no-open" => {
+            "--headless" => {
+                headless = true;
+                i += 1;
+            }
+            "--no-open" => {
+                no_open = true;
                 i += 1;
             }
             other => return Err(format!("unexpected argument `{other}` for `myce dev`")),
@@ -90,6 +97,12 @@ fn cmd_dev(args: &[&str]) -> Result<(), String> {
         cmd.current_dir(&root)
             .env(ENV_IN_DEV_SHELL, "1")
             .args(["run", "-p", "dev"]);
+        if headless {
+            cmd.env("MYCELIUM_HEADLESS", "1");
+        }
+        if no_open {
+            cmd.env("MYCELIUM_NO_OPEN", "1");
+        }
         if let Some(port) = port_override {
             cmd.args(["--", "--port", &port.to_string()]);
         }

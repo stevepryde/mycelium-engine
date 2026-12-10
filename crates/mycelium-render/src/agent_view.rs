@@ -4,8 +4,8 @@ use mycelium_api::SpatialQueryBackend;
 use mycelium_ecs::World;
 
 pub use crate::agent_camera::{
-    AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset, PickedPixel,
-    pick_pixel,
+    AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset,
+    ObserveZoneMarker, PickedPixel, pick_pixel, pick_pixel_with_world,
 };
 use crate::bridge::RenderBridge;
 use crate::readback::{OffscreenTarget, map_read_buffer};
@@ -252,7 +252,7 @@ impl RenderBridge {
         pins: &[ObservePinMarker],
         include_hud: bool,
     ) -> Result<ObserveOutput, String> {
-        pollster::block_on(self.observe_view_with_hud_async(
+        self.observe_view_with_hud_and_zones(
             world,
             spatial,
             pose,
@@ -262,6 +262,38 @@ impl RenderBridge {
             channels,
             pins,
             include_hud,
+            &[],
+        )
+    }
+
+    /// Render an offscreen `AgentView` observation with optional Game HUD overlay and `@zone`
+    /// volume wireframes (`REN-11`, `CAP-2`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_view_with_hud_and_zones(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+        include_hud: bool,
+        zones: &[ObserveZoneMarker],
+    ) -> Result<ObserveOutput, String> {
+        pollster::block_on(self.observe_view_with_hud_and_zones_async(
+            world,
+            spatial,
+            pose,
+            preset,
+            width,
+            height,
+            channels,
+            pins,
+            include_hud,
+            zones,
         ))
     }
 
@@ -278,8 +310,17 @@ impl RenderBridge {
         channels: &[ObserveChannel],
         pins: &[ObservePinMarker],
     ) -> Result<ObserveOutput, String> {
-        self.observe_view_with_hud_async(
-            world, spatial, pose, preset, width, height, channels, pins, false,
+        self.observe_view_with_hud_and_zones_async(
+            world,
+            spatial,
+            pose,
+            preset,
+            width,
+            height,
+            channels,
+            pins,
+            false,
+            &[],
         )
         .await
     }
@@ -298,6 +339,36 @@ impl RenderBridge {
         pins: &[ObservePinMarker],
         include_hud: bool,
     ) -> Result<ObserveOutput, String> {
+        self.observe_view_with_hud_and_zones_async(
+            world,
+            spatial,
+            pose,
+            preset,
+            width,
+            height,
+            channels,
+            pins,
+            include_hud,
+            &[],
+        )
+        .await
+    }
+
+    /// Async counterpart to [`Self::observe_view_with_hud_and_zones`], portable across native and `wasm32`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_view_with_hud_and_zones_async(
+        &mut self,
+        world: &World,
+        spatial: Option<&dyn SpatialQueryBackend>,
+        pose: &AgentCameraPose,
+        preset: ObservePreset,
+        width: u32,
+        height: u32,
+        channels: &[ObserveChannel],
+        pins: &[ObservePinMarker],
+        include_hud: bool,
+        zones: &[ObserveZoneMarker],
+    ) -> Result<ObserveOutput, String> {
         crate::agent_observe::run_observe_view(
             self,
             world,
@@ -308,6 +379,7 @@ impl RenderBridge {
             height,
             channels,
             pins,
+            zones,
             include_hud,
         )
         .await
@@ -554,6 +626,7 @@ fn render_3d_multiview_pass(
         );
         Some(bridge.extractor.build_secondary_frame_input(
             world,
+            &bridge.origin,
             cam,
             bridge.elapsed_seconds,
             bridge.frame_time_ms,

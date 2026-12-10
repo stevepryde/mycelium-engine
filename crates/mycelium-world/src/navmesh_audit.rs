@@ -122,24 +122,51 @@ pub(crate) fn compute_connected_islands(
             continue;
         }
         for portal in &tile.portals {
-            let Some(np_id) = portal.neighbor_portal else {
-                continue;
-            };
             let comp_a = tile.cells[portal.rep_cell as usize].component_id;
             let Some(n_tile) = world.tiles.get(&(profile_id, portal.neighbor_chunk)) else {
                 continue;
             };
-            let comp_b =
-                n_tile.cells[n_tile.portals[np_id as usize].rep_cell as usize].component_id;
-            if let (Some(&a), Some(&b)) = (
-                node_indices.get(&(chunk, comp_a)),
-                node_indices.get(&(portal.neighbor_chunk, comp_b)),
-            ) {
-                let ra = find(&mut parent, a);
-                let rb = find(&mut parent, b);
-                if ra != rb {
-                    parent[rb] = ra;
+            for &np_id in &portal.neighbor_portals {
+                let comp_b =
+                    n_tile.cells[n_tile.portals[np_id as usize].rep_cell as usize].component_id;
+                if let (Some(&a), Some(&b)) = (
+                    node_indices.get(&(chunk, comp_a)),
+                    node_indices.get(&(portal.neighbor_chunk, comp_b)),
+                ) {
+                    let ra = find(&mut parent, a);
+                    let rb = find(&mut parent, b);
+                    if ra != rb {
+                        parent[rb] = ra;
+                    }
                 }
+            }
+        }
+    }
+
+    for link in &world.links {
+        if link.profile_id != profile_id || (!link.active && !link.traversable_in_audit) {
+            continue;
+        }
+        let (Some(s_tile), Some(e_tile)) = (
+            world.tiles.get(&(profile_id, link.start_chunk)),
+            world.tiles.get(&(profile_id, link.end_chunk)),
+        ) else {
+            continue;
+        };
+        let Some(sc) = s_tile.cells.get(link.start_cell as usize) else {
+            continue;
+        };
+        let Some(ec) = e_tile.cells.get(link.end_cell as usize) else {
+            continue;
+        };
+        if let (Some(&a), Some(&b)) = (
+            node_indices.get(&(link.start_chunk, sc.component_id)),
+            node_indices.get(&(link.end_chunk, ec.component_id)),
+        ) {
+            let ra = find(&mut parent, a);
+            let rb = find(&mut parent, b);
+            if ra != rb {
+                parent[rb] = ra;
             }
         }
     }

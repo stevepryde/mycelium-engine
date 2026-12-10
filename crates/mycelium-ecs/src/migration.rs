@@ -1,7 +1,7 @@
 //! Tick-boundary 3-way schema & archetype migration for `apply_logic_module` (`HOT-3`, `D-8`).
 
 use mycelium_api::{ComponentBinding, LogicModuleHeader, LogicVTable};
-use mycelium_schema::{ComponentId, MigrationPlan};
+use mycelium_schema::{ComponentId, EntityId, LineageId, MigrationPlan, SchemaDescriptor};
 use rustc_hash::FxHashSet;
 
 use crate::archetype::{Archetype, ArchetypeLayout};
@@ -13,6 +13,10 @@ use crate::page::PagePool;
 use crate::query::{ArchetypeStorage, AuthoredBaselineStore};
 use crate::schedule::{ComponentRegistry, ComponentSource, MigrationReport, SystemSchedule};
 use crate::trace::{CausalTraceRing, TraceKind};
+
+/// Callback querying any authored prefab baseline bytes for a newly added component field (`HOT-3`).
+pub type AuthoredLookupFn<'a> =
+    dyn FnMut(EntityId, LineageId, &SchemaDescriptor) -> Option<Vec<u8>> + 'a;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_logic_module_impl(
@@ -32,6 +36,7 @@ pub(crate) fn apply_logic_module_impl(
     schedule: &mut SystemSchedule,
     faulted_systems: &mut FxHashSet<String>,
     trace: &mut CausalTraceRing,
+    resolve_new_authored: &mut AuthoredLookupFn<'_>,
 ) -> Result<MigrationReport, String> {
     vtable
         .header
@@ -89,6 +94,7 @@ pub(crate) fn apply_logic_module_impl(
             authored_baselines,
             components,
             &mut report,
+            resolve_new_authored,
         )?;
     }
 
@@ -141,6 +147,7 @@ fn apply_component_binding(
     authored_baselines: &mut AuthoredBaselineStore,
     components: &mut ComponentRegistry,
     report: &mut MigrationReport,
+    resolve_new_authored: &mut AuthoredLookupFn<'_>,
 ) -> Result<(), String> {
     let slug = binding.schema.slug;
     let hash = binding.schema.slug_hash;
@@ -185,6 +192,7 @@ fn apply_component_binding(
 
         migrate_component_in_archetypes(
             existing_id,
+            &binding.schema,
             &plan,
             tick,
             pool,
@@ -192,6 +200,7 @@ fn apply_component_binding(
             archetypes,
             authored_baselines,
             components,
+            resolve_new_authored,
         );
 
         (binding.bind_id)(existing_id);
@@ -207,6 +216,7 @@ fn apply_component_binding(
 #[allow(clippy::too_many_arguments)]
 fn migrate_component_in_archetypes(
     cid: ComponentId,
+    new_schema: &SchemaDescriptor,
     plan: &MigrationPlan,
     tick: u64,
     pool: &PagePool,
@@ -214,6 +224,7 @@ fn migrate_component_in_archetypes(
     archetypes: &mut ArchetypeStorage,
     authored_baselines: &mut AuthoredBaselineStore,
     components: &ComponentRegistry,
+    resolve_new_authored: &mut AuthoredLookupFn<'_>,
 ) {
     let mut migrated_live = vec![0u8; plan.new_size];
     let mut migrated_auth = vec![0u8; plan.new_size];
@@ -235,12 +246,18 @@ fn migrate_component_in_archetypes(
         for old_page in &old_arch.pages {
             for row in 0..old_page.len {
                 let entity = old_page.entities[row];
+                let lineage = entities
+                    .get(entity)
+                    .map_or(LineageId::DYNAMIC, |s| s.lineage);
                 let (new_p, new_r) = new_arch.allocate_row(entity, pool, tick);
                 for col_idx in 0..old_layout.columns.len() {
                     if col_idx == target_col {
                         let old_live = old_page.read_cell(&old_layout, col_idx, row);
                         let old_auth = authored_baselines.get(entity, cid);
-                        plan.migrate_row(old_live, old_auth, None, &mut migrated_live);
+                        let resolved_new_auth = resolve_new_authored(entity, lineage, new_schema)
+                            .filter(|bytes| bytes.len() == plan.new_size);
+                        let new_auth = resolved_new_auth.as_deref();
+                        plan.migrate_row(old_live, old_auth, new_auth, &mut migrated_live);
                         new_arch.pages[new_p as usize].write_cell(
                             &new_arch.layout,
                             col_idx,
@@ -249,7 +266,9 @@ fn migrate_component_in_archetypes(
                             pool,
                             tick,
                         );
-                        if let Some(oa) = old_auth {
+                        if let Some(na) = new_auth {
+                            authored_baselines.set(entity, cid, na);
+                        } else if let Some(oa) = old_auth {
                             plan.migrate_row(oa, Some(oa), None, &mut migrated_auth);
                             authored_baselines.set(entity, cid, &migrated_auth);
                         }

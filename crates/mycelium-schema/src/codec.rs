@@ -555,6 +555,7 @@ pub struct MigrationPlan {
     pub slug: &'static str,
     pub old_size: usize,
     pub new_size: usize,
+    pub old_default: Vec<u8>,
     pub new_default: Vec<u8>,
     pub ops: Vec<FieldMigrationOp>,
     pub notices: Vec<String>,
@@ -566,6 +567,7 @@ impl MigrationPlan {
     pub fn compute(old: &SchemaDescriptor, new: &SchemaDescriptor) -> Self {
         let mut ops = Vec::with_capacity(new.fields.len());
         let mut notices = Vec::new();
+        let old_default = old.default_bytes();
         let new_default = new.default_bytes();
 
         for nf in new.fields {
@@ -610,6 +612,7 @@ impl MigrationPlan {
             slug: new.slug,
             old_size: old.size,
             new_size: new.size,
+            old_default,
             new_default,
             ops,
             notices,
@@ -618,9 +621,9 @@ impl MigrationPlan {
 
     /// Migrate a single entity's component bytes using the 3-way authored-vs-live rule (`D-8`):
     /// - `old_live`: current live bytes on the entity (`len == old_size`)
-    /// - `old_authored`: optional previous authored bytes (`None` means use `old_default`, or treat all differences as live)
+    /// - `old_authored`: optional previous authored bytes (`None` falls back to `self.old_default`)
     /// - `new_authored`: optional new authored bytes (`None` uses `self.new_default`)
-    /// - `out_new`: output slice (`len == new_size`, zeroed before field writes)
+    /// - `out_new`: output slice (`len == new_size`, pre-filled from `new_authored` or `new_default`)
     pub fn migrate_row(
         &self,
         old_live: &[u8],
@@ -629,8 +632,11 @@ impl MigrationPlan {
         out_new: &mut [u8],
     ) {
         debug_assert_eq!(old_live.len(), self.old_size);
+        debug_assert!(old_authored.is_none_or(|a| a.len() == self.old_size));
         debug_assert_eq!(out_new.len(), self.new_size);
         let target_base = new_authored.unwrap_or(&self.new_default);
+        debug_assert_eq!(target_base.len(), self.new_size);
+        let eff_old_authored = old_authored.or(Some(self.old_default.as_slice()));
         out_new.copy_from_slice(target_base);
 
         for op in &self.ops {
@@ -641,7 +647,7 @@ impl MigrationPlan {
                     size,
                 } => {
                     let live_slice = &old_live[old_offset..old_offset + size];
-                    let untouched = old_authored
+                    let untouched = eff_old_authored
                         .is_some_and(|auth| &auth[old_offset..old_offset + size] == live_slice);
                     if !untouched {
                         out_new[new_offset..new_offset + size].copy_from_slice(live_slice);
@@ -656,7 +662,7 @@ impl MigrationPlan {
                     let old_size = old_kind.byte_size();
                     let new_size = new_kind.byte_size();
                     let live_slice = &old_live[old_offset..old_offset + old_size];
-                    let untouched = old_authored
+                    let untouched = eff_old_authored
                         .is_some_and(|auth| &auth[old_offset..old_offset + old_size] == live_slice);
                     if !untouched {
                         widen_bytes(

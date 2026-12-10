@@ -1,14 +1,15 @@
 //! Hot-reload 3-way schema migration (`HOT-3`) and transactional `catch_unwind` panic rollback (`HOT-4`).
 
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
+use mycelium_api::glam::Vec3;
 use mycelium_api::schema::{
-    ComponentFlags, ComponentId, EntityFlags, FieldDescriptor, FieldKind, LineageId,
+    ComponentFlags, ComponentId, EntityFlags, EntityId, FieldDescriptor, FieldKind, LineageId,
     SchemaDescriptor,
 };
 use mycelium_api::{
-    Component, ComponentBinding, LogicModuleHeader, LogicVTable, SystemCtx, SystemDescriptor,
-    SystemPhase, WorldHost,
+    Component, ComponentBinding, LogicModuleHeader, LogicVTable, SimRole, SystemCtx,
+    SystemDescriptor, SystemDomain, SystemPhase, WorldHost, WorldTransform3d,
 };
 use mycelium_ecs::{StepOutcome, TraceFilter, TraceKind, World};
 
@@ -336,4 +337,432 @@ fn three_way_migration_and_panic_rollback_recovery() {
         151
     );
     assert_eq!(world.get_component::<HealthV2>(ent_mutated).unwrap().hp, 81);
+}
+
+// --- Imperative `ctx.spawn().with(...)` 3-way migration, prefab override hook,
+//     ECS-12 query mutation tracing, and NET-9 Presentation domain write-trap regression tests ---
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+struct ActorStatsV1 {
+    pub hp: i32,
+    pub speed: f32,
+}
+
+impl Default for ActorStatsV1 {
+    fn default() -> Self {
+        Self {
+            hp: 100,
+            speed: 5.0,
+        }
+    }
+}
+
+static ACTOR_STATS_V1_ID: AtomicU16 = AtomicU16::new(u16::MAX);
+static ACTOR_STATS_V1_FIELDS: &[FieldDescriptor] = &[
+    FieldDescriptor {
+        name: "hp",
+        kind: FieldKind::I32,
+        offset: 0,
+        size: 4,
+        tune: None,
+    },
+    FieldDescriptor {
+        name: "speed",
+        kind: FieldKind::F32,
+        offset: 4,
+        size: 4,
+        tune: None,
+    },
+];
+
+fn actor_stats_v1_default(buf: &mut [u8]) {
+    buf.fill(0);
+    buf[0..4].copy_from_slice(&100_i32.to_le_bytes());
+    buf[4..8].copy_from_slice(&5.0_f32.to_le_bytes());
+}
+
+impl Component for ActorStatsV1 {
+    const SCHEMA: SchemaDescriptor = SchemaDescriptor::new(
+        "actor_stats",
+        8,
+        4,
+        ComponentFlags::REPLICATED,
+        ACTOR_STATS_V1_FIELDS,
+        actor_stats_v1_default,
+        false,
+    );
+    fn cached_id() -> ComponentId {
+        ComponentId(ACTOR_STATS_V1_ID.load(Ordering::Relaxed))
+    }
+    fn bind_id(id: ComponentId) {
+        ACTOR_STATS_V1_ID.store(id.0, Ordering::Relaxed);
+    }
+    fn read_component_bytes(bytes: &[u8]) -> Self {
+        Self {
+            hp: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            speed: f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }
+    }
+    fn write_component_bytes(&self, bytes: &mut [u8]) {
+        bytes[0..4].copy_from_slice(&self.hp.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.speed.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+struct ActorStatsV2 {
+    pub hp: i64,
+    pub speed: f32,
+    pub shield: f32,
+}
+
+impl Default for ActorStatsV2 {
+    fn default() -> Self {
+        Self {
+            hp: 200,
+            speed: 7.5,
+            shield: 10.0,
+        }
+    }
+}
+
+static ACTOR_STATS_V2_ID: AtomicU16 = AtomicU16::new(u16::MAX);
+static ACTOR_STATS_V2_FIELDS: &[FieldDescriptor] = &[
+    FieldDescriptor {
+        name: "hp",
+        kind: FieldKind::I64,
+        offset: 0,
+        size: 8,
+        tune: None,
+    },
+    FieldDescriptor {
+        name: "speed",
+        kind: FieldKind::F32,
+        offset: 8,
+        size: 4,
+        tune: None,
+    },
+    FieldDescriptor {
+        name: "shield",
+        kind: FieldKind::F32,
+        offset: 12,
+        size: 4,
+        tune: None,
+    },
+];
+
+fn actor_stats_v2_default(buf: &mut [u8]) {
+    buf.fill(0);
+    buf[0..8].copy_from_slice(&200_i64.to_le_bytes());
+    buf[8..12].copy_from_slice(&7.5_f32.to_le_bytes());
+    buf[12..16].copy_from_slice(&10.0_f32.to_le_bytes());
+}
+
+impl Component for ActorStatsV2 {
+    const SCHEMA: SchemaDescriptor = SchemaDescriptor::new(
+        "actor_stats",
+        16,
+        8,
+        ComponentFlags::REPLICATED,
+        ACTOR_STATS_V2_FIELDS,
+        actor_stats_v2_default,
+        false,
+    );
+    fn cached_id() -> ComponentId {
+        ComponentId(ACTOR_STATS_V2_ID.load(Ordering::Relaxed))
+    }
+    fn bind_id(id: ComponentId) {
+        ACTOR_STATS_V2_ID.store(id.0, Ordering::Relaxed);
+    }
+    fn read_component_bytes(bytes: &[u8]) -> Self {
+        let mut hp_arr = [0u8; 8];
+        hp_arr.copy_from_slice(&bytes[0..8]);
+        Self {
+            hp: i64::from_le_bytes(hp_arr),
+            speed: f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            shield: f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        }
+    }
+    fn write_component_bytes(&self, bytes: &mut [u8]) {
+        bytes[0..8].copy_from_slice(&self.hp.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.speed.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.shield.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, mycelium_api::Component)]
+#[component(slug = "local_spark")]
+#[repr(C)]
+struct LocalSpark {
+    pub drift_x: f32,
+}
+
+static SPAWNED_UNTOUCHED_RAW: AtomicU64 = AtomicU64::new(0);
+static SPAWNED_MUTATED_RAW: AtomicU64 = AtomicU64::new(0);
+
+fn imperative_spawn_and_damage_sys(ctx: &mut SystemCtx<'_>) {
+    if ctx.tick() == 1 {
+        let e1 = ctx.spawn().with(ActorStatsV1::default()).id();
+        let e2 = ctx.spawn().with(ActorStatsV1::default()).id();
+        SPAWNED_UNTOUCHED_RAW.store(e1.raw(), Ordering::Relaxed);
+        SPAWNED_MUTATED_RAW.store(e2.raw(), Ordering::Relaxed);
+    } else if ctx.tick() == 2 {
+        let target = EntityId::from_raw(SPAWNED_MUTATED_RAW.load(Ordering::Relaxed)).unwrap();
+        ctx.for_each_mut::<ActorStatsV1>(|id, stats| {
+            if id == target {
+                stats.hp = 65;
+            }
+        });
+    }
+}
+
+static STATS_V1_COMPONENTS: &[ComponentBinding] = &[ComponentBinding::of::<ActorStatsV1>()];
+static STATS_V1_SYSTEMS: &[SystemDescriptor] = &[SystemDescriptor::new(
+    "imperative_spawn_and_damage_sys",
+    imperative_spawn_and_damage_sys,
+)
+.in_phase(SystemPhase::Gameplay)];
+static STATS_V1_VTABLE: LogicVTable = LogicVTable {
+    header: LogicModuleHeader::current(),
+    components: STATS_V1_COMPONENTS,
+    events: &[],
+    tuners: &[],
+    intents: &[],
+    systems: STATS_V1_SYSTEMS,
+    procgen_stages: &[],
+    probes: &[],
+};
+
+static STATS_V2_COMPONENTS: &[ComponentBinding] = &[ComponentBinding::of::<ActorStatsV2>()];
+static STATS_V2_VTABLE: LogicVTable = LogicVTable {
+    header: LogicModuleHeader::current(),
+    components: STATS_V2_COMPONENTS,
+    events: &[],
+    tuners: &[],
+    intents: &[],
+    systems: &[],
+    procgen_stages: &[],
+    probes: &[],
+};
+
+#[test]
+fn imperative_spawn_migration_authored_override_hook_and_query_mutation_tracing() {
+    SPAWNED_UNTOUCHED_RAW.store(0, Ordering::Relaxed);
+    SPAWNED_MUTATED_RAW.store(0, Ordering::Relaxed);
+
+    let mut world = World::new(23, 60, SimRole::Standalone);
+    world.trace_mut().set_enabled(true);
+    world.apply_logic_module(&STATS_V1_VTABLE).unwrap();
+
+    // Also spawn a prefab-backed entity carrying LineageId(77) to verify `apply_logic_module_with_authored`.
+    let boss_lineage = LineageId(77);
+    let prefab_ent = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("boss"), boss_lineage)
+        .unwrap();
+    world
+        .insert_authored_component(prefab_ent, ActorStatsV1::default())
+        .unwrap();
+
+    // Tick 1: imperatively spawns two entities via `ctx.spawn().with(ActorStatsV1::default())` (`old_authored == None`).
+    assert_eq!(world.step_transactional(), StepOutcome::Ok { tick: 1 });
+    let ent_untouched =
+        EntityId::from_raw(SPAWNED_UNTOUCHED_RAW.load(Ordering::Relaxed)).expect("spawned e1");
+    let ent_mutated =
+        EntityId::from_raw(SPAWNED_MUTATED_RAW.load(Ordering::Relaxed)).expect("spawned e2");
+
+    // Clear trace ring before tick 2 so we isolate `for_each_mut` query mutation tracing (`ECS-12`).
+    world.trace_mut().clear();
+
+    // Tick 2: `for_each_mut::<ActorStatsV1>` visits all 3 entities, mutating ONLY `ent_mutated.hp = 65`.
+    assert_eq!(world.step_transactional(), StepOutcome::Ok { tick: 2 });
+    assert_eq!(
+        world.get_component::<ActorStatsV1>(ent_untouched).unwrap(),
+        ActorStatsV1 {
+            hp: 100,
+            speed: 5.0
+        }
+    );
+    assert_eq!(
+        world.get_component::<ActorStatsV1>(ent_mutated).unwrap(),
+        ActorStatsV1 { hp: 65, speed: 5.0 }
+    );
+
+    let mut_traces = world.trace().query(
+        &TraceFilter {
+            kind: Some(TraceKind::ComponentMutated),
+            system: Some("imperative_spawn_and_damage_sys".into()),
+            component: Some("actor_stats".into()),
+            ..Default::default()
+        },
+        world.arena(),
+    );
+    assert_eq!(
+        mut_traces.len(),
+        1,
+        "only the row whose bytes changed in for_each_mut should be traced: {mut_traces:?}"
+    );
+    assert_eq!(mut_traces[0].entity, Some(ent_mutated.raw()));
+    assert_eq!(mut_traces[0].tick, 2);
+    assert_eq!(mut_traces[0].phase, Some(SystemPhase::Gameplay));
+    assert_ne!(mut_traces[0].old_sample_hex, mut_traces[0].new_sample_hex);
+
+    // Hot-swap V2 using `apply_logic_module_with_authored`, overriding added `shield` to 95.0 on `boss_lineage`.
+    let report = world
+        .apply_logic_module_with_authored(&STATS_V2_VTABLE, |_entity, lineage, schema| {
+            if lineage == boss_lineage && schema.slug == "actor_stats" {
+                let mut bytes = vec![0u8; schema.size];
+                ActorStatsV2 {
+                    hp: 200,
+                    speed: 7.5,
+                    shield: 95.0,
+                }
+                .write_component_bytes(&mut bytes);
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(report.migrated_components, vec!["actor_stats".to_string()]);
+
+    // 1. Imperatively spawned untouched entity upgrades BOTH default fields to V2 defaults!
+    assert_eq!(
+        world.get_component::<ActorStatsV2>(ent_untouched).unwrap(),
+        ActorStatsV2 {
+            hp: 200,
+            speed: 7.5,
+            shield: 10.0,
+        }
+    );
+    // 2. Imperatively spawned partially-mutated entity preserves mutated `hp = 65` while upgrading untouched `speed` to 7.5!
+    assert_eq!(
+        world.get_component::<ActorStatsV2>(ent_mutated).unwrap(),
+        ActorStatsV2 {
+            hp: 65,
+            speed: 7.5,
+            shield: 10.0,
+        }
+    );
+    // 3. Prefab entity receives the prefab override `shield = 95.0` on the newly added field!
+    assert_eq!(
+        world.get_component::<ActorStatsV2>(prefab_ent).unwrap(),
+        ActorStatsV2 {
+            hp: 200,
+            speed: 7.5,
+            shield: 95.0,
+        }
+    );
+}
+
+fn step_local_sparks_presentation_sys(ctx: &mut SystemCtx<'_>) {
+    ctx.for_each_mut_with1::<WorldTransform3d, LocalSpark>(|_id, wt, spark| {
+        wt.local_position.x += spark.drift_x;
+    });
+}
+
+static SPARK_COMPONENTS: &[ComponentBinding] = &[ComponentBinding::of::<LocalSpark>()];
+static SPARK_SYSTEMS: &[SystemDescriptor] = &[SystemDescriptor::new(
+    "step_local_sparks_presentation_sys",
+    step_local_sparks_presentation_sys,
+)
+.in_phase(SystemPhase::PostSim)
+.in_domain(SystemDomain::Presentation)];
+static SPARK_VTABLE: LogicVTable = LogicVTable {
+    header: LogicModuleHeader::current(),
+    components: SPARK_COMPONENTS,
+    events: &[],
+    tuners: &[],
+    intents: &[],
+    systems: SPARK_SYSTEMS,
+    procgen_stages: &[],
+    probes: &[],
+};
+
+#[test]
+fn presentation_domain_mutates_world_transform3d_on_local_entities_and_traps_server_entities() {
+    for role in [SimRole::Standalone, SimRole::Client] {
+        let mut world = World::new(31, 60, role);
+        world.apply_logic_module(&SPARK_VTABLE).unwrap();
+
+        // Authoritative server entity with REPLICATED `WorldTransform3d` (no `LocalSpark`).
+        let server_ent = EntityId::new(4, 1).unwrap();
+        world
+            .spawn_replicated_with_id(
+                server_ent,
+                None,
+                EntityFlags::DEFAULT_ACTOR,
+                Some("server_actor"),
+                LineageId::DYNAMIC,
+            )
+            .unwrap();
+        world
+            .insert_component(
+                server_ent,
+                WorldTransform3d {
+                    local_position: Vec3::new(10.0, 0.0, 0.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Client-local (`LOCAL_SLOT_BIT`) spark entity with `WorldTransform3d` + `LocalSpark`.
+        let local_spark =
+            world.spawn_local_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("spark"));
+        assert!(local_spark.is_local());
+        world
+            .insert_component(
+                local_spark,
+                WorldTransform3d {
+                    local_position: Vec3::new(1.0, 2.0, 3.0),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(local_spark, LocalSpark { drift_x: 4.5 })
+            .unwrap();
+
+        // Tick 1: `for_each_mut_with1::<WorldTransform3d, LocalSpark>` freely mutates `local_spark`
+        // without falsely tripping on `server_ent`!
+        assert_eq!(world.step_transactional(), StepOutcome::Ok { tick: 1 });
+        assert_eq!(
+            world
+                .get_component::<WorldTransform3d>(local_spark)
+                .unwrap()
+                .local_position,
+            Vec3::new(5.5, 2.0, 3.0)
+        );
+        assert_eq!(
+            world
+                .get_component::<WorldTransform3d>(server_ent)
+                .unwrap()
+                .local_position,
+            Vec3::new(10.0, 0.0, 0.0)
+        );
+
+        // Now attach `LocalSpark` to `server_ent` so the Presentation write query matches a server entity:
+        // must immediately trap with `NET-9 violation` and roll back!
+        world
+            .insert_component(server_ent, LocalSpark { drift_x: 99.0 })
+            .unwrap();
+        match world.step_transactional() {
+            StepOutcome::Panicked {
+                system_slug,
+                message,
+            } => {
+                assert_eq!(system_slug, "step_local_sparks_presentation_sys");
+                assert!(message.contains("NET-9 violation"), "got: {message}");
+            }
+            other => panic!("expected NET-9 trap in {role:?}, got {other:?}"),
+        }
+        assert_eq!(
+            world
+                .get_component::<WorldTransform3d>(server_ent)
+                .unwrap()
+                .local_position,
+            Vec3::new(10.0, 0.0, 0.0)
+        );
+    }
 }

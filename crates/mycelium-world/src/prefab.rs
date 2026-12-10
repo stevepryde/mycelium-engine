@@ -84,6 +84,22 @@ impl PrefabRegistry {
         self.defs.get(slug).map(|s| &s.def)
     }
 
+    /// Iterate all loaded `(slug, source_file, def)` prefab definitions in deterministic order (`AGT-4`).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str, &PrefabDef)> {
+        self.defs
+            .iter()
+            .map(|(slug, stored)| (slug.as_str(), stored.file.as_str(), &stored.def))
+    }
+
+    /// Check whether a registered prefab (resolving `inherit` chains) resolves to `EntityFlags::PERSISTENT`.
+    #[must_use]
+    pub fn is_prefab_persistent(&self, slug: &str) -> Option<bool> {
+        let mut visiting = BTreeSet::new();
+        self.merge_inheritance(slug, &mut visiting)
+            .ok()
+            .map(|def| def.flags.persistent)
+    }
+
     /// List all tracked live prefab instances.
     #[must_use]
     pub fn instances(&self) -> &[PrefabInstance] {

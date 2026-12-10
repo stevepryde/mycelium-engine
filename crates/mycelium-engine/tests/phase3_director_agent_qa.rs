@@ -140,7 +140,13 @@ fn phase3_exit_gate_director_pin_zone_observe_audit_fix_navigate_and_capture() {
         )
         .unwrap();
     rt.world
-        .insert_component(sun, DirectionalLight3d::default())
+        .insert_component(
+            sun,
+            DirectionalLight3d {
+                illuminance: 3.5,
+                ..Default::default()
+            },
+        )
         .unwrap();
 
     let beacon = rt

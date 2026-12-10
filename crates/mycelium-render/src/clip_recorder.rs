@@ -7,6 +7,7 @@ use image::ImageEncoder;
 use image::codecs::png::PngEncoder;
 use serde::{Deserialize, Serialize};
 
+use crate::bitmap_font::{draw_text_5x7_clipped, fill_rect_rgba};
 use crate::offline_audio::{AudioTelemetry, OfflineAudioBouncer, SAMPLE_RATE_HZ, SilentStretch};
 
 const CONTACT_SHEET_COLS: u32 = 4;
@@ -22,6 +23,10 @@ pub struct ClipCaptureReport {
     pub wav_path: PathBuf,
     pub contact_sheet_png_path: PathBuf,
     pub audio_telemetry: AudioTelemetry,
+    #[serde(default)]
+    pub gpu_frame_ms: Option<f32>,
+    #[serde(default)]
+    pub drawn_triangles: Option<u64>,
 }
 
 /// Encode captured `Rgba8` frames and bounced audio into `<clip_id>_sheet.png`, `<clip_id>.wav`,
@@ -68,7 +73,8 @@ pub fn encode_clip_artifacts(
     let mp4_candidate = output_dir.join(format!("{safe_id}.mp4"));
 
     // 1. Build 4xN keyframe contact-sheet PNG sampling up to 12 evenly spaced frames.
-    let (sheet_w, sheet_h, sheet_rgba) = build_contact_sheet(width, height, rgba_frames);
+    let (sheet_w, sheet_h, sheet_rgba) =
+        build_contact_sheet_stamped(width, height, fps, rgba_frames);
     let mut png_bytes = Vec::new();
     PngEncoder::new(&mut png_bytes)
         .write_image(
@@ -105,14 +111,29 @@ pub fn encode_clip_artifacts(
         wav_path,
         contact_sheet_png_path,
         audio_telemetry,
+        gpu_frame_ms: None,
+        drawn_triangles: None,
     })
 }
 
-/// Build a `4 x N` contact sheet (`4 * width` by `N * height`) sampling up to 12 evenly spaced frames.
+/// Build a `4 x N` contact sheet (`4 * width` by `N * height`) sampling up to 12 evenly spaced frames
+/// stamped at a default 30 FPS timebase.
 #[must_use]
 pub fn build_contact_sheet(
     width: u32,
     height: u32,
+    rgba_frames: &[Vec<u8>],
+) -> (u32, u32, Vec<u8>) {
+    build_contact_sheet_stamped(width, height, 30, rgba_frames)
+}
+
+/// Build a `4 x N` contact sheet (`4 * width` by `N * height`) sampling up to 12 evenly spaced frames,
+/// stamping each sampled cell with a top-left `f<idx> (<sec>.<ds>s)` badge (`CAP-6`).
+#[must_use]
+pub fn build_contact_sheet_stamped(
+    width: u32,
+    height: u32,
+    fps: u32,
     rgba_frames: &[Vec<u8>],
 ) -> (u32, u32, Vec<u8>) {
     let sampled_indices = sample_keyframe_indices(rgba_frames.len(), MAX_KEYFRAMES);
@@ -129,6 +150,7 @@ pub fn build_contact_sheet(
         *px = [14, 16, 22, 255];
     }
 
+    let safe_fps = u64::from(fps.max(1));
     let cell_row_bytes = (width as usize) * 4;
     let sheet_row_bytes = (sheet_w as usize) * 4;
     for (slot, &frame_idx) in sampled_indices.iter().enumerate() {
@@ -142,6 +164,42 @@ pub fn build_contact_sheet(
             let dst_start = (dst_y_start + y) * sheet_row_bytes + dst_x_bytes;
             sheet[dst_start..dst_start + cell_row_bytes]
                 .copy_from_slice(&src[src_start..src_start + cell_row_bytes]);
+        }
+
+        if width >= 8 && height >= 10 {
+            let total_ds = ((frame_idx as u64) * 10 + safe_fps / 2) / safe_fps;
+            let sec = total_ds / 10;
+            let ds = total_ds % 10;
+            let stamp = format!("f{frame_idx} ({sec}.{ds}s)");
+            let cell_x0 = (col * width) as i32;
+            let cell_y0 = (row * height) as i32;
+            let cell_x1 = ((col + 1) * width) as i32;
+            let cell_y1 = ((row + 1) * height) as i32;
+            let pill_x0 = cell_x0 + 2;
+            let pill_y0 = cell_y0 + 2;
+            let text_w = (stamp.len() as i32) * 6 - 1;
+            let pill_x1 = (pill_x0 + text_w + 4).min(cell_x1 - 1);
+            let pill_y1 = (pill_y0 + 9).min(cell_y1 - 1);
+            fill_rect_rgba(
+                &mut sheet,
+                sheet_w,
+                sheet_h,
+                pill_x0,
+                pill_y0,
+                pill_x1,
+                pill_y1,
+                [10, 12, 18, 205],
+            );
+            draw_text_5x7_clipped(
+                &mut sheet,
+                sheet_w,
+                sheet_h,
+                pill_x0 + 2,
+                pill_y0 + 1,
+                &stamp,
+                [245, 248, 255, 255],
+                (cell_x0, cell_y0, cell_x1, cell_y1),
+            );
         }
     }
 
@@ -205,7 +263,13 @@ fn encode_mp4_if_available(
     if rgba_frames.is_empty() {
         return None;
     }
-    for codec in ["libx264", "h264_videotoolbox"] {
+    let codecs = if cfg!(target_os = "macos") {
+        ["h264_videotoolbox", "libx264"]
+    } else {
+        ["libx264", "h264_videotoolbox"]
+    };
+    for codec in codecs {
+        let _ = std::fs::remove_file(mp4_path);
         if try_ffmpeg_encode(mp4_path, wav_path, width, height, fps, rgba_frames, codec) {
             return Some(mp4_path.to_path_buf());
         }

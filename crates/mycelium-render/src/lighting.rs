@@ -11,7 +11,7 @@ use mycelium_api::{
     ToneMapping3d, Tune, Upscaling3d, WorldHost, WorldSpaceReflections3d, WorldTransform3d,
 };
 use mycelium_ecs::World;
-use mycelium_schema::{ComponentId, EntityId};
+use mycelium_schema::{ComponentId, EntityFlags, EntityId};
 use rustc_hash::FxHashMap;
 use sgl_3d::settings::{
     AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, ContactShadows,
@@ -201,13 +201,16 @@ pub(crate) fn sizing_changed(a: &Settings, b: &Settings) -> bool {
         || a.shadow_quality != b.shadow_quality
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_primary_camera(
     world: &World,
     cam_cid: Option<ComponentId>,
     wt_cid: Option<ComponentId>,
     origin: &FloatingOriginTracker,
     interpolator: &PoseInterpolator,
+    alpha: f32,
     viewport_size: [u32; 2],
+    camera_poses: &mut FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
     last_camera_pos: &mut Option<Vec3>,
 ) -> (Camera, u32, bool) {
     let aspect = (viewport_size[0].max(1) as f32) / (viewport_size[1].max(1) as f32);
@@ -239,7 +242,10 @@ pub(crate) fn extract_primary_camera(
         });
     }
 
-    let Some((_, _, cam, wt)) = best else {
+    let Some((_, entity, cam, wt)) = best else {
+        if !camera_poses.is_empty() {
+            camera_poses.retain(|eid, _| world.entities().is_alive(*eid));
+        }
         let eye = Vec3::new(0.0, 2.0, 6.0);
         let view = camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
         let projection = perspective(60.0_f32.to_radians(), aspect, 0.1);
@@ -254,8 +260,35 @@ pub(crate) fn extract_primary_camera(
         );
     };
 
-    let eye = origin.relative_transform(&wt);
-    let rot = normalize_quat_or_identity(wt.rotation);
+    let is_static = world
+        .entities()
+        .get(entity)
+        .is_some_and(|s| s.flags.contains(EntityFlags::STATIC));
+    let (eye, rot, interp_cut) = if is_static {
+        camera_poses.remove(&entity);
+        (
+            origin.relative_transform(&wt),
+            normalize_quat_or_identity(wt.rotation),
+            false,
+        )
+    } else {
+        let (prev_wt, curr_wt) = camera_poses.entry(entity).or_insert((wt, wt));
+        *curr_wt = wt;
+        let interp = interpolator.interpolate(
+            prev_wt,
+            &wt,
+            origin.render_origin_chunk,
+            origin.chunk_size,
+            alpha,
+        );
+        (
+            interp.position,
+            normalize_quat_or_identity(interp.rotation),
+            interp.camera_cut,
+        )
+    };
+    camera_poses.retain(|eid, _| world.entities().is_alive(*eid));
+
     let forward = rot * Vec3::NEG_Z;
     let up = rot * Vec3::Y;
     let view = camera::rh::view::look_to_mat4(eye, forward, up);
@@ -282,7 +315,7 @@ pub(crate) fn extract_primary_camera(
             eye,
         },
         cam.visibility_mask,
-        cam.camera_cut || jumped,
+        cam.camera_cut || interp_cut || jumped,
     )
 }
 
@@ -657,6 +690,7 @@ pub fn build_frame_input(
     world: &World,
     dir_light_cid: Option<ComponentId>,
     wt_cid: Option<ComponentId>,
+    origin: &FloatingOriginTracker,
     camera: Camera,
     visibility_mask: u32,
     camera_cut: bool,
@@ -703,7 +737,7 @@ pub fn build_frame_input(
         albedo: env.fog_albedo.clamp(Vec3::ZERO, Vec3::ONE).to_array(),
         anisotropy: env.fog_anisotropy.clamp(-0.9, 0.9),
         ambient: env.fog_ambient.clamp(0.0, 1.0),
-        height: env.fog_height,
+        height: env.fog_height - (origin.render_origin_chunk.y as f32 * origin.chunk_size),
         height_falloff: env.fog_height_falloff.max(0.0),
         length: env.fog_length.max(0.1),
         start: env.fog_start.max(0.0),

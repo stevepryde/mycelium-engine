@@ -355,6 +355,12 @@ pub trait NavQueryBackend {
 
     /// Return `true` when `start` and `goal` lie on connected walkable NavMesh polygons.
     fn is_reachable(&self, profile_id: u32, start: WorldPos3d, goal: WorldPos3d) -> bool;
+
+    /// Monotonically increasing NavMesh topology generation counter bumped whenever any resident
+    /// NavTile is inserted, removed, or re-cut by blockers (`NAV-2`, `NAV-3`).
+    fn nav_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// No-collision / open-space fallback backend for isolated unit tests without loaded chunks.

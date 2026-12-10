@@ -5,7 +5,10 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use glam::{Mat4, Vec3, camera};
 use mycelium_api::{SpatialQueryBackend, WorldPos3d};
+use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, EntityId, LineageId};
+
+use crate::semantic_raster::{gather_mesh_proxies, intersect_proxy};
 
 /// Camera pose specification for `AgentView` (`REN-11`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,6 +180,7 @@ pub enum ObservePreset {
     Single,
     Turntable4,
     OrthoTopMap,
+    BeforeAfter,
 }
 
 /// 3D world-space pin marker overlay passed to `observe_view` (`CAP-2`).
@@ -184,6 +188,15 @@ pub enum ObservePreset {
 pub struct ObservePinMarker {
     pub label: String,
     pub pos: WorldPos3d,
+}
+
+/// 3D world-space `@zone` volume wireframe overlay passed to `observe_view` (`CAP-2`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObserveZoneMarker {
+    pub label: String,
+    pub center: WorldPos3d,
+    pub half_extents: Vec3,
+    pub cylinder: bool,
 }
 
 /// Encoded PNG output bundle returned by `RenderBridge::observe_view` (`AGT-7`).
@@ -223,11 +236,7 @@ pub fn pick_pixel(
     let max_dist = (pose.far - pose.near).max(1.0);
     let hit = spatial.pick_ray3d(ray_origin, ray_dir, max_dist, u32::MAX)?;
     let world_pos = ray_origin.add_offset(ray_dir * hit.distance, chunk_size);
-    let material = if hit.lineage == LineageId::DYNAMIC {
-        "default".to_owned()
-    } else {
-        format!("lineage_{}", hit.lineage.0)
-    };
+    let material = lineage_material_name(hit.lineage);
     Some(PickedPixel {
         entity: hit.entity,
         world_pos,
@@ -235,6 +244,82 @@ pub fn pick_pixel(
         material,
         lineage: hit.lineage,
     })
+}
+
+/// Cast a ray through pixel `(x, y)` using `pose`, combining `spatial.pick_ray3d(...)` with a
+/// collider-less visible `Mesh3d` + `WorldTransform3d` oriented-box/sphere fallback in `world` (`REN-12`, `CAP-3`).
+#[must_use]
+pub fn pick_pixel_with_world(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    pose: &AgentCameraPose,
+    spatial: &dyn SpatialQueryBackend,
+    world: &World,
+) -> Option<PickedPixel> {
+    if width == 0 || height == 0 || x >= width || y >= height {
+        return None;
+    }
+    let chunk_size = spatial.chunk_size();
+    let (ray_origin, raw_dir) = pose.unproject_pixel_ray(x, y, width, height, chunk_size);
+    let ray_dir = raw_dir.normalize_or_zero();
+    if ray_dir == Vec3::ZERO {
+        return None;
+    }
+    let max_dist = (pose.far - pose.near).max(1.0);
+    let spatial_hit = spatial
+        .pick_ray3d(ray_origin, ray_dir, max_dist, u32::MAX)
+        .filter(|h| h.distance >= 0.0 && h.distance <= max_dist);
+
+    let origin_chunk = ray_origin.chunk;
+    let origin_rel = ray_origin.relative_to(origin_chunk, chunk_size);
+    let proxies = gather_mesh_proxies(world, origin_chunk, chunk_size);
+    let mut best_mesh: Option<(f32, Vec3, EntityId)> = None;
+    for proxy in &proxies {
+        if let Some((t, n)) = intersect_proxy(proxy, origin_rel, ray_dir)
+            && t > 0.0
+            && t <= max_dist
+            && best_mesh.is_none_or(|(bt, _, _)| t < bt)
+        {
+            best_mesh = Some((t, n, proxy.entity));
+        }
+    }
+
+    if let Some((mt, mn, me)) = best_mesh
+        && spatial_hit
+            .as_ref()
+            .is_none_or(|sh| sh.entity != Some(me) && mt < sh.distance)
+    {
+        let lineage = world
+            .entities()
+            .get(me)
+            .map_or(LineageId::DYNAMIC, |s| s.lineage);
+        return Some(PickedPixel {
+            entity: Some(me),
+            world_pos: ray_origin.add_offset(ray_dir * mt, chunk_size),
+            normal: mn.normalize_or(Vec3::Y),
+            material: lineage_material_name(lineage),
+            lineage,
+        });
+    }
+
+    let hit = spatial_hit?;
+    Some(PickedPixel {
+        entity: hit.entity,
+        world_pos: ray_origin.add_offset(ray_dir * hit.distance, chunk_size),
+        normal: hit.normal.normalize_or(Vec3::Y),
+        material: lineage_material_name(hit.lineage),
+        lineage: hit.lineage,
+    })
+}
+
+fn lineage_material_name(lineage: LineageId) -> String {
+    if lineage == LineageId::DYNAMIC {
+        "default".to_owned()
+    } else {
+        format!("lineage_{}", lineage.0)
+    }
 }
 
 pub(crate) fn ortho_top_pose(pose: &AgentCameraPose, chunk_size: f32) -> AgentCameraPose {

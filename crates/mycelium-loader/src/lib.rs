@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use mycelium_api;
 pub use mycelium_api::{LogicModuleHeader, LogicVTable};
 
 /// Maximum number of retired `cdylib` handles kept parked before unloading (`HOT-3`).

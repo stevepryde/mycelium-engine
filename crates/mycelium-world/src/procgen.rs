@@ -58,6 +58,8 @@ pub struct EvaluatedChunk {
     pub terrain_field: Option<Arc<HeightField>>,
     pub terrain_y_bounds: Option<(f32, f32)>,
     pub static_mesh: Option<Arc<TriangleSet>>,
+    pub nav_walkable_mesh: Option<Arc<TriangleSet>>,
+    pub has_custom_nav_mesh: bool,
     pub static_mesh_bounds: Option<(Vec3, Vec3)>,
     pub scatter: Vec<EvaluatedScatter>,
     pub prefab_spawns: Vec<StampedPrefabRequest>,
@@ -290,6 +292,9 @@ pub fn evaluate_chunk(
 
     let mut combined_positions: Vec<Vec3> = Vec::new();
     let mut combined_indices: Vec<u32> = Vec::new();
+    let mut nav_positions: Vec<Vec3> = Vec::new();
+    let mut nav_indices: Vec<u32> = Vec::new();
+    let mut has_custom_nav_mesh = false;
     let mut mesh_lineage = terrain_lineage;
 
     for (mut pm, lin) in proc_meshes {
@@ -300,6 +305,15 @@ pub fn evaluate_chunk(
             if combined_indices.len() / 3 + tri_add < MAX_TRIANGLES {
                 combined_positions.extend(pm.positions.iter().map(|&p| Vec3::from_array(p)));
                 combined_indices.extend(pm.indices.iter().map(|&idx| base + idx));
+            }
+            if pm.nav_walkable {
+                let nbase = nav_positions.len() as u32;
+                if nav_indices.len() / 3 + tri_add < MAX_TRIANGLES {
+                    nav_positions.extend(pm.positions.iter().map(|&p| Vec3::from_array(p)));
+                    nav_indices.extend(pm.indices.iter().map(|&idx| nbase + idx));
+                }
+            } else {
+                has_custom_nav_mesh = true;
             }
         }
         ensure_mikktspace_tangents(
@@ -373,6 +387,22 @@ pub fn evaluate_chunk(
         None
     };
 
+    let nav_walkable_mesh = if has_custom_nav_mesh {
+        if !nav_indices.is_empty() {
+            TriangleSet::new(
+                &nav_positions,
+                &nav_indices,
+                &[crate::physics::STATIC_MESH_COLLIDER_ID],
+            )
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        }
+    } else {
+        static_mesh.clone()
+    };
+
     let scatter = scatter_items
         .into_iter()
         .map(|(item, lin)| EvaluatedScatter {
@@ -398,6 +428,8 @@ pub fn evaluate_chunk(
         terrain_field,
         terrain_y_bounds,
         static_mesh,
+        nav_walkable_mesh,
+        has_custom_nav_mesh,
         static_mesh_bounds,
         scatter,
         prefab_spawns,

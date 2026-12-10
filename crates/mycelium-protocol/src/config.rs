@@ -87,6 +87,12 @@ impl Default for EngineConfig {
 impl EngineConfig {
     pub fn from_ron_str(text: &str) -> Result<Self, String> {
         let cfg = ron::from_str::<Self>(text).map_err(|e| format!("engine.ron: {e}"))?;
+        if !(16..=128).contains(&cfg.chunk_size) || !cfg.chunk_size.is_power_of_two() {
+            return Err(format!(
+                "engine.ron: `chunk_size` ({}) must be a power of two in 16..=128",
+                cfg.chunk_size
+            ));
+        }
         validate_action_bindings(&cfg.actions).map_err(|e| format!("engine.ron: {e}"))?;
         Ok(cfg)
     }
@@ -213,6 +219,8 @@ pub enum TacticalStep {
         to: TargetRef,
         #[serde(default = "default_arrival_radius")]
         arrival_radius: f32,
+        #[serde(default)]
+        sprint: bool,
         #[serde(default = "default_timeout_ticks")]
         timeout_ticks: u64,
     },

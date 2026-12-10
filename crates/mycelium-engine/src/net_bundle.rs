@@ -362,6 +362,92 @@ pub fn load_world_content_and_hash_with_virtual(
     Ok((loaded_any, *hasher.finalize().as_bytes()))
 }
 
+/// Apply authored `world/tuning/<slug>.ron` resource overrides onto `world` (from loose disk,
+/// virtual dev overrides, or `game.bundle`) and return an updated `content_manifest_hash` (`DIR-6`).
+pub fn load_world_tuning_with_virtual(
+    project_root: &Path,
+    bundle: Option<&BundleReader>,
+    virtual_files: &BTreeMap<String, Arc<[u8]>>,
+    world: &mut mycelium_ecs::World,
+    base_hash: [u8; 32],
+) -> Result<[u8; 32], String> {
+    let mut tunings: BTreeMap<String, String> = BTreeMap::new();
+    collect_loose_ron(
+        project_root,
+        &project_root.join("world/tuning"),
+        ".ron",
+        &mut tunings,
+    )?;
+
+    if !virtual_files.is_empty() {
+        for (path, bytes) in virtual_files {
+            if path.starts_with("world/tuning/")
+                && path.ends_with(".ron")
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                tunings.insert(path.clone(), text.to_string());
+            }
+        }
+    }
+
+    if tunings.is_empty()
+        && let Some(reader) = bundle
+    {
+        for entry in reader.entries() {
+            if entry.path.starts_with("world/tuning/")
+                && entry.path.ends_with(".ron")
+                && let Some(text) = reader.get_str(&entry.path)?
+            {
+                tunings.insert(entry.path.clone(), text.to_string());
+            }
+        }
+    }
+
+    if tunings.is_empty() {
+        return Ok(base_hash);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&base_hash);
+    for (rel, text) in &tunings {
+        hasher.update(rel.as_bytes());
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+        apply_tuning_ron_str(world, rel, text)?;
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Parse one `world/tuning/<slug>.ron` file and patch the corresponding `#[derive(Tune)]` resource on `world`.
+pub fn apply_tuning_ron_str(
+    world: &mut mycelium_ecs::World,
+    rel_path: &str,
+    ron_str: &str,
+) -> Result<(), String> {
+    let slug = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .trim_end_matches(".ron");
+    if slug.is_empty() {
+        return Ok(());
+    }
+    let val: ron::Value =
+        ron::from_str(ron_str).map_err(|e| format!("parsing {rel_path}: {e}"))?;
+    let json_val =
+        mycelium_world::ron_value_to_json(&val).map_err(|e| format!("decoding {rel_path}: {e}"))?;
+    let has_registered = world.tuners().get_by_slug(slug).is_some()
+        || mycelium_api::builtin_tuner_bindings()
+            .iter()
+            .any(|b| b.schema.slug == slug);
+    if has_registered {
+        world
+            .patch_tuner_json(slug, &json_val)
+            .map_err(|e| format!("applying {rel_path}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn collect_loose_ron(
     project_root: &Path,
     dir: &Path,
@@ -522,36 +608,48 @@ impl EngineRuntime {
         Ok(true)
     }
 
-    /// Collect active chunk streaming anchors across standalone, client predicted avatar, and server players.
+    /// Collect active chunk streaming anchors across standalone, client predicted avatar, server players,
+    /// Director Mode flycam, and active `AgentView` camera (`WORLD-2`).
     pub(crate) fn collect_streaming_anchors(&self, out: &mut Vec<ChunkCoord>) {
+        fn push_unique(out: &mut Vec<ChunkCoord>, chunk: ChunkCoord) {
+            if !out.contains(&chunk) {
+                out.push(chunk);
+            }
+        }
+
         out.clear();
+        let mut found_role_anchor = false;
         if let Some(ref client) = self.net_client
             && let Some(avatar) = client.avatar_entity()
             && let Some(wt) = self.world.get_component::<WorldTransform3d>(avatar)
         {
-            out.push(wt.chunk);
-            return;
+            push_unique(out, wt.chunk);
+            found_role_anchor = true;
         }
-        if let Some(ref server) = self.net_server {
+        if !found_role_anchor && let Some(ref server) = self.net_server {
             let mut avatars = Vec::new();
             server.collect_player_avatars(&mut avatars);
             for eid in avatars {
-                if let Some(wt) = self.world.get_component::<WorldTransform3d>(eid)
-                    && !out.contains(&wt.chunk)
-                {
-                    out.push(wt.chunk);
+                if let Some(wt) = self.world.get_component::<WorldTransform3d>(eid) {
+                    push_unique(out, wt.chunk);
+                    found_role_anchor = true;
                 }
             }
-            if !out.is_empty() {
-                return;
+        }
+        if !found_role_anchor {
+            if let Some(gameplay_chunk) = self.primary_gameplay_camera_chunk() {
+                push_unique(out, gameplay_chunk);
             }
+            push_unique(out, self.primary_anchor_chunk());
         }
-        if let Some(gameplay_chunk) = self.primary_gameplay_camera_chunk() {
-            out.push(gameplay_chunk);
+
+        #[cfg(feature = "dev")]
+        if self.director_focus.director_active {
+            push_unique(out, self.director_focus.camera_chunk);
         }
-        let primary = self.primary_anchor_chunk();
-        if !out.contains(&primary) {
-            out.push(primary);
+        #[cfg(all(feature = "dev", feature = "render-3d"))]
+        if let Some(ref pose) = self.last_agent_pose {
+            push_unique(out, pose.eye.chunk);
         }
     }
 }

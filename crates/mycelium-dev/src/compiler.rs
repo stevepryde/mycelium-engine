@@ -164,19 +164,42 @@ impl Compiler {
                 .any(|p| p.starts_with("assets/"))
                 .then(|| AssetCompiler::ingest_all(&self.project_root).ok())
                 .flatten();
-            let content_files = build_content_files(&self.project_root, &changed_content);
+            let mut valid_paths = Vec::with_capacity(changed_content.len());
+            let mut wgsl_diags = Vec::new();
+            for rel in &changed_content {
+                if rel.ends_with(".wgsl") {
+                    let full = self.project_root.join(rel);
+                    if full.is_file()
+                        && let Ok(src) = std::fs::read_to_string(&full)
+                        && let Err(err) = crate::wgsl_check::validate_wgsl_source(rel, &src)
+                    {
+                        wgsl_diags.push(parse_wgsl_diagnostic(rel, &err));
+                        continue;
+                    }
+                }
+                valid_paths.push(rel.clone());
+            }
+            let content_files = build_content_files(&self.project_root, &valid_paths);
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.content_stamps = next_content;
-                st.last_content_reload_paths = changed_content.clone();
+                st.last_content_reload_paths = valid_paths.clone();
                 if let Some(summary) = assets_updated {
                     st.assets = summary;
                 }
+                for diag in wgsl_diags {
+                    if st.runtime_diagnostics.len() >= MAX_RECENT_PANICS {
+                        st.runtime_diagnostics.pop_front();
+                    }
+                    st.runtime_diagnostics.push_back(diag);
+                }
             }
-            report.content = Some(ContentSyncResult {
-                paths: changed_content,
-                content_files,
-            });
+            if !valid_paths.is_empty() {
+                report.content = Some(ContentSyncResult {
+                    paths: valid_paths,
+                    content_files,
+                });
+            }
         }
 
         let prev_rust = {
@@ -376,6 +399,20 @@ impl Compiler {
         st.runtime_diagnostics.push_back(diag);
     }
 
+    /// Return active compiler diagnostics if the latest `dev-hot` build failed (`DEV-3`).
+    #[must_use]
+    pub fn active_build_failure(&self) -> Option<Vec<WireDiagnostic>> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!st.last_build_ok).then(|| st.diagnostics.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_build_failure_for_test(&self, diagnostics: Vec<WireDiagnostic>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_build_ok = false;
+        st.diagnostics = diagnostics;
+    }
+
     #[must_use]
     pub fn status(&self) -> BuildStatusSnapshot {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -407,5 +444,26 @@ impl Compiler {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<String> = st.content_stamps.keys().cloned().collect();
         build_content_files(&self.project_root, &paths)
+    }
+}
+
+fn parse_wgsl_diagnostic(rel: &str, err: &str) -> WireDiagnostic {
+    // Format from `wgsl_check`: `<rel>:<line>:<col>: <msg>`
+    let (line, column) = err
+        .strip_prefix(rel)
+        .and_then(|s| s.strip_prefix(':'))
+        .and_then(|rest| {
+            let mut parts = rest.splitn(3, ':');
+            let l = parts.next()?.parse::<u32>().ok()?;
+            let c = parts.next()?.parse::<u32>().ok()?;
+            Some((Some(l), Some(c)))
+        })
+        .unwrap_or((None, None));
+    WireDiagnostic {
+        severity: Severity::Error,
+        message: err.to_string(),
+        file: Some(rel.to_string()),
+        line,
+        column,
     }
 }

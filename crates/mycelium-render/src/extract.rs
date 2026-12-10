@@ -86,6 +86,7 @@ pub struct SceneExtractor {
     pose_animators: FxHashMap<EntityId, PoseAnimator>,
     deform_tracker: DeformationDirtyTracker,
     tracked_lights: FxHashMap<EntityId, TrackedLight>,
+    camera_poses: FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
     effects: EffectsExtractorState,
     stale_entities: Vec<EntityId>,
     pending_static_upgrades: Vec<DetachedStaticInstance>,
@@ -116,6 +117,7 @@ impl SceneExtractor {
             pose_animators: FxHashMap::default(),
             deform_tracker: DeformationDirtyTracker::new(),
             tracked_lights: FxHashMap::default(),
+            camera_poses: FxHashMap::default(),
             effects: EffectsExtractorState::default(),
             stale_entities: Vec::new(),
             pending_static_upgrades: Vec::new(),
@@ -154,6 +156,12 @@ impl SceneExtractor {
     #[must_use]
     pub fn lookup_entity(&self, instance: InstanceId) -> Option<(EntityId, LineageId)> {
         self.instance_to_entity.get(&instance).copied()
+    }
+
+    /// Resolve a tracked entity's rendered `sgl_3d::InstanceId`, if currently in `scene` (`DIR-3`).
+    #[must_use]
+    pub fn instance_for_entity(&self, entity: EntityId) -> Option<InstanceId> {
+        self.tracked_instances.get(&entity).map(|t| t.instance_id)
     }
 
     /// Total GPU `Scene::set_instance_deformation` uploads performed so far (`REN-6`).
@@ -350,6 +358,9 @@ impl SceneExtractor {
             tracked.prev_wt = tracked.curr_wt;
         }
         for (prev, curr) in self.effects.glow_poses.values_mut() {
+            *prev = *curr;
+        }
+        for (prev, curr) in self.camera_poses.values_mut() {
             *prev = *curr;
         }
     }
@@ -593,7 +604,9 @@ impl SceneExtractor {
             self.comp_ids.world_transform,
             origin,
             interpolator,
+            alpha,
             viewport_size,
+            &mut self.camera_poses,
             &mut self.last_camera_pos,
         );
         if self.pending_camera_cut {
@@ -630,6 +643,7 @@ impl SceneExtractor {
             world,
             self.comp_ids.dir_light,
             self.comp_ids.world_transform,
+            origin,
             camera,
             cam_vis_mask,
             cam_cut,
@@ -684,7 +698,7 @@ impl SceneExtractor {
             self.comp_ids.world_transform,
             &mut self.effects,
         )?;
-        Ok(self.build_secondary_frame_input(world, camera, elapsed_seconds, frame_time_ms))
+        Ok(self.build_secondary_frame_input(world, origin, camera, elapsed_seconds, frame_time_ms))
     }
 
     /// Build a `FrameInput` for a secondary `AgentView` camera reusing the scene already synced
@@ -694,6 +708,7 @@ impl SceneExtractor {
     pub fn build_secondary_frame_input(
         &mut self,
         world: &World,
+        origin: &FloatingOriginTracker,
         camera: sgl_3d::Camera,
         elapsed_seconds: f64,
         frame_time_ms: f32,
@@ -704,6 +719,7 @@ impl SceneExtractor {
             world,
             self.comp_ids.dir_light,
             self.comp_ids.world_transform,
+            origin,
             camera,
             0,
             true,

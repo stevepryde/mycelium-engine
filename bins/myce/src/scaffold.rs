@@ -183,6 +183,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lints.rust]
+unsafe_code = "deny"
+
 [lib]
 crate-type = ["cdylib"]
 

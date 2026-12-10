@@ -28,6 +28,14 @@ impl Ord for OrdF32 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum HighNavNode {
+    Portal { chunk: ChunkCoord, portal_id: u32 },
+    LinkStart { link_idx: u32 },
+    LinkEnd { link_idx: u32 },
+    Goal,
+}
+
 /// Pre-allocated scratch buffers keeping steady-state [`NavMeshWorld::find_path`] calls
 /// completely free of heap allocations (`NAV-3`, `ARCH-4`).
 pub struct NavSearchScratch {
@@ -38,13 +46,13 @@ pub struct NavSearchScratch {
     stamp: u32,
     cell_seq: Vec<u32>,
 
-    portal_nodes: Vec<(ChunkCoord, u32)>,
-    portal_map: FxHashMap<(ChunkCoord, u32), usize>,
+    portal_nodes: Vec<HighNavNode>,
+    portal_map: FxHashMap<HighNavNode, usize>,
     portal_heap: BinaryHeap<Reverse<(OrdF32, usize)>>,
     portal_g: Vec<f32>,
     portal_from: Vec<usize>,
     portal_stamp: Vec<u32>,
-    portal_seq: Vec<(ChunkCoord, u32)>,
+    portal_seq: Vec<HighNavNode>,
 
     raw_points: Vec<WorldPos3d>,
     pulled_points: Vec<WorldPos3d>,
@@ -155,8 +163,11 @@ pub(crate) fn is_reachable(
     };
     let s_comp = world.tiles[&(profile_id, sc)].cells[s_cell as usize].component_id;
     let g_comp = world.tiles[&(profile_id, gc)].cells[g_cell as usize].component_id;
-    if sc == gc {
-        return s_comp != u32::MAX && s_comp == g_comp;
+    if s_comp == u32::MAX || g_comp == u32::MAX {
+        return false;
+    }
+    if sc == gc && s_comp == g_comp {
+        return true;
     }
     let Ok(mut scratch) = world.scratch.lock() else {
         return false;
@@ -225,9 +236,14 @@ fn compute_raw_path(
     let Some((gc, g_cell)) = resolve_cell(world, profile_id, goal, 4.0) else {
         return false;
     };
+    let start_comp = world.tiles[&(profile_id, sc)].cells[s_cell as usize].component_id;
+    let goal_comp = world.tiles[&(profile_id, gc)].cells[g_cell as usize].component_id;
+    if start_comp == u32::MAX || goal_comp == u32::MAX {
+        return false;
+    }
     scratch.raw_points.clear();
 
-    if sc == gc {
+    if sc == gc && start_comp == goal_comp {
         let tile = &world.tiles[&(profile_id, sc)];
         if !astar_within_tile(tile, s_cell, g_cell, scratch) {
             return false;
@@ -249,61 +265,62 @@ fn compute_raw_path(
         }
         let mut cur_chunk = sc;
         let mut cur_cell = s_cell;
+        let mut cur_comp = start_comp;
         let chain_len = scratch.portal_seq.len();
         for idx in 0..chain_len {
-            let (p_chunk, p_id) = scratch.portal_seq[idx];
-            if p_chunk != cur_chunk {
-                continue;
-            }
-            let tile = &world.tiles[&(profile_id, cur_chunk)];
-            let portal = &tile.portals[p_id as usize];
-            let target_cell = portal.rep_cell;
-            if !astar_within_tile(tile, cur_cell, target_cell, scratch) {
-                return false;
-            }
-            for i in 0..scratch.cell_seq.len() {
-                let ci = scratch.cell_seq[i];
-                let local = tile.cell_center_local(&tile.cells[ci as usize]);
-                scratch
-                    .raw_points
-                    .push(WorldPos3d::from_chunk_and_local_normalized(
+            let node = scratch.portal_seq[idx];
+            let (n_chunk, n_cell, n_comp) =
+                high_node_cell(world, profile_id, node, gc, g_cell, goal_comp);
+            if n_chunk == cur_chunk && n_comp == cur_comp {
+                let tile = &world.tiles[&(profile_id, cur_chunk)];
+                if !astar_within_tile(tile, cur_cell, n_cell, scratch) {
+                    return false;
+                }
+                for i in 0..scratch.cell_seq.len() {
+                    let ci = scratch.cell_seq[i];
+                    let local = tile.cell_center_local(&tile.cells[ci as usize]);
+                    let wp = WorldPos3d::from_chunk_and_local_normalized(
                         cur_chunk,
                         local,
                         world.chunk_size,
-                    ));
-            }
-            cur_cell = target_cell;
-            if idx + 1 < chain_len {
-                let (next_chunk, next_pid) = scratch.portal_seq[idx + 1];
-                if next_chunk != cur_chunk
-                    && let Some(n_tile) = world.tiles.get(&(profile_id, next_chunk))
-                {
-                    cur_chunk = next_chunk;
-                    cur_cell = n_tile.portals[next_pid as usize].rep_cell;
+                    );
+                    if scratch.raw_points.last().copied() != Some(wp) {
+                        scratch.raw_points.push(wp);
+                    }
                 }
-            }
-        }
-        if cur_chunk != gc {
-            return false;
-        }
-        let goal_tile = &world.tiles[&(profile_id, gc)];
-        if !astar_within_tile(goal_tile, cur_cell, g_cell, scratch) {
-            return false;
-        }
-        for i in 0..scratch.cell_seq.len() {
-            let ci = scratch.cell_seq[i];
-            let local = goal_tile.cell_center_local(&goal_tile.cells[ci as usize]);
-            scratch
-                .raw_points
-                .push(WorldPos3d::from_chunk_and_local_normalized(
-                    gc,
+                cur_cell = n_cell;
+            } else {
+                // Transition across a stitched chunk border portal or an off-mesh NavLink3d.
+                let tile = &world.tiles[&(profile_id, n_chunk)];
+                let local = tile.cell_center_local(&tile.cells[n_cell as usize]);
+                let wp = WorldPos3d::from_chunk_and_local_normalized(
+                    n_chunk,
                     local,
                     world.chunk_size,
-                ));
+                );
+                if scratch.raw_points.last().copied() != Some(wp) {
+                    scratch.raw_points.push(wp);
+                }
+                cur_chunk = n_chunk;
+                cur_cell = n_cell;
+                cur_comp = n_comp;
+            }
+        }
+        if cur_chunk != gc || cur_cell != g_cell {
+            return false;
         }
     }
 
     !scratch.raw_points.is_empty()
+}
+
+pub(crate) fn resolve_cell_in_world(
+    world: &NavMeshWorld,
+    profile_id: u32,
+    pos: WorldPos3d,
+    radius: f32,
+) -> Option<(ChunkCoord, u32)> {
+    resolve_cell(world, profile_id, pos, radius)
 }
 
 fn resolve_cell(
@@ -412,6 +429,59 @@ fn astar_within_tile(
     true
 }
 
+fn high_node_cell(
+    world: &NavMeshWorld,
+    profile_id: u32,
+    node: HighNavNode,
+    goal_chunk: ChunkCoord,
+    goal_cell: u32,
+    goal_comp: u32,
+) -> (ChunkCoord, u32, u32) {
+    match node {
+        HighNavNode::Portal { chunk, portal_id } => {
+            let tile = &world.tiles[&(profile_id, chunk)];
+            let cell = tile.portals[portal_id as usize].rep_cell;
+            (chunk, cell, tile.cells[cell as usize].component_id)
+        }
+        HighNavNode::LinkStart { link_idx } => {
+            let l = &world.links[link_idx as usize];
+            let tile = &world.tiles[&(profile_id, l.start_chunk)];
+            (
+                l.start_chunk,
+                l.start_cell,
+                tile.cells[l.start_cell as usize].component_id,
+            )
+        }
+        HighNavNode::LinkEnd { link_idx } => {
+            let l = &world.links[link_idx as usize];
+            let tile = &world.tiles[&(profile_id, l.end_chunk)];
+            (
+                l.end_chunk,
+                l.end_cell,
+                tile.cells[l.end_cell as usize].component_id,
+            )
+        }
+        HighNavNode::Goal => (goal_chunk, goal_cell, goal_comp),
+    }
+}
+
+fn high_node_pos(
+    world: &NavMeshWorld,
+    profile_id: u32,
+    node: HighNavNode,
+    goal_pos: WorldPos3d,
+) -> WorldPos3d {
+    match node {
+        HighNavNode::Portal { chunk, portal_id } => {
+            let tile = &world.tiles[&(profile_id, chunk)];
+            WorldPos3d::new(chunk, tile.portals[portal_id as usize].rep_local)
+        }
+        HighNavNode::LinkStart { link_idx } => world.links[link_idx as usize].start_pos,
+        HighNavNode::LinkEnd { link_idx } => world.links[link_idx as usize].end_pos,
+        HighNavNode::Goal => goal_pos,
+    }
+}
+
 fn plan_portal_chain(
     world: &NavMeshWorld,
     profile_id: u32,
@@ -428,17 +498,37 @@ fn plan_portal_chain(
             continue;
         }
         for portal in &tile.portals {
-            scratch.portal_nodes.push((chunk, portal.id));
+            scratch.portal_nodes.push(HighNavNode::Portal {
+                chunk,
+                portal_id: portal.id,
+            });
         }
     }
-    scratch
-        .portal_nodes
-        .sort_unstable_by_key(|&(chunk, pid)| (chunk.x, chunk.y, chunk.z, pid));
-    for (idx, &(chunk, pid)) in scratch.portal_nodes.iter().enumerate() {
-        scratch.portal_map.insert((chunk, pid), idx);
+    let mut has_active_links = false;
+    for (idx, link) in world.links.iter().enumerate() {
+        if link.profile_id != profile_id || !link.active {
+            continue;
+        }
+        if !world.tiles.contains_key(&(profile_id, link.start_chunk))
+            || !world.tiles.contains_key(&(profile_id, link.end_chunk))
+        {
+            continue;
+        }
+        has_active_links = true;
+        scratch
+            .portal_nodes
+            .push(HighNavNode::LinkStart { link_idx: idx as u32 });
+        scratch
+            .portal_nodes
+            .push(HighNavNode::LinkEnd { link_idx: idx as u32 });
+    }
+    scratch.portal_nodes.push(HighNavNode::Goal);
+    scratch.portal_nodes.sort_unstable();
+    for (idx, &node) in scratch.portal_nodes.iter().enumerate() {
+        scratch.portal_map.insert(node, idx);
     }
     let total = scratch.portal_nodes.len();
-    if total == 0 {
+    if total <= 1 {
         return false;
     }
 
@@ -458,75 +548,161 @@ fn plan_portal_chain(
         goal_chunk,
         goal_tile.cell_center_local(&goal_tile.cells[goal_cell as usize]),
     );
+    let goal_node_idx = scratch.portal_map[&HighNavNode::Goal];
 
-    for p in &start_tile.portals {
-        if start_tile.cells[p.rep_cell as usize].component_id != start_comp {
+    for (idx, &node) in scratch.portal_nodes.iter().enumerate() {
+        let (nc, _, ncomp) =
+            high_node_cell(world, profile_id, node, goal_chunk, goal_cell, goal_comp);
+        if nc != start_chunk || ncomp != start_comp {
             continue;
         }
-        if let Some(&idx) = scratch.portal_map.get(&(start_chunk, p.id)) {
-            let wp = WorldPos3d::new(start_chunk, p.rep_local);
-            let g = start_pos.delta_to(wp, world.chunk_size).length();
-            let h = wp.delta_to(goal_pos, world.chunk_size).length();
-            scratch.portal_stamp[idx] = stamp;
-            scratch.portal_g[idx] = g;
-            scratch.portal_from[idx] = usize::MAX;
-            scratch.portal_heap.push(Reverse((OrdF32(g + h), idx)));
-        }
+        let wp = high_node_pos(world, profile_id, node, goal_pos);
+        let g = start_pos.delta_to(wp, world.chunk_size).length();
+        let h = wp.delta_to(goal_pos, world.chunk_size).length();
+        scratch.portal_stamp[idx] = stamp;
+        scratch.portal_g[idx] = g;
+        scratch.portal_from[idx] = usize::MAX;
+        scratch.portal_heap.push(Reverse((OrdF32(g + h), idx)));
     }
 
-    let mut goal_idx: Option<usize> = None;
+    let mut reached_goal = false;
     while let Some(Reverse((_, cur_idx))) = scratch.portal_heap.pop() {
-        let (c_chunk, p_id) = scratch.portal_nodes[cur_idx];
-        let tile = &world.tiles[&(profile_id, c_chunk)];
-        let portal = &tile.portals[p_id as usize];
-
-        if c_chunk == goal_chunk && tile.cells[portal.rep_cell as usize].component_id == goal_comp {
-            goal_idx = Some(cur_idx);
+        if cur_idx == goal_node_idx {
+            reached_goal = true;
             break;
         }
-
+        let cur_node = scratch.portal_nodes[cur_idx];
+        let (c_chunk, _, c_comp) =
+            high_node_cell(world, profile_id, cur_node, goal_chunk, goal_cell, goal_comp);
+        let c_pos = high_node_pos(world, profile_id, cur_node, goal_pos);
         let cur_g = scratch.portal_g[cur_idx];
 
-        // Intra-tile portal transitions.
-        for &(other_pid, cost) in &portal.intra_edges {
-            if let Some(&n_idx) = scratch.portal_map.get(&(c_chunk, other_pid)) {
-                let ng = cur_g + cost;
+        // Direct reachability to Goal whenever standing inside the goal component.
+        if c_chunk == goal_chunk && c_comp == goal_comp {
+            let ng = cur_g + c_pos.delta_to(goal_pos, world.chunk_size).length();
+            let seen = scratch.portal_stamp[goal_node_idx] == stamp;
+            if !seen || ng < scratch.portal_g[goal_node_idx] {
+                scratch.portal_stamp[goal_node_idx] = stamp;
+                scratch.portal_g[goal_node_idx] = ng;
+                scratch.portal_from[goal_node_idx] = cur_idx;
+                scratch
+                    .portal_heap
+                    .push(Reverse((OrdF32(ng), goal_node_idx)));
+            }
+        }
+
+        match cur_node {
+            HighNavNode::Portal { chunk, portal_id } => {
+                let tile = &world.tiles[&(profile_id, chunk)];
+                let portal = &tile.portals[portal_id as usize];
+                for &(other_pid, cost) in &portal.intra_edges {
+                    if let Some(&n_idx) = scratch.portal_map.get(&HighNavNode::Portal {
+                        chunk,
+                        portal_id: other_pid,
+                    }) {
+                        let ng = cur_g + cost;
+                        let seen = scratch.portal_stamp[n_idx] == stamp;
+                        if !seen || ng < scratch.portal_g[n_idx] {
+                            scratch.portal_stamp[n_idx] = stamp;
+                            scratch.portal_g[n_idx] = ng;
+                            scratch.portal_from[n_idx] = cur_idx;
+                            let n_wp =
+                                WorldPos3d::new(chunk, tile.portals[other_pid as usize].rep_local);
+                            let h = n_wp.delta_to(goal_pos, world.chunk_size).length();
+                            scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
+                        }
+                    }
+                }
+                for &np_id in &portal.neighbor_portals {
+                    if let Some(&n_idx) = scratch.portal_map.get(&HighNavNode::Portal {
+                        chunk: portal.neighbor_chunk,
+                        portal_id: np_id,
+                    }) {
+                        let ng = cur_g + NAV_CELL_SIZE;
+                        let seen = scratch.portal_stamp[n_idx] == stamp;
+                        if !seen || ng < scratch.portal_g[n_idx] {
+                            scratch.portal_stamp[n_idx] = stamp;
+                            scratch.portal_g[n_idx] = ng;
+                            scratch.portal_from[n_idx] = cur_idx;
+                            let n_tile = &world.tiles[&(profile_id, portal.neighbor_chunk)];
+                            let n_wp = WorldPos3d::new(
+                                portal.neighbor_chunk,
+                                n_tile.portals[np_id as usize].rep_local,
+                            );
+                            let h = n_wp.delta_to(goal_pos, world.chunk_size).length();
+                            scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
+                        }
+                    }
+                }
+            }
+            HighNavNode::LinkStart { link_idx } => {
+                let link = &world.links[link_idx as usize];
+                if let Some(&n_idx) = scratch.portal_map.get(&HighNavNode::LinkEnd { link_idx }) {
+                    let ng = cur_g + link.cost;
+                    let seen = scratch.portal_stamp[n_idx] == stamp;
+                    if !seen || ng < scratch.portal_g[n_idx] {
+                        scratch.portal_stamp[n_idx] = stamp;
+                        scratch.portal_g[n_idx] = ng;
+                        scratch.portal_from[n_idx] = cur_idx;
+                        let h = link.end_pos.delta_to(goal_pos, world.chunk_size).length();
+                        scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
+                    }
+                }
+            }
+            HighNavNode::LinkEnd { link_idx } => {
+                let link = &world.links[link_idx as usize];
+                if link.bidirectional
+                    && let Some(&n_idx) =
+                        scratch.portal_map.get(&HighNavNode::LinkStart { link_idx })
+                {
+                    let ng = cur_g + link.cost;
+                    let seen = scratch.portal_stamp[n_idx] == stamp;
+                    if !seen || ng < scratch.portal_g[n_idx] {
+                        scratch.portal_stamp[n_idx] = stamp;
+                        scratch.portal_g[n_idx] = ng;
+                        scratch.portal_from[n_idx] = cur_idx;
+                        let h = link.start_pos.delta_to(goal_pos, world.chunk_size).length();
+                        scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
+                    }
+                }
+            }
+            HighNavNode::Goal => {}
+        }
+
+        // Intra-component transitions involving off-mesh NavLink3d endpoints.
+        if has_active_links {
+            for (n_idx, &other_node) in scratch.portal_nodes.iter().enumerate() {
+                if n_idx == cur_idx || other_node == HighNavNode::Goal {
+                    continue;
+                }
+                if matches!(cur_node, HighNavNode::Portal { .. })
+                    && matches!(other_node, HighNavNode::Portal { .. })
+                {
+                    continue;
+                }
+                let (oc, _, ocomp) =
+                    high_node_cell(world, profile_id, other_node, goal_chunk, goal_cell, goal_comp);
+                if oc != c_chunk || ocomp != c_comp {
+                    continue;
+                }
+                let o_pos = high_node_pos(world, profile_id, other_node, goal_pos);
+                let ng = cur_g + c_pos.delta_to(o_pos, world.chunk_size).length();
                 let seen = scratch.portal_stamp[n_idx] == stamp;
                 if !seen || ng < scratch.portal_g[n_idx] {
                     scratch.portal_stamp[n_idx] = stamp;
                     scratch.portal_g[n_idx] = ng;
                     scratch.portal_from[n_idx] = cur_idx;
-                    let n_wp = WorldPos3d::new(c_chunk, tile.portals[other_pid as usize].rep_local);
-                    let h = n_wp.delta_to(goal_pos, world.chunk_size).length();
+                    let h = o_pos.delta_to(goal_pos, world.chunk_size).length();
                     scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
                 }
             }
         }
-
-        // Inter-tile portal crossing.
-        if let Some(np_id) = portal.neighbor_portal
-            && let Some(&n_idx) = scratch.portal_map.get(&(portal.neighbor_chunk, np_id))
-        {
-            let ng = cur_g + NAV_CELL_SIZE;
-            let seen = scratch.portal_stamp[n_idx] == stamp;
-            if !seen || ng < scratch.portal_g[n_idx] {
-                scratch.portal_stamp[n_idx] = stamp;
-                scratch.portal_g[n_idx] = ng;
-                scratch.portal_from[n_idx] = cur_idx;
-                let n_tile = &world.tiles[&(profile_id, portal.neighbor_chunk)];
-                let n_wp = WorldPos3d::new(
-                    portal.neighbor_chunk,
-                    n_tile.portals[np_id as usize].rep_local,
-                );
-                let h = n_wp.delta_to(goal_pos, world.chunk_size).length();
-                scratch.portal_heap.push(Reverse((OrdF32(ng + h), n_idx)));
-            }
-        }
     }
 
-    let Some(mut cur) = goal_idx else {
+    if !reached_goal {
         return false;
-    };
+    }
+    let mut cur = goal_node_idx;
     while cur != usize::MAX {
         scratch.portal_seq.push(scratch.portal_nodes[cur]);
         cur = scratch.portal_from[cur];

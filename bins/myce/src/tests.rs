@@ -85,6 +85,10 @@ fn myce_new_scaffolds_complete_project_structure() {
         "http://127.0.0.1:7905/mcp"
     );
 
+    let dylib_toml =
+        std::fs::read_to_string(project_dir.join("crates/game-logic-dylib/Cargo.toml")).unwrap();
+    assert!(dylib_toml.contains("unsafe_code = \"deny\""));
+
     let dylib_rs =
         std::fs::read_to_string(project_dir.join("crates/game-logic-dylib/src/lib.rs")).unwrap();
     assert!(dylib_rs.contains("mycelium_loader::export_dylib_entry!(game_logic);"));
@@ -136,6 +140,16 @@ game-logic v0.1.0
 └── wgpu v30.0.1
 ";
     assert_eq!(find_forbidden_crate_in_tree(dirty_wgpu), Some("wgpu"));
+
+    for extra in ["naga", "sgl-post-fx", "symphonia", "rmcp"] {
+        let tree = format!("game-logic v0.1.0\n└── {extra} v1.0.0\n");
+        assert_eq!(find_forbidden_crate_in_tree(&tree), Some(extra));
+    }
+
+    // WORLD-1: EngineConfig validates power-of-two chunk_size in 16..=128.
+    assert!(EngineConfig::from_ron_str("(chunk_size: 24)").is_err());
+    assert!(EngineConfig::from_ron_str("(chunk_size: 8)").is_err());
+    assert!(EngineConfig::from_ron_str("(chunk_size: 64)").is_ok());
 }
 
 #[test]

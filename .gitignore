@@ -1,4 +1,6 @@
 /target/
 .mycelium/
 /export/
+/browser/
+node_modules/
 .DS_Store

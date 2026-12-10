@@ -2,6 +2,7 @@
 //! and `PrevTransformCache` chunk-relative `alpha` interpolation tests (`NAV-3`, `REN-3`).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use glam::{Quat, Vec3};
@@ -370,4 +371,263 @@ fn sim_runner_advance_frame_drives_clock_and_captures_moving_only_excludes_stati
         interp_x > 31.8 && interp_x < 32.2,
         "expected interpolated x in (31.8, 32.2), got {interp_x}"
     );
+}
+
+struct DynamicDoorNav {
+    door_closed: bool,
+    generation: u64,
+    find_path_calls: AtomicUsize,
+}
+
+impl NavQueryBackend for DynamicDoorNav {
+    fn nav_generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn find_path(
+        &self,
+        _profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut Vec<WorldPos3d>,
+    ) -> bool {
+        self.find_path_calls.fetch_add(1, Ordering::Relaxed);
+        out_waypoints.clear();
+        out_waypoints.push(start);
+        if self.door_closed {
+            // Detour north (+Z) around newly closed door!
+            out_waypoints.push(WorldPos3d::new(
+                ChunkCoord::ZERO,
+                Vec3::new(start.local.x, 0.0, 24.0),
+            ));
+        }
+        out_waypoints.push(goal);
+        true
+    }
+
+    fn find_path_slice(
+        &self,
+        _profile_id: u32,
+        start: WorldPos3d,
+        goal: WorldPos3d,
+        out_waypoints: &mut [WorldPos3d],
+    ) -> Option<usize> {
+        let mut tmp = Vec::new();
+        if !self.find_path(0, start, goal, &mut tmp) || out_waypoints.is_empty() {
+            return None;
+        }
+        let n = tmp.len().min(out_waypoints.len());
+        out_waypoints[..n].copy_from_slice(&tmp[..n]);
+        Some(n)
+    }
+
+    fn closest_nav_point(
+        &self,
+        _profile_id: u32,
+        pos: WorldPos3d,
+        _search_radius: f32,
+    ) -> Option<WorldPos3d> {
+        Some(pos)
+    }
+
+    fn is_reachable(&self, _profile_id: u32, _start: WorldPos3d, _goal: WorldPos3d) -> bool {
+        true
+    }
+}
+
+#[test]
+fn nav_agent_immediately_repaths_on_next_tick_when_door_closes_and_bumps_nav_generation() {
+    let mut world = World::new(33, 60, SimRole::Standalone);
+    let spatial = EmptySpatialNavBackend {
+        chunk_size: CHUNK_SIZE,
+    };
+    let mut nav = DynamicDoorNav {
+        door_closed: false,
+        generation: 1,
+        find_path_calls: AtomicUsize::new(0),
+    };
+    let mut runner = SimRunner::new(60.0);
+
+    let agent_ent = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, None, LineageId::DYNAMIC)
+        .unwrap();
+    world
+        .insert_component(
+            agent_ent,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(4.0, 0.0, 10.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(agent_ent, Mover3d::default())
+        .unwrap();
+    world
+        .insert_component(
+            agent_ent,
+            NavAgent3d {
+                goal_chunk: ChunkCoord::ZERO,
+                goal_local: Vec3::new(26.0, 0.0, 10.0),
+                max_speed: 6.0,
+                arrival_radius: 0.4,
+                profile_id: 0,
+                has_goal: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Tick 1 (door open, gen=1): queries once and steers straight along +X.
+    runner.step_tick(&mut world, &spatial, &nav, false);
+    assert_eq!(nav.find_path_calls.load(Ordering::Relaxed), 1);
+    let mv1 = world.get_component::<Mover3d>(agent_ent).unwrap();
+    assert!(mv1.velocity.x > 5.9 && mv1.velocity.z.abs() < 1e-4);
+
+    // Tick 2 (door still open, gen=1): reuses cached path without re-querying!
+    runner.step_tick(&mut world, &spatial, &nav, false);
+    assert_eq!(nav.find_path_calls.load(Ordering::Relaxed), 1);
+
+    // Close the door before Tick 3 (bumping `nav_generation` 1 -> 2):
+    // `step_nav_agents_3d` must immediately re-query on Tick 3 and steer along +Z detour!
+    nav.door_closed = true;
+    nav.generation = 2;
+    runner.step_tick(&mut world, &spatial, &nav, false);
+    assert_eq!(nav.find_path_calls.load(Ordering::Relaxed), 2);
+    let mv3 = world.get_component::<Mover3d>(agent_ent).unwrap();
+    assert!(
+        mv3.velocity.z > 5.9,
+        "NavAgent3d must immediately steer along +Z detour on the very next tick after door closes, got {:?}",
+        mv3.velocity
+    );
+}
+
+#[test]
+fn prev_transform_cache_and_sim_runner_interpolate_local_slot_bit_entities() {
+    let mut world = World::new(44, 60, SimRole::Client);
+    let spatial = EmptySpatialNavBackend {
+        chunk_size: CHUNK_SIZE,
+    };
+    let nav = EmptySpatialNavBackend {
+        chunk_size: CHUNK_SIZE,
+    };
+    let mut runner = SimRunner::new(60.0);
+
+    // Spawn client-local (`LOCAL_SLOT_BIT`) 3D and 2D entities (and even alocal NavAgent3d!).
+    let local_3d =
+        world.spawn_local_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("local_vfx_3d"));
+    let local_2d =
+        world.spawn_local_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("local_vfx_2d"));
+    assert!(local_3d.is_local() && local_2d.is_local());
+
+    world
+        .insert_component(
+            local_3d,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(2.0, 1.0, 4.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            local_3d,
+            Mover3d {
+                velocity: Vec3::new(12.0, 0.0, 0.0), // +0.2 m per tick at 60 Hz
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            local_3d,
+            NavAgent3d {
+                goal_chunk: ChunkCoord::ZERO,
+                goal_local: Vec3::new(14.0, 1.0, 4.0),
+                max_speed: 12.0,
+                arrival_radius: 0.4,
+                has_goal: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    world
+        .insert_component(
+            local_2d,
+            Transform2d {
+                position: Vec2::new(10.0, 20.0),
+                rotation: 0.0,
+                scale: Vec2::ONE,
+                ..Transform2d::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            local_2d,
+            Mover2d {
+                velocity: Vec2::new(0.0, 60.0), // +1.0 per tick at 60 Hz
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Step 1 tick: exercises `PrevTransformCache::capture_pre_tick`, `NavSteeringCache`, and movers on `LOCAL_SLOT_BIT`!
+    runner.step_tick(&mut world, &spatial, &nav, false);
+
+    let prev3 = runner
+        .prev_transforms
+        .prev_pose_3d(local_3d)
+        .expect("captured pre-tick 3D pose for LOCAL_SLOT_BIT entity");
+    assert!((prev3.local_position - Vec3::new(2.0, 1.0, 4.0)).length() < 1e-5);
+
+    let cur3 = world.get_component::<WorldTransform3d>(local_3d).unwrap();
+    assert!((cur3.local_position - Vec3::new(2.2, 1.0, 4.0)).length() < 1e-4);
+    let (ic, ip, _, _) = runner
+        .prev_transforms
+        .interpolated_world_transform3d(local_3d, &cur3, CHUNK_SIZE, 0.5);
+    assert_eq!(ic, ChunkCoord::ZERO);
+    assert!(
+        (ip - Vec3::new(2.1, 1.0, 4.0)).length() < 1e-4,
+        "expected midpoint (2.1, 1.0, 4.0), got {ip:?}"
+    );
+
+    let prev2 = runner
+        .prev_transforms
+        .prev_pose_2d(local_2d)
+        .expect("captured pre-tick 2D pose for LOCAL_SLOT_BIT entity");
+    assert!((prev2.position - Vec2::new(10.0, 20.0)).length() < 1e-5);
+    let cur2 = world.get_component::<Transform2d>(local_2d).unwrap();
+    let (ip2, _, _) = runner
+        .prev_transforms
+        .interpolated_transform2d(local_2d, &cur2, 0.5);
+    assert!((ip2 - Vec2::new(10.0, 20.5)).length() < 1e-4);
+
+    // Also verify manual `record_prev_pose_3d` on an explicit `EntityId::new_local` uses dense `table_slot()`.
+    let manual_local = EntityId::new_local(3, 5).unwrap();
+    let mut manual_cache = PrevTransformCache::new(32.0);
+    manual_cache.record_prev_pose_3d(
+        manual_local,
+        PrevPose3d {
+            chunk: ChunkCoord::ZERO,
+            local_position: Vec3::new(0.0, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            tick: 1,
+        },
+    );
+    let (_, mid_manual, _, _) = manual_cache.interpolated_world_transform3d(
+        manual_local,
+        &WorldTransform3d {
+            chunk: ChunkCoord::ZERO,
+            local_position: Vec3::new(4.0, 0.0, 0.0),
+            ..Default::default()
+        },
+        CHUNK_SIZE,
+        0.25,
+    );
+    assert!((mid_manual - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5);
 }

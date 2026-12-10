@@ -611,3 +611,115 @@ fn system_ctx_spatial_and_nav_queries_zero_steady_state_allocations() {
         "100 ticks of Gameplay SystemCtx spatial & nav queries must allocate 0 bytes, got {allocs}"
     );
 }
+
+#[test]
+fn world_manager_update_zero_steady_state_allocations() {
+    let _guard = ALLOC_TEST_LOCK.lock().unwrap();
+
+    let mut world = World::new(789, 60, mycelium_api::SimRole::Standalone);
+    let mut mgr = WorldManager::new(32.0, 789);
+    mgr.set_radii(1, 1, 1);
+    mgr.set_procgen_stages(vec![ProcGenDescriptor {
+        slug: "flat",
+        priority: 0,
+        generate: flat_terrain,
+    }]);
+
+    let anchors = [ChunkCoord::ZERO];
+    mgr.update(&mut world, &anchors);
+    mgr.flush_all_pending_for_tests(&mut world);
+    assert_eq!(mgr.resident_chunks().len(), 9);
+
+    // Populate resident chunks with static & dynamic Collider3d obstacles plus a LOCAL_SLOT_BIT hierarchy.
+    let static_wall = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("static_wall"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            static_wall,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(16.0, 1.5, 16.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            static_wall,
+            Collider3d {
+                half_extents: Vec3::new(2.0, 1.5, 0.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let dyn_door = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("dyn_door"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            dyn_door,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(8.0, 1.5, 12.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            dyn_door,
+            Collider3d {
+                half_extents: Vec3::new(0.5, 1.5, 1.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let local_root =
+        world.spawn_local_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("local_vfx_root"));
+    world
+        .insert_component(
+            local_root,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(4.0, 1.0, 4.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let local_child = world.spawn_local_immediate(
+        Some(local_root),
+        EntityFlags::DEFAULT_ACTOR,
+        Some("local_vfx_child"),
+    );
+    world
+        .insert_component(local_child, Transform3d::from_xyz(0.5, 1.0, -0.5))
+        .unwrap();
+
+    // Warm up scratch maps/vectors so capacities stabilize.
+    for _ in 0..3 {
+        mgr.update(&mut world, &anchors);
+    }
+
+    let allocs = count_allocations(|| {
+        for _ in 0..50 {
+            mgr.update(&mut world, &anchors);
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state WorldManager::update with resident chunks must allocate 0 bytes, got {allocs}"
+    );
+}

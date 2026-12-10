@@ -40,8 +40,10 @@ pub(crate) fn draw_tuner_drawer(
     );
 
     let fields = tuner.collect_fields(world, selected_entity);
-    let row_h = 28.0;
-    let content_h = (fields.len() as f32) * (row_h + 4.0);
+    let mut content_h = 0.0_f32;
+    for item in &fields {
+        content_h += row_height_for(item.kind) + 4.0;
+    }
     let scroll_rect = Rect::new(
         drawer.min.x + 6.0,
         drawer.min.y + 30.0,
@@ -51,15 +53,17 @@ pub(crate) fn draw_tuner_drawer(
 
     let mut scroll_off = tuner.scroll_offset;
     frame.scroll_area_begin("tuner_scroll", scroll_rect, content_h, &mut scroll_off);
-    for (idx, item) in fields.iter().enumerate() {
-        let row_y = scroll_rect.min.y + (idx as f32) * (row_h + 4.0) - scroll_off;
+    let mut cur_y = scroll_rect.min.y - scroll_off;
+    for item in &fields {
+        let row_h = row_height_for(item.kind);
         let row_rect = Rect::new(
             scroll_rect.min.x + 2.0,
-            row_y,
+            cur_y,
             scroll_rect.size().x - Ui::SCROLLBAR_WIDTH - 6.0,
             row_h,
         );
         draw_tuner_row(frame, tuner, row_rect, item, world);
+        cur_y += row_h + 4.0;
     }
     frame.scroll_area_end(&mut scroll_off);
     tuner.scroll_offset = scroll_off;
@@ -87,6 +91,28 @@ pub(crate) fn draw_tuner_drawer(
     }
 }
 
+fn vector_channels(kind: FieldKind) -> Option<usize> {
+    match kind {
+        FieldKind::Vec2 => Some(2),
+        FieldKind::Vec3 => Some(3),
+        FieldKind::Vec4 => Some(4),
+        FieldKind::Array {
+            elem: &FieldKind::F32,
+            len: n @ (2..=4),
+            ..
+        } => Some(n),
+        _ => None,
+    }
+}
+
+fn row_height_for(kind: FieldKind) -> f32 {
+    if vector_channels(kind).is_some() {
+        50.0
+    } else {
+        28.0
+    }
+}
+
 fn draw_tuner_row(
     frame: &mut UiFrame<'_>,
     tuner: &mut TunerDrawer,
@@ -96,7 +122,7 @@ fn draw_tuner_row(
 ) {
     if item.dirty {
         frame.rounded_rect(
-            Rect::new(row.min.x, row.min.y + 10.0, 8.0, 8.0),
+            Rect::new(row.min.x, row.min.y + 8.0, 8.0, 8.0),
             4.0,
             AMBER_DIRTY,
             0.0,
@@ -104,6 +130,83 @@ fn draw_tuner_row(
         );
     }
     let label_x = row.min.x + 12.0;
+    let style = TextStyle::new(11.5, [0.90, 0.92, 0.95, 1.0]);
+    let label_txt = format!("{}.{}", item.target, item.field);
+
+    if let Some(channels) = vector_channels(item.kind) {
+        // Header row with label + live RGB/RGBA color swatch preview (`DIR-6`).
+        let mut comps = [0.0_f32; 4];
+        if let Some(arr) = item.value.as_array() {
+            for (i, v) in arr.iter().take(4).enumerate() {
+                comps[i] = v.as_f64().unwrap_or(0.0) as f32;
+            }
+        }
+        frame.label(
+            Rect::new(label_x, row.min.y, (row.size().x - 42.0).max(80.0), 20.0),
+            &label_txt,
+            &style,
+            HAlign::Left,
+            VAlign::Center,
+        );
+        if channels >= 3 {
+            let swatch = Rect::new(row.max.x - 26.0, row.min.y + 2.0, 22.0, 16.0);
+            let alpha = if channels == 4 {
+                comps[3].clamp(0.15, 1.0)
+            } else {
+                1.0
+            };
+            let preview_color = [
+                comps[0].clamp(0.0, 1.0),
+                comps[1].clamp(0.0, 1.0),
+                comps[2].clamp(0.0, 1.0),
+                alpha,
+            ];
+            frame.rounded_rect(swatch, 3.0, preview_color, 1.0, [0.35, 0.40, 0.48, 1.0]);
+        }
+
+        let sub_y = row.min.y + 22.0;
+        let sub_h = 24.0;
+        let avail_w = (row.max.x - label_x).max(80.0);
+        let gap = 4.0;
+        let cell_w = ((avail_w - gap * ((channels - 1) as f32)) / (channels as f32)).max(32.0);
+        let opts = if let Some(r) = item.tune {
+            let span = (r.max - r.min).abs().max(1e-3);
+            NumberField::default()
+                .range(r.min as f32, r.max as f32)
+                .step(r.step.max(1e-4) as f32)
+                .speed((span / 180.0) as f32)
+        } else {
+            NumberField::default().step(0.01).speed(0.01)
+        };
+        let mut changed = false;
+        for (c, comp) in comps.iter_mut().enumerate().take(channels) {
+            let cell_rect = Rect::new(
+                label_x + (c as f32) * (cell_w + gap),
+                sub_y,
+                cell_w,
+                sub_h,
+            );
+            let sub_id = format!("tune.{}.{}.{c}", item.target, item.field);
+            if frame.number_field(&sub_id, cell_rect, comp, opts, 11.0) {
+                changed = true;
+            }
+        }
+        if changed {
+            let new_arr: Vec<Json> = comps[..channels]
+                .iter()
+                .map(|&v| json!(f64::from(v)))
+                .collect();
+            let _ = tuner.scrub_field(
+                world,
+                &item.target,
+                item.entity,
+                &item.field,
+                Json::Array(new_arr),
+            );
+        }
+        return;
+    }
+
     let label_w = (row.size().x * 0.45).max(60.0);
     let ctrl_rect = Rect::new(
         label_x + label_w + 4.0,
@@ -111,8 +214,6 @@ fn draw_tuner_row(
         (row.max.x - (label_x + label_w + 4.0)).max(60.0),
         row.size().y - 4.0,
     );
-    let style = TextStyle::new(11.5, [0.90, 0.92, 0.95, 1.0]);
-    let label_txt = format!("{}.{}", item.target, item.field);
     frame.label(
         Rect::new(label_x, row.min.y, label_w, row.size().y),
         &label_txt,

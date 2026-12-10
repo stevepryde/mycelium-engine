@@ -17,6 +17,7 @@ pub struct NavSlotState {
     pub has_cached_path: bool,
     pub cached_goal: WorldPos3d,
     pub cached_profile_id: u32,
+    pub cached_nav_gen: u64,
     pub waypoints: Vec<WorldPos3d>,
     pub cursor: usize,
 }
@@ -24,6 +25,7 @@ pub struct NavSlotState {
 impl NavSlotState {
     fn invalidate(&mut self) {
         self.has_cached_path = false;
+        self.cached_nav_gen = 0;
         self.cursor = 0;
         self.waypoints.clear();
     }
@@ -37,15 +39,16 @@ struct NavAgentRow {
     mover: Mover3d,
 }
 
-/// Dense slot-indexed waypoint cache and reusable scratch buffer for `NavAgent3d` steering (`NAV-3`, `ARCH-4`).
+/// Dense slot-indexed waypoint cache and reusable scratch buffer for `NavAgent3d` steering (`NAV-3`, `ARCH-4`, `NET-9`).
 #[derive(Clone, Debug, Default)]
 pub struct NavSteeringCache {
     slots: Vec<NavSlotState>,
+    local_slots: Vec<NavSlotState>,
     agent_rows: Vec<NavAgentRow>,
 }
 
 impl NavSteeringCache {
-    /// Pre-allocate slot storage and waypoint capacity to avoid runtime allocations.
+    /// Pre-allocate authoritative slot storage and waypoint capacity to avoid runtime allocations.
     pub fn reserve_slots(&mut self, total_slots: usize, waypoint_capacity: usize) {
         if self.slots.len() < total_slots {
             self.slots.resize_with(total_slots, || NavSlotState {
@@ -56,8 +59,23 @@ impl NavSteeringCache {
         self.agent_rows.reserve(total_slots);
     }
 
+    /// Pre-allocate client-local (`LOCAL_SLOT_BIT`) slot storage and waypoint capacity.
+    pub fn reserve_local_slots(&mut self, local_total_slots: usize, waypoint_capacity: usize) {
+        if self.local_slots.len() < local_total_slots {
+            self.local_slots
+                .resize_with(local_total_slots, || NavSlotState {
+                    waypoints: Vec::with_capacity(waypoint_capacity),
+                    ..NavSlotState::default()
+                });
+        }
+    }
+
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
+            slot.generation = 0;
+            slot.invalidate();
+        }
+        for slot in &mut self.local_slots {
             slot.generation = 0;
             slot.invalidate();
         }
@@ -67,7 +85,12 @@ impl NavSteeringCache {
     /// Inspect cached path state for `entity` if generation matches.
     #[must_use]
     pub fn slot_state(&self, entity: EntityId) -> Option<&NavSlotState> {
-        let slot = self.slots.get(entity.slot() as usize)?;
+        let bank = if entity.is_local() {
+            &self.local_slots
+        } else {
+            &self.slots
+        };
+        let slot = bank.get(entity.table_slot() as usize)?;
         (slot.generation == entity.generation()).then_some(slot)
     }
 }
@@ -96,6 +119,12 @@ pub fn step_nav_agents_3d(
     let total_slots = world.entities().total_slots() as usize;
     if cache.slots.len() < total_slots {
         cache.slots.resize_with(total_slots, NavSlotState::default);
+    }
+    let local_total_slots = world.entities().local_total_slots() as usize;
+    if cache.local_slots.len() < local_total_slots {
+        cache
+            .local_slots
+            .resize_with(local_total_slots, NavSlotState::default);
     }
 
     let wt_sz = core::mem::size_of::<WorldTransform3d>();
@@ -140,10 +169,16 @@ pub fn step_nav_agents_3d(
         .agent_rows
         .sort_unstable_by_key(|row| row.entity.raw());
 
+    let nav_gen = nav.nav_generation();
+
     for idx in 0..cache.agent_rows.len() {
         let row = cache.agent_rows[idx];
-        let s_idx = row.entity.slot() as usize;
-        let slot_state = &mut cache.slots[s_idx];
+        let s_idx = row.entity.table_slot() as usize;
+        let slot_state = if row.entity.is_local() {
+            &mut cache.local_slots[s_idx]
+        } else {
+            &mut cache.slots[s_idx]
+        };
 
         if slot_state.generation != row.entity.generation() {
             slot_state.generation = row.entity.generation();
@@ -186,7 +221,8 @@ pub fn step_nav_agents_3d(
 
         let need_query = !slot_state.has_cached_path
             || slot_state.cached_goal != raw_goal
-            || slot_state.cached_profile_id != agent.profile_id;
+            || slot_state.cached_profile_id != agent.profile_id
+            || slot_state.cached_nav_gen != nav_gen;
 
         if need_query {
             let found = nav.find_path(
@@ -197,6 +233,7 @@ pub fn step_nav_agents_3d(
             );
             slot_state.cached_goal = raw_goal;
             slot_state.cached_profile_id = agent.profile_id;
+            slot_state.cached_nav_gen = nav_gen;
             if !found || slot_state.waypoints.is_empty() {
                 slot_state.has_cached_path = false;
                 slot_state.cursor = 0;

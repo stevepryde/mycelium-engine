@@ -67,13 +67,14 @@ pub fn game_tools() -> Vec<ToolDef> {
                 "without": { "type": "array", "items": { "type": "string" } },
                 "name": { "type": "string" },
                 "lineage": { "type": "string" },
+                "near": { "type": "object", "description": "Optional `{ \"pin\": \"@1\", \"radius\": 10.0 }` or `{ \"chunk\": [0,0,0], \"local\": [x,y,z], \"radius\": 10.0 }`." },
                 "limit": { "type": "integer", "minimum": 1, "default": 100 }
             }),
             &[],
         ),
         tool(
             "inspect_entity",
-            "Inspect one entity by raw u64 EntityId or @pin name: all reflected component values, parent/children, flags, world transform, and Lineage.",
+            "Inspect one entity by raw u64 EntityId or @pin name: all reflected component values, parent/children, flags, world transform, velocity, AABB, Lineage, and recent causal trace entries.",
             json!({
                 "target": { "type": "string" },
                 "entity": { "type": "integer", "description": "Raw EntityId u64." },
@@ -90,6 +91,7 @@ pub fn game_tools() -> Vec<ToolDef> {
                 "component": { "type": "string" },
                 "event": { "type": "string" },
                 "system": { "type": "string" },
+                "kind": { "type": "string" },
                 "since_tick": { "type": "integer" },
                 "limit": { "type": "integer", "minimum": 1, "default": 50 }
             }),
@@ -97,35 +99,49 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "spatial_query",
-            "Execute raycast3d, cast_sphere3d, ground_under, overlap_sphere, or nav_path spatial queries against the live or forked world.",
+            "Execute single or batched raycast3d, cast_sphere3d, sweep_capsule, ground_under, overlap_sphere, nav_path, or line_of_sight spatial queries against the live or forked world.",
             json!({
                 "target": { "type": "string" },
-                "kind": { "type": "string", "enum": ["raycast3d", "cast_sphere3d", "ground_under", "overlap_sphere", "nav_path"] },
-                "params": { "type": "object" }
+                "kind": { "type": "string", "enum": ["raycast3d", "cast_sphere3d", "sweep_capsule", "ground_under", "overlap_sphere", "nav_path", "line_of_sight"] },
+                "params": { "type": "object" },
+                "queries": { "type": "array", "items": { "type": "object" }, "description": "Optional batch list of `{ \"kind\": ..., \"params\": ... }` queries." }
             }),
-            &["kind", "params"],
+            &[],
         ),
         tool(
             "patch_world",
-            "Apply ephemeral runtime mutations (spawn, despawn, set_component, teleport, pause, resume) to test hypotheses without modifying files.",
+            "Apply ephemeral runtime mutations (spawn, despawn, set_component, teleport, set_tuner, set_time_scale, pause, resume) to test hypotheses without modifying files.",
             json!({
                 "target": { "type": "string" },
-                "op": { "type": "string", "enum": ["spawn", "despawn", "set_component", "teleport", "pause", "resume"] },
+                "op": { "type": "string", "enum": ["spawn", "despawn", "set_component", "teleport", "set_tuner", "set_time_scale", "pause", "resume"] },
                 "entity": { "type": "integer" },
                 "component": { "type": "string" },
+                "tuner": { "type": "string" },
                 "fields": { "type": "object" },
-                "prefab": { "type": "string" }
+                "prefab": { "type": "string" },
+                "time_scale": { "type": "number" }
             }),
             &["op"],
         ),
         tool(
             "observe_view",
-            "Render the independent offscreen AgentView camera without disturbing PlayerView/DirectorView, returning RGB, annotated @id overlay, depth, normal, or segmentation PNGs.",
+            "Render the independent offscreen AgentView camera without disturbing PlayerView/DirectorView, returning RGB, annotated @id overlay, depth, normal, or segmentation PNGs (single, turntable_4, ortho_top_map, or before_after).",
             json!({
+                "target": { "type": "string" },
+                "pose": { "type": "object" },
+                "orbit": { "type": "object" },
                 "eye": { "type": "array", "items": { "type": "number" } },
+                "eye_chunk": { "type": "array", "items": { "type": "integer" } },
+                "eye_local": { "type": "array", "items": { "type": "number" } },
                 "look_at": { "type": "array", "items": { "type": "number" } },
+                "look_at_chunk": { "type": "array", "items": { "type": "integer" } },
+                "look_at_local": { "type": "array", "items": { "type": "number" } },
+                "fov_y": { "type": "number" },
                 "pin": { "type": "string" },
-                "preset": { "type": "string", "enum": ["single", "turntable_4", "ortho_top_map"] },
+                "zone": { "type": "string" },
+                "width": { "type": "integer", "minimum": 64, "maximum": 2048, "default": 384 },
+                "height": { "type": "integer", "minimum": 64, "maximum": 2048, "default": 384 },
+                "preset": { "type": "string", "enum": ["single", "turntable_4", "ortho_top_map", "before_after"] },
                 "annotated": { "type": "boolean", "default": false },
                 "include_hud": { "type": "boolean", "default": false },
                 "channels": { "type": "array", "items": { "type": "string", "enum": ["rgb", "annotated", "depth", "normal", "segmentation"] } }
@@ -138,6 +154,8 @@ pub fn game_tools() -> Vec<ToolDef> {
             json!({
                 "x": { "type": "integer", "minimum": 0 },
                 "y": { "type": "integer", "minimum": 0 },
+                "width": { "type": "integer", "default": 384 },
+                "height": { "type": "integer", "default": 384 },
                 "view": { "type": "string", "enum": ["agent", "director"], "default": "agent" }
             }),
             &["x", "y"],
@@ -147,6 +165,7 @@ pub fn game_tools() -> Vec<ToolDef> {
             "Run automated deterministic spatial, NavMesh, lighting, and GPU performance lints over a @zone, sphere, or chunk range (detecting floating props, solid penetrations, coplanar z-fighting, disconnected NavMesh islands, and exposure extremes).",
             json!({
                 "target": { "type": "string" },
+                "bounds": { "description": "`\"@zone_1\"`, `{ \"center\": [x,y,z], \"radius\": r }`, or `{ \"chunks\": [[x0,y0,z0],[x1,y1,z1]] }`." },
                 "zone": { "type": "string" },
                 "center_chunk": { "type": "array", "items": { "type": "integer" } },
                 "radius_chunks": { "type": "integer", "default": 1 }
@@ -158,10 +177,14 @@ pub fn game_tools() -> Vec<ToolDef> {
             "Step a live or forked world at fixed virtual dt and record an offscreen MP4/WebM video + keyframe contact sheet PNG + offline spatial PCM AudioTelemetry.",
             json!({
                 "target": { "type": "string" },
+                "camera": { "type": "object" },
+                "width": { "type": "integer", "minimum": 64, "maximum": 1920, "default": 384 },
+                "height": { "type": "integer", "minimum": 64, "maximum": 1080, "default": 216 },
                 "duration_ticks": { "type": "integer", "minimum": 1, "maximum": 3600 },
-                "fps": { "type": "integer", "enum": [30, 60], "default": 30 },
+                "fps": { "type": "integer", "default": 30 },
                 "include_audio": { "type": "boolean", "default": true },
-                "probe": { "type": "string" }
+                "probe": { "type": "string" },
+                "sequence": { "type": "array", "items": { "type": "object" } }
             }),
             &["duration_ticks"],
         ),
@@ -186,11 +209,12 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "run_sequence",
-            "Execute a zero-compile 60 Hz tactical action sequence (Teleport, MoveTo, LookAt, HoldAction, TapAction, Interact, WaitTicks, WaitUntil, Assert) with optional watchpoints.",
+            "Execute a zero-compile 60 Hz tactical action sequence (Teleport, MoveTo, LookAt, HoldAction, TapAction, Interact, WaitTicks, WaitUntil, Assert) with optional watchpoints and optional clip capture.",
             json!({
                 "target": { "type": "string" },
                 "steps": { "type": "array", "items": { "type": "object" } },
-                "watchpoints": { "type": "array", "items": { "type": "object" } }
+                "watchpoints": { "type": "array", "items": { "type": "object" } },
+                "capture_clip": { "type": "boolean", "default": false }
             }),
             &["steps"],
         ),

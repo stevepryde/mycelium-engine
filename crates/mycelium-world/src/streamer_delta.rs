@@ -258,6 +258,9 @@ pub(crate) fn execute_chunk_job(item: ChunkWorkItem) -> CompletedChunkJob {
     phys.terrain_field = eval.terrain_field.clone();
     phys.terrain_y_bounds = eval.terrain_y_bounds;
     phys.static_mesh = eval.static_mesh.clone();
+    phys.nav_walkable_mesh = eval.nav_walkable_mesh.clone();
+    phys.has_custom_nav_mesh = eval.has_custom_nav_mesh;
+    phys.static_mesh_bounds = eval.static_mesh_bounds;
     if let Some((bmin, bmax)) = eval.static_mesh_bounds {
         phys.record_local_bounds(bmin, bmax);
     }

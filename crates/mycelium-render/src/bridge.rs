@@ -32,6 +32,14 @@ use crate::shaders::CompileStats;
 #[cfg(feature = "render-3d")]
 use crate::shaders::{PipelinePrecompiler, PrecompileMode, ShaderRegistry};
 
+/// Fixed `AgentView` Picture-in-Picture thumbnail width in pixels (`DIR-7`).
+pub const AGENT_PIP_WIDTH: u32 = 240;
+
+/// Fixed `AgentView` Picture-in-Picture thumbnail height in pixels (`DIR-7`).
+pub const AGENT_PIP_HEIGHT: u32 = 135;
+
+const AGENT_PIP_ASSET_PATH: &str = "mycelium://agent_pip";
+
 /// Runtime renderer telemetry snapshot surfaced to Director HUD and MCP tools (`REN-8`).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct RenderStatus {
@@ -118,6 +126,16 @@ pub struct RenderBridge {
     /// Optional primary camera override used by Director Mode God-Mode flycam (`DIR-2`).
     #[cfg(feature = "render-3d")]
     pub director_camera_override: Option<crate::agent_camera::AgentCameraPose>,
+    #[cfg(feature = "render-3d")]
+    director_selection_id: Option<sgl_3d::SelectionId>,
+    #[cfg(feature = "render-3d")]
+    director_outlined_entity: Option<mycelium_schema::EntityId>,
+    #[cfg(feature = "render-3d")]
+    director_outlined_instance: Option<sgl_3d::InstanceId>,
+    #[cfg(feature = "render-3d")]
+    director_outline_spec: Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)>,
+    /// Latest raw `(width, height, rgba8)` frame rendered by `AgentView` `observe_view` (`DIR-7`, `CAP-3`).
+    pub last_agent_rgba: Option<(u32, u32, Vec<u8>)>,
     dirty_assets_scratch: Vec<AssetId>,
     #[cfg(feature = "render-3d")]
     invalidated_materials_scratch: rustc_hash::FxHashSet<AssetId>,
@@ -283,6 +301,11 @@ impl RenderBridge {
                 offscreen: None,
                 agent_view: None,
                 director_camera_override: None,
+                director_selection_id: None,
+                director_outlined_entity: None,
+                director_outlined_instance: None,
+                director_outline_spec: None,
+                last_agent_rgba: None,
                 dirty_assets_scratch: Vec::new(),
                 invalidated_materials_scratch: rustc_hash::FxHashSet::default(),
                 last_primary_size: [w, h],
@@ -308,6 +331,7 @@ impl RenderBridge {
                 frame_time_ms: 1000.0 / 60.0,
                 surface_state,
                 offscreen: None,
+                last_agent_rgba: None,
                 dirty_assets_scratch: Vec::new(),
             })
         }
@@ -321,6 +345,113 @@ impl RenderBridge {
             self.gpu_timing =
                 sgl_3d::timing::GpuTiming::new(&self.device.device, &self.device.queue);
         }
+    }
+
+    /// Set or clear the active Director Mode selection/hover outline
+    /// (`(entity, visible_color, hidden_color, width)`) rendered exclusively on `PrimaryView` (`DIR-3`).
+    #[cfg(feature = "render-3d")]
+    pub fn set_director_outline(
+        &mut self,
+        outline: Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)>,
+    ) {
+        self.director_outline_spec = outline;
+        if outline.is_none() {
+            self.release_director_selection();
+        }
+    }
+
+    /// Clear any active Director Mode selection/hover outline (`DIR-3`).
+    #[cfg(feature = "render-3d")]
+    pub fn clear_director_outline(&mut self) {
+        self.set_director_outline(None);
+    }
+
+    /// Current Director Mode selection/hover outline specification, if active (`DIR-3`).
+    #[cfg(feature = "render-3d")]
+    #[must_use]
+    pub const fn director_outline(
+        &self,
+    ) -> Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)> {
+        self.director_outline_spec
+    }
+
+    #[cfg(feature = "render-3d")]
+    fn release_director_selection(&mut self) {
+        if let Some(sel_id) = self.director_selection_id.take() {
+            let _ = self.scene.remove_selection(sel_id);
+        }
+        self.director_outlined_entity = None;
+        self.director_outlined_instance = None;
+    }
+
+    /// Downsample/resample `src_rgba` (`src_w × src_h` tight RGBA8) into a `240 × 135` `sgl-2d`
+    /// texture slot and upload it to the HUD compositor in place without leaking texture handles (`DIR-7`).
+    pub fn update_agent_pip_texture(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        existing: Option<sgl_2d::assets::Handle<sgl_2d::assets::Texture>>,
+    ) -> Option<sgl_2d::assets::Handle<sgl_2d::assets::Texture>> {
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|px| px.checked_mul(4))?;
+        if src_rgba.len() != expected {
+            return None;
+        }
+        let pip_bytes = (AGENT_PIP_WIDTH as usize) * (AGENT_PIP_HEIGHT as usize) * 4;
+        let target_handle = existing
+            .filter(|&h| self.assets_2d.get(h).is_some())
+            .or_else(|| {
+                self.assets_2d
+                    .handle_for(std::path::Path::new(AGENT_PIP_ASSET_PATH))
+            });
+
+        let handle = if let Some(h) = target_handle
+            && let Some(tex) = self.assets_2d.get_mut(h)
+        {
+            tex.width = AGENT_PIP_WIDTH;
+            tex.height = AGENT_PIP_HEIGHT;
+            tex.rgba.resize(pip_bytes, 0);
+            resample_rgba8_box_bilinear(
+                src_rgba,
+                src_w,
+                src_h,
+                AGENT_PIP_WIDTH,
+                AGENT_PIP_HEIGHT,
+                &mut tex.rgba,
+            );
+            h
+        } else {
+            let mut rgba = vec![0_u8; pip_bytes];
+            resample_rgba8_box_bilinear(
+                src_rgba,
+                src_w,
+                src_h,
+                AGENT_PIP_WIDTH,
+                AGENT_PIP_HEIGHT,
+                &mut rgba,
+            );
+            self.assets_2d.insert(
+                std::path::PathBuf::from(AGENT_PIP_ASSET_PATH),
+                sgl_2d::assets::Texture {
+                    width: AGENT_PIP_WIDTH,
+                    height: AGENT_PIP_HEIGHT,
+                    rgba,
+                },
+            )
+        };
+
+        self.hud_2d.upload_handle(
+            handle,
+            &self.assets_2d,
+            &self.device.device,
+            &self.device.queue,
+        );
+        Some(handle)
     }
 
     /// Return a live snapshot of SGL `0.17.0` renderer telemetry (`REN-8`).
@@ -1005,6 +1136,49 @@ impl RenderBridge {
                 aspect,
             );
         }
+        if let Some((eid, vis, hid, width_px)) = self.director_outline_spec {
+            if let Some(inst_id) = self.extractor.instance_for_entity(eid) {
+                let sel_id = match self.director_selection_id {
+                    Some(existing_sel) => {
+                        if self.director_outlined_entity != Some(eid)
+                            || self.director_outlined_instance != Some(inst_id)
+                        {
+                            if self.scene.set_selection(existing_sel, &[inst_id]).is_ok() {
+                                self.director_outlined_entity = Some(eid);
+                                self.director_outlined_instance = Some(inst_id);
+                                Some(existing_sel)
+                            } else {
+                                self.release_director_selection();
+                                None
+                            }
+                        } else {
+                            Some(existing_sel)
+                        }
+                    }
+                    None => match self.scene.add_selection(&[inst_id]) {
+                        Ok(new_sel) => {
+                            self.director_selection_id = Some(new_sel);
+                            self.director_outlined_entity = Some(eid);
+                            self.director_outlined_instance = Some(inst_id);
+                            Some(new_sel)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                if let Some(selection) = sel_id {
+                    input.outline = Some(sgl_3d::Outline {
+                        selection,
+                        width: width_px,
+                        visible_color: vis,
+                        hidden_color: hid,
+                    });
+                }
+            } else {
+                self.release_director_selection();
+            }
+        } else {
+            self.release_director_selection();
+        }
         Ok(input)
     }
 
@@ -1084,5 +1258,91 @@ impl RenderBridge {
     #[cfg(not(feature = "render-3d"))]
     pub fn move_origin(&mut self, _delta_metres: Vec3) -> Result<(), String> {
         Ok(())
+    }
+}
+
+fn resample_rgba8_box_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut [u8],
+) {
+    if src_w == dst_w && src_h == dst_h {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let scale_x = (src_w as f32) / (dst_w as f32);
+    let scale_y = (src_h as f32) / (dst_h as f32);
+    if src_w >= dst_w && src_h >= dst_h {
+        for dy in 0..dst_h {
+            let fy0 = (dy as f32) * scale_y;
+            let fy1 = ((dy + 1) as f32) * scale_y;
+            let sy_start = (fy0.floor() as u32).min(src_h - 1);
+            let sy_end = (fy1.ceil() as u32).clamp(sy_start + 1, src_h);
+            for dx in 0..dst_w {
+                let fx0 = (dx as f32) * scale_x;
+                let fx1 = ((dx + 1) as f32) * scale_x;
+                let sx_start = (fx0.floor() as u32).min(src_w - 1);
+                let sx_end = (fx1.ceil() as u32).clamp(sx_start + 1, src_w);
+                let mut acc = [0.0_f32; 4];
+                let mut weight_sum = 0.0_f32;
+                for sy in sy_start..sy_end {
+                    let wy = ((sy + 1) as f32).min(fy1) - (sy as f32).max(fy0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let row_off = (sy as usize) * (src_w as usize) * 4;
+                    for sx in sx_start..sx_end {
+                        let wx = ((sx + 1) as f32).min(fx1) - (sx as f32).max(fx0);
+                        if wx <= 0.0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        let off = row_off + (sx as usize) * 4;
+                        acc[0] += f32::from(src[off]) * w;
+                        acc[1] += f32::from(src[off + 1]) * w;
+                        acc[2] += f32::from(src[off + 2]) * w;
+                        acc[3] += f32::from(src[off + 3]) * w;
+                        weight_sum += w;
+                    }
+                }
+                let out_off = ((dy * dst_w + dx) as usize) * 4;
+                if weight_sum > 0.0 {
+                    let inv = 1.0 / weight_sum;
+                    dst[out_off] = (acc[0] * inv).round().clamp(0.0, 255.0) as u8;
+                    dst[out_off + 1] = (acc[1] * inv).round().clamp(0.0, 255.0) as u8;
+                    dst[out_off + 2] = (acc[2] * inv).round().clamp(0.0, 255.0) as u8;
+                    dst[out_off + 3] = (acc[3] * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    } else {
+        let max_x = (src_w - 1) as f32;
+        let max_y = (src_h - 1) as f32;
+        for dy in 0..dst_h {
+            let v = (((dy as f32) + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+            let y0 = v.floor() as u32;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let ty = v - (y0 as f32);
+            for dx in 0..dst_w {
+                let u = (((dx as f32) + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+                let x0 = u.floor() as u32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let tx = u - (x0 as f32);
+                let o00 = ((y0 * src_w + x0) as usize) * 4;
+                let o10 = ((y0 * src_w + x1) as usize) * 4;
+                let o01 = ((y1 * src_w + x0) as usize) * 4;
+                let o11 = ((y1 * src_w + x1) as usize) * 4;
+                let out_off = ((dy * dst_w + dx) as usize) * 4;
+                for c in 0..4 {
+                    let top = f32::from(src[o00 + c]) * (1.0 - tx) + f32::from(src[o10 + c]) * tx;
+                    let bot = f32::from(src[o01 + c]) * (1.0 - tx) + f32::from(src[o11 + c]) * tx;
+                    let val = top * (1.0 - ty) + bot * ty;
+                    dst[out_off + c] = val.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
     }
 }

@@ -7,7 +7,7 @@ use mycelium_api::{
     SpatialQueryBackend, SystemCtx, SystemDescriptor, SystemDomain, SystemPhase, Tune, WorldHost,
     builtin_component_bindings, builtin_event_schemas,
 };
-use mycelium_schema::{ComponentId, EntityId, SymbolId, fnv1a_64};
+use mycelium_schema::{ComponentId, EntityId, LineageId, SchemaDescriptor, SymbolId, fnv1a_64};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sgl_core::{Digest, SplitMix64, StateHasher};
@@ -80,6 +80,7 @@ pub struct World {
     pub(crate) current_system_slug: SymbolId,
     pub(crate) despawn_stack: Vec<EntityId>,
     pub(crate) sig_scratch: Vec<ComponentId>,
+    pub(crate) trace_before_scratch: Vec<u8>,
     pub(crate) viewport_size: glam::Vec2,
     pub(crate) cursor_position: glam::Vec2,
     pub(crate) frame_time_ms: f32,
@@ -139,6 +140,7 @@ impl World {
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
+            trace_before_scratch: Vec::new(),
             viewport_size: glam::Vec2::new(1280.0, 720.0),
             cursor_position: glam::Vec2::new(-1.0, -1.0),
             frame_time_ms: 16.666_666,
@@ -324,8 +326,21 @@ impl World {
         &mut self,
         vtable: &'static LogicVTable,
     ) -> Result<MigrationReport, String> {
+        self.apply_logic_module_with_authored(vtable, |_, _, _| None)
+    }
+
+    /// Apply or hot-swap a gameplay [`LogicVTable`] at a tick boundary, resolving optional new
+    /// authored prefab baseline bytes per `(EntityId, LineageId, &SchemaDescriptor)` (`HOT-3`, `D-8`).
+    pub fn apply_logic_module_with_authored<F>(
+        &mut self,
+        module: &'static LogicVTable,
+        mut resolve_new_authored: F,
+    ) -> Result<MigrationReport, String>
+    where
+        F: FnMut(EntityId, LineageId, &SchemaDescriptor) -> Option<Vec<u8>>,
+    {
         let report = apply_logic_module_impl(
-            vtable,
+            module,
             self.tick,
             &mut self.logic_generation,
             &self.pool,
@@ -341,8 +356,9 @@ impl World {
             &mut self.schedule,
             &mut self.faulted_systems,
             &mut self.trace,
+            &mut resolve_new_authored,
         )?;
-        self.logic_vtable = Some(vtable);
+        self.logic_vtable = Some(module);
         Ok(report)
     }
 
@@ -499,6 +515,7 @@ impl World {
         self.commands.clear();
         self.despawn_stack.clear();
         self.sig_scratch.clear();
+        self.trace_before_scratch.clear();
         self.current_phase = None;
         self.current_domain = None;
         self.current_system_slug = SymbolId::EMPTY;
@@ -540,6 +557,7 @@ impl World {
             current_system_slug: SymbolId::EMPTY,
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
+            trace_before_scratch: Vec::new(),
             viewport_size: self.viewport_size,
             cursor_position: self.cursor_position,
             frame_time_ms: self.frame_time_ms,
@@ -557,6 +575,9 @@ impl World {
 
         let mut live: Vec<(EntityId, EntitySlot)> = Vec::with_capacity(self.entities.live_count());
         self.entities.collect_live_sorted(&mut live);
+        live.retain(|(id, slot)| {
+            !id.is_local() && !slot.flags.contains(mycelium_schema::EntityFlags::LOCAL_ONLY)
+        });
         hasher.length(live.len());
 
         for (entity, slot) in live {

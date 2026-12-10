@@ -214,6 +214,9 @@ impl DevHost {
         {
             return Err(format_compile_errors(&rust.diagnostics));
         }
+        if let Some(diags) = self.inner.compiler.active_build_failure() {
+            return Err(format_compile_errors(&diags));
+        }
         Ok(())
     }
 
@@ -245,19 +248,34 @@ impl DevHost {
             }
         }
 
-        if let Some(rust) = &report.rust
-            && rust.success
-            && let Some(dylib_path) = &rust.dylib_path
-        {
-            let path_str = dylib_path.display().to_string();
-            for rec in procs.values() {
-                if !rec.browser
-                    && let Some(link) = &rec.link
-                {
-                    let _ = link.tx.send(HostMessage::SwapLogic {
-                        generation: rust.generation,
-                        dylib_path: path_str.clone(),
-                    });
+        if let Some(rust) = &report.rust {
+            if rust.success
+                && let Some(dylib_path) = &rust.dylib_path
+            {
+                let path_str = dylib_path.display().to_string();
+                for rec in procs.values() {
+                    if !rec.browser
+                        && let Some(link) = &rec.link
+                    {
+                        let _ = link.tx.send(HostMessage::SwapLogic {
+                            generation: rust.generation,
+                            dylib_path: path_str.clone(),
+                        });
+                    }
+                }
+            } else if !rust.success {
+                let err_count = rust
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.severity == Severity::Error)
+                    .count()
+                    .max(1);
+                for rec in procs.values() {
+                    if let Some(link) = &rec.link {
+                        let _ = link.tx.send(HostMessage::BuildDiagnostics {
+                            error_count: err_count,
+                        });
+                    }
                 }
             }
         }
@@ -499,6 +517,11 @@ impl DevHost {
                 let _ = guard.start_kill();
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_failed_build_for_test(&self, diagnostics: Vec<WireDiagnostic>) {
+        self.inner.compiler.set_build_failure_for_test(diagnostics);
     }
 }
 

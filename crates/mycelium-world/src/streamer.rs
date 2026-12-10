@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
-use mycelium_api::builtins::{Mover2d, Mover3d};
+use mycelium_api::builtins::{Mover2d, Mover3d, WorldTransform3d};
 use mycelium_api::module::RayHit3d;
 use mycelium_api::{
     ChunkVisualMesh, GroundHit3d, NavIslandSummary, NavQueryBackend, OverlapHit3d,
@@ -58,6 +58,9 @@ pub struct WorldManager {
     regions_dirty: bool,
     global_generation: u64,
     in_flight: usize,
+    desired_scratch: FxHashSet<ChunkCoord>,
+    current_chunks_scratch: Vec<ChunkCoord>,
+    to_queue_scratch: Vec<ChunkCoord>,
 
     #[cfg(not(target_arch = "wasm32"))]
     workers: Option<WorkerPool>,
@@ -95,6 +98,9 @@ impl WorldManager {
             regions_dirty: false,
             global_generation: 1,
             in_flight: 0,
+            desired_scratch: FxHashSet::default(),
+            current_chunks_scratch: Vec::new(),
+            to_queue_scratch: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             workers: None,
             #[cfg(target_arch = "wasm32")]
@@ -180,12 +186,12 @@ impl WorldManager {
         self.drain_completed_jobs(world);
 
         if !anchors.is_empty() {
-            let mut desired = FxHashSet::default();
+            self.desired_scratch.clear();
             for &anchor in anchors {
                 for dy in -self.y_radius..=self.y_radius {
                     for dz in -self.render_radius..=self.render_radius {
                         for dx in -self.render_radius..=self.render_radius {
-                            desired.insert(ChunkCoord::new(
+                            self.desired_scratch.insert(ChunkCoord::new(
                                 anchor.x + dx,
                                 anchor.y + dy,
                                 anchor.z + dz,
@@ -196,8 +202,11 @@ impl WorldManager {
             }
 
             let keep_r = self.render_radius + self.hysteresis;
-            let current_chunks: Vec<ChunkCoord> = self.chunk_states.keys().copied().collect();
-            for chunk in current_chunks {
+            self.current_chunks_scratch.clear();
+            self.current_chunks_scratch
+                .extend(self.chunk_states.keys().copied());
+            for i in 0..self.current_chunks_scratch.len() {
+                let chunk = self.current_chunks_scratch[i];
                 let near_any = anchors.iter().any(|a| {
                     (chunk.x - a.x).abs() <= keep_r
                         && (chunk.y - a.y).abs() <= self.y_radius + self.hysteresis
@@ -208,19 +217,24 @@ impl WorldManager {
                 }
             }
 
-            let mut to_queue: Vec<ChunkCoord> = desired
-                .into_iter()
-                .filter(|&c| self.chunk_state(c) == ChunkState::Unloaded)
-                .collect();
-            let primary = anchors[0];
-            to_queue.sort_by_key(|c| {
-                let dx = c.x - primary.x;
-                let dy = c.y - primary.y;
-                let dz = c.z - primary.z;
-                (dx * dx + dy * dy + dz * dz, *c)
-            });
-            for c in to_queue {
-                self.queue_chunk(c);
+            self.to_queue_scratch.clear();
+            for &c in &self.desired_scratch {
+                if self.chunk_state(c) == ChunkState::Unloaded {
+                    self.to_queue_scratch.push(c);
+                }
+            }
+            if !self.to_queue_scratch.is_empty() {
+                let primary = anchors[0];
+                self.to_queue_scratch.sort_unstable_by_key(|c| {
+                    let dx = c.x - primary.x;
+                    let dy = c.y - primary.y;
+                    let dz = c.z - primary.z;
+                    (dx * dx + dy * dy + dz * dz, *c)
+                });
+                for i in 0..self.to_queue_scratch.len() {
+                    let c = self.to_queue_scratch[i];
+                    self.queue_chunk(c);
+                }
             }
         }
 
@@ -304,17 +318,9 @@ impl WorldManager {
 
     fn drain_completed_jobs(&mut self, world: &mut World) {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let mut completed = Vec::new();
-            if let Some(pool) = &self.workers {
-                while let Some(done) = pool.try_recv() {
-                    self.in_flight = self.in_flight.saturating_sub(1);
-                    completed.push(done);
-                }
-            }
-            for done in completed {
-                self.admit_completed_job(done, world);
-            }
+        while let Some(done) = self.workers.as_ref().and_then(WorkerPool::try_recv) {
+            self.in_flight = self.in_flight.saturating_sub(1);
+            self.admit_completed_job(done, world);
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -360,6 +366,9 @@ impl WorldManager {
         phys.terrain_field = job.eval.terrain_field;
         phys.terrain_y_bounds = job.eval.terrain_y_bounds;
         phys.static_mesh = job.eval.static_mesh;
+        phys.nav_walkable_mesh = job.eval.nav_walkable_mesh;
+        phys.has_custom_nav_mesh = job.eval.has_custom_nav_mesh;
+        phys.static_mesh_bounds = job.eval.static_mesh_bounds;
         if let Some((bmin, bmax)) = job.eval.static_mesh_bounds {
             phys.record_local_bounds(bmin, bmax);
         }
@@ -392,27 +401,41 @@ impl WorldManager {
             }
         }
 
+        let had_delta = self.delta_store.has_chunk(job.chunk);
         let mut spawned = Vec::new();
-        if self.delta_store.has_chunk(job.chunk) {
+        if had_delta {
             spawned.extend(self.delta_store.restore_chunk_entities(
                 job.chunk,
                 world,
                 &mut self.lineage,
             ));
-        } else {
-            for req in job.eval.prefab_spawns {
-                if self.prefabs.get(&req.prefab).is_some() {
-                    let pos = WorldPos3d::new(job.chunk, req.local_position);
-                    if let Ok(ent) = self.prefabs.spawn_prefab_at(
-                        &req.prefab,
-                        world,
-                        &mut self.lineage,
-                        Some(pos),
-                        Some(req.origin),
-                    ) {
-                        spawned.push(ent);
+        }
+        for req in job.eval.prefab_spawns {
+            let Some(is_persistent) = self.prefabs.is_prefab_persistent(&req.prefab) else {
+                continue;
+            };
+            if had_delta && is_persistent {
+                continue;
+            }
+            let pos = WorldPos3d::new(job.chunk, req.local_position);
+            if let Ok(ent) = self.prefabs.spawn_prefab_at(
+                &req.prefab,
+                world,
+                &mut self.lineage,
+                Some(pos),
+                Some(req.origin),
+            ) {
+                if let Some(mut wt) = world.get_component::<WorldTransform3d>(ent) {
+                    let combined = req.rotation * wt.rotation;
+                    if combined.is_finite() && combined.length_squared() > 1e-12 {
+                        let norm = combined.normalize();
+                        if norm != wt.rotation {
+                            wt.rotation = norm;
+                            let _ = world.insert_component(ent, wt);
+                        }
                     }
                 }
+                spawned.push(ent);
             }
         }
         self.chunk_entities.insert(job.chunk, spawned);
@@ -560,5 +583,9 @@ impl NavQueryBackend for WorldManager {
 
     fn is_reachable(&self, profile_id: u32, start: WorldPos3d, goal: WorldPos3d) -> bool {
         self.nav.is_reachable(profile_id, start, goal)
+    }
+
+    fn nav_generation(&self) -> u64 {
+        self.nav.generation()
     }
 }

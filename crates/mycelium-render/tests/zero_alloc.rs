@@ -309,6 +309,7 @@ fn steady_state_asset_sync_graphics_frame_input_and_glow_builder_allocate_zero_b
 
     let dir_cid = world.component_id_by_slug("directional_light3d");
     let wt_cid = world.component_id_by_slug("world_transform3d");
+    let origin = FloatingOriginTracker::new(ChunkCoord::ZERO, 32.0);
 
     let allocs = count_allocations(|| {
         for tick in 0..60 {
@@ -319,6 +320,7 @@ fn steady_state_asset_sync_graphics_frame_input_and_glow_builder_allocate_zero_b
                 &world,
                 dir_cid,
                 wt_cid,
+                &origin,
                 cam,
                 0,
                 false,

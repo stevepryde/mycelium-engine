@@ -88,6 +88,7 @@ pub struct DeixisState {
     pub pins: Vec<SpatialPin>,
     pub zones: Vec<SpatialZone>,
     pub active_zone_drag: Option<ZoneDrag>,
+    pub zone_shape_cylinder: bool,
     pub pin_thumbnail_dir: String,
     next_pin_index: u64,
     next_zone_index: u64,
@@ -104,6 +105,7 @@ impl Default for DeixisState {
             pins: Vec::new(),
             zones: Vec::new(),
             active_zone_drag: None,
+            zone_shape_cylinder: false,
             pin_thumbnail_dir: ".mycelium/pins".to_string(),
             next_pin_index: 1,
             next_zone_index: 1,
@@ -275,11 +277,15 @@ impl DeixisState {
             name: name.clone(),
             chunk: hit.position.chunk,
             local_pos: hit.position.local,
+            global_pos: Some(compute_global_pos(hit.position, 32.0)),
             normal: hit.normal,
             material,
             entity: hit.entity.map(EntityId::raw),
             lineage,
             walkable,
+            nav_island: None,
+            world_aabb: None,
+            components: None,
             thumbnail_path,
         };
         self.pins.push(pin.clone());
@@ -421,6 +427,42 @@ impl DeixisState {
         self.zones.clear();
         self.active_zone_drag = None;
     }
+
+    /// Adjust an existing `@zone`'s horizontal radius/width and vertical half-height (`DIR-4` handles).
+    pub fn adjust_zone_extents(
+        &mut self,
+        name: &str,
+        delta_radius: f32,
+        delta_half_height: f32,
+    ) -> bool {
+        let norm = normalize_sigil_name(name);
+        let Some(zone) = self
+            .zones
+            .iter_mut()
+            .find(|z| z.name == name || z.name == norm)
+        else {
+            return false;
+        };
+        if delta_radius.is_finite() && delta_radius != 0.0 {
+            zone.half_extents.x = (zone.half_extents.x + delta_radius).clamp(0.25, 512.0);
+            zone.half_extents.z = (zone.half_extents.z + delta_radius).clamp(0.25, 512.0);
+        }
+        if delta_half_height.is_finite() && delta_half_height != 0.0 {
+            zone.half_extents.y = (zone.half_extents.y + delta_half_height).clamp(0.25, 512.0);
+        }
+        true
+    }
+}
+
+/// Exact double-precision global position in metres (`DVec3` array) from chunk + local (`DIR-4`).
+#[must_use]
+pub fn compute_global_pos(pos: WorldPos3d, chunk_size: f32) -> [f64; 3] {
+    let cs = f64::from(chunk_size);
+    [
+        f64::from(pos.chunk.x) * cs + f64::from(pos.local.x),
+        f64::from(pos.chunk.y) * cs + f64::from(pos.local.y),
+        f64::from(pos.chunk.z) * cs + f64::from(pos.local.z),
+    ]
 }
 
 fn normalize_sigil_name(name: &str) -> String {

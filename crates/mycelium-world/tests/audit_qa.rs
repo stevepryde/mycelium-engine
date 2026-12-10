@@ -2,10 +2,12 @@
 
 use glam::Vec3;
 use mycelium_api::builtins::{
-    Collider3d, DirectionalLight3d, Environment3d, Mesh3d, WorldTransform3d,
+    AuditPlacement3d, Collider3d, DirectionalLight3d, Environment3d, Mesh3d, NavLink3d,
+    WorldTransform3d,
 };
 use mycelium_api::{
-    ChunkGenCtx, ChunkGenOutput, ProcGenDescriptor, ProcMeshData, TerrainSample, WorldPos3d,
+    ChunkGenCtx, ChunkGenOutput, NavQueryBackend, ProcGenDescriptor, ProcMeshData, SimRole,
+    TerrainSample, WorldPos3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, EntityFlags, LineageId};
@@ -434,5 +436,297 @@ fn audit_bounds_volumes_and_lighting_visual_health() {
         ok.passed,
         "expected clean lighting audit, got {:?}",
         ok.findings
+    );
+}
+
+fn gen_indoor_room_with_roof_and_mezzanine(ctx: &mut ChunkGenCtx, out: &mut ChunkGenOutput) {
+    if ctx.chunk != ChunkCoord::ZERO {
+        return;
+    }
+    // Lower indoor floor at y = 0.0 (walkable)
+    let mut floor_pos = Vec::new();
+    let mut floor_idx = Vec::new();
+    add_box_top_and_sides(
+        &mut floor_pos,
+        &mut floor_idx,
+        Vec3::new(2.0, -0.5, 2.0),
+        Vec3::new(28.0, 0.0, 28.0),
+    );
+    out.meshes.push(ProcMeshData {
+        tag: "indoor_floor",
+        normals: vec![[0.0, 1.0, 0.0]; floor_pos.len()],
+        uvs: vec![[0.0, 0.0]; floor_pos.len()],
+        colors: vec![[180, 180, 180, 255]; floor_pos.len()],
+        positions: floor_pos,
+        indices: floor_idx,
+        walkable_collider: true,
+        nav_walkable: true,
+        ..Default::default()
+    });
+
+    // Upper mezzanine platform at y = 4.0 (walkable, reached via lift NavLink3d)
+    let mut mezz_pos = Vec::new();
+    let mut mezz_idx = Vec::new();
+    add_box_top_and_sides(
+        &mut mezz_pos,
+        &mut mezz_idx,
+        Vec3::new(18.0, 3.6, 18.0),
+        Vec3::new(26.0, 4.0, 26.0),
+    );
+    out.meshes.push(ProcMeshData {
+        tag: "mezzanine",
+        normals: vec![[0.0, 1.0, 0.0]; mezz_pos.len()],
+        uvs: vec![[0.0, 0.0]; mezz_pos.len()],
+        colors: vec![[180, 180, 180, 255]; mezz_pos.len()],
+        positions: mezz_pos,
+        indices: mezz_idx,
+        walkable_collider: true,
+        nav_walkable: true,
+        ..Default::default()
+    });
+
+    // Exterior shadow-sealing roof slab at y = 9.0 (`walkable_collider: true` for bullets/physics,
+    // `nav_walkable: false` so it never creates an unplayable roof NavMesh island).
+    let mut roof_pos = Vec::new();
+    let mut roof_idx = Vec::new();
+    add_box_top_and_sides(
+        &mut roof_pos,
+        &mut roof_idx,
+        Vec3::new(2.0, 8.65, 2.0),
+        Vec3::new(28.0, 9.0, 28.0),
+    );
+    out.meshes.push(ProcMeshData {
+        tag: "exterior_roof_cap",
+        normals: vec![[0.0, 1.0, 0.0]; roof_pos.len()],
+        uvs: vec![[0.0, 0.0]; roof_pos.len()],
+        colors: vec![[120, 120, 120, 255]; roof_pos.len()],
+        positions: roof_pos,
+        indices: roof_idx,
+        walkable_collider: true,
+        nav_walkable: false,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn indoor_placement_exemptions_non_nav_roof_caps_and_nav_links_pass_audit_and_pathfind() {
+    let mut world = World::new(7, 60, SimRole::Standalone);
+    let mut mgr = WorldManager::new(32.0, 7);
+    mgr.set_procgen_stages(vec![ProcGenDescriptor {
+        slug: "indoor_room",
+        priority: 0,
+        generate: gen_indoor_room_with_roof_and_mezzanine,
+    }]);
+    mgr.queue_chunk(ChunkCoord::ZERO);
+    mgr.flush_all_pending_for_tests(&mut world);
+
+    // 1. Ceiling spotlight (`AuditPlacement3d::mounted()`), hover pickup (`floating()`),
+    //    and origin-at-base floor lantern (`grounded_base()`) on a y=0.75 dais.
+    let dais = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("dais"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            dais,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(10.0, 0.375, 10.0),
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            dais,
+            Collider3d {
+                half_extents: Vec3::new(1.5, 0.375, 1.5),
+                active: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let lantern = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("base_origin_lantern"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            lantern,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(10.0, 0.75, 10.0),
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            lantern,
+            Mesh3d {
+                visible: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(lantern, AuditPlacement3d::grounded_base())
+        .unwrap();
+
+    let ceiling_light = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("ceiling_light"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            ceiling_light,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(8.0, 8.5, 8.0),
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            ceiling_light,
+            Mesh3d {
+                visible: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(ceiling_light, AuditPlacement3d::mounted())
+        .unwrap();
+
+    let hover_orb = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("hover_orb"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            hover_orb,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: Vec3::new(6.0, 1.5, 6.0),
+                scale: Vec3::splat(0.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            hover_orb,
+            Mesh3d {
+                visible: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(hover_orb, AuditPlacement3d::floating())
+        .unwrap();
+
+    mgr.physics.sync_from_world(&world);
+    mgr.nav.sync_dynamic_blockers(&world);
+
+    let bounds = AuditBounds::ChunkBox {
+        min: ChunkCoord::ZERO,
+        max: ChunkCoord::ZERO,
+    };
+
+    // Before adding the lift NavLink3d: roof cap (`nav_walkable: false`) produced 0 roof islands,
+    // so there are exactly 2 islands (floor + mezzanine) and 0 FloatingProp findings!
+    let pre_link = mgr.audit_region(&world, &bounds, None);
+    assert_eq!(
+        pre_link
+            .findings
+            .iter()
+            .filter(|f| f.kind == AuditLintKind::FloatingProp)
+            .count(),
+        0,
+        "mounted, floating, and grounded_base props must trigger 0 FloatingProp defects: {:?}",
+        pre_link.findings
+    );
+    assert_eq!(
+        pre_link.nav_islands.island_count, 2,
+        "non-nav roof cap must not bake as a 3rd island: {:?}",
+        pre_link.nav_islands
+    );
+
+    // 2. Add a lift `NavLink3d` initially at rest (`active: false, traversable_in_audit: true`).
+    let lift_start = WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(17.0, 0.0, 22.0));
+    let lift_end = WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(19.0, 4.0, 22.0));
+    let link_ent = world
+        .spawn_immediate(
+            None,
+            EntityFlags::default(),
+            Some("lift_link"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            link_ent,
+            NavLink3d::between(lift_start, lift_end).with_active(false),
+        )
+        .unwrap();
+    mgr.nav.sync_dynamic_blockers(&world);
+
+    let with_inactive_link = mgr.audit_region(&world, &bounds, None);
+    assert!(
+        with_inactive_link.passed,
+        "audit_region must pass with 0 findings when lift NavLink3d connects mezzanine: {:?}",
+        with_inactive_link.findings
+    );
+    assert_eq!(with_inactive_link.nav_islands.island_count, 1);
+    assert_eq!(with_inactive_link.nav_islands.disconnected_polygons, 0);
+
+    let floor_pt = WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(5.0, 0.0, 5.0));
+    let mezz_pt = WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(24.0, 4.0, 24.0));
+    let mut path = Vec::new();
+    assert!(
+        !mgr.find_path(0, floor_pt, mezz_pt, &mut path),
+        "inactive NavLink3d must not be traversed at runtime while lift/bridge is closed"
+    );
+
+    // 3. Activate the lift `NavLink3d` -> runtime A* traverses floor -> lift_start -> lift_end -> mezz!
+    world
+        .insert_component(
+            link_ent,
+            NavLink3d::one_way(lift_start, lift_end).with_active(true),
+        )
+        .unwrap();
+    mgr.nav.sync_dynamic_blockers(&world);
+
+    assert!(mgr.is_reachable(0, floor_pt, mezz_pt));
+    assert!(
+        mgr.find_path(0, floor_pt, mezz_pt, &mut path) && path.len() >= 3,
+        "active NavLink3d must route across multi-floor island: {path:?}"
+    );
+    assert!(
+        !mgr.is_reachable(0, mezz_pt, floor_pt),
+        "one-way NavLink3d must not allow reverse traversal"
     );
 }

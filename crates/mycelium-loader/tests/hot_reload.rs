@@ -217,12 +217,9 @@ mod dev_hot_tests {
         if with_mycelium_deps {
             let exe = std::env::current_exe().expect("current_exe");
             let deps_dir = exe.parent().expect("deps dir");
-            let api_rlib = newest_rlib(deps_dir, "libmycelium_api-");
             let loader_rlib = newest_rlib(deps_dir, "libmycelium_loader-");
             cmd.arg("-L")
                 .arg(format!("dependency={}", deps_dir.display()))
-                .arg("--extern")
-                .arg(format!("mycelium_api={}", api_rlib.display()))
                 .arg("--extern")
                 .arg(format!("mycelium_loader={}", loader_rlib.display()));
         }
@@ -245,9 +242,10 @@ mod dev_hot_tests {
     fn logic_dylib_source(sys_slug: &str, marker: &str) -> String {
         format!(
             r#"#![deny(unsafe_code)]
+use mycelium_loader::mycelium_api;
 
 mod logic {{
-    use mycelium_api::prelude::*;
+    use super::mycelium_api::prelude::*;
 
     fn step(ctx: &mut SystemCtx<'_>) {{
         ctx.intern_symbol({marker:?});
@@ -285,7 +283,7 @@ mycelium_loader::export_dylib_entry!(logic);
         );
 
         let bad_header_src = r#"
-use mycelium_api::{LogicModuleHeader, LogicVTable};
+use mycelium_loader::mycelium_api::{LogicModuleHeader, LogicVTable};
 
 static BAD_HEADER: LogicModuleHeader = LogicModuleHeader {
     abi_version: 9999,

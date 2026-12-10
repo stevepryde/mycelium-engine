@@ -42,11 +42,14 @@ struct SlotEntry2d {
 }
 
 /// Dense slot-indexed cache capturing pre-tick poses of moving (`!EntityFlags::STATIC`)
-/// 3D and 2D entities with zero steady-state heap allocations (`REN-3`, `ARCH-4`).
+/// 3D and 2D entities (both authoritative and client-local `LOCAL_SLOT_BIT`) with zero
+/// steady-state heap allocations (`REN-3`, `ARCH-4`, `NET-9`).
 #[derive(Clone, Debug)]
 pub struct PrevTransformCache {
     entries_3d: Vec<SlotEntry3d>,
     entries_2d: Vec<SlotEntry2d>,
+    local_entries_3d: Vec<SlotEntry3d>,
+    local_entries_2d: Vec<SlotEntry2d>,
     capture_epoch: u64,
     pub teleport_threshold: f32,
     pub teleport_threshold_2d: f32,
@@ -57,6 +60,8 @@ impl Default for PrevTransformCache {
         Self {
             entries_3d: Vec::new(),
             entries_2d: Vec::new(),
+            local_entries_3d: Vec::new(),
+            local_entries_2d: Vec::new(),
             capture_epoch: 0,
             teleport_threshold: DEFAULT_TELEPORT_THRESHOLD_3D,
             teleport_threshold_2d: f32::INFINITY,
@@ -87,13 +92,25 @@ impl PrevTransformCache {
         self.teleport_threshold_2d = threshold;
     }
 
-    /// Pre-allocate slot capacity for at least `total_slots` entities.
+    /// Pre-allocate slot capacity for at least `total_slots` authoritative entities.
     pub fn reserve_slots(&mut self, total_slots: usize) {
         if self.entries_3d.len() < total_slots {
             self.entries_3d.resize(total_slots, SlotEntry3d::default());
         }
         if self.entries_2d.len() < total_slots {
             self.entries_2d.resize(total_slots, SlotEntry2d::default());
+        }
+    }
+
+    /// Pre-allocate slot capacity for at least `local_total_slots` client-local (`LOCAL_SLOT_BIT`) entities.
+    pub fn reserve_local_slots(&mut self, local_total_slots: usize) {
+        if self.local_entries_3d.len() < local_total_slots {
+            self.local_entries_3d
+                .resize(local_total_slots, SlotEntry3d::default());
+        }
+        if self.local_entries_2d.len() < local_total_slots {
+            self.local_entries_2d
+                .resize(local_total_slots, SlotEntry2d::default());
         }
     }
 
@@ -105,6 +122,12 @@ impl PrevTransformCache {
         for entry in &mut self.entries_2d {
             entry.generation = 0;
         }
+        for entry in &mut self.local_entries_3d {
+            entry.generation = 0;
+        }
+        for entry in &mut self.local_entries_2d {
+            entry.generation = 0;
+        }
     }
 
     /// Capture pre-tick poses of all moving (`!EntityFlags::STATIC`) 3D and 2D entities.
@@ -112,7 +135,9 @@ impl PrevTransformCache {
     /// Performs zero heap allocations once slot tables reach the world's high-water slot count.
     pub fn capture_pre_tick(&mut self, world: &World) {
         let total_slots = world.entities().total_slots() as usize;
+        let local_total_slots = world.entities().local_total_slots() as usize;
         self.reserve_slots(total_slots);
+        self.reserve_local_slots(local_total_slots);
         self.capture_epoch = self.capture_epoch.wrapping_add(1);
         let epoch = self.capture_epoch;
         let tick = world.tick();
@@ -121,6 +146,7 @@ impl PrevTransformCache {
             let sz = core::mem::size_of::<WorldTransform3d>();
             let entities = world.entities();
             let entries = &mut self.entries_3d;
+            let local_entries = &mut self.local_entries_3d;
             WorldHost::for_each_read_pages(world, &[wt_id], &[], &mut |ids, cols| {
                 let col = cols[0];
                 for (i, &eid) in ids.iter().enumerate() {
@@ -131,9 +157,14 @@ impl PrevTransformCache {
                         continue;
                     }
                     let wt = WorldTransform3d::read_component_bytes(&col[i * sz..(i + 1) * sz]);
-                    let s_idx = eid.slot() as usize;
-                    if s_idx < entries.len() {
-                        entries[s_idx] = SlotEntry3d {
+                    let s_idx = eid.table_slot() as usize;
+                    let target = if eid.is_local() {
+                        &mut *local_entries
+                    } else {
+                        &mut *entries
+                    };
+                    if s_idx < target.len() {
+                        target[s_idx] = SlotEntry3d {
                             generation: eid.generation(),
                             epoch,
                             pose: PrevPose3d {
@@ -153,6 +184,7 @@ impl PrevTransformCache {
             let sz = core::mem::size_of::<Transform2d>();
             let entities = world.entities();
             let entries = &mut self.entries_2d;
+            let local_entries = &mut self.local_entries_2d;
             WorldHost::for_each_read_pages(world, &[t2_id], &[], &mut |ids, cols| {
                 let col = cols[0];
                 for (i, &eid) in ids.iter().enumerate() {
@@ -163,9 +195,14 @@ impl PrevTransformCache {
                         continue;
                     }
                     let t2 = Transform2d::read_component_bytes(&col[i * sz..(i + 1) * sz]);
-                    let s_idx = eid.slot() as usize;
-                    if s_idx < entries.len() {
-                        entries[s_idx] = SlotEntry2d {
+                    let s_idx = eid.table_slot() as usize;
+                    let target = if eid.is_local() {
+                        &mut *local_entries
+                    } else {
+                        &mut *entries
+                    };
+                    if s_idx < target.len() {
+                        target[s_idx] = SlotEntry2d {
                             generation: eid.generation(),
                             epoch,
                             pose: PrevPose2d {
@@ -183,11 +220,16 @@ impl PrevTransformCache {
 
     /// Manually record a pre-tick 3D pose for `entity` in the current capture epoch.
     pub fn record_prev_pose_3d(&mut self, entity: EntityId, pose: PrevPose3d) {
-        let s_idx = entity.slot() as usize;
-        if self.entries_3d.len() <= s_idx {
-            self.entries_3d.resize(s_idx + 1, SlotEntry3d::default());
+        let s_idx = entity.table_slot() as usize;
+        let entries = if entity.is_local() {
+            &mut self.local_entries_3d
+        } else {
+            &mut self.entries_3d
+        };
+        if entries.len() <= s_idx {
+            entries.resize(s_idx + 1, SlotEntry3d::default());
         }
-        self.entries_3d[s_idx] = SlotEntry3d {
+        entries[s_idx] = SlotEntry3d {
             generation: entity.generation(),
             epoch: self.capture_epoch,
             pose,
@@ -196,11 +238,16 @@ impl PrevTransformCache {
 
     /// Manually record a pre-tick 2D pose for `entity` in the current capture epoch.
     pub fn record_prev_pose_2d(&mut self, entity: EntityId, pose: PrevPose2d) {
-        let s_idx = entity.slot() as usize;
-        if self.entries_2d.len() <= s_idx {
-            self.entries_2d.resize(s_idx + 1, SlotEntry2d::default());
+        let s_idx = entity.table_slot() as usize;
+        let entries = if entity.is_local() {
+            &mut self.local_entries_2d
+        } else {
+            &mut self.entries_2d
+        };
+        if entries.len() <= s_idx {
+            entries.resize(s_idx + 1, SlotEntry2d::default());
         }
-        self.entries_2d[s_idx] = SlotEntry2d {
+        entries[s_idx] = SlotEntry2d {
             generation: entity.generation(),
             epoch: self.capture_epoch,
             pose,
@@ -210,7 +257,12 @@ impl PrevTransformCache {
     /// Fetch the cached pre-tick 3D pose for `entity` if generation and capture epoch match.
     #[must_use]
     pub fn prev_pose_3d(&self, entity: EntityId) -> Option<&PrevPose3d> {
-        let entry = self.entries_3d.get(entity.slot() as usize)?;
+        let entries = if entity.is_local() {
+            &self.local_entries_3d
+        } else {
+            &self.entries_3d
+        };
+        let entry = entries.get(entity.table_slot() as usize)?;
         (entry.generation == entity.generation() && entry.epoch == self.capture_epoch)
             .then_some(&entry.pose)
     }
@@ -218,7 +270,12 @@ impl PrevTransformCache {
     /// Fetch the cached pre-tick 2D pose for `entity` if generation and capture epoch match.
     #[must_use]
     pub fn prev_pose_2d(&self, entity: EntityId) -> Option<&PrevPose2d> {
-        let entry = self.entries_2d.get(entity.slot() as usize)?;
+        let entries = if entity.is_local() {
+            &self.local_entries_2d
+        } else {
+            &self.entries_2d
+        };
+        let entry = entries.get(entity.table_slot() as usize)?;
         (entry.generation == entity.generation() && entry.epoch == self.capture_epoch)
             .then_some(&entry.pose)
     }

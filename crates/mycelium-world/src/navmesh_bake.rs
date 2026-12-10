@@ -27,7 +27,12 @@ pub fn bake_chunk_nav_tile(
     let has_terrain = chunk.y == 0
         && terrain_res >= 2
         && terrain_heights.len() == (terrain_res * terrain_res) as usize;
-    let has_static_geom = physics.static_mesh.is_some() || !physics.static_colliders.is_empty();
+    let nav_mesh = if physics.has_custom_nav_mesh {
+        &physics.nav_walkable_mesh
+    } else {
+        &physics.static_mesh
+    };
+    let has_static_geom = nav_mesh.is_some() || !physics.static_colliders.is_empty();
     let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(8);
 
     for gz in 0..dim {
@@ -132,18 +137,21 @@ fn probe_column_walkable(
     profile: NavAgentProfile,
     out: &mut Vec<(f32, f32)>,
 ) {
-    struct StaticOnly<'a>(&'a ChunkPhysicsData);
-    impl PhysicsWorld<Vec3> for StaticOnly<'_> {
+    struct StaticNavOnly<'a> {
+        nav_mesh: &'a Option<std::sync::Arc<sgl_physics::TriangleSet>>,
+        static_colliders: &'a sgl_physics::ColliderSet<Vec3>,
+    }
+    impl PhysicsWorld<Vec3> for StaticNavOnly<'_> {
         fn colliders_near(
             &self,
             min: Vec3,
             max: Vec3,
             visit: &mut dyn FnMut(&Collider<Vec3>),
         ) -> Result<(), Unanswered> {
-            if let Some(m) = &self.0.static_mesh {
+            if let Some(m) = self.nav_mesh {
                 m.colliders_near(min, max, visit)?;
             }
-            self.0.static_colliders.colliders_near(min, max, visit)
+            self.static_colliders.colliders_near(min, max, visit)
         }
         fn colliders_along(
             &self,
@@ -152,19 +160,31 @@ fn probe_column_walkable(
             motion: Vec3,
             visit: &mut dyn FnMut(&Collider<Vec3>),
         ) -> Result<(), Unanswered> {
-            if let Some(m) = &self.0.static_mesh {
+            if let Some(m) = self.nav_mesh {
                 m.colliders_along(min, max, motion, visit)?;
             }
-            self.0
-                .static_colliders
+            self.static_colliders
                 .colliders_along(min, max, motion, visit)
         }
     }
 
-    let world = StaticOnly(physics);
-    let mut top = chunk_size + 2.0;
-    let bottom = -2.0;
-    for _ in 0..8 {
+    let nav_mesh = if physics.has_custom_nav_mesh {
+        &physics.nav_walkable_mesh
+    } else {
+        &physics.static_mesh
+    };
+    let world = StaticNavOnly {
+        nav_mesh,
+        static_colliders: &physics.static_colliders,
+    };
+    let (mut top, bottom) = match physics.static_mesh_bounds {
+        Some((bmin, bmax)) => (
+            bmax.y.max(chunk_size) + 2.0,
+            bmin.y.min(-chunk_size) - 2.0,
+        ),
+        None => (chunk_size + 2.0, -chunk_size - 2.0),
+    };
+    for _ in 0..16 {
         if top <= bottom + 0.05 {
             break;
         }
@@ -196,7 +216,7 @@ fn has_headroom_clearance(
         if let Ok(Some(_)) = ray(up_start, up_motion, mesh.as_ref(), ALL_LAYERS) {
             return false;
         }
-        let r = profile.radius.max(NAV_CELL_SIZE * 0.65);
+        let r = (profile.radius - 0.02).max(0.1).max(NAV_CELL_SIZE * 0.60);
         let mid_y = (min_y + 0.15).min(max_y - 0.05);
         for dir in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
             if let Ok(Some(hit)) = ray(Vec3::new(cx, mid_y, cz), dir * r, mesh.as_ref(), ALL_LAYERS)
@@ -208,7 +228,7 @@ fn has_headroom_clearance(
     }
 
     let r = (profile.radius * 0.55).max(0.1);
-    let bmin = Vec3::new(cx - r, min_y, cz - r);
+    let bmin = Vec3::new(cx - r, y + 0.05, cz - r);
     let bmax = Vec3::new(cx + r, max_y, cz + r);
     let mut blocked = false;
     let mut check = |c: &Collider<Vec3>| {
@@ -224,7 +244,7 @@ fn has_headroom_clearance(
             && cmin.y < bmax.y
             && cmax.z > bmin.z
             && cmin.z < bmax.z
-            && cmax.y - min_y > 0.15
+            && cmax.y - (y + 0.05) > 0.25
         {
             blocked = true;
         }

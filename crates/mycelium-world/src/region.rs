@@ -143,6 +143,13 @@ impl RegionRegistry {
         self.regions.get(slug)
     }
 
+    /// Iterate all loaded `(slug, region)` entries in deterministic order (`AGT-4`).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &LoadedRegion)> {
+        self.regions
+            .iter()
+            .map(|(slug, region)| (slug.as_str(), region))
+    }
+
     /// Collect all overlapping `(region, stamp)` pairs for `chunk` sorted deterministically by
     /// `(stamp.priority, region.def.slug, stamp.key)` (`PG-2`).
     #[must_use]

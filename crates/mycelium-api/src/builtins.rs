@@ -251,7 +251,7 @@ pub struct NavAgent3d {
     pub path_blocked: bool,
 }
 
-impl Default for NavAgent3d {
+    impl Default for NavAgent3d {
     fn default() -> Self {
         Self {
             goal_chunk: ChunkCoord::ZERO,
@@ -262,6 +262,176 @@ impl Default for NavAgent3d {
             has_goal: false,
             reached_goal: false,
             path_blocked: false,
+        }
+    }
+}
+
+/// Off-mesh / dynamic portal navigation link connecting two 3D positions across doors, lifts,
+/// retractable bridges, jump pads, or ledges (`NAV-2`, `NAV-3`, `AGT-8`).
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[component(slug = "nav_link3d", replicated)]
+#[repr(C)]
+pub struct NavLink3d {
+    pub start_chunk: ChunkCoord,
+    pub start_local: Vec3,
+    pub end_chunk: ChunkCoord,
+    pub end_local: Vec3,
+    pub cost_multiplier: f32,
+    pub profile_id: u32,
+    pub bidirectional: bool,
+    /// When `true`, runtime `NavMeshWorld::find_path` and `is_reachable` traverse this link.
+    pub active: bool,
+    /// When `true`, `audit_region` / `connected_islands` treats this link as a valid level connection
+    /// even while a door is closed or a lift/bridge is at rest.
+    pub traversable_in_audit: bool,
+}
+
+impl Default for NavLink3d {
+    fn default() -> Self {
+        Self {
+            start_chunk: ChunkCoord::ZERO,
+            start_local: Vec3::ZERO,
+            end_chunk: ChunkCoord::ZERO,
+            end_local: Vec3::ZERO,
+            cost_multiplier: 1.0,
+            profile_id: 0,
+            bidirectional: true,
+            active: true,
+            traversable_in_audit: true,
+        }
+    }
+}
+
+impl NavLink3d {
+    /// Bidirectional traversal link between `start` and `end`.
+    #[must_use]
+    pub const fn between(start: crate::WorldPos3d, end: crate::WorldPos3d) -> Self {
+        Self {
+            start_chunk: start.chunk,
+            start_local: start.local,
+            end_chunk: end.chunk,
+            end_local: end.local,
+            cost_multiplier: 1.0,
+            profile_id: 0,
+            bidirectional: true,
+            active: true,
+            traversable_in_audit: true,
+        }
+    }
+
+    /// One-way traversal link from `start` to `end` (e.g. a ledge drop or jump pad).
+    #[must_use]
+    pub const fn one_way(start: crate::WorldPos3d, end: crate::WorldPos3d) -> Self {
+        Self {
+            bidirectional: false,
+            ..Self::between(start, end)
+        }
+    }
+
+    /// Set whether runtime AI pathfinding can currently traverse this link.
+    #[must_use]
+    pub const fn with_active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Set whether `audit_region` / `myce audit` treats this link as a valid level connection.
+    #[must_use]
+    pub const fn with_traversable_in_audit(mut self, traversable: bool) -> Self {
+        self.traversable_in_audit = traversable;
+        self
+    }
+}
+
+/// Intended physical mounting / placement semantics for `audit_region` spatial QA (`AGT-8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PlacementMode3d {
+    /// Floor- or prop-resting item checked against `ground_under` (`FloatingProp` lint enabled).
+    #[default]
+    Grounded = 0,
+    /// Ceiling- or wall-mounted fixture (e.g. ceiling strip, spotlight cage, wall sconce, lever).
+    Mounted = 1,
+    /// Intentionally suspended / hovering item (e.g. hover pickup, floating crystal, skybox prop).
+    Floating = 2,
+}
+
+impl PlacementMode3d {
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Mounted,
+            2 => Self::Floating,
+            _ => Self::Grounded,
+        }
+    }
+}
+
+/// Optional spatial-QA placement metadata telling `audit_region` / `myce audit` whether a static
+/// prop is grounded (with optional local base `min_y`), wall/ceiling-mounted, or floating (`AGT-8`).
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[component(slug = "audit_placement3d")]
+#[repr(C)]
+pub struct AuditPlacement3d {
+    /// Local-space minimum Y of a collider-less mesh (e.g. `0.0` for glTF props authored with origin at base).
+    pub local_min_y: f32,
+    /// [`PlacementMode3d`] discriminant (`0 = Grounded`, `1 = Mounted`, `2 = Floating`).
+    pub mode: u32,
+    /// When `true` on a collider-less grounded mesh, compute `bottom_y = pos.y + local_min_y * scale.y`
+    /// instead of assuming a unit cube centered at `[-0.5, +0.5]`.
+    pub use_local_min_y: bool,
+    /// When `true`, exempt this entity from `SolidPenetration` overlap checks (for embedded architectural trim).
+    pub skip_penetration: bool,
+}
+
+impl Default for AuditPlacement3d {
+    fn default() -> Self {
+        Self {
+            local_min_y: 0.0,
+            mode: PlacementMode3d::Grounded as u32,
+            use_local_min_y: false,
+            skip_penetration: false,
+        }
+    }
+}
+
+impl AuditPlacement3d {
+    /// Ceiling- or wall-mounted fixture exempt from `FloatingProp` floor-gap checks.
+    #[must_use]
+    pub const fn mounted() -> Self {
+        Self {
+            local_min_y: 0.0,
+            mode: PlacementMode3d::Mounted as u32,
+            use_local_min_y: false,
+            skip_penetration: false,
+        }
+    }
+
+    /// Intentionally hovering / suspended prop exempt from `FloatingProp` floor-gap checks.
+    #[must_use]
+    pub const fn floating() -> Self {
+        Self {
+            local_min_y: 0.0,
+            mode: PlacementMode3d::Floating as u32,
+            use_local_min_y: false,
+            skip_penetration: false,
+        }
+    }
+
+    /// Floor-standing collider-less mesh whose glTF origin sits at its base (`local_min_y = 0.0`).
+    #[must_use]
+    pub const fn grounded_base() -> Self {
+        Self::grounded_with_min_y(0.0)
+    }
+
+    /// Floor-standing collider-less mesh with explicit local-space `min_y` bound.
+    #[must_use]
+    pub const fn grounded_with_min_y(local_min_y: f32) -> Self {
+        Self {
+            local_min_y,
+            mode: PlacementMode3d::Grounded as u32,
+            use_local_min_y: true,
+            skip_penetration: false,
         }
     }
 }

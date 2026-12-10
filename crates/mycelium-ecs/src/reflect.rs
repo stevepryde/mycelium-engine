@@ -326,10 +326,21 @@ impl World {
             }
         }
         tuners.sort_by(|a, b| a.slug.cmp(&b.slug));
+        let tuners_with_values: Vec<Json> = tuners
+            .into_iter()
+            .map(|info| {
+                let current_value = self.tuner_json(&info.slug);
+                let mut val = serde_json::to_value(&info).unwrap_or(Json::Null);
+                if let (Some(obj), Some(cv)) = (val.as_object_mut(), current_value) {
+                    obj.insert("current_value".into(), cv);
+                }
+                val
+            })
+            .collect();
         json!({
             "components": components,
             "events": events,
-            "tuners": tuners,
+            "tuners": tuners_with_values,
         })
     }
 }

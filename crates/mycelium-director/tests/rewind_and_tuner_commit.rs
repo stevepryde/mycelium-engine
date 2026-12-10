@@ -271,4 +271,36 @@ impl Default for PlayerTuning {
         .expect("resume live");
     assert_eq!(world.tick(), 240);
     assert!(!dir.rewind.is_rewound());
+
+    // Verify Vec3/Vec4 color tuner scrubbing & revert (`DIR-6`) and cylinder `@zone` handle resize (`DIR-4`).
+    dir.tuner
+        .scrub_field(
+            &mut world,
+            "environment3d",
+            None,
+            "fog_albedo",
+            json!([0.25, 0.5, 0.75]),
+        )
+        .expect("scrub Vec3 color field");
+    assert_eq!(
+        world.get_tuner::<Environment3d>().fog_albedo,
+        Vec3::new(0.25, 0.5, 0.75)
+    );
+    dir.tuner.revert_all(&mut world).expect("revert color");
+
+    dir.deixis.zone_shape_cylinder = true;
+    dir.deixis
+        .begin_zone_drag(WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(2.0, 0.0, 2.0)));
+    dir.deixis
+        .update_zone_drag(WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(6.0, 2.0, 6.0)));
+    let cyl = dir
+        .deixis
+        .finish_zone_drag(dir.deixis.zone_shape_cylinder, 32.0)
+        .expect("cylinder zone");
+    assert!(cyl.cylinder);
+    let orig_r = cyl.half_extents.x;
+    let orig_h = cyl.half_extents.y;
+    assert!(dir.deixis.adjust_zone_extents(&cyl.name, 1.5, 2.0));
+    assert!((dir.deixis.zones[0].half_extents.x - (orig_r + 1.5)).abs() < 1e-5);
+    assert!((dir.deixis.zones[0].half_extents.y - (orig_h + 2.0)).abs() < 1e-5);
 }

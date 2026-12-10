@@ -2,7 +2,8 @@
 
 use glam::{Mat3, Vec3};
 use mycelium_api::builtins::{
-    Collider3d, DirectionalLight3d, Environment3d, Mesh3d, PointSpotLight3d, WorldTransform3d,
+    AuditPlacement3d, Collider3d, DirectionalLight3d, Environment3d, Mesh3d, PlacementMode3d,
+    PointSpotLight3d, WorldTransform3d,
 };
 use mycelium_api::{Component, NavIslandSummary, WorldHost, WorldPos3d};
 use mycelium_ecs::World;
@@ -163,12 +164,14 @@ struct StaticItem {
     lineage: LineageId,
     visible: bool,
     scale_max: f32,
+    scale_y: f32,
     pos: WorldPos3d,
     col: Option<Collider3d>,
     col_pos: WorldPos3d,
     col_half: Vec3,
     mesh_visible: bool,
     mesh_half: Vec3,
+    placement: Option<AuditPlacement3d>,
 }
 
 impl WorldManager {
@@ -284,14 +287,21 @@ fn collect_static_items(world: &World, bounds: &AuditBounds, cs: f32) -> Vec<Sta
     let mut out = Vec::new();
     let entities = world.entities();
     for_each_flag::<WorldTransform3d>(world, EntityFlags::STATIC, |entity, mut wt| {
+        if entity.is_local() {
+            return false;
+        }
+        let slot = entities.get(entity).expect("live entity");
+        if slot.flags.contains(EntityFlags::LOCAL_ONLY) {
+            return false;
+        }
         wt.normalize(cs);
         let pos = WorldPos3d::new(wt.chunk, wt.local_position);
         let col = world.get_component::<Collider3d>(entity);
         let mesh = world.get_component::<Mesh3d>(entity);
+        let placement = world.get_component::<AuditPlacement3d>(entity);
         if !bounds.contains_pos(pos, cs) || (col.is_none() && mesh.is_none()) {
             return false;
         }
-        let slot = entities.get(entity).expect("live entity");
         let (half, rot) = (0.5 * wt.scale.abs(), Mat3::from_quat(wt.rotation));
         let mesh_half =
             rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z;
@@ -305,12 +315,14 @@ fn collect_static_items(world: &World, bounds: &AuditBounds, cs: f32) -> Vec<Sta
             lineage: slot.lineage,
             visible: slot.flags.contains(EntityFlags::VISIBLE),
             scale_max: wt.scale.abs().max_element(),
+            scale_y: wt.scale.y.abs(),
             pos,
             col,
             col_pos,
             col_half,
             mesh_visible: mesh.is_some_and(|m| m.visible),
             mesh_half,
+            placement,
         });
         false
     });
@@ -321,16 +333,27 @@ fn collect_static_items(world: &World, bounds: &AuditBounds, cs: f32) -> Vec<Sta
 fn check_floating_props(mgr: &WorldManager, items: &[StaticItem], out: &mut Vec<AuditFinding>) {
     let cs = mgr.chunk_size;
     for item in items {
+        if let Some(pl) = item.placement
+            && matches!(
+                PlacementMode3d::from_u32(pl.mode),
+                PlacementMode3d::Mounted | PlacementMode3d::Floating
+            )
+        {
+            continue;
+        }
         let has_col = item.col.is_some_and(|c| c.active);
         if !has_col && !(item.visible && item.mesh_visible) {
             continue;
         }
-        let (cpos, he) = if has_col {
-            (item.col_pos, item.col_half)
+        let (cpos, bottom_y) = if has_col {
+            (item.col_pos, item.col_pos.local.y - item.col_half.y)
+        } else if let Some(pl) = item.placement
+            && pl.use_local_min_y
+        {
+            (item.pos, item.pos.local.y + pl.local_min_y * item.scale_y)
         } else {
-            (item.pos, item.mesh_half)
+            (item.pos, item.pos.local.y - item.mesh_half.y)
         };
-        let bottom_y = cpos.local.y - he.y;
         let probe = WorldPos3d::from_chunk_and_local_normalized(
             cpos.chunk,
             Vec3::new(cpos.local.x, bottom_y, cpos.local.z),
@@ -389,7 +412,11 @@ fn check_pair_defects(items: &[StaticItem], cs: f32, out: &mut Vec<AuditFinding>
         let vis_a = a.visible && a.mesh_visible;
         for b in &items[(i + 1)..] {
             let mut pen = 0.0;
-            if let (Some(ca), Some(cb)) = (solid_a, b.col.filter(|c| c.active && !c.is_sensor)) {
+            let skip_pen = a.placement.is_some_and(|p| p.skip_penetration)
+                || b.placement.is_some_and(|p| p.skip_penetration);
+            if !skip_pen
+                && let (Some(ca), Some(cb)) = (solid_a, b.col.filter(|c| c.active && !c.is_sensor))
+            {
                 pen = collider_pen(a, ca, b, cb, cs);
                 if pen > PENETRATION_MIN_M {
                     let m = format!(

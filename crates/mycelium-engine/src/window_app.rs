@@ -1,5 +1,5 @@
 //! Portable interactive `ClientWindowApp` bridging `WindowRunner`, `InputMapper`,
-//! Director Mode, and fixed-step `EngineRuntime` across native and `wasm32` (`REN-13`, `ARCH-10`).
+//! Director Mode, and fixed-step `EngineRuntime` across native and `wasm32` (`REN-13`, `ARCH-10`, `DIR-1`..`DIR-7`).
 
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use mycelium_ecs::StepOutcome;
 #[cfg(feature = "dev")]
 use winit::event::MouseButton;
 use winit::event::{DeviceEvent, WindowEvent};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, PhysicalKey};
 
 #[cfg(feature = "dev")]
 use crate::control;
@@ -34,6 +34,18 @@ pub(crate) struct ClientWindowApp {
     director: Option<mycelium_director::DirectorController>,
     #[cfg(feature = "dev")]
     director_rmb_held: bool,
+    #[cfg(feature = "dev")]
+    ctrl_held: bool,
+    #[cfg(feature = "dev")]
+    lmb_down_pos: Option<glam::Vec2>,
+    #[cfg(feature = "dev")]
+    lmb_dragging_zone: bool,
+    #[cfg(feature = "dev")]
+    last_click_time: Option<web_time::Instant>,
+    #[cfg(feature = "dev")]
+    last_click_pos: glam::Vec2,
+    #[cfg(feature = "dev")]
+    synced_tuner_gen: u64,
     #[cfg(feature = "dev")]
     director_flycam_input: mycelium_director::FlycamInput,
     #[cfg(feature = "dev")]
@@ -63,6 +75,8 @@ impl ClientWindowApp {
         let input_mapper =
             mycelium_render::InputMapper::new(&runtime.manifest.actions, runtime.manifest.input);
         let loaded_input_gen = runtime.input_config_generation;
+        #[cfg(feature = "dev")]
+        let synced_tuner_gen = runtime.tuner_sync_generation;
         Self {
             runtime,
             input_mapper,
@@ -82,10 +96,340 @@ impl ClientWindowApp {
             #[cfg(feature = "dev")]
             director_rmb_held: false,
             #[cfg(feature = "dev")]
+            ctrl_held: false,
+            #[cfg(feature = "dev")]
+            lmb_down_pos: None,
+            #[cfg(feature = "dev")]
+            lmb_dragging_zone: false,
+            #[cfg(feature = "dev")]
+            last_click_time: None,
+            #[cfg(feature = "dev")]
+            last_click_pos: glam::Vec2::ZERO,
+            #[cfg(feature = "dev")]
+            synced_tuner_gen,
+            #[cfg(feature = "dev")]
             director_flycam_input: mycelium_director::FlycamInput::default(),
             #[cfg(feature = "dev")]
             ui_input_state: mycelium_director::sgl_2d::ui::UiInput::default(),
         }
+    }
+
+    #[cfg(feature = "dev")]
+    fn logical_viewport(&self, bridge: Option<&mycelium_render::RenderBridge>) -> glam::Vec2 {
+        bridge.map_or_else(
+            || self.runtime.world.viewport_size(),
+            |b| b.surface_logical_viewport().0,
+        )
+    }
+
+    #[cfg(feature = "dev")]
+    fn sync_and_broadcast_director_focus(&mut self) {
+        let Some(ref mut dir) = self.director else {
+            return;
+        };
+        let synced = dir
+            .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
+            .clone();
+        if synced != self.runtime.director_focus {
+            self.runtime.director_focus = synced.clone();
+            if let Some(ref client) = self.control {
+                client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
+            }
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    fn refresh_director_hover(&mut self, viewport: glam::Vec2) {
+        let Some(ref mut dir) = self.director else {
+            return;
+        };
+        if !dir.active || dir.ui.pointer_captured() {
+            return;
+        }
+        self.runtime
+            .world_manager
+            .physics
+            .sync_from_world(&self.runtime.world);
+        let mouse_pos = self.ui_input_state.mouse_pos;
+        #[cfg(feature = "render-3d")]
+        let gpu_hit = {
+            let cs = dir.chunk_size;
+            let eye = dir.flycam.world_pos();
+            let pose = mycelium_render::AgentCameraPose {
+                eye,
+                look_at: eye.add_offset(dir.flycam.forward() * 10.0, cs),
+                up: glam::Vec3::Y,
+                fov_y_degrees: dir.flycam.fov_y_degrees,
+                ..mycelium_render::AgentCameraPose::default()
+            };
+            let vw = viewport.x.max(1.0).round() as u32;
+            let vh = viewport.y.max(1.0).round() as u32;
+            let px = (mouse_pos.x.floor().max(0.0) as u32).min(vw.saturating_sub(1));
+            let py = (mouse_pos.y.floor().max(0.0) as u32).min(vh.saturating_sub(1));
+            mycelium_render::pick_pixel_with_world(
+                px,
+                py,
+                vw,
+                vh,
+                &pose,
+                &self.runtime.world_manager,
+                &self.runtime.world,
+            )
+            .map(|p| mycelium_director::GpuPickHit {
+                entity: p.entity,
+                position: p.world_pos,
+                normal: p.normal,
+                lineage: p.lineage,
+                material: p.material,
+            })
+        };
+        #[cfg(not(feature = "render-3d"))]
+        let gpu_hit: Option<mycelium_director::GpuPickHit> = None;
+
+        dir.deixis.update_hover_with_gpu_hit(
+            &dir.flycam,
+            mouse_pos,
+            viewport,
+            &self.runtime.world_manager,
+            500.0,
+            gpu_hit,
+        );
+    }
+
+    #[cfg(feature = "dev")]
+    fn cursor_world_pos_or_ray(
+        dir: &mycelium_director::DirectorController,
+        cursor_px: glam::Vec2,
+        viewport: glam::Vec2,
+        wm: &mycelium_world::WorldManager,
+        fallback_dist: f32,
+    ) -> mycelium_api::WorldPos3d {
+        use mycelium_api::SpatialQueryBackend as _;
+        let (origin, ray_dir) = dir.flycam.unproject_cursor_ray(cursor_px, viewport);
+        if let Some(hit) = wm.pick_ray3d(origin, ray_dir, 500.0, u32::MAX) {
+            origin.add_offset(ray_dir * hit.distance, dir.chunk_size)
+        } else {
+            origin.add_offset(ray_dir * fallback_dist, dir.chunk_size)
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    fn pointer_over_director_ui(
+        dir: &mycelium_director::DirectorController,
+        mouse_pos: glam::Vec2,
+        viewport: glam::Vec2,
+    ) -> bool {
+        if dir.ui.pointer_captured() {
+            return true;
+        }
+        let bar_max_x = 8.0 + (viewport.x - 16.0).max(240.0);
+        if mouse_pos.x >= 8.0 && mouse_pos.x <= bar_max_x && (8.0..=40.0).contains(&mouse_pos.y) {
+            return true;
+        }
+        let scrubber_y = (viewport.y - 54.0).max(56.0);
+        if mouse_pos.x >= 8.0
+            && mouse_pos.x <= bar_max_x
+            && mouse_pos.y >= scrubber_y
+            && mouse_pos.y <= scrubber_y + 46.0
+        {
+            return true;
+        }
+        if let Some(pip) = dir.agent_pip_rect
+            && mouse_pos.x >= pip.min.x
+            && mouse_pos.x <= pip.max.x
+            && mouse_pos.y >= pip.min.y
+            && mouse_pos.y <= pip.max.y
+        {
+            return true;
+        }
+        if dir.tuner.open {
+            let w = 300.0_f32.min((viewport.x - 16.0).max(160.0));
+            let pip_clear = if dir.show_agent_pip {
+                mycelium_director::AGENT_PIP_HEIGHT + 18.0
+            } else {
+                0.0
+            };
+            let top = 48.0;
+            let h = (scrubber_y - pip_clear - top - 8.0).max(120.0);
+            let min_x = (viewport.x - w - 8.0).max(8.0);
+            if mouse_pos.x >= min_x
+                && mouse_pos.x <= min_x + w
+                && mouse_pos.y >= top
+                && mouse_pos.y <= top + h
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "dev")]
+    fn teleport_local_avatar(&mut self, mut target: mycelium_api::WorldPos3d) {
+        use mycelium_api::{Camera3d, Component, Mover3d, WorldHost, WorldTransform3d};
+
+        let cs = self.runtime.world_manager.chunk_size;
+        target.normalize(cs);
+
+        let avatar = self
+            .runtime
+            .net_client
+            .as_ref()
+            .and_then(mycelium_sim::NetClient::avatar_entity)
+            .filter(|&e| self.runtime.world.entities().is_alive(e))
+            .or_else(|| crate::tools_qa::find_default_mover_actor(&self.runtime.world))
+            .or_else(|| {
+                let mut best: Option<(i32, mycelium_schema::EntityId)> = None;
+                if let (Some(wt_id), Some(cam_id)) = (
+                    self.runtime
+                        .world
+                        .components()
+                        .id_by_slug(WorldTransform3d::SCHEMA.slug),
+                    self.runtime
+                        .world
+                        .components()
+                        .id_by_slug(Camera3d::SCHEMA.slug),
+                ) {
+                    self.runtime.world.for_each_read_pages(
+                        &[wt_id, cam_id],
+                        &[],
+                        &mut |ids, cols| {
+                            let cam_col = cols[1];
+                            let cam_sz = core::mem::size_of::<Camera3d>();
+                            for (i, &eid) in ids.iter().enumerate() {
+                                let cam = Camera3d::read_component_bytes(
+                                    &cam_col[i * cam_sz..(i + 1) * cam_sz],
+                                );
+                                if cam.active && best.is_none_or(|(p, _)| cam.priority > p) {
+                                    best = Some((cam.priority, eid));
+                                }
+                            }
+                        },
+                    );
+                }
+                best.map(|(_, eid)| eid)
+            });
+
+        let Some(eid) = avatar else {
+            return;
+        };
+        if let Some(mut wt) = self.runtime.world.get_component::<WorldTransform3d>(eid) {
+            wt.chunk = target.chunk;
+            wt.local_position = target.local;
+            let _ = self.runtime.world.insert_component(eid, wt);
+        }
+        if let Some(mut mv) = self.runtime.world.get_component::<Mover3d>(eid) {
+            mv.velocity = glam::Vec3::ZERO;
+            let _ = self.runtime.world.insert_component(eid, mv);
+        }
+        self.runtime
+            .world_manager
+            .physics
+            .sync_from_world(&self.runtime.world);
+        self.runtime
+            .world_manager
+            .hierarchy
+            .update(&self.runtime.world, cs);
+    }
+
+    fn handle_key_code(
+        &mut self,
+        #[cfg_attr(not(feature = "dev"), allow(unused_variables))] bridge: Option<
+            &mut mycelium_render::RenderBridge,
+        >,
+        code: KeyCode,
+        pressed: bool,
+        #[cfg_attr(not(feature = "dev"), allow(unused_variables))] text: Option<&str>,
+        repeat: bool,
+    ) {
+        #[cfg(feature = "dev")]
+        match code {
+            KeyCode::ControlLeft
+            | KeyCode::ControlRight
+            | KeyCode::SuperLeft
+            | KeyCode::SuperRight => {
+                self.ctrl_held = pressed;
+            }
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => {
+                self.ui_input_state.shift = pressed;
+            }
+            _ => {}
+        }
+
+        #[cfg(feature = "dev")]
+        if let Some(ref mut dir) = self.director {
+            let was_active = dir.active;
+            let was_paused = self.runtime.paused;
+            if !repeat && dir.handle_winit_key(code, pressed) {
+                if !was_active && dir.active {
+                    // Snap the detached flycam onto the live gameplay Camera3d so opening
+                    // Director Mode never jumps to ChunkCoord::ZERO or unloads floor chunks.
+                    if let Some((chunk, local_pos, rot, fov)) =
+                        self.runtime.primary_gameplay_camera_pose()
+                    {
+                        let forward = (rot * glam::Vec3::NEG_Z)
+                            .try_normalize()
+                            .unwrap_or(glam::Vec3::NEG_Z);
+                        dir.flycam.chunk = chunk;
+                        dir.flycam.local_pos = local_pos;
+                        dir.flycam.yaw_rad = (-forward.x).atan2(-forward.z);
+                        dir.flycam.pitch_rad = forward.y.clamp(-0.999, 0.999).asin();
+                        if fov.is_finite() && fov >= 10.0 {
+                            dir.flycam.fov_y_degrees = fov;
+                        }
+                    }
+                    self.input_mapper.clear_transient_inputs();
+                    let pid = self.runtime.local_player_id();
+                    self.input_mapper.clear_all_actions(|action, held, val| {
+                        self.runtime.set_player_action(pid, action, held, val);
+                    });
+                    #[cfg(feature = "render-3d")]
+                    if let Some(b) = bridge {
+                        b.extractor.mark_camera_cut();
+                    }
+                } else if was_active && !dir.active {
+                    self.director_rmb_held = false;
+                    self.lmb_down_pos = None;
+                    self.lmb_dragging_zone = false;
+                    dir.deixis.cancel_zone_drag();
+                    self.director_flycam_input = mycelium_director::FlycamInput::default();
+                    self.ui_input_state.mouse_down = false;
+                    self.ui_input_state.mouse_pressed = false;
+                    self.ui_input_state.mouse_released = false;
+                    self.input_mapper.force_resync();
+                    #[cfg(feature = "render-3d")]
+                    if let Some(b) = bridge {
+                        b.clear_director_outline();
+                        b.extractor.mark_camera_cut();
+                    }
+                }
+                self.runtime.paused = dir.paused;
+                if was_paused && !self.runtime.paused {
+                    self.input_mapper.force_resync();
+                }
+                let synced = dir
+                    .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
+                    .clone();
+                self.runtime.director_focus = synced.clone();
+                if let Some(ref client) = self.control {
+                    client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
+                }
+                return;
+            }
+            if dir.active {
+                if pressed {
+                    push_director_ui_key(&mut self.ui_input_state, code, text, repeat);
+                }
+                if !pressed || !dir.ui.keyboard_captured() {
+                    update_director_flycam_key(&mut self.director_flycam_input, code, pressed);
+                }
+                return;
+            }
+        }
+
+        if pressed && repeat {
+            return;
+        }
+        self.input_mapper.handle_key(code, pressed);
     }
 }
 
@@ -119,15 +463,15 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             let mut dir = mycelium_director::DirectorController::new(&mut bridge.assets_2d);
             dir.chunk_size = self.runtime.world_manager.chunk_size;
             dir.project_root = Some(self.runtime.project_root.clone());
+            dir.tuner = self.runtime.tuner_drawer.clone();
+            self.synced_tuner_gen = self.runtime.tuner_sync_generation;
             self.director = Some(dir);
         }
     }
 
     fn on_window_event(
         &mut self,
-        #[cfg_attr(not(feature = "dev"), allow(unused_mut))] mut bridge: Option<
-            &mut mycelium_render::RenderBridge,
-        >,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
         event: &WindowEvent,
     ) {
         if let WindowEvent::Focused(false) = event {
@@ -135,9 +479,13 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             #[cfg(feature = "dev")]
             {
                 self.director_rmb_held = false;
+                self.ctrl_held = false;
+                self.lmb_down_pos = None;
+                self.lmb_dragging_zone = false;
                 self.director_flycam_input = mycelium_director::FlycamInput::default();
                 self.ui_input_state = mycelium_director::sgl_2d::ui::UiInput::default();
                 if let Some(ref mut dir) = self.director {
+                    dir.deixis.cancel_zone_drag();
                     dir.ui.cancel_interactions();
                 }
             }
@@ -154,145 +502,222 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             #[cfg(feature = "dev")]
             {
                 self.ui_input_state.mouse_pos = logical;
+                let viewport = self.logical_viewport(bridge.as_deref());
+                if self.is_director_active() {
+                    let ui_captured = self
+                        .director
+                        .as_ref()
+                        .is_some_and(|d| d.ui.pointer_captured());
+                    if ui_captured {
+                        if self.lmb_dragging_zone
+                            && let Some(ref mut dir) = self.director
+                        {
+                            dir.deixis.cancel_zone_drag();
+                        }
+                        self.lmb_down_pos = None;
+                        self.lmb_dragging_zone = false;
+                    } else {
+                        self.refresh_director_hover(viewport);
+                        if let Some(down_pos) = self.lmb_down_pos
+                            && (logical - down_pos).length() >= 6.0
+                            && let Some(ref mut dir) = self.director
+                        {
+                            if !self.lmb_dragging_zone {
+                                let anchor = Self::cursor_world_pos_or_ray(
+                                    dir,
+                                    down_pos,
+                                    viewport,
+                                    &self.runtime.world_manager,
+                                    10.0,
+                                );
+                                dir.deixis.begin_zone_drag(anchor);
+                                self.lmb_dragging_zone = true;
+                            }
+                            let curr = dir.deixis.hovered.as_ref().map_or_else(
+                                || {
+                                    Self::cursor_world_pos_or_ray(
+                                        dir,
+                                        logical,
+                                        viewport,
+                                        &self.runtime.world_manager,
+                                        10.0,
+                                    )
+                                },
+                                |h| h.position,
+                            );
+                            dir.deixis.update_zone_drag(curr);
+                        }
+                    }
+                }
             }
+            return;
         }
+
         #[cfg(feature = "dev")]
         if let WindowEvent::ModifiersChanged(mods) = event {
             self.ui_input_state.shift = mods.state().shift_key();
+            self.ctrl_held = mods.state().control_key() || mods.state().super_key();
+            return;
+        }
+
+        if let WindowEvent::KeyboardInput { event: key_ev, .. } = event {
+            if let PhysicalKey::Code(code) = key_ev.physical_key {
+                self.handle_key_code(
+                    bridge,
+                    code,
+                    key_ev.state.is_pressed(),
+                    key_ev.text.as_deref(),
+                    key_ev.repeat,
+                );
+            }
+            return;
         }
 
         #[cfg(feature = "dev")]
-        if let Some(ref mut dir) = self.director {
-            if let WindowEvent::KeyboardInput { event: key_ev, .. } = event
-                && let PhysicalKey::Code(code) = key_ev.physical_key
-            {
-                let was_active = dir.active;
-                let was_paused = self.runtime.paused;
-                if !key_ev.repeat && dir.handle_winit_key(code, key_ev.state.is_pressed()) {
-                    if !was_active && dir.active {
-                        // Snap the detached flycam onto the live gameplay Camera3d so opening
-                        // Director Mode never jumps to ChunkCoord::ZERO or unloads floor chunks.
-                        if let Some((chunk, local_pos, rot, fov)) =
-                            self.runtime.primary_gameplay_camera_pose()
-                        {
-                            let forward = (rot * glam::Vec3::NEG_Z)
-                                .try_normalize()
-                                .unwrap_or(glam::Vec3::NEG_Z);
-                            dir.flycam.chunk = chunk;
-                            dir.flycam.local_pos = local_pos;
-                            dir.flycam.yaw_rad = (-forward.x).atan2(-forward.z);
-                            dir.flycam.pitch_rad = forward.y.clamp(-0.999, 0.999).asin();
-                            if fov.is_finite() && fov >= 10.0 {
-                                dir.flycam.fov_y_degrees = fov;
-                            }
-                        }
-                        self.input_mapper.clear_transient_inputs();
-                        let pid = self.runtime.local_player_id();
-                        self.input_mapper.clear_all_actions(|action, held, val| {
-                            self.runtime.set_player_action(pid, action, held, val);
-                        });
-                        #[cfg(feature = "render-3d")]
-                        if let Some(b) = bridge.as_deref_mut() {
-                            b.extractor.mark_camera_cut();
-                        }
-                    } else if was_active && !dir.active {
-                        self.director_rmb_held = false;
-                        self.director_flycam_input = mycelium_director::FlycamInput::default();
-                        self.ui_input_state.mouse_down = false;
-                        self.ui_input_state.mouse_pressed = false;
-                        self.ui_input_state.mouse_released = false;
-                        self.input_mapper.force_resync();
-                        #[cfg(feature = "render-3d")]
-                        if let Some(b) = bridge.as_deref_mut() {
-                            b.extractor.mark_camera_cut();
-                        }
-                    }
-                    self.runtime.paused = dir.paused;
-                    if was_paused && !self.runtime.paused {
-                        self.input_mapper.force_resync();
-                    }
-                    let synced = dir
-                        .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
-                        .clone();
-                    self.runtime.director_focus = synced.clone();
-                    if let Some(ref client) = self.control {
-                        client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
-                    }
-                    return;
-                }
-                if dir.active {
-                    let pressed = key_ev.state.is_pressed();
-                    if pressed {
-                        push_director_ui_key(
-                            &mut self.ui_input_state,
-                            code,
-                            key_ev.text.as_deref(),
-                            key_ev.repeat,
-                        );
-                    }
-                    if !pressed || !dir.ui.keyboard_captured() {
-                        update_director_flycam_key(&mut self.director_flycam_input, code, pressed);
-                    }
-                    return;
-                }
-            }
-            if dir.active {
-                match event {
-                    WindowEvent::MouseInput {
-                        state,
-                        button: MouseButton::Left,
-                        ..
-                    } => {
-                        if state.is_pressed() {
-                            self.ui_input_state.mouse_pressed = true;
-                            self.ui_input_state.mouse_down = true;
+        if self.is_director_active() {
+            match event {
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let viewport = self.logical_viewport(bridge.as_deref());
+                    let mouse_pos = self.ui_input_state.mouse_pos;
+                    let ui_captured = self
+                        .director
+                        .as_ref()
+                        .is_some_and(|d| Self::pointer_over_director_ui(d, mouse_pos, viewport));
+
+                    if state.is_pressed() {
+                        self.ui_input_state.mouse_pressed = true;
+                        self.ui_input_state.mouse_down = true;
+                        if ui_captured {
+                            self.lmb_down_pos = None;
+                            self.lmb_dragging_zone = false;
                         } else {
-                            self.ui_input_state.mouse_released = true;
-                            self.ui_input_state.mouse_down = false;
+                            self.refresh_director_hover(viewport);
+                            self.lmb_down_pos = Some(mouse_pos);
+                            self.lmb_dragging_zone = false;
+                        }
+                    } else {
+                        self.ui_input_state.mouse_released = true;
+                        self.ui_input_state.mouse_down = false;
+                        if ui_captured {
+                            self.lmb_down_pos = None;
+                            self.lmb_dragging_zone = false;
+                            if let Some(ref mut dir) = self.director {
+                                dir.deixis.cancel_zone_drag();
+                            }
+                        } else if self.lmb_down_pos.take().is_some() {
+                            self.refresh_director_hover(viewport);
+                            if self.lmb_dragging_zone {
+                                self.lmb_dragging_zone = false;
+                                if let Some(ref mut dir) = self.director {
+                                    let _ = dir
+                                        .deixis
+                                        .finish_zone_drag(dir.deixis.zone_shape_cylinder, dir.chunk_size);
+                                }
+                            } else if self.ctrl_held {
+                                self.runtime
+                                    .world_manager
+                                    .physics
+                                    .sync_from_world(&self.runtime.world);
+                                let target_opt = self.director.as_ref().and_then(|dir| {
+                                    dir.flycam.ctrl_click_teleport_target(
+                                        mouse_pos,
+                                        viewport,
+                                        &self.runtime.world_manager,
+                                        500.0,
+                                    )
+                                });
+                                if let Some(target) = target_opt {
+                                    self.teleport_local_avatar(target);
+                                }
+                            } else {
+                                let now = web_time::Instant::now();
+                                let is_double_click = self.last_click_time.is_some_and(|prev| {
+                                    now.saturating_duration_since(prev)
+                                        <= Duration::from_millis(320)
+                                        && (mouse_pos - self.last_click_pos).length() <= 8.0
+                                });
+                                if is_double_click {
+                                    self.last_click_time = None;
+                                    if let Some(ref mut dir) = self.director
+                                        && let Some(hit) = dir.deixis.hovered.clone()
+                                    {
+                                        dir.flycam.begin_glide_to(
+                                            hit.position,
+                                            (hit.distance * 0.35).clamp(1.5, 12.0),
+                                        );
+                                    }
+                                } else {
+                                    self.last_click_time = Some(now);
+                                    self.last_click_pos = mouse_pos;
+                                    let maybe_hit = self.director.as_ref().and_then(|d| {
+                                        d.deixis
+                                            .hovered
+                                            .clone()
+                                            .map(|h| (h, d.deixis.next_default_thumbnail_path()))
+                                    });
+                                    if let Some((hit, rel_thumb)) = maybe_hit {
+                                        let thumb_path = self.runtime.capture_pin_thumbnail(
+                                            bridge,
+                                            &rel_thumb,
+                                            hit.position,
+                                        );
+                                        if let Some(ref mut dir) = self.director {
+                                            let cs = dir.chunk_size;
+                                            let wm = &self.runtime.world_manager;
+                                            let _ = dir.deixis.place_pin(
+                                                &hit,
+                                                wm,
+                                                &|lin| self.runtime.resolve_lineage_info(lin),
+                                                thumb_path,
+                                            );
+                                            if let Some(last_pin) = dir.deixis.pins.last_mut() {
+                                                self.runtime.enrich_spatial_pin(last_pin, cs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.sync_and_broadcast_director_focus();
                         }
                     }
-                    WindowEvent::MouseInput {
-                        state,
-                        button: MouseButton::Right,
-                        ..
-                    } => {
-                        self.director_rmb_held = state.is_pressed();
-                    }
-                    WindowEvent::MouseWheel { delta, .. } => {
-                        let (dx, dy) = match delta {
-                            winit::event::MouseScrollDelta::LineDelta(x, y) => (*x, *y),
-                            winit::event::MouseScrollDelta::PixelDelta(p) => {
-                                ((p.x as f32) / 32.0, (p.y as f32) / 32.0)
-                            }
-                        };
-                        if dx.is_finite() && dy.is_finite() {
-                            self.ui_input_state.scroll += glam::Vec2::new(dx, dy);
-                            if !dir.ui.pointer_captured() {
-                                self.director_flycam_input.scroll_steps += dy;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-                return;
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    self.director_rmb_held = state.is_pressed();
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (dx, dy) = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(x, y) => (*x, *y),
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            ((p.x as f32) / 32.0, (p.y as f32) / 32.0)
+                        }
+                    };
+                    if dx.is_finite() && dy.is_finite() {
+                        self.ui_input_state.scroll += glam::Vec2::new(dx, dy);
+                        let ui_captured = self
+                            .director
+                            .as_ref()
+                            .is_some_and(|d| d.ui.pointer_captured());
+                        if !ui_captured {
+                            self.director_flycam_input.scroll_steps += dy;
+                        }
+                    }
+                }
+                _ => {}
             }
+            return;
         }
 
-        match event {
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    if key_ev.state.is_pressed() && key_ev.repeat {
-                        return;
-                    }
-                    self.input_mapper
-                        .handle_key(code, key_ev.state.is_pressed());
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                self.input_mapper
-                    .handle_mouse_button(*button, state.is_pressed());
-            }
-            _ => {}
+        if let WindowEvent::MouseInput { state, button, .. } = event {
+            self.input_mapper
+                .handle_mouse_button(*button, state.is_pressed());
         }
     }
 
@@ -330,9 +755,8 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
     }
 
     fn on_frame(&mut self, bridge: &mut mycelium_render::RenderBridge, dt_seconds: f32) -> bool {
-        self.runtime
-            .world
-            .set_viewport_size(bridge.surface_logical_viewport().0);
+        let viewport = bridge.surface_logical_viewport().0;
+        self.runtime.world.set_viewport_size(viewport);
         if dt_seconds.is_finite() && dt_seconds > 1e-4 {
             let sample_ms = (dt_seconds * 1000.0).clamp(0.1, 250.0);
             let prev = self.runtime.world.frame_time_ms();
@@ -342,7 +766,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
 
         #[cfg(feature = "dev")]
         if let Some(ref client) = self.control {
-            match self.runtime.poll_control(client) {
+            match self.runtime.poll_control_with_bridge(client, Some(bridge)) {
                 control::ControlDirective::Continue => {}
                 control::ControlDirective::Restart | control::ControlDirective::Shutdown => {
                     return false;
@@ -409,7 +833,12 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         self.input_mapper
             .poll_gamepads(!director_active && !self.runtime.paused);
 
-        let elapsed = Duration::from_secs_f32(dt_seconds.max(0.0));
+        let scale = if self.runtime.time_scale.is_finite() {
+            self.runtime.time_scale.clamp(0.05, 20.0)
+        } else {
+            1.0
+        };
+        let elapsed = Duration::from_secs_f32(dt_seconds.max(0.0) * scale);
         self.runtime.sim.clock.begin_frame(elapsed);
         while self.runtime.sim.clock.step() {
             if !self.runtime.paused {
@@ -459,90 +888,147 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         self.runtime.sync_dirty_assets_to_bridge(bridge);
 
         #[cfg(feature = "dev")]
-        if let Some(ref mut dir) = self.director {
-            let mut ui_input = std::mem::take(&mut self.ui_input_state);
-            self.ui_input_state.mouse_pos = ui_input.mouse_pos;
-            self.ui_input_state.mouse_down = ui_input.mouse_down;
-            self.ui_input_state.shift = ui_input.shift;
-            ui_input.dt = dt_seconds.max(0.0);
+        {
+            if director_active {
+                self.refresh_director_hover(viewport);
+            }
 
-            let compile_errors = {
+            if let Some(ref mut dir) = self.director {
+                if self.runtime.tuner_sync_generation != self.synced_tuner_gen {
+                    dir.tuner = self.runtime.tuner_drawer.clone();
+                    self.synced_tuner_gen = self.runtime.tuner_sync_generation;
+                }
+
+                if self.runtime.agent_view_updated {
+                    self.runtime.agent_view_updated = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let agent_rgba = bridge.last_agent_rgba.clone().or_else(|| {
+                        self.runtime
+                            .headless_render
+                            .as_ref()
+                            .and_then(|hb| hb.last_agent_rgba.clone())
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    let agent_rgba = bridge.last_agent_rgba.clone();
+
+                    if let Some((w, h, rgba)) = agent_rgba {
+                        dir.agent_pip_texture =
+                            bridge.update_agent_pip_texture(&rgba, w, h, dir.agent_pip_texture);
+                        if dir.agent_pip_texture.is_some() {
+                            dir.show_agent_pip = true;
+                        }
+                    }
+                }
+
                 #[cfg(feature = "render-3d")]
-                {
-                    bridge.precompiler.progress().errors.len()
-                }
-                #[cfg(not(feature = "render-3d"))]
-                {
-                    0
-                }
-            };
-            let status = mycelium_director::StatusBarFlags {
-                paused: self.runtime.paused,
-                rewound: dir.rewind.scrubbed_tick.is_some(),
-                input_locked: false,
-                compile_errors,
-            };
-            let was_paused = self.runtime.paused;
-            let cs = self.runtime.world_manager.chunk_size;
-            let world = &mut self.runtime.world;
-            let rewind = &self.runtime.rewind;
-            let sim = &mut self.runtime.sim;
-            let wm = &mut self.runtime.world_manager;
-            let mut reconstructed = false;
-            bridge.prepare_director_overlay(|text, list, white, viewport| {
-                reconstructed = dir.build_hud_with_step(
-                    text,
-                    list,
-                    white,
-                    &ui_input,
-                    viewport,
-                    status,
-                    world,
-                    rewind,
-                    |w| {
-                        wm.physics.sync_from_world(w);
-                        wm.nav.sync_dynamic_blockers(w);
-                        wm.hierarchy.update(w, cs);
-                        let _ = sim.step_tick(w, wm, wm, false);
-                    },
-                );
-            });
-            if reconstructed {
-                wm.physics.sync_from_world(world);
-                wm.nav.sync_dynamic_blockers(world);
-                wm.hierarchy.update(world, cs);
-                self.input_mapper.force_resync();
-                #[cfg(feature = "render-3d")]
-                bridge.extractor.mark_camera_cut();
-            }
-            self.runtime.paused = dir.paused;
-            if was_paused && !self.runtime.paused {
-                self.input_mapper.force_resync();
-            }
-            let synced = dir
-                .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
-                .clone();
-            if synced != self.runtime.director_focus {
-                self.runtime.director_focus = synced.clone();
-                if let Some(ref client) = self.control {
-                    client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
-                }
-            }
-            #[cfg(feature = "render-3d")]
-            {
-                bridge.director_camera_override = if dir.active {
-                    let eye = dir.flycam.world_pos();
-                    let look_at = eye.add_offset(dir.flycam.forward() * 10.0, dir.chunk_size);
-                    Some(mycelium_render::AgentCameraPose {
-                        eye,
-                        look_at,
-                        up: glam::Vec3::Y,
-                        fov_y_degrees: dir.flycam.fov_y_degrees,
-                        ..mycelium_render::AgentCameraPose::default()
-                    })
+                if dir.active {
+                    let outline = if let Some(sel) = dir.deixis.selected_entity {
+                        Some((
+                            sel,
+                            mycelium_director::SELECTION_OUTLINE_VISIBLE_COLOR,
+                            mycelium_director::SELECTION_OUTLINE_HIDDEN_COLOR,
+                            2.5,
+                        ))
+                    } else {
+                        dir.deixis.hovered.as_ref().and_then(|h| h.entity).map(|hov| {
+                            (
+                                hov,
+                                [0.45, 0.78, 1.0, 0.95],
+                                [0.45, 0.78, 1.0, 0.25],
+                                1.5,
+                            )
+                        })
+                    };
+                    bridge.set_director_outline(outline);
                 } else {
-                    None
+                    bridge.clear_director_outline();
+                }
+
+                let mut ui_input = std::mem::take(&mut self.ui_input_state);
+                self.ui_input_state.mouse_pos = ui_input.mouse_pos;
+                self.ui_input_state.mouse_down = ui_input.mouse_down;
+                self.ui_input_state.shift = ui_input.shift;
+                ui_input.dt = dt_seconds.max(0.0);
+
+                let compile_errors = {
+                    #[cfg(feature = "render-3d")]
+                    {
+                        bridge.precompiler.progress().errors.len()
+                    }
+                    #[cfg(not(feature = "render-3d"))]
+                    {
+                        0
+                    }
                 };
+                let status = mycelium_director::StatusBarFlags {
+                    paused: self.runtime.paused,
+                    rewound: dir.rewind.scrubbed_tick.is_some(),
+                    input_locked: self.runtime.agent_input_locked,
+                    compile_errors: compile_errors + self.runtime.host_compile_errors,
+                };
+                let was_paused = self.runtime.paused;
+                let cs = self.runtime.world_manager.chunk_size;
+                let world = &mut self.runtime.world;
+                let rewind = &self.runtime.rewind;
+                let sim = &mut self.runtime.sim;
+                let wm = &mut self.runtime.world_manager;
+                let mut reconstructed = false;
+                bridge.prepare_director_overlay(|text, list, white, vp| {
+                    reconstructed = dir.build_hud_with_step(
+                        text,
+                        list,
+                        white,
+                        &ui_input,
+                        vp,
+                        status,
+                        world,
+                        rewind,
+                        |w| {
+                            wm.physics.sync_from_world(w);
+                            wm.nav.sync_dynamic_blockers(w);
+                            wm.hierarchy.update(w, cs);
+                            let _ = sim.step_tick(w, wm, wm, false);
+                        },
+                    );
+                });
+                self.runtime.tuner_drawer = dir.tuner.clone();
+                if reconstructed {
+                    wm.physics.sync_from_world(world);
+                    wm.nav.sync_dynamic_blockers(world);
+                    wm.hierarchy.update(world, cs);
+                    self.input_mapper.force_resync();
+                    #[cfg(feature = "render-3d")]
+                    bridge.extractor.mark_camera_cut();
+                }
+                self.runtime.paused = dir.paused;
+                if was_paused && !self.runtime.paused {
+                    self.input_mapper.force_resync();
+                }
+                let synced = dir
+                    .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
+                    .clone();
+                if synced != self.runtime.director_focus {
+                    self.runtime.director_focus = synced.clone();
+                    if let Some(ref client) = self.control {
+                        client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
+                    }
+                }
+                #[cfg(feature = "render-3d")]
+                {
+                    bridge.director_camera_override = if dir.active {
+                        let eye = dir.flycam.world_pos();
+                        let look_at = eye.add_offset(dir.flycam.forward() * 10.0, dir.chunk_size);
+                        Some(mycelium_render::AgentCameraPose {
+                            eye,
+                            look_at,
+                            up: glam::Vec3::Y,
+                            fov_y_degrees: dir.flycam.fov_y_degrees,
+                            ..mycelium_render::AgentCameraPose::default()
+                        })
+                    } else {
+                        None
+                    };
+                }
             }
         }
 
@@ -561,6 +1047,146 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
     }
 }
 
+/// Headless / synthetic-event verification harness driving [`ClientWindowApp`]'s exact
+/// [`mycelium_render::FrameCallback`] loop (`DIR-1`..`DIR-7`).
+#[cfg(feature = "dev")]
+pub struct DirectorWindowHarness {
+    app: ClientWindowApp,
+}
+
+#[cfg(feature = "dev")]
+impl DirectorWindowHarness {
+    #[must_use]
+    pub fn new(runtime: EngineRuntime) -> Self {
+        Self {
+            app: ClientWindowApp::new(runtime, None),
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_control(
+        runtime: EngineRuntime,
+        control: Option<control::ControlClient>,
+    ) -> Self {
+        Self {
+            app: ClientWindowApp::new(runtime, control),
+        }
+    }
+
+    pub fn init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
+        mycelium_render::FrameCallback::on_init(&mut self.app, bridge);
+    }
+
+    pub fn window_event(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        event: &WindowEvent,
+    ) {
+        mycelium_render::FrameCallback::on_window_event(&mut self.app, bridge, event);
+    }
+
+    pub fn device_event(&mut self, event: &DeviceEvent, pointer_locked: bool) {
+        mycelium_render::FrameCallback::on_device_event(&mut self.app, event, pointer_locked);
+    }
+
+    pub fn key_event(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        code: KeyCode,
+        pressed: bool,
+    ) {
+        self.app.handle_key_code(bridge, code, pressed, None, false);
+    }
+
+    pub fn key_event_with_text(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        code: KeyCode,
+        pressed: bool,
+        text: Option<&str>,
+        repeat: bool,
+    ) {
+        self.app
+            .handle_key_code(bridge, code, pressed, text, repeat);
+    }
+
+    pub fn cursor_moved(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        x: f64,
+        y: f64,
+    ) {
+        let ev = WindowEvent::CursorMoved {
+            device_id: winit::event::DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(x, y),
+        };
+        self.window_event(bridge, &ev);
+    }
+
+    pub fn mouse_input(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        button: MouseButton,
+        pressed: bool,
+    ) {
+        let state = if pressed {
+            winit::event::ElementState::Pressed
+        } else {
+            winit::event::ElementState::Released
+        };
+        let ev = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state,
+            button,
+        };
+        self.window_event(bridge, &ev);
+    }
+
+    pub fn modifiers_changed(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        shift: bool,
+        ctrl: bool,
+    ) {
+        let mut state = winit::keyboard::ModifiersState::empty();
+        if shift {
+            state |= winit::keyboard::ModifiersState::SHIFT;
+        }
+        if ctrl {
+            state |= winit::keyboard::ModifiersState::CONTROL;
+        }
+        let ev = WindowEvent::ModifiersChanged(winit::event::Modifiers::from(state));
+        self.window_event(bridge, &ev);
+    }
+
+    pub fn frame(&mut self, bridge: &mut mycelium_render::RenderBridge, dt_seconds: f32) -> bool {
+        mycelium_render::FrameCallback::on_frame(&mut self.app, bridge, dt_seconds)
+    }
+
+    #[must_use]
+    pub fn is_director_active(&self) -> bool {
+        mycelium_render::FrameCallback::is_director_active(&self.app)
+    }
+
+    #[must_use]
+    pub const fn runtime(&self) -> &EngineRuntime {
+        &self.app.runtime
+    }
+
+    pub const fn runtime_mut(&mut self) -> &mut EngineRuntime {
+        &mut self.app.runtime
+    }
+
+    #[must_use]
+    pub const fn director(&self) -> Option<&mycelium_director::DirectorController> {
+        self.app.director.as_ref()
+    }
+
+    pub const fn director_mut(&mut self) -> Option<&mut mycelium_director::DirectorController> {
+        self.app.director.as_mut()
+    }
+}
+
 #[cfg(feature = "dev")]
 fn push_director_ui_key(
     ui: &mut mycelium_director::sgl_2d::ui::UiInput,
@@ -569,7 +1195,6 @@ fn push_director_ui_key(
     repeat: bool,
 ) {
     use mycelium_director::sgl_2d::ui::UiKey;
-    use winit::keyboard::KeyCode;
 
     match code {
         KeyCode::Backspace => ui.backspace = true,
@@ -606,7 +1231,6 @@ fn update_director_flycam_key(
     code: winit::keyboard::KeyCode,
     pressed: bool,
 ) {
-    use winit::keyboard::KeyCode;
     match code {
         KeyCode::KeyW | KeyCode::ArrowUp => input.forward = pressed,
         KeyCode::KeyS | KeyCode::ArrowDown => input.back = pressed,

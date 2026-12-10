@@ -14,7 +14,7 @@ mod tuner_source;
 
 pub use deixis::{
     DeixisState, GpuPickHit, HoverTarget, PIN_NAV_SEARCH_RADIUS, SELECTION_OUTLINE_HIDDEN_COLOR,
-    SELECTION_OUTLINE_VISIBLE_COLOR, ZoneDrag,
+    SELECTION_OUTLINE_VISIBLE_COLOR, ZoneDrag, compute_global_pos,
 };
 pub use flycam::{
     DirectorFlycam, FLYCAM_DEFAULT_SHIFT_BOOST, FLYCAM_DEFAULT_SPEED, FLYCAM_GLIDE_DURATION,

@@ -6,7 +6,18 @@ use std::process::{Command, Stdio};
 use mycelium_dev::{AssetCompiler, AssetIngestSummary, validate_wgsl_shaders_dir};
 use mycelium_protocol::{EngineConfig, ReplayTape, Severity};
 
-const FORBIDDEN_LOGIC_CRATES: &[&str] = &["wgpu", "sgl-3d", "sgl-2d", "winit", "rodio", "tokio"];
+const FORBIDDEN_LOGIC_CRATES: &[&str] = &[
+    "wgpu",
+    "naga",
+    "sgl-3d",
+    "sgl-post-fx",
+    "sgl-2d",
+    "winit",
+    "rodio",
+    "symphonia",
+    "rmcp",
+    "tokio",
+];
 pub const ENV_AUDIT_REGION: &str = "MYCELIUM_AUDIT_REGION";
 pub const ENV_AUDIT_CHUNKS: &str = "MYCELIUM_AUDIT_CHUNKS";
 
@@ -123,15 +134,41 @@ pub fn find_forbidden_crate_in_tree(tree_output: &str) -> Option<&'static str> {
     None
 }
 
-/// Run `myce test [filter]`.
+/// Run `myce test [filter]`: workspace Rust unit/probe tests + headless `tapes/*.tape.ron` digest replays (`PROJ-2`, `AGT-12`).
 pub fn run_test(project_root: &Path, filter: Option<&str>) -> Result<(), String> {
+    validate_ron_dir(&project_root.join("tapes"), true)?;
     let cargo = cargo_bin();
-    let mut cmd = Command::new(cargo);
+    let mut cmd = Command::new(&cargo);
     cmd.current_dir(project_root).args(["test", "--workspace"]);
     if let Some(f) = filter {
         cmd.args(["--", f]);
     }
-    run_status(&mut cmd, "cargo test --workspace")
+    run_status(&mut cmd, "cargo test --workspace")?;
+
+    let tapes_dir = project_root.join("tapes");
+    if tapes_dir.is_dir() && project_root.join("shells/client/Cargo.toml").is_file() {
+        let mut tape_files = Vec::new();
+        collect_ron_files(&tapes_dir, &mut tape_files)?;
+        let matching_tapes: usize = tape_files
+            .iter()
+            .filter(|p| {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                name.ends_with(".tape.ron") && filter.is_none_or(|f| name.contains(f))
+            })
+            .count();
+        if matching_tapes > 0 {
+            let mut replay_cmd = Command::new(&cargo);
+            replay_cmd
+                .current_dir(project_root)
+                .env("MYCELIUM_HEADLESS", "1")
+                .args(["run", "-p", "client", "--features", "dev", "--", "--replay-tapes"]);
+            if let Some(f) = filter {
+                replay_cmd.arg(f);
+            }
+            run_status(&mut replay_cmd, "myce test (tapes/*.tape.ron replay)")?;
+        }
+    }
+    Ok(())
 }
 
 /// Parse `--region <slug>` and `--chunks <x0,y0,z0..x1,y1,z1>` flags for `myce audit`.
@@ -254,18 +291,33 @@ fn parse_chunk_triple(part: &str, full: &str) -> Result<[i32; 3], String> {
     Ok(out)
 }
 
-/// Run `myce audit` (`PROJ-2`): validate assets + RON schemas and run workspace audit tests
-/// with `MYCELIUM_AUDIT_REGION` / `MYCELIUM_AUDIT_CHUNKS` exported.
+/// Run `myce audit` (`PROJ-2`): validate assets + RON schemas, then boot the game's headless
+/// offscreen runtime to execute `audit_region` QA lints (exiting non-zero on failure).
 pub fn run_audit(project_root: &Path, args: &[String]) -> Result<(), String> {
     let opts = parse_audit_args(args)?;
     validate_project_ron(project_root)?;
     validate_project_assets(project_root)?;
 
     println!(
-        "myce audit: running workspace audit (region={:?}, chunks={:?})",
+        "myce audit: running headless spatial/NavMesh/visual audit (region={:?}, chunks={:?})",
         opts.region, opts.chunks
     );
-    if project_root.join("Cargo.toml").is_file() {
+    if project_root.join("shells/client/Cargo.toml").is_file() {
+        let cargo = cargo_bin();
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(project_root)
+            .env("MYCELIUM_HEADLESS", "1")
+            .args(["run", "-p", "client", "--features", "dev", "--", "--audit"]);
+        if let Some(region) = &opts.region {
+            cmd.env(ENV_AUDIT_REGION, region);
+            cmd.args(["--region", region]);
+        }
+        if let Some(chunks) = &opts.chunks {
+            cmd.env(ENV_AUDIT_CHUNKS, chunks);
+            cmd.args(["--chunks", chunks]);
+        }
+        run_status(&mut cmd, "myce audit (client --audit)")?;
+    } else if project_root.join("Cargo.toml").is_file() {
         let cargo = cargo_bin();
         let mut cmd = Command::new(cargo);
         cmd.current_dir(project_root).args(["test", "--workspace"]);

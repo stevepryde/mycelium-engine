@@ -61,7 +61,7 @@ pub(crate) fn gather_mesh_proxies(
                 .entities()
                 .get(entity)
                 .is_none_or(|s| s.flags.contains(EntityFlags::VISIBLE));
-            if !mesh.visible || !visible_flag {
+            if !mesh.visible || mesh.shadow_only || !visible_flag {
                 continue;
             }
             let wt =
@@ -285,7 +285,7 @@ pub fn render_geometric_buffers(
     (depth_buf, normal_buf, seg_buf)
 }
 
-fn intersect_proxy(
+pub(crate) fn intersect_proxy(
     proxy: &MeshPrimitiveProxy,
     origin_rel: Vec3,
     dir_rel: Vec3,

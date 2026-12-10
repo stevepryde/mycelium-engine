@@ -71,6 +71,10 @@ pub enum HostMessage {
     Content {
         files: Vec<ContentFile>,
     },
+    /// Push active compiler / shader / asset error count to the in-game Director status bar (`DIR-1`, `HOT-2`).
+    BuildDiagnostics {
+        error_count: usize,
+    },
     /// Heartbeat ping for infinite-loop watchdog detection (`HOT-5`).
     HeartbeatPing {
         seq: u64,
@@ -209,11 +213,19 @@ pub struct SpatialPin {
     pub name: String,
     pub chunk: ChunkCoord,
     pub local_pos: Vec3,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_pos: Option<[f64; 3]>,
     pub normal: Vec3,
     pub material: String,
     pub entity: Option<u64>,
     pub lineage: LineageInfo,
     pub walkable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_island: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_aabb: Option<([f32; 3], [f32; 3])>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<Json>,
     pub thumbnail_path: Option<String>,
 }
 

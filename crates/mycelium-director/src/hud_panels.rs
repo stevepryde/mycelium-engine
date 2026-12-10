@@ -59,8 +59,72 @@ pub(crate) fn draw_spatial_overlays(
         units: WorldUnits::default(),
     };
     for zone in &deixis.zones {
-        let center = WorldPos3d::new(zone.center_chunk, zone.center_local);
-        let h = zone.half_extents;
+        draw_single_zone_wireframe(flycam, zone, chunk_size, &zone_overlay, draw_list, viewport);
+    }
+    if let Some(drag) = deixis.active_zone_drag {
+        let preview_overlay = Overlay {
+            white: white_tex,
+            color: [0.45, 0.98, 0.72, 0.95],
+            z: -11.0,
+            clip: None,
+            units: WorldUnits::default(),
+        };
+        let preview = drag.preview_zone(
+            "@zone_preview".to_string(),
+            deixis.zone_shape_cylinder,
+            chunk_size,
+        );
+        draw_single_zone_wireframe(
+            flycam,
+            &preview,
+            chunk_size,
+            &preview_overlay,
+            draw_list,
+            viewport,
+        );
+    }
+}
+
+fn draw_single_zone_wireframe(
+    flycam: &DirectorFlycam,
+    zone: &mycelium_protocol::SpatialZone,
+    chunk_size: f32,
+    zone_overlay: &Overlay,
+    draw_list: &mut DrawList,
+    viewport: Vec2,
+) {
+    let center = WorldPos3d::new(zone.center_chunk, zone.center_local);
+    let h = zone.half_extents;
+    if zone.cylinder {
+        const SEGMENTS: usize = 16;
+        let radius = h.x.max(h.z);
+        let mut bot = [None; SEGMENTS];
+        let mut top = [None; SEGMENTS];
+        for (i, (b_slot, t_slot)) in bot.iter_mut().zip(top.iter_mut()).enumerate() {
+            let angle = (i as f32) * core::f32::consts::TAU / (SEGMENTS as f32);
+            let (s, c) = angle.sin_cos();
+            let off_b = Vec3::new(c * radius, -h.y, s * radius);
+            let off_t = Vec3::new(c * radius, h.y, s * radius);
+            *b_slot =
+                flycam.project_world_point(center.add_offset(off_b, chunk_size), viewport, chunk_size);
+            *t_slot =
+                flycam.project_world_point(center.add_offset(off_t, chunk_size), viewport, chunk_size);
+        }
+        for i in 0..SEGMENTS {
+            let next = (i + 1) % SEGMENTS;
+            if let (Some(a), Some(b)) = (bot[i], bot[next]) {
+                zone_overlay.line(&mut draw_list.screen, a, b, 1.5);
+            }
+            if let (Some(a), Some(b)) = (top[i], top[next]) {
+                zone_overlay.line(&mut draw_list.screen, a, b, 1.5);
+            }
+            if i % 4 == 0
+                && let (Some(a), Some(b)) = (bot[i], top[i])
+            {
+                zone_overlay.line(&mut draw_list.screen, a, b, 1.5);
+            }
+        }
+    } else {
         let corners = [
             Vec3::new(-h.x, -h.y, -h.z),
             Vec3::new(h.x, -h.y, -h.z),
@@ -110,16 +174,18 @@ pub(crate) fn draw_pin_labels(
     viewport: Vec2,
 ) {
     let style = TextStyle::new(12.0, [0.91, 0.93, 0.96, 1.0]);
+    let mut pending_delete: Option<String> = None;
     for i in 0..deixis.pins.len() {
-        let (name, chunk, local_pos) = {
+        let (name, chunk, local_pos, pin_entity) = {
             let pin = &deixis.pins[i];
-            (pin.name.clone(), pin.chunk, pin.local_pos)
+            (pin.name.clone(), pin.chunk, pin.local_pos, pin.entity)
         };
         let pos = WorldPos3d::new(chunk, local_pos);
         let Some(screen) = flycam.project_world_point(pos, viewport, chunk_size) else {
             continue;
         };
-        let badge = Rect::new(screen.x + 10.0, screen.y - 10.0, 110.0, 20.0);
+        let badge = Rect::new(screen.x + 10.0, screen.y - 10.0, 96.0, 20.0);
+        let del_rect = Rect::new(badge.max.x + 2.0, screen.y - 10.0, 20.0, 20.0);
         if deixis.renaming_pin.as_deref() == Some(name.as_str()) {
             let mut draft = std::mem::take(&mut deixis.rename_draft);
             frame.line_edit("pin_rename", badge, &mut draft, 48, 12.0);
@@ -133,8 +199,57 @@ pub(crate) fn draw_pin_labels(
                 deixis.renaming_pin = None;
             }
         } else {
+            let btn_id = format!("pin_badge_{i}");
             frame.rounded_rect(badge, 4.0, [0.10, 0.12, 0.15, 0.88], 1.0, PIN_COLOR);
-            frame.label(badge, &name, &style, HAlign::Center, VAlign::Center);
+            if frame.button(&btn_id, badge, &name, 12.0) {
+                deixis.selected_pin = Some(name.clone());
+                if let Some(raw) = pin_entity
+                    && let Some(eid) = mycelium_schema::EntityId::from_raw(raw)
+                {
+                    deixis.selected_entity = Some(eid);
+                }
+                deixis.begin_rename_pin(&name);
+            }
+            let del_id = format!("pin_del_{i}");
+            if frame.button(&del_id, del_rect, "x", 11.0) {
+                pending_delete = Some(name.clone());
+            }
+        }
+    }
+    if let Some(del_name) = pending_delete {
+        deixis.remove_pin(&del_name);
+    }
+
+    // Zone labels & quick height/radius adjustment handles (`DIR-4`).
+    for i in 0..deixis.zones.len() {
+        let (zname, zchunk, zlocal, zh, zcyl) = {
+            let z = &deixis.zones[i];
+            (
+                z.name.clone(),
+                z.center_chunk,
+                z.center_local,
+                z.half_extents,
+                z.cylinder,
+            )
+        };
+        let top_pos = WorldPos3d::new(zchunk, zlocal).add_offset(Vec3::Y * zh.y, chunk_size);
+        let Some(top_screen) = flycam.project_world_point(top_pos, viewport, chunk_size) else {
+            continue;
+        };
+        let zbadge = Rect::new(top_screen.x - 52.0, top_screen.y - 24.0, 104.0, 18.0);
+        let shape_tag = if zcyl { "cyl" } else { "box" };
+        let ztxt = format!("{zname} ({shape_tag})");
+        frame.rounded_rect(zbadge, 4.0, [0.08, 0.14, 0.10, 0.88], 1.0, ZONE_COLOR);
+        frame.label(zbadge, &ztxt, &style, HAlign::Center, VAlign::Center);
+
+        let h_plus = Rect::new(zbadge.max.x + 2.0, zbadge.min.y, 24.0, 18.0);
+        let r_plus = Rect::new(h_plus.max.x + 2.0, zbadge.min.y, 24.0, 18.0);
+        let step = if ui_input.shift { -0.5 } else { 0.5 };
+        if frame.button(&format!("zone_h_{i}"), h_plus, "H+", 10.0) {
+            deixis.adjust_zone_extents(&zname, 0.0, step);
+        }
+        if frame.button(&format!("zone_r_{i}"), r_plus, "R+", 10.0) {
+            deixis.adjust_zone_extents(&zname, step, 0.0);
         }
     }
 }
@@ -221,6 +336,22 @@ pub(crate) fn draw_toolbar(
         deixis.clear_zones();
     }
     x += 120.0;
+
+    let shape_label = if deixis.zone_shape_cylinder {
+        "Zone: Cyl"
+    } else {
+        "Zone: Box"
+    };
+    if frame.toggle_button(
+        "dir_zone_shape",
+        Rect::new(x, y, 82.0, h),
+        shape_label,
+        12.0,
+        deixis.zone_shape_cylinder,
+    ) {
+        deixis.zone_shape_cylinder = !deixis.zone_shape_cylinder;
+    }
+    x += 88.0;
 
     if frame.toggle_button(
         "dir_tuners",

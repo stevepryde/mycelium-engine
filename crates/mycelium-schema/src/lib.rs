@@ -203,6 +203,22 @@ mod tests {
             encode_component_json(&HEALTH_V2, &out_b, &syms),
             json!({ "hp": 37, "armor": 25.0, "alive": true })
         );
+
+        // Imperatively spawned entities (`old_authored == None`) fall back to `plan.old_default`:
+        // untouched default hp=100 upgrades to 150, while gameplay-mutated hp=37 is preserved!
+        let mut out_imp_untouched = vec![0u8; HEALTH_V2.size];
+        plan.migrate_row(&old_authored, None, None, &mut out_imp_untouched);
+        assert_eq!(
+            encode_component_json(&HEALTH_V2, &out_imp_untouched, &syms),
+            json!({ "hp": 150, "armor": 25.0, "alive": true })
+        );
+
+        let mut out_imp_mutated = vec![0u8; HEALTH_V2.size];
+        plan.migrate_row(&live_b, None, None, &mut out_imp_mutated);
+        assert_eq!(
+            encode_component_json(&HEALTH_V2, &out_imp_mutated, &syms),
+            json!({ "hp": 37, "armor": 25.0, "alive": true })
+        );
     }
 
     #[test]

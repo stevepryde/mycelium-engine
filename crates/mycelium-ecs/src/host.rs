@@ -9,7 +9,7 @@ use mycelium_schema::{
     BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId, SymbolId,
 };
 
-use crate::archetype::Archetype;
+use crate::archetype::{Archetype, STACK_QUERY_COLS};
 use crate::events::QueuedCommand;
 use crate::page::PagePool;
 use crate::trace::TraceKind;
@@ -429,21 +429,110 @@ impl WorldHost for World {
                 .contains(ComponentFlags::REPLICATED)
         {
             let mut forbidden: Option<EntityId> = None;
-            self.archetypes
-                .for_each_read_pages(&[write_comp], without, &mut |ids, _| {
-                    for &eid in ids {
-                        if !self.is_entity_local_presentation(eid) {
-                            forbidden = Some(eid);
-                            return;
-                        }
+            let total_req = 1 + read_comps.len();
+            let mut check_ids = |ids: &[EntityId], _: &[&[u8]]| {
+                if forbidden.is_some() {
+                    return;
+                }
+                for &eid in ids {
+                    if !self.is_entity_local_presentation(eid) {
+                        forbidden = Some(eid);
+                        return;
                     }
-                });
+                }
+            };
+            if total_req <= STACK_QUERY_COLS {
+                let mut req_stack = [ComponentId::UNBOUND; STACK_QUERY_COLS];
+                req_stack[0] = write_comp;
+                req_stack[1..total_req].copy_from_slice(read_comps);
+                self.archetypes.for_each_read_pages(
+                    &req_stack[..total_req],
+                    without,
+                    &mut check_ids,
+                );
+            } else {
+                let mut req_vec = Vec::with_capacity(total_req);
+                req_vec.push(write_comp);
+                req_vec.extend_from_slice(read_comps);
+                self.archetypes
+                    .for_each_read_pages(&req_vec, without, &mut check_ids);
+            }
             if let Some(eid) = forbidden {
                 self.guard_presentation_mutation(eid, Some(write_comp), "mutate");
             }
         }
-        self.archetypes.for_each_write_single_pages(
-            write_comp, read_comps, without, &self.pool, self.tick, visit,
+
+        if !self.trace.is_enabled() {
+            self.archetypes.for_each_write_single_pages(
+                write_comp, read_comps, without, &self.pool, self.tick, visit,
+            );
+            return;
+        }
+
+        let comp_size = self.components.schema(write_comp).size;
+        if comp_size == 0 {
+            self.archetypes.for_each_write_single_pages(
+                write_comp, read_comps, without, &self.pool, self.tick, visit,
+            );
+            return;
+        }
+
+        const MAX_TRACED_QUERY_MUTATIONS: usize = 64;
+        let comp_sym = self
+            .components
+            .get(write_comp)
+            .map(|e| e.symbol)
+            .filter(|&s| s != SymbolId::EMPTY)
+            .unwrap_or_else(|| {
+                let slug = self.components.schema(write_comp).slug;
+                self.arena.intern_symbol(slug)
+            });
+        let tick = self.tick;
+        let phase = self.current_phase;
+        let system_slug = self.current_system_slug;
+        let pool = &self.pool;
+        let trace = &mut self.trace;
+        let before_buf = &mut self.trace_before_scratch;
+        let archetypes = &mut self.archetypes;
+        let mut traced_this_call = 0usize;
+
+        archetypes.for_each_write_single_pages(
+            write_comp,
+            read_comps,
+            without,
+            pool,
+            tick,
+            &mut |ids, w_slice, r_slices| {
+                if traced_this_call >= MAX_TRACED_QUERY_MUTATIONS {
+                    visit(ids, w_slice, r_slices);
+                    return;
+                }
+                before_buf.clear();
+                before_buf.extend_from_slice(w_slice);
+                visit(ids, w_slice, r_slices);
+                for (row_idx, &eid) in ids.iter().enumerate() {
+                    let start = row_idx * comp_size;
+                    let end = start + comp_size;
+                    let before = &before_buf[start..end];
+                    let after = &w_slice[start..end];
+                    if before != after {
+                        trace.record(
+                            tick,
+                            phase,
+                            TraceKind::ComponentMutated,
+                            system_slug,
+                            Some(eid),
+                            comp_sym,
+                            Some(before),
+                            Some(after),
+                        );
+                        traced_this_call += 1;
+                        if traced_this_call >= MAX_TRACED_QUERY_MUTATIONS {
+                            break;
+                        }
+                    }
+                }
+            },
         );
     }
 
