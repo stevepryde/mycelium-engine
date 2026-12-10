@@ -155,6 +155,108 @@ struct HudCompIds {
     text_2d: Option<ComponentId>,
 }
 
+struct FontRendererSet {
+    default_text: TextRenderer,
+    custom_fonts: FxHashMap<AssetId, CustomFontSlot>,
+    missing_fonts: FxHashMap<AssetId, (AssetRevision, bool)>,
+}
+
+impl FontRendererSet {
+    fn new() -> Self {
+        let default_text =
+            TextRenderer::new(DEFAULT_HUD_FONT_TTF).expect("bundled IBM Plex Sans TTF must parse");
+        Self {
+            default_text,
+            custom_fonts: FxHashMap::default(),
+            missing_fonts: FxHashMap::default(),
+        }
+    }
+
+    fn mark_dirty(&mut self, dirty: &[AssetId]) {
+        for &id in dirty {
+            self.missing_fonts.remove(&id);
+            if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                slot.dirty = true;
+            }
+        }
+    }
+
+    fn prepare_frame(&mut self, ui_scale: f32) {
+        self.default_text.set_pixel_scale(ui_scale);
+        for slot in self.custom_fonts.values_mut() {
+            slot.used_this_frame = false;
+            slot.renderer.set_pixel_scale(ui_scale);
+        }
+    }
+
+    fn ensure_font(
+        &mut self,
+        id: AssetId,
+        ui_scale: f32,
+        asset_source: &mut AssetSource,
+    ) -> (&mut TextRenderer, bool) {
+        let rev = asset_source.revision(id);
+        if self
+            .custom_fonts
+            .get(&id)
+            .is_some_and(|slot| !slot.dirty && slot.revision == rev)
+        {
+            let slot = self.custom_fonts.get_mut(&id).expect("checked");
+            slot.used_this_frame = true;
+            return (&mut slot.renderer, false);
+        }
+
+        let has_path = asset_source.resolve_path(id).is_some();
+        if self.missing_fonts.get(&id) == Some(&(rev, has_path)) {
+            if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                slot.used_this_frame = true;
+                return (&mut slot.renderer, false);
+            }
+            return (&mut self.default_text, true);
+        }
+
+        let parsed = match asset_source.load_bytes(id) {
+            Ok(bytes) => match TextRenderer::new(bytes.as_slice()) {
+                Ok(mut renderer) => {
+                    renderer.set_pixel_scale(ui_scale);
+                    Ok(renderer)
+                }
+                Err(err) => Err(format!("invalid TTF font {id:?}: {err}")),
+            },
+            Err(err) => Err(format!("failed loading HUD font {id:?}: {err}")),
+        };
+        let loaded_rev = asset_source.revision(id);
+
+        match parsed {
+            Ok(renderer) => {
+                self.missing_fonts.remove(&id);
+                self.custom_fonts.insert(
+                    id,
+                    CustomFontSlot {
+                        renderer,
+                        revision: loaded_rev,
+                        dirty: false,
+                        used_this_frame: true,
+                    },
+                );
+                let slot = self.custom_fonts.get_mut(&id).expect("just inserted");
+                (&mut slot.renderer, false)
+            }
+            Err(msg) => {
+                log::warn!("{msg}");
+                self.missing_fonts.insert(id, (loaded_rev, has_path));
+                if let Some(slot) = self.custom_fonts.get_mut(&id) {
+                    slot.dirty = false;
+                    slot.used_this_frame = true;
+                    (&mut slot.renderer, false)
+                } else {
+                    (&mut self.default_text, true)
+                }
+            }
+        }
+    }
+}
+
 /// Isolated `sgl-2d` screen-space HUD compositor supporting primary surface/offscreen views,
 /// Director Mode UI layering, and independent `AgentView` HUD rendering without buffer overwrite.
 pub struct Hud2dCompositor {
@@ -163,9 +265,12 @@ pub struct Hud2dCompositor {
     offscreen_rgba8_pass: Option<SpritePass>,
     uploaded_handles: Vec<Handle<Texture>>,
     uploaded_set: FxHashSet<Handle<Texture>>,
-    default_text: TextRenderer,
-    custom_fonts: FxHashMap<AssetId, CustomFontSlot>,
-    missing_fonts: FxHashMap<AssetId, (AssetRevision, bool)>,
+    /// Dedicated font set for primary Game HUD (max one `end_frame` per `queue.submit`).
+    primary_fonts: FontRendererSet,
+    /// Isolated font set for `AgentView` `include_hud` at 1.0x scale (lazily initialized).
+    agent_fonts: Option<FontRendererSet>,
+    /// Dedicated `TextRenderer` for Director Mode UI overlay (never collides with Game HUD).
+    director_text: TextRenderer,
     textures: FxHashMap<AssetId, LoadedSpriteTex>,
     missing_textures: FxHashMap<AssetId, (AssetRevision, bool)>,
     pub director_draw_list: DrawList,
@@ -199,7 +304,8 @@ impl Hud2dCompositor {
                 uploaded_handles.push(white_tex_2d);
             }
         }
-        let default_text =
+        let primary_fonts = FontRendererSet::new();
+        let director_text =
             TextRenderer::new(DEFAULT_HUD_FONT_TTF).expect("bundled IBM Plex Sans TTF must parse");
         Self {
             primary_pass,
@@ -207,9 +313,9 @@ impl Hud2dCompositor {
             offscreen_rgba8_pass: None,
             uploaded_handles,
             uploaded_set,
-            default_text,
-            custom_fonts: FxHashMap::default(),
-            missing_fonts: FxHashMap::default(),
+            primary_fonts,
+            agent_fonts: None,
+            director_text,
             textures: FxHashMap::default(),
             missing_textures: FxHashMap::default(),
             director_draw_list: DrawList::new(),
@@ -229,13 +335,13 @@ impl Hud2dCompositor {
     pub fn mark_dirty(&mut self, dirty: &[AssetId]) {
         for &id in dirty {
             self.missing_textures.remove(&id);
-            self.missing_fonts.remove(&id);
             if let Some(slot) = self.textures.get_mut(&id) {
                 slot.dirty = true;
             }
-            if let Some(slot) = self.custom_fonts.get_mut(&id) {
-                slot.dirty = true;
-            }
+        }
+        self.primary_fonts.mark_dirty(dirty);
+        if let Some(agent_fonts) = self.agent_fonts.as_mut() {
+            agent_fonts.mark_dirty(dirty);
         }
     }
 
@@ -301,13 +407,34 @@ impl Hud2dCompositor {
         device_scale: f32,
         draw_list: &mut DrawList,
     ) {
+        self.extract_game_hud_with_fonts(
+            false,
+            world,
+            asset_source,
+            assets_2d,
+            white_tex_2d,
+            device,
+            queue,
+            device_scale,
+            draw_list,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_game_hud_with_fonts(
+        &mut self,
+        use_agent_fonts: bool,
+        world: &World,
+        asset_source: &mut AssetSource,
+        assets_2d: &mut Assets<Texture>,
+        white_tex_2d: Handle<Texture>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        device_scale: f32,
+        draw_list: &mut DrawList,
+    ) {
         draw_list.clear();
         let ui_scale = device_scale.max(0.25);
-        self.default_text.set_pixel_scale(ui_scale);
-        for slot in self.custom_fonts.values_mut() {
-            slot.used_this_frame = false;
-            slot.renderer.set_pixel_scale(ui_scale);
-        }
 
         if self.comp_ids.transform_2d.is_none() {
             self.comp_ids.transform_2d = world.component_id_by_slug(Transform2d::SCHEMA.slug);
@@ -350,10 +477,12 @@ impl Hud2dCompositor {
                     } else if let Some((tex_handle, tex_size)) =
                         self.ensure_texture(sp.texture, asset_source, assets_2d, device, queue)
                     {
-                        let desired = if sp.size.x > 0.0 && sp.size.y > 0.0 {
-                            sp.size * tr.scale
-                        } else {
+                        let desired = if sp.size == Vec2::ZERO {
                             tex_size * tr.scale
+                        } else if sp.size.x <= 0.0 || sp.size.y <= 0.0 {
+                            continue;
+                        } else {
+                            sp.size * tr.scale
                         };
                         (tex_handle, desired / tex_size.max(Vec2::ONE))
                     } else {
@@ -372,6 +501,13 @@ impl Hud2dCompositor {
 
         // 2. Screen-space `Text2d` entities.
         if let Some(text_cid) = self.comp_ids.text_2d {
+            let fonts = if use_agent_fonts {
+                self.agent_fonts.get_or_insert_with(FontRendererSet::new)
+            } else {
+                &mut self.primary_fonts
+            };
+            fonts.prepare_frame(ui_scale);
+
             let required = [text_cid, t2d_cid];
             let txt_sz = Text2d::SCHEMA.size;
             let tr_sz = Transform2d::SCHEMA.size;
@@ -415,9 +551,9 @@ impl Hud2dCompositor {
 
                     let renderer = if t2d.font.is_none() {
                         any_default_text = true;
-                        &mut self.default_text
+                        &mut fonts.default_text
                     } else {
-                        let (r, fell_back) = self.ensure_font(t2d.font, ui_scale, asset_source);
+                        let (r, fell_back) = fonts.ensure_font(t2d.font, ui_scale, asset_source);
                         if fell_back {
                             any_default_text = true;
                         }
@@ -469,7 +605,7 @@ impl Hud2dCompositor {
             });
 
             if any_default_text {
-                let dirty = self.default_text.end_frame(assets_2d, draw_list);
+                let dirty = fonts.default_text.end_frame(assets_2d, draw_list);
                 if !dirty.is_empty() {
                     upload_handles_to_passes(
                         dirty,
@@ -483,7 +619,7 @@ impl Hud2dCompositor {
                     );
                 }
             }
-            for slot in self.custom_fonts.values_mut() {
+            for slot in fonts.custom_fonts.values_mut() {
                 if !slot.used_this_frame {
                     continue;
                 }
@@ -504,7 +640,9 @@ impl Hud2dCompositor {
         }
     }
 
-    /// Extract Game HUD (never Director Mode UI) into `self.agent_draw_list` for `AgentView`.
+    /// Extract Game HUD (never Director Mode UI) into `self.agent_draw_list` for `AgentView`,
+    /// using an isolated `FontRendererSet` so its `TextRenderer::end_frame` never evicts primary
+    /// HUD or Director glyph atlas pages prior to `queue.submit`.
     #[allow(clippy::too_many_arguments)]
     pub fn extract_game_hud_for_agent(
         &mut self,
@@ -516,7 +654,8 @@ impl Hud2dCompositor {
         queue: &wgpu::Queue,
     ) {
         let mut list = std::mem::take(&mut self.agent_draw_list);
-        self.extract_game_hud(
+        self.extract_game_hud_with_fonts(
+            true,
             world,
             asset_source,
             assets_2d,
@@ -530,7 +669,7 @@ impl Hud2dCompositor {
     }
 
     /// Build Director Mode overlay commands into `self.director_draw_list` using the compositor's
-    /// default crisp TTF `TextRenderer`, uploading any dirty glyph pages immediately.
+    /// dedicated Director `TextRenderer`, uploading any dirty glyph pages immediately.
     pub fn prepare_director_overlay(
         &mut self,
         device_scale: f32,
@@ -541,14 +680,14 @@ impl Hud2dCompositor {
         build: impl FnOnce(&mut TextRenderer, &mut DrawList, Handle<Texture>),
     ) {
         self.director_draw_list.clear();
-        self.default_text.set_pixel_scale(device_scale.max(0.25));
+        self.director_text.set_pixel_scale(device_scale.max(0.25));
         build(
-            &mut self.default_text,
+            &mut self.director_text,
             &mut self.director_draw_list,
             white_tex_2d,
         );
         let dirty = self
-            .default_text
+            .director_text
             .end_frame(assets_2d, &mut self.director_draw_list);
         if !dirty.is_empty() {
             upload_handles_to_passes(
@@ -585,13 +724,20 @@ impl Hud2dCompositor {
         if self.director_draw_list.screen.is_empty() {
             return;
         }
-        let z_base = target
+        let max_game_z = target
             .screen
             .iter()
             .map(|s| s.z)
             .filter(|z| z.is_finite())
-            .fold(0.0_f32, f32::max)
-            + 1024.0;
+            .fold(0.0_f32, f32::max);
+        let min_director_z = self
+            .director_draw_list
+            .screen
+            .iter()
+            .map(|s| s.z)
+            .filter(|z| z.is_finite())
+            .fold(0.0_f32, f32::min);
+        let z_base = max_game_z - min_director_z + 1024.0;
         for mut inst in self.director_draw_list.screen.drain(..) {
             inst.z += z_base;
             target.push_screen(inst);
@@ -770,73 +916,6 @@ impl Hud2dCompositor {
                     slot.dirty = false;
                 }
                 self.textures.get(&id).map(|s| (s.handle, s.size))
-            }
-        }
-    }
-
-    fn ensure_font(
-        &mut self,
-        id: AssetId,
-        ui_scale: f32,
-        asset_source: &mut AssetSource,
-    ) -> (&mut TextRenderer, bool) {
-        let rev = asset_source.revision(id);
-        if self
-            .custom_fonts
-            .get(&id)
-            .is_some_and(|slot| !slot.dirty && slot.revision == rev)
-        {
-            let slot = self.custom_fonts.get_mut(&id).expect("checked");
-            slot.used_this_frame = true;
-            return (&mut slot.renderer, false);
-        }
-
-        let has_path = asset_source.resolve_path(id).is_some();
-        if self.missing_fonts.get(&id) == Some(&(rev, has_path)) {
-            if let Some(slot) = self.custom_fonts.get_mut(&id) {
-                slot.used_this_frame = true;
-                return (&mut slot.renderer, false);
-            }
-            return (&mut self.default_text, true);
-        }
-
-        let parsed = match asset_source.load_bytes(id) {
-            Ok(bytes) => match TextRenderer::new(bytes.as_slice()) {
-                Ok(mut renderer) => {
-                    renderer.set_pixel_scale(ui_scale);
-                    Ok(renderer)
-                }
-                Err(err) => Err(format!("invalid TTF font {id:?}: {err}")),
-            },
-            Err(err) => Err(format!("failed loading HUD font {id:?}: {err}")),
-        };
-        let loaded_rev = asset_source.revision(id);
-
-        match parsed {
-            Ok(renderer) => {
-                self.missing_fonts.remove(&id);
-                self.custom_fonts.insert(
-                    id,
-                    CustomFontSlot {
-                        renderer,
-                        revision: loaded_rev,
-                        dirty: false,
-                        used_this_frame: true,
-                    },
-                );
-                let slot = self.custom_fonts.get_mut(&id).expect("just inserted");
-                (&mut slot.renderer, false)
-            }
-            Err(msg) => {
-                log::warn!("{msg}");
-                self.missing_fonts.insert(id, (loaded_rev, has_path));
-                if let Some(slot) = self.custom_fonts.get_mut(&id) {
-                    slot.dirty = false;
-                    slot.used_this_frame = true;
-                    (&mut slot.renderer, false)
-                } else {
-                    (&mut self.default_text, true)
-                }
             }
         }
     }

@@ -304,13 +304,7 @@ impl AssetSource {
             if let Some((_, text)) = arena.symbol_at(idx)
                 && (text.contains('/') || text.contains('.'))
             {
-                let norm = normalize_asset_path(text);
-                if !norm.is_empty() {
-                    let id = AssetId::from_path(&norm);
-                    self.id_to_path
-                        .entry(id)
-                        .or_insert_with(|| norm.into_owned());
-                }
+                self.register_path(text);
             }
         }
         self.synced_arena_symbols = total;

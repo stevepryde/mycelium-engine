@@ -360,6 +360,15 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 );
             });
             self.runtime.paused = dir.paused;
+            let synced = dir
+                .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
+                .clone();
+            if synced != self.runtime.director_focus {
+                self.runtime.director_focus = synced.clone();
+                if let Some(ref client) = self.control {
+                    client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
+                }
+            }
         }
 
         let alpha = if self.runtime.paused {

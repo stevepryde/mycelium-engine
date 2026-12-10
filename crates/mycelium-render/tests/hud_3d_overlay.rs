@@ -286,8 +286,10 @@ fn hud_sprites_png_ktx2_bundle_ttf_text_and_hot_reload_composite_over_3d() {
 
     bridge.assets.set_project_root(root);
     bridge.assets.set_bundle(bundle);
-    let crosshair_id = bridge.assets.register_path(crosshair_path);
-    let custom_font_id = bridge.assets.register_path(custom_font_path);
+    // Verify loose disk auto-indexing works with both stripped `"assets/"` and full paths
+    // without any manual `register_path(...)` call.
+    let crosshair_id = AssetId::from_path("ui/crosshair.png");
+    let custom_font_id = AssetId::from_path(custom_font_path);
     let badge_id = AssetId::from_path("assets/ui/badge.png");
 
     let mut world = spawn_lit_3d_scene();

@@ -127,6 +127,7 @@ pub fn game_tools() -> Vec<ToolDef> {
                 "pin": { "type": "string" },
                 "preset": { "type": "string", "enum": ["single", "turntable_4", "ortho_top_map"] },
                 "annotated": { "type": "boolean", "default": false },
+                "include_hud": { "type": "boolean", "default": false },
                 "channels": { "type": "array", "items": { "type": "string", "enum": ["rgb", "annotated", "depth", "normal", "segmentation"] } }
             }),
             &[],
