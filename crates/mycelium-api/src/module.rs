@@ -24,13 +24,27 @@ pub const fn rustc_version_hash() -> u64 {
 }
 
 /// Engine API contract hash ensuring host and hot-loaded `cdylib` share identical `mycelium-api` definitions.
+/// Automatically computed at build time from `CARGO_PKG_VERSION` and every `mycelium-api/src/**/*.rs` file
+/// so any change to `WorldHost`, `LogicVTable`, or API types rejects stale hot-reload dylibs.
 pub const fn engine_api_hash() -> [u8; 32] {
-    let seed = fnv1a_64(concat!(env!("CARGO_PKG_VERSION"), ":mycelium-api-v3").as_bytes());
+    parse_hex_32_const(env!("MYCELIUM_ENGINE_API_HASH"))
+}
+
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+const fn parse_hex_32_const(s: &str) -> [u8; 32] {
+    let bytes = s.as_bytes();
     let mut out = [0u8; 32];
-    let b = seed.to_le_bytes();
     let mut i = 0;
-    while i < 32 {
-        out[i] = b[i % 8] ^ ((i as u8).wrapping_mul(31));
+    while i < 32 && (i * 2 + 1) < bytes.len() {
+        out[i] = (hex_nibble(bytes[i * 2]) << 4) | hex_nibble(bytes[i * 2 + 1]);
         i += 1;
     }
     out

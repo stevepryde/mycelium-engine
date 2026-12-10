@@ -200,6 +200,15 @@ pub(crate) fn scan_rust_files(
     walk_stamps(&crates_dir, "crates", now, previous, &mut out, &|rel| {
         rel.ends_with(".rs") || rel.ends_with("/Cargo.toml") || rel == "crates/Cargo.toml"
     });
+    for root_file in ["Cargo.toml", "Cargo.lock"] {
+        let p = project_root.join(root_file);
+        if let Ok(meta) = std::fs::metadata(&p)
+            && meta.is_file()
+        {
+            let stamp = compute_stamp(&p, &meta, now, previous.get(root_file));
+            out.insert(root_file.to_string(), stamp);
+        }
+    }
     out
 }
 
