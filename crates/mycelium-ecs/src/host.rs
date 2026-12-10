@@ -599,6 +599,14 @@ impl WorldHost for World {
     fn viewport_size(&self) -> glam::Vec2 {
         World::viewport_size(self)
     }
+
+    fn cursor_position(&self) -> glam::Vec2 {
+        World::cursor_position(self)
+    }
+
+    fn frame_time_ms(&self) -> f32 {
+        World::frame_time_ms(self)
+    }
 }
 
 /// Stack-only composite [`WorldHost`] binding a [`World`] with live [`SpatialQueryBackend`] and
@@ -816,6 +824,16 @@ impl WorldHost for HostWithBackends<'_> {
     #[inline]
     fn viewport_size(&self) -> glam::Vec2 {
         WorldHost::viewport_size(self.world)
+    }
+
+    #[inline]
+    fn cursor_position(&self) -> glam::Vec2 {
+        WorldHost::cursor_position(self.world)
+    }
+
+    #[inline]
+    fn frame_time_ms(&self) -> f32 {
+        WorldHost::frame_time_ms(self.world)
     }
 
     #[inline]

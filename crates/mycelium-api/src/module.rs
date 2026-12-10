@@ -498,6 +498,15 @@ pub trait WorldHost {
     fn viewport_size(&self) -> glam::Vec2 {
         glam::Vec2::new(1280.0, 720.0)
     }
+    /// Logical presentation cursor position `(x, y)` in UI points (excluded from simulation
+    /// digests).
+    fn cursor_position(&self) -> glam::Vec2 {
+        glam::Vec2::new(-1.0, -1.0)
+    }
+    /// Smoothed real wall-clock frame time in milliseconds (excluded from simulation digests).
+    fn frame_time_ms(&self) -> f32 {
+        16.666_666
+    }
 
     // Spatial & NavMesh queries populated by `mycelium-world` (`PHYS-3`, `NAV-3`)
     fn chunk_size(&self) -> f32 {
@@ -968,6 +977,20 @@ impl<'w> SystemCtx<'w> {
     #[must_use]
     pub fn viewport_size(&self) -> glam::Vec2 {
         self.host.viewport_size()
+    }
+
+    /// Logical presentation cursor position `(x, y)` in UI points (`Presentation` UI hover/click).
+    #[inline]
+    #[must_use]
+    pub fn cursor_position(&self) -> glam::Vec2 {
+        self.host.cursor_position()
+    }
+
+    /// Smoothed wall-clock frame duration in milliseconds (`Presentation` FPS/frametime HUD).
+    #[inline]
+    #[must_use]
+    pub fn frame_time_ms(&self) -> f32 {
+        self.host.frame_time_ms()
     }
 
     pub fn raycast3d(

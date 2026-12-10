@@ -144,23 +144,22 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             return;
         }
 
-        #[cfg(feature = "dev")]
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                let scale = bridge
-                    .as_deref()
-                    .map_or(1.0, |b| b.surface_logical_viewport().1)
-                    .max(0.25);
-                self.ui_input_state.mouse_pos =
-                    glam::Vec2::new(position.x as f32 / scale, position.y as f32 / scale);
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            let scale = bridge
+                .as_deref()
+                .map_or(1.0, |b| b.surface_logical_viewport().1)
+                .max(0.25);
+            let logical = glam::Vec2::new(position.x as f32 / scale, position.y as f32 / scale);
+            self.runtime.world.set_cursor_position(logical);
+            #[cfg(feature = "dev")]
+            {
+                self.ui_input_state.mouse_pos = logical;
             }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.ui_input_state.shift = mods.state().shift_key();
-            }
-            _ => {}
         }
-        #[cfg(not(feature = "dev"))]
-        let _ = bridge;
+        #[cfg(feature = "dev")]
+        if let WindowEvent::ModifiersChanged(mods) = event {
+            self.ui_input_state.shift = mods.state().shift_key();
+        }
 
         #[cfg(feature = "dev")]
         if let Some(ref mut dir) = self.director {
@@ -334,6 +333,12 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         self.runtime
             .world
             .set_viewport_size(bridge.surface_logical_viewport().0);
+        if dt_seconds.is_finite() && dt_seconds > 1e-4 {
+            let sample_ms = (dt_seconds * 1000.0).clamp(0.1, 250.0);
+            let prev = self.runtime.world.frame_time_ms();
+            let smoothed = prev * 0.90 + sample_ms * 0.10;
+            self.runtime.world.set_frame_time_ms(smoothed);
+        }
 
         #[cfg(feature = "dev")]
         if let Some(ref client) = self.control {

@@ -81,6 +81,8 @@ pub struct World {
     pub(crate) despawn_stack: Vec<EntityId>,
     pub(crate) sig_scratch: Vec<ComponentId>,
     pub(crate) viewport_size: glam::Vec2,
+    pub(crate) cursor_position: glam::Vec2,
+    pub(crate) frame_time_ms: f32,
 }
 
 impl World {
@@ -138,6 +140,8 @@ impl World {
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
             viewport_size: glam::Vec2::new(1280.0, 720.0),
+            cursor_position: glam::Vec2::new(-1.0, -1.0),
+            frame_time_ms: 16.666_666,
         }
     }
 
@@ -153,6 +157,36 @@ impl World {
     pub fn set_viewport_size(&mut self, size: glam::Vec2) {
         if size.x.is_finite() && size.y.is_finite() {
             self.viewport_size = glam::Vec2::new(size.x.max(1.0), size.y.max(1.0));
+        }
+    }
+
+    /// Current logical presentation cursor position `(x, y)` in UI points.
+    #[inline]
+    #[must_use]
+    pub const fn cursor_position(&self) -> glam::Vec2 {
+        self.cursor_position
+    }
+
+    /// Update the logical presentation cursor position `(x, y)` in UI points.
+    #[inline]
+    pub fn set_cursor_position(&mut self, pos: glam::Vec2) {
+        if pos.x.is_finite() && pos.y.is_finite() {
+            self.cursor_position = pos;
+        }
+    }
+
+    /// Current smoothed wall-clock frame time in milliseconds.
+    #[inline]
+    #[must_use]
+    pub const fn frame_time_ms(&self) -> f32 {
+        self.frame_time_ms
+    }
+
+    /// Update the smoothed wall-clock frame time in milliseconds.
+    #[inline]
+    pub fn set_frame_time_ms(&mut self, ms: f32) {
+        if ms.is_finite() && ms > 0.0 {
+            self.frame_time_ms = ms;
         }
     }
 
@@ -507,6 +541,8 @@ impl World {
             despawn_stack: Vec::new(),
             sig_scratch: Vec::new(),
             viewport_size: self.viewport_size,
+            cursor_position: self.cursor_position,
+            frame_time_ms: self.frame_time_ms,
         }
     }
 
