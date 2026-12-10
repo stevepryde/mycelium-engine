@@ -163,6 +163,30 @@ impl PointerLockController {
         }
     }
 
+    /// Reconcile controller state with the browser's actual `document.pointerLockElement` truth
+    /// on `wasm32` (handles browser-intercepted `Escape` unlock and asynchronous lock completion).
+    pub fn sync_external_lock_state(
+        &mut self,
+        target: &impl CursorGrabTarget,
+        externally_locked: bool,
+    ) {
+        if externally_locked {
+            if !self.is_grabbed() {
+                self.grabbed_mode = CursorGrabMode::Locked;
+                self.awaiting_click_reacquire = false;
+                self.suppress_next_motion_spike = true;
+                target.set_cursor_visible(false);
+            }
+        } else if self.is_grabbed() {
+            self.grabbed_mode = CursorGrabMode::None;
+            self.suppress_next_motion_spike = false;
+            target.set_cursor_visible(true);
+            if self.gameplay_wants_capture && !self.director_active {
+                self.awaiting_click_reacquire = true;
+            }
+        }
+    }
+
     /// Handle `MouseButton::Left` press. Returns `true` if the click was consumed to re-acquire capture
     /// (preventing a misfired weapon action when clicking back into the window).
     pub fn on_left_click_pressed(&mut self, target: &impl CursorGrabTarget) -> bool {
@@ -172,8 +196,8 @@ impl PointerLockController {
             && !self.is_grabbed()
         {
             self.awaiting_click_reacquire = false;
-            self.apply_desired_state(target);
-            return true;
+            self.apply_desired_state_inner(target, true);
+            return self.is_grabbed();
         }
         false
     }
@@ -191,12 +215,34 @@ impl PointerLockController {
     }
 
     fn apply_desired_state(&mut self, target: &impl CursorGrabTarget) {
+        self.apply_desired_state_inner(target, false);
+    }
+
+    fn apply_desired_state_inner(
+        &mut self,
+        target: &impl CursorGrabTarget,
+        from_user_gesture: bool,
+    ) {
         let should_grab = self.focused
             && self.gameplay_wants_capture
             && !self.director_active
             && !self.awaiting_click_reacquire;
 
         if !self.is_grabbed() && should_grab {
+            // On wasm32, winit's `set_cursor_grab(Locked)` calls `requestPointerLock()` and
+            // returns `Ok(())` unconditionally even outside a user gesture; defer non-gesture
+            // acquisition to a click so the browser never rejects silently.
+            #[cfg(target_arch = "wasm32")]
+            if !from_user_gesture {
+                self.grabbed_mode = CursorGrabMode::None;
+                target.set_cursor_visible(true);
+                self.awaiting_click_reacquire = true;
+                self.suppress_next_motion_spike = false;
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = from_user_gesture;
+
             if target.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                 self.grabbed_mode = CursorGrabMode::Locked;
                 target.set_cursor_visible(false);
@@ -370,6 +416,15 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
         event: WindowEvent,
     ) {
         if let Some(window) = &self.window {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let browser_locked = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.pointer_lock_element())
+                    .is_some();
+                self.pointer_lock
+                    .sync_external_lock_state(window.as_ref(), browser_locked);
+            }
             match &event {
                 WindowEvent::Focused(focused) => {
                     self.pointer_lock
@@ -581,6 +636,11 @@ mod tests {
         assert!(!ctrl_web.is_grabbed());
         assert!(ctrl_web.is_awaiting_click_reacquire());
         assert!(target_web.visible.get());
+
+        // If grab still fails on click, do NOT swallow the click so gameplay actions remain reachable.
+        assert!(!ctrl_web.on_left_click_pressed(&target_web));
+        assert!(!ctrl_web.is_grabbed());
+        assert!(ctrl_web.is_awaiting_click_reacquire());
 
         // Once user gesture arrives, left click acquires lock and consumes the click
         target_web.allow_locked.set(true);

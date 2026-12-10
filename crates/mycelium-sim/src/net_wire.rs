@@ -153,10 +153,9 @@ impl NetInputFrame {
         yaw_rad: f32,
         pitch_rad: f32,
     ) -> Self {
-        let frame = world.capture_action_frame(tick);
-        let actions = frame
-            .actions
-            .into_iter()
+        let actions = world
+            .player_actions()
+            .iter()
             .filter(|a| a.player == player)
             .map(|a| NetActionInput {
                 action_hash: a.action_hash,

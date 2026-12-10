@@ -55,6 +55,14 @@ impl Default for RuntimeManifest {
 }
 
 impl RuntimeManifest {
+    /// Parse and validate `engine.ron` text, including action binding token checks.
+    pub fn from_ron_str(text: &str) -> Result<Self, String> {
+        let manifest =
+            ron::from_str::<Self>(text).map_err(|e| format!("parsing engine.ron: {e}"))?;
+        validate_action_bindings(&manifest.actions).map_err(|e| format!("engine.ron: {e}"))?;
+        Ok(manifest)
+    }
+
     /// Load `engine.ron` from `project_root` if present, otherwise return defaults.
     pub fn load_or_default(project_root: &Path) -> Result<Self, String> {
         let path = project_root.join("engine.ron");
@@ -63,7 +71,7 @@ impl RuntimeManifest {
         }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        ron::from_str::<Self>(&text).map_err(|e| format!("parsing {}: {e}", path.display()))
+        Self::from_ron_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
@@ -331,6 +339,9 @@ impl EngineRuntime {
         let prev_held = WorldHost::action_held(&self.world, player, hash);
         let prev_val = WorldHost::action_value(&self.world, player, hash);
         self.world.set_player_action(player, action, held, value);
+        if !cfg!(feature = "dev") {
+            return;
+        }
         let new_held = WorldHost::action_held(&self.world, player, hash);
         let new_val = WorldHost::action_value(&self.world, player, hash);
         if new_held == prev_held && (new_val - prev_val).abs() <= 1e-6 {
@@ -360,8 +371,10 @@ impl EngineRuntime {
     /// Set absolute player aim orientation and coalesce the sanitized sample into `recorded_aims`.
     pub fn set_player_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
         self.world.set_player_aim(player, yaw, pitch);
-        let aim = self.world.player_aim(player);
-        self.record_aim_sample(player, aim);
+        if cfg!(feature = "dev") {
+            let aim = self.world.player_aim(player);
+            self.record_aim_sample(player, aim);
+        }
     }
 
     /// Increment player aim orientation by `(delta_yaw, delta_pitch)` and coalesce into `recorded_aims`.
@@ -374,7 +387,9 @@ impl EngineRuntime {
         let aim = self
             .world
             .add_player_aim_delta(player, delta_yaw, delta_pitch);
-        self.record_aim_sample(player, aim);
+        if cfg!(feature = "dev") {
+            self.record_aim_sample(player, aim);
+        }
         aim
     }
 

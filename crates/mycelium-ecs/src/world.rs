@@ -501,6 +501,11 @@ impl World {
         self.inputs.set_players(players);
     }
 
+    #[must_use]
+    pub fn player_actions(&self) -> &[crate::events::PlayerActionEntry] {
+        &self.inputs.actions
+    }
+
     pub fn set_player_action(&mut self, player: u32, action: &str, held: bool, value: f32) {
         self.inputs
             .set_action(player, fnv1a_64(action.as_bytes()), held, value);

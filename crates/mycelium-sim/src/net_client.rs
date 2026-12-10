@@ -317,8 +317,7 @@ impl NetClient {
         self.rep.initial_next_tick = welcome.server_tick + 1 + lead_ticks;
         world.remap_local_player(0, welcome.player_id);
         world.set_players(&[welcome.player_id]);
-        let initial_aim = world.player_aim(welcome.player_id);
-        self.rep.last_acked_aim = (initial_aim.yaw, initial_aim.pitch);
+        self.rep.last_acked_aim = (0.0, 0.0);
         self.state = NetClientState::Joined;
     }
 

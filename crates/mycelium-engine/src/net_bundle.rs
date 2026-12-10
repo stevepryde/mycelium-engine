@@ -71,8 +71,7 @@ pub fn load_manifest_from_disk_or_bundle(
     if let Some(bytes) = bundle_bytes {
         let reader = BundleReader::from_slice(bytes)?;
         if let Some(text) = reader.get_str("engine.ron")? {
-            return ron::from_str::<RuntimeManifest>(text)
-                .map_err(|e| format!("parsing bundled engine.ron: {e}"));
+            return RuntimeManifest::from_ron_str(text).map_err(|e| format!("bundled {e}"));
         }
     }
     Ok(RuntimeManifest::default())
