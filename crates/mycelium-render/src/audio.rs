@@ -77,7 +77,12 @@ impl AudioBridge {
     }
 
     /// Register and decode an audio clip once under both `asset` and `clip_name`.
-    pub fn load_clip(&mut self, asset: AssetId, clip_name: impl AsRef<str>, bytes: Vec<u8>) -> ClipId {
+    pub fn load_clip(
+        &mut self,
+        asset: AssetId,
+        clip_name: impl AsRef<str>,
+        bytes: Vec<u8>,
+    ) -> ClipId {
         let id = self.engine.load_clip(clip_name, bytes);
         self.clip_ids.insert(asset, id);
         id
@@ -243,7 +248,8 @@ impl AudioBridge {
             self.tracked_emitters
                 .retain(|_, entry| entry.seen_mark == mark);
             let tracked = &self.tracked_emitters;
-            self.engine.retain_emitters_by(|id| tracked.contains_key(&id));
+            self.engine
+                .retain_emitters_by(|id| tracked.contains_key(&id));
         }
 
         self.engine.update();

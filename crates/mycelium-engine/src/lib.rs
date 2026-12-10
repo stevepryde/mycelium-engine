@@ -220,6 +220,7 @@ struct ClientWindowApp {
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 impl mycelium_render::FrameCallback for ClientWindowApp {
     fn on_init(&mut self, bridge: &mut mycelium_render::RenderBridge) {
+        self.runtime.configure_render_bridge(bridge);
         #[cfg(feature = "dev")]
         {
             let mut dir = mycelium_director::DirectorController::new(&mut bridge.assets_2d);
@@ -227,8 +228,6 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             dir.project_root = Some(self.runtime.project_root.clone());
             self.director = Some(dir);
         }
-        #[cfg(not(feature = "dev"))]
-        let _ = bridge;
     }
 
     fn on_window_event(

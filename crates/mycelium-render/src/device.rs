@@ -31,8 +31,10 @@ pub fn new_instance() -> wgpu::Instance {
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     #[cfg(feature = "render-3d")]
     {
-        let optional = adapter.features()
-            & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TIMESTAMP_QUERY);
+        // Note (`ARCH-1`): intentionally omit `ray_tracing_features(adapter)` because `wgpu 30`
+        // requires `unsafe { ExperimentalFeatures::enabled() }` for `EXPERIMENTAL_RAY_QUERY`.
+        let optional = sgl_3d::graphics_device::texture_compression_features(adapter)
+            | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY);
         let required_features = sgl_3d::graphics_device::features(adapter)
             | sgl_3d::graphics_device::fsr_features(adapter)
             | optional;

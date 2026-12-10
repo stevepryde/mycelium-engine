@@ -13,8 +13,10 @@ default = ["render-3d"]
 render-3d = ["dep:sgl-3d", "dep:sgl-post-fx"]
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
+ktx2.workspace = true
 log.workspace = true
 mycelium-api.workspace = true
 mycelium-ecs.workspace = true

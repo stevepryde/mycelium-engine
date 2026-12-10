@@ -1902,9 +1902,11 @@ dependencies = [
 name = "mycelium-render"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "glam",
  "image",
  "js-sys",
+ "ktx2",
  "log",
  "mycelium-api",
  "mycelium-ecs",

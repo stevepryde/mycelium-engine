@@ -54,7 +54,7 @@ fn pack_bundle_includes_engine_ron_and_server_only_strips_media() {
         assert_eq!(entry.offset % 64, 0, "entry {} not 64B aligned", entry.path);
     }
     let bytes = std::fs::read(&client_bundle).unwrap();
-    let reader = BundleReader::from_bytes(&bytes).unwrap();
+    let reader = BundleReader::from_slice(&bytes).unwrap();
     reader.verify_hashes().unwrap();
     assert_eq!(
         reader.get_str("engine.ron").unwrap(),
@@ -80,7 +80,7 @@ fn pack_bundle_includes_engine_ron_and_server_only_strips_media() {
         ]
     );
     let srv_bytes = std::fs::read(&srv_bundle).unwrap();
-    let srv_reader = BundleReader::from_bytes(&srv_bytes).unwrap();
+    let srv_reader = BundleReader::from_slice(&srv_bytes).unwrap();
     srv_reader.verify_hashes().unwrap();
     assert_eq!(
         srv_reader.get_str("engine.ron").unwrap(),

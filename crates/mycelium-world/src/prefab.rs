@@ -36,6 +36,14 @@ impl SymbolResolver for ArenaSymbols<'_> {
     fn intern_symbol(&mut self, text: &str) -> SymbolId {
         self.0.intern_symbol(text)
     }
+
+    fn resolve_asset_path(&self, id: mycelium_schema::AssetId) -> Option<&str> {
+        self.0.resolve_asset_path(id)
+    }
+
+    fn intern_asset_path(&mut self, path: &str) -> mycelium_schema::AssetId {
+        self.0.intern_asset_path(path)
+    }
 }
 
 /// Registry of `.prefab.ron` templates and live prefab instances supporting 3-way patching (`WORLD-3`, `WORLD-4`).

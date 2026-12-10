@@ -1,6 +1,33 @@
-//! Headless `sgl-3d` smoke test: stream chunk mesh + lit `Mesh3d` box + `DirectionalLight3d` +
-//! `Camera3d`, cross 100 chunk boundaries (`3.2 km`) triggering `Scene::move_origin`, and render
-//! non-black offscreen `Rgba8` frames (`REN-1`, `REN-2`, `REN-4`, `REN-5`).
+//! Headless `sgl-3d` 0.17.0 GPU smoke and visual parity tests (`REN-1`, `REN-2`, `REN-4`, `REN-5`, `REN-7`, `REN-8`).
+
+#[cfg(feature = "render-3d")]
+fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png)
+        .expect("encode png");
+    cursor.into_inner()
+}
+
+#[cfg(feature = "render-3d")]
+fn mean_rgb_in_rect(pixels: &[u8], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [f64; 3] {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0.0f64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y * width + x) * 4) as usize;
+            sum[0] += f64::from(pixels[idx]);
+            sum[1] += f64::from(pixels[idx + 1]);
+            sum[2] += f64::from(pixels[idx + 2]);
+            count += 1.0;
+        }
+    }
+    if count > 0.0 {
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    } else {
+        [0.0; 3]
+    }
+}
 
 #[cfg(feature = "render-3d")]
 #[test]
@@ -188,6 +215,892 @@ fn headless_sgl3d_renders_lit_box_and_survives_100_chunk_origin_shifts() {
         non_black_far > 500,
         "expected lit 3D frame at 3.2 km after move_origin to be non-black, got {non_black_far} lit pixels"
     );
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn graphics_settings_presets_extended_environment_and_render_status() {
+    use glam::{Quat, Vec3, Vec4};
+    use mycelium_api::{
+        AgxLook3d, Camera3d, DirectionalLight3d, Environment3d, GraphicsSettings3d, Mesh3d,
+        SimRole, ToneMapping3d, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping graphics_settings test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+    bridge.set_gpu_timing_enabled(true);
+
+    let mut world = World::new(11, 60, SimRole::Standalone);
+    let cam = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("cam"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 2.0, 5.0),
+                rotation: Quat::from_rotation_x(-0.3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    let box_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("box"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            box_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 0.5, 0.0),
+                scale: Vec3::splat(2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            box_e,
+            Mesh3d {
+                primitive_kind: 0,
+                base_color: Vec4::new(0.85, 0.45, 0.25, 1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let sun = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("sun"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            sun,
+            WorldTransform3d {
+                rotation: Quat::from_euler(glam::EulerRot::YXZ, 0.4, -0.7, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(sun, DirectionalLight3d::default())
+        .unwrap();
+
+    let mut env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 6.0], 8, 6);
+    env.auto_exposure = true;
+    env.local_exposure_highlight_contrast = 0.75;
+    env.local_exposure_shadow_contrast = 0.8;
+    env.atmosphere = true;
+    env.fog_density = 0.01;
+    env.mist_opacity = 0.2;
+    env.cg_agx_look = AgxLook3d::Punchy as u32;
+    world.set_tuner(env);
+
+    // Cycle low -> high -> ultra + tone mapping variants.
+    let cases = [
+        (
+            GraphicsSettings3d::low(),
+            ToneMapping3d::KhronosPbrNeutral,
+            "Smaa",
+        ),
+        (GraphicsSettings3d::high(), ToneMapping3d::AcesFilmic, "Taa"),
+        (GraphicsSettings3d::ultra(), ToneMapping3d::Agx, "Taa"),
+    ];
+    for (mut preset, tm, expected_aa) in cases {
+        preset.tone_mapping = tm as u32;
+        world.set_tuner(preset);
+        let px = bridge
+            .render_offscreen_rgba8(&world, 128, 128, 1.0)
+            .expect("render preset frame");
+        let lit = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|c| c[0] > 8 || c[1] > 8 || c[2] > 8)
+            .count();
+        assert!(lit > 400, "expected non-black frame for {tm:?}, got {lit}");
+        let status = bridge.render_status();
+        assert_eq!(status.antialiasing_in_effect, expected_aa);
+        assert!(status.render_size[0] > 0 && status.render_size[1] > 0);
+    }
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn shadow_only_mesh_casts_shadow_while_hidden_from_camera() {
+    use glam::{Quat, Vec3, Vec4};
+    use mycelium_api::{
+        Camera3d, DirectionalLight3d, Environment3d, GraphicsSettings3d, Mesh3d, SimRole,
+        WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping shadow_only test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+
+    let mut world = World::new(13, 60, SimRole::Standalone);
+    world.set_tuner(GraphicsSettings3d::low());
+    world.set_tuner(Environment3d {
+        procedural_sky: false,
+        backdrop_color: Vec3::ZERO,
+        hemisphere_intensity: 0.05,
+        dynamic_gi: false,
+        ..Environment3d::default()
+    });
+
+    // Camera looking straight down onto a bright white floor at Y = 0 from Y = 6.
+    let cam = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("cam"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 6.0, 0.01),
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    // Sun shining straight down (-Y).
+    let sun = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("sun"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            sun,
+            WorldTransform3d {
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            sun,
+            DirectionalLight3d {
+                illuminance: 10.0,
+                shadow_distance: 40.0,
+                shadow_cascades: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Large white floor slab at Y = -0.5 (top face at Y = 0).
+    let floor = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("floor"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, -0.5, 0.0),
+                scale: Vec3::new(14.0, 1.0, 14.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            Mesh3d {
+                primitive_kind: 0,
+                base_color: Vec4::ONE,
+                casts_shadow: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Overhead bright-red occluder at Y = 2.5 with `visible: false, shadow_only: true`.
+    // If rendered directly, center would turn bright red; as shadow-only, center is a dark neutral shadow!
+    let occluder = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("shadow_caster"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            occluder,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 2.5, 0.0),
+                scale: Vec3::new(2.0, 0.4, 2.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            occluder,
+            Mesh3d {
+                primitive_kind: 0,
+                base_color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+                emissive: Vec3::new(5.0, 0.0, 0.0),
+                casts_shadow: true,
+                visible: false,
+                shadow_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let pixels = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .expect("render shadow_only frame");
+
+    let center = mean_rgb_in_rect(&pixels, 128, 56, 56, 72, 72);
+    let outer = mean_rgb_in_rect(&pixels, 128, 10, 10, 26, 26);
+
+    // Center must NOT show the emissive red occluder (R should not strongly exceed G/B).
+    assert!(
+        (center[0] - center[1]).abs() < 25.0,
+        "shadow_only occluder leaked into direct camera view: center={center:?}"
+    );
+    // Center floor under occluder must be measurably darker than unoccluded outer floor!
+    let center_luma = (center[0] + center[1] + center[2]) / 3.0;
+    let outer_luma = (outer[0] + outer[1] + outer[2]) / 3.0;
+    assert!(
+        outer_luma > center_luma + 30.0,
+        "expected shadow_only mesh to darken floor beneath it: center={center_luma:.1}, outer={outer_luma:.1}"
+    );
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn decal3d_and_spotlight_cookie_prewarm_and_hot_reload() {
+    use glam::{Quat, Vec3, Vec4};
+    use mycelium_api::{
+        Camera3d, Decal3d, Environment3d, GraphicsSettings3d, Mesh3d, PointSpotLight3d, SimRole,
+        WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::{DecalSamplingMask, RenderBridge};
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping decal/cookie test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+
+    // Pre-warm virtual decal (green) and spotlight cookie (bright white gobo).
+    let decal_asset = bridge.assets.insert_virtual(
+        "assets/decals/paint.png",
+        encode_solid_png(16, 16, [20, 240, 30, 255]),
+    );
+    let cookie_asset = bridge.assets.insert_virtual(
+        "assets/lights/gobo.png",
+        encode_solid_png(16, 16, [255, 255, 255, 255]),
+    );
+    bridge
+        .decal_atlas
+        .preload_and_prewarm(
+            &mut bridge.scene,
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut bridge.assets,
+            &[
+                (decal_asset, DecalSamplingMask::Color),
+                (cookie_asset, DecalSamplingMask::Color),
+            ],
+        )
+        .expect("prewarm decal atlas");
+
+    let mut world = World::new(17, 60, SimRole::Standalone);
+    world.set_tuner(GraphicsSettings3d::low());
+    world.set_tuner(Environment3d {
+        procedural_sky: false,
+        backdrop_color: Vec3::ZERO,
+        hemisphere_intensity: 0.05,
+        dynamic_gi: false,
+        ..Environment3d::default()
+    });
+
+    let cam = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("cam"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 5.0, 0.01),
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    // Neutral white floor.
+    let floor = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("floor"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, -0.5, 0.0),
+                scale: Vec3::new(12.0, 1.0, 12.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            Mesh3d {
+                primitive_kind: 0,
+                base_color: Vec4::ONE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Overhead spotlight with cookie pointing straight down (-Y = rot_x(-90deg) * -Z).
+    let spot = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("spot"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            spot,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 4.0, 0.0),
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            spot,
+            PointSpotLight3d {
+                shape: 1,
+                cookie: cookie_asset,
+                intensity: 300.0,
+                range: 20.0,
+                inner_angle_deg: 30.0,
+                outer_angle_deg: 45.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Decal projected onto the center of the floor.
+    let decal_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("decal"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            decal_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            decal_e,
+            Decal3d {
+                base_color_map: decal_asset,
+                size: Vec3::new(3.0, 2.0, 3.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let frame_green = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .expect("render green decal frame");
+    let center_green = mean_rgb_in_rect(&frame_green, 128, 56, 56, 72, 72);
+    assert!(
+        center_green[1] > center_green[0] + 30.0 && center_green[1] > center_green[2] + 30.0,
+        "expected green decal projection at center, got {center_green:?}"
+    );
+
+    // Hot-reload decal image to bright blue and cookie to blue-tinted; verify clean rebind & retirement!
+    bridge.assets.insert_virtual(
+        "assets/decals/paint.png",
+        encode_solid_png(16, 16, [20, 30, 245, 255]),
+    );
+    let frame_blue = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .expect("render hot-reloaded blue decal frame");
+    let center_blue = mean_rgb_in_rect(&frame_blue, 128, 56, 56, 72, 72);
+    assert!(
+        center_blue[2] > center_blue[1] + 30.0,
+        "expected hot-reloaded blue decal at center, got {center_blue:?}"
+    );
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn live_specular_probe_and_glow3d_all_shapes_render_and_publish() {
+    use glam::{Quat, Vec3, Vec4};
+    use mycelium_api::{
+        Camera3d, DirectionalLight3d, Environment3d, Glow3d, GlowShape3d, GraphicsSettings3d,
+        LiveSpecularProbe3d, Mesh3d, ProbeRefreshPace3d, SimRole, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping live_probe_and_glow test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+
+    let mut world = World::new(19, 60, SimRole::Standalone);
+    world.set_tuner(GraphicsSettings3d::low());
+    world.set_tuner(Environment3d {
+        procedural_sky: false,
+        backdrop_color: Vec3::ZERO,
+        hemisphere_intensity: 0.1,
+        dynamic_gi: false,
+        ..Environment3d::default()
+    });
+
+    let cam = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("cam"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 1.5, 6.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    let sun = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("sun"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            sun,
+            WorldTransform3d {
+                rotation: Quat::from_rotation_x(-0.8),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(sun, DirectionalLight3d::default())
+        .unwrap();
+
+    let floor = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("floor"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, -0.5, 0.0),
+                scale: Vec3::new(12.0, 1.0, 12.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            floor,
+            Mesh3d {
+                primitive_kind: 0,
+                base_color: Vec4::new(0.2, 0.2, 0.25, 1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Live specular probe with non-unit entity scale (tests rigid world_to_local handling!).
+    let probe_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("probe"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            probe_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 1.5, 0.0),
+                scale: Vec3::new(2.0, 3.0, 4.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            probe_e,
+            LiveSpecularProbe3d {
+                face_size: 64,
+                refresh_pace: ProbeRefreshPace3d::Whole as u32,
+                warmup_refreshes: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // All three Glow3d shapes positioned in front of the camera.
+    let glow_specs = [
+        (
+            Vec3::new(0.0, 1.5, 1.0),
+            Glow3d {
+                shape: GlowShape3d::Billboard as u32,
+                color: Vec4::new(4.0, 3.0, 0.5, 1.0),
+                extent_or_tail: Vec3::new(2.0, 2.0, 0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            Vec3::new(-1.8, 1.5, 1.0),
+            Glow3d {
+                shape: GlowShape3d::TaperedPlume as u32,
+                color: Vec4::new(0.5, 3.5, 4.0, 1.0),
+                extent_or_tail: Vec3::new(0.8, 2.5, 0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            Vec3::new(1.2, 1.5, 1.0),
+            Glow3d {
+                shape: GlowShape3d::TracerLine as u32,
+                color: Vec4::new(4.0, 0.4, 3.0, 1.0),
+                extent_or_tail: Vec3::new(1.5, 0.5, 0.0),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (pos, glow) in glow_specs {
+        let e = world
+            .spawn_immediate(
+                None,
+                EntityFlags::DEFAULT_ACTOR,
+                Some("glow"),
+                LineageId::DYNAMIC,
+            )
+            .unwrap();
+        world
+            .insert_component(
+                e,
+                WorldTransform3d {
+                    local_position: pos,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert_component(e, glow).unwrap();
+    }
+
+    // Frame 1 settles primary_view and publishes the live specular probe; Frame 2 samples it.
+    let _frame1 = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .expect("render frame 1");
+    assert_eq!(bridge.extractor.active_live_probe_count(), 1);
+    assert!(
+        bridge.extractor.published_probe_count() >= 1,
+        "expected live specular probe to publish after frame 1"
+    );
+
+    let frame2 = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .expect("render frame 2");
+    let bright_pixels = frame2
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 180 || px[1] > 180 || px[2] > 180)
+        .count();
+    assert!(
+        bright_pixels > 50,
+        "expected bright additive Glow3d pixels, got {bright_pixels}"
+    );
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn pipeline_precompiler_blocking_compiles_full_scene_cleanly() {
+    use glam::{Quat, Vec3};
+    use mycelium_api::{
+        Camera3d, Decal3d, DirectionalLight3d, Environment3d, Glow3d, LiveSpecularProbe3d, Mesh3d,
+        PointSpotLight3d, SimRole, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping pipeline_precompiler test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+
+    let decal_tex = bridge.assets.insert_virtual(
+        "assets/decals/precompile.png",
+        encode_solid_png(8, 8, [255, 180, 40, 255]),
+    );
+
+    let mut world = World::new(23, 60, SimRole::Standalone);
+    world.set_tuner(Environment3d::indoor_tight([0.5, 1.5, 4.0, 12.0], 6, 5));
+
+    let cam = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("cam"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 2.0, 5.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+
+    let sun = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("sun"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            sun,
+            WorldTransform3d {
+                rotation: Quat::from_rotation_x(-0.7),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(sun, DirectionalLight3d::default())
+        .unwrap();
+
+    let mesh_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("mesh"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(mesh_e, WorldTransform3d::default())
+        .unwrap();
+    world.insert_component(mesh_e, Mesh3d::default()).unwrap();
+
+    let decal_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("decal"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(decal_e, WorldTransform3d::default())
+        .unwrap();
+    world
+        .insert_component(
+            decal_e,
+            Decal3d {
+                base_color_map: decal_tex,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let spot_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("spot"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            spot_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 3.0, 0.0),
+                rotation: Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            spot_e,
+            PointSpotLight3d {
+                shape: 1,
+                cookie: decal_tex,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let probe_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_STATIC,
+            Some("probe"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            probe_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 1.5, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            probe_e,
+            LiveSpecularProbe3d {
+                face_size: 64,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let glow_e = world
+        .spawn_immediate(
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            Some("glow"),
+            LineageId::DYNAMIC,
+        )
+        .unwrap();
+    world
+        .insert_component(
+            glow_e,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 1.0, 1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(glow_e, Glow3d::default()).unwrap();
+
+    let stats = bridge
+        .precompile_blocking(&world, 128, 128)
+        .expect("precompile_blocking");
+    assert!(stats.ready, "expected precompile_blocking ready=true");
+    assert!(
+        stats.errors.is_empty(),
+        "expected 0 compile errors, got {:?}",
+        stats.errors
+    );
+    let status = bridge.render_status();
+    assert_eq!(status.pending_pipelines, 0);
+    assert!(!status.loading_pipelines);
 }
 
 #[cfg(not(feature = "render-3d"))]

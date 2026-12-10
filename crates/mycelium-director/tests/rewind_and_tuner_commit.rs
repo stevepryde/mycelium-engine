@@ -107,7 +107,7 @@ fn rewind_scrub_pin_clip_and_tuner_revert_and_commit_to_source() {
 
     // Scrub `#[tune]` fields live in `World`, verify immediate update + Revert.
     dir.tuner.present_tuners(&[
-        "environment3d.ambient_intensity".to_string(),
+        "environment3d.hemisphere_intensity".to_string(),
         "player_tuning.move_speed".to_string(),
     ]);
     assert!(dir.tuner.open);
@@ -119,19 +119,19 @@ fn rewind_scrub_pin_clip_and_tuner_revert_and_commit_to_source() {
             &mut world,
             "environment3d",
             None,
-            "ambient_intensity",
+            "hemisphere_intensity",
             json!(3.25),
         )
         .expect("scrub env");
-    assert!((world.get_tuner::<Environment3d>().ambient_intensity - 3.25).abs() < 1e-5);
+    assert!((world.get_tuner::<Environment3d>().hemisphere_intensity - 3.25).abs() < 1e-5);
     assert_eq!(dir.tuner.dirty_tuners.len(), 1);
 
     let reverted = dir.tuner.revert_all(&mut world).expect("revert");
     assert_eq!(reverted, 1);
-    assert!((world.get_tuner::<Environment3d>().ambient_intensity - 1.0).abs() < 1e-5);
+    assert!((world.get_tuner::<Environment3d>().hemisphere_intensity - 1.0).abs() < 1e-5);
     assert!(dir.tuner.dirty_tuners.is_empty());
 
-    // Now scrub BOTH `environment3d.ambient_intensity` (`.ron`) and `player_tuning.move_speed` (`.rs` `impl Default`),
+    // Now scrub BOTH `environment3d.hemisphere_intensity` (`.ron`) and `player_tuning.move_speed` (`.rs` `impl Default`),
     // plus a `const` item, and Commit to Source!
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
@@ -141,7 +141,7 @@ fn rewind_scrub_pin_clip_and_tuner_revert_and_commit_to_source() {
     let ron_path = root.join("world/tuning/environment3d.ron");
     std::fs::write(
         &ron_path,
-        "// Environment defaults\n(\n    ambient_intensity: 1.0,\n    fog_density: 0.02,\n)\n",
+        "// Environment defaults\n(\n    hemisphere_intensity: 1.0,\n    fog_density: 0.02,\n)\n",
     )
     .unwrap();
 
@@ -173,7 +173,7 @@ impl Default for PlayerTuning {
             &mut world,
             "environment3d",
             None,
-            "ambient_intensity",
+            "hemisphere_intensity",
             json!(2.75),
         )
         .expect("scrub env");
@@ -202,7 +202,7 @@ impl Default for PlayerTuning {
 
     let updated_ron = std::fs::read_to_string(&ron_path).unwrap();
     assert!(
-        updated_ron.contains("ambient_intensity: 2.75,"),
+        updated_ron.contains("hemisphere_intensity: 2.75,"),
         "{updated_ron}"
     );
     assert!(updated_ron.contains("fog_density: 0.02,"), "{updated_ron}");

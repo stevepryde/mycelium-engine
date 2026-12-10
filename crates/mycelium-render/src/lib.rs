@@ -6,16 +6,21 @@ pub mod agent_camera;
 mod agent_observe;
 #[cfg(feature = "render-3d")]
 pub mod agent_view;
+pub mod asset_source;
 pub mod audio;
 pub mod bridge;
 #[cfg(feature = "render-3d")]
 pub mod chunk_gpu;
 pub mod clip_recorder;
 #[cfg(feature = "render-3d")]
+pub mod decal_atlas;
+#[cfg(feature = "render-3d")]
 pub mod deform;
 pub mod device;
 #[cfg(feature = "render-3d")]
 pub mod extract;
+#[cfg(feature = "render-3d")]
+pub mod extract_effects;
 #[cfg(feature = "render-3d")]
 pub mod lighting;
 pub mod offline_audio;
@@ -37,8 +42,9 @@ pub use agent_view::{
     AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset, PickedPixel,
     pick_pixel,
 };
+pub use asset_source::{AssetBytes, AssetRevision, AssetSource, AssetSourceError};
 pub use audio::AudioBridge;
-pub use bridge::RenderBridge;
+pub use bridge::{RenderBridge, RenderStatus};
 #[cfg(feature = "render-3d")]
 pub use chunk_gpu::{
     ChunkFlushStats, ChunkSceneTable, ChunkUploadBudget, MAX_CHUNK_TRIANGLES_PER_FRAME,
@@ -46,22 +52,31 @@ pub use chunk_gpu::{
 };
 pub use clip_recorder::{ClipCaptureReport, encode_clip_artifacts};
 #[cfg(feature = "render-3d")]
+pub use decal_atlas::{DecalAtlasRegistry, DecalSamplingMask};
+#[cfg(feature = "render-3d")]
 pub use deform::{DeformationDirtyTracker, PoseAnimator};
 pub use device::{RenderDevice, device_descriptor, new_instance, select_non_srgb_surface_format};
 #[cfg(feature = "render-3d")]
 pub use extract::SceneExtractor;
+#[cfg(feature = "render-3d")]
+pub use extract_effects::{MAX_GLOW_VERTICES, MAX_LIVE_PROBES, append_glow_vertices};
+#[cfg(feature = "render-3d")]
+pub use lighting::{build_frame_input, graphics_settings_to_sgl};
 pub use offline_audio::{
     AudioTelemetry, OfflineAudioBouncer, SAMPLE_RATE_HZ, SilentStretch, VoiceEventLog,
 };
 pub use origin::{FloatingOriginTracker, InterpolatedPose, PoseInterpolator};
 #[cfg(feature = "render-3d")]
 pub use primitives::BuiltinPrimitiveModels;
-#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
-pub use shaders::compile_scene_pipelines;
 #[cfg(all(feature = "render-3d", target_arch = "wasm32"))]
 pub use shaders::compile_scene_pipelines_slice;
 #[cfg(feature = "render-3d")]
-pub use shaders::{CompileStats, ShaderCompileDiagnostic, ShaderRegistry};
+pub use shaders::{
+    CompileStats, PipelinePrecompiler, PrecompileMode, PrecompileProgress, ShaderCompileDiagnostic,
+    ShaderRegistry,
+};
+#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+pub use shaders::{CompileWorkerPool, compile_scene_pipelines};
 pub use staging_ring::TripleStagingRing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use window::run_window;

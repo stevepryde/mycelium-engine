@@ -382,7 +382,7 @@ fn png_builds_valid_mipmapped_ktx2_and_bundle_includes_compiled_assets() {
     let bundle_path = root.join(BUNDLE_FILENAME);
     pack_bundle(root, &bundle_path, false).unwrap();
     let bundle_bytes = std::fs::read(&bundle_path).unwrap();
-    let bundle = BundleReader::from_bytes(&bundle_bytes).unwrap();
+    let bundle = BundleReader::from_slice(&bundle_bytes).unwrap();
     assert!(bundle.get("assets/textures/albedo.ktx2").is_some());
     assert!(bundle.get("assets/textures/albedo.png").is_none());
 }

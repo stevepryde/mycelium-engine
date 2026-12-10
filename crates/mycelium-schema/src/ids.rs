@@ -1,5 +1,6 @@
 //! Core Pod-friendly identifiers, coordinate primitives, and bitflags.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -212,6 +213,37 @@ impl SymbolId {
     pub const EMPTY: Self = Self(0);
 }
 
+/// Normalize an asset path to canonical forward-slash project-relative form (`./` and leading `/` stripped, `\` -> `/`).
+#[must_use]
+pub fn normalize_asset_path(raw: &str) -> Cow<'_, str> {
+    if raw.contains('\\') {
+        let replaced = raw.replace('\\', "/");
+        let mut s = replaced.as_str();
+        loop {
+            if let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            } else if let Some(rest) = s.strip_prefix('/') {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        Cow::Owned(s.to_string())
+    } else {
+        let mut s = raw;
+        loop {
+            if let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            } else if let Some(rest) = s.strip_prefix('/') {
+                s = rest;
+            } else {
+                break;
+            }
+        }
+        Cow::Borrowed(s)
+    }
+}
+
 /// Content-addressed or path-interned asset handle (`ECS-3`).
 #[derive(
     Clone,
@@ -233,6 +265,44 @@ pub struct AssetId(pub u64);
 
 impl AssetId {
     pub const NONE: Self = Self(0);
+
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Deterministically hash a canonicalized project-relative asset path at compile time or runtime.
+    /// Strips leading `./` and `/` prefixes, maps `\` to `/`, and returns [`Self::NONE`] if empty.
+    #[must_use]
+    pub const fn from_path(path: &str) -> Self {
+        let bytes = path.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let b = bytes[start];
+            if b == b'/' || b == b'\\' {
+                start += 1;
+            } else if b == b'.'
+                && start + 1 < bytes.len()
+                && (bytes[start + 1] == b'/' || bytes[start + 1] == b'\\')
+            {
+                start += 2;
+            } else {
+                break;
+            }
+        }
+        if start >= bytes.len() {
+            return Self::NONE;
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut i = start;
+        while i < bytes.len() {
+            let b = if bytes[i] == b'\\' { b'/' } else { bytes[i] };
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        Self(hash)
+    }
 }
 
 /// Handle to an immutable byte or typed slice stored in the host CoW `Arena` (`ECS-7`).

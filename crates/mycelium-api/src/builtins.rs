@@ -3,7 +3,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
-use mycelium_macros::{Component, Event, Tune};
+use mycelium_macros::{Component, Event, SchemaValue, Tune};
 use mycelium_schema::{AssetId, ChunkCoord, PodEntityId, SymbolId};
 
 /// Local 2D transform (`position`, `rotation` radians, `scale`).
@@ -280,6 +280,10 @@ pub struct Mesh3d {
     pub casts_shadow: bool,
     pub outlined: bool,
     pub visible: bool,
+    /// When `true`, hidden from camera views (`InstanceState::visible = false`) while still
+    /// casting shadows and appearing in GI/probe ray data when `casts_shadow` is `true`
+    /// (`InstanceState::capture_visible = true`).
+    pub shadow_only: bool,
 }
 
 impl Default for Mesh3d {
@@ -294,6 +298,7 @@ impl Default for Mesh3d {
             casts_shadow: true,
             outlined: false,
             visible: true,
+            shadow_only: false,
         }
     }
 }
@@ -361,57 +366,196 @@ impl Default for DirectionalLight3d {
 
 /// Local point, spot, or rect light (`shape`: 0 = Point, 1 = Spot, 2 = Rect) (`REN-7`).
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
-#[component(slug = "light3d", replicated)]
+#[component(slug = "point_spot_light3d", replicated)]
 #[repr(C)]
 pub struct PointSpotLight3d {
+    pub cookie: AssetId,
     pub color: Vec3,
-    #[tune(min = 0.0, max = 10000.0, step = 10.0, unit = "cd")]
+    #[tune(min = 0.0, max = 100000.0, step = 10.0, unit = "cd")]
     pub intensity: f32,
-    #[tune(min = 0.1, max = 200.0, step = 0.5, unit = "m")]
+    #[tune(min = 0.1, max = 500.0, step = 0.5, unit = "m")]
     pub range: f32,
     pub radius: f32,
     pub inner_angle_deg: f32,
     pub outer_angle_deg: f32,
+    #[tune(min = 0.0, max = 16.0, step = 0.05)]
+    pub fog_energy: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.05)]
+    pub shadow_opacity: f32,
+    #[tune(min = 0.0, max = 4.0, step = 0.05)]
+    pub specular: f32,
     pub shape: u32,
     pub casts_shadow: bool,
     pub visible: bool,
+    pub baked: bool,
 }
 
 impl Default for PointSpotLight3d {
     fn default() -> Self {
         Self {
+            cookie: AssetId::NONE,
             color: Vec3::ONE,
-            intensity: 200.0,
-            range: 12.0,
+            intensity: 800.0,
+            range: 16.0,
             radius: 0.05,
             inner_angle_deg: 20.0,
             outer_angle_deg: 35.0,
+            fog_energy: 1.0,
+            shadow_opacity: 1.0,
+            specular: 1.0,
             shape: 0,
             casts_shadow: false,
             visible: true,
+            baked: false,
         }
     }
 }
 
-/// Global sky, fog, bloom, and GI tuneable environment resource/component (`REN-7`).
+/// Per-tonal-range ASC CDL + saturation/contrast matching `sgl_3d::ColorGradingSection`.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+#[repr(C)]
+pub struct ColorGradingSection3d {
+    pub saturation: f32,
+    pub contrast: f32,
+    pub gamma: f32,
+    pub gain: f32,
+    pub lift: f32,
+}
+
+impl Default for ColorGradingSection3d {
+    fn default() -> Self {
+        Self {
+            saturation: 1.0,
+            contrast: 1.0,
+            gamma: 1.0,
+            gain: 1.0,
+            lift: 0.0,
+        }
+    }
+}
+
+/// Global sky, hemisphere, exposure, fog, mist, color grading, and cascaded DDGI environment resource/component (`REN-7`).
 #[derive(Clone, Copy, Debug, PartialEq, Component, Tune)]
 #[component(slug = "environment3d", replicated, tuneable)]
 #[tune_resource(slug = "environment3d")]
 #[repr(C)]
 pub struct Environment3d {
+    // Sky, hemisphere, & backdrop
     pub sky_color: Vec3,
     pub ground_color: Vec3,
+    #[tune(min = 0.0, max = 50000.0, step = 50.0)]
+    pub hemisphere_intensity: f32,
+    pub backdrop_color: Vec3,
     #[tune(min = 0.0, max = 10.0, step = 0.05)]
-    pub ambient_intensity: f32,
-    pub fog_color: Vec3,
-    #[tune(min = 0.0, max = 0.2, step = 0.001)]
-    pub fog_density: f32,
+    pub backdrop_brightness: f32,
+    pub backdrop_yaw_rad: f32,
+    #[tune(min = 0.0, max = 10.0, step = 0.05)]
+    pub diffuse_env_intensity: f32,
+    #[tune(min = 0.0, max = 10.0, step = 0.05)]
+    pub reflection_env_intensity: f32,
+
+    // Exposure, AutoExposure, LocalExposure, Bloom, AO, Shadows
+    #[tune(min = -8.0, max = 8.0, step = 0.1, unit = "EV")]
+    pub exposure_stops: f32,
+    #[tune(min = 0.0, max = 20.0, step = 0.25, unit = "EV/s")]
+    pub auto_exposure_speed_brighten: f32,
+    #[tune(min = 0.0, max = 20.0, step = 0.25, unit = "EV/s")]
+    pub auto_exposure_speed_darken: f32,
+    #[tune(min = -16.0, max = 0.0, step = 0.25, unit = "EV")]
+    pub auto_exposure_min_stops: f32,
+    #[tune(min = 0.0, max = 16.0, step = 0.25, unit = "EV")]
+    pub auto_exposure_max_stops: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.02)]
+    pub local_exposure_highlight_contrast: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.02)]
+    pub local_exposure_shadow_contrast: f32,
     #[tune(min = 0.0, max = 1.0, step = 0.01)]
-    pub bloom_strength: f32,
-    #[tune(min = -8.0, max = 16.0, step = 0.1, unit = "EV")]
-    pub exposure_ev100: f32,
+    pub bloom_intensity: f32,
+    #[tune(min = 0.01, max = 50.0, step = 0.05, unit = "m")]
+    pub ambient_occlusion_radius: f32,
+    #[tune(min = 0.0, max = 4.0, step = 0.05)]
+    pub shadow_softness: f32,
+
+    // Volumetric Fog (`sgl_3d::Fog`)
+    #[tune(min = 0.0, max = 1.0, step = 0.002)]
+    pub fog_density: f32,
+    pub fog_albedo: Vec3,
+    #[tune(min = -0.9, max = 0.9, step = 0.05)]
+    pub fog_anisotropy: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.05)]
+    pub fog_ambient: f32,
+    pub fog_height: f32,
+    #[tune(min = 0.0, max = 4.0, step = 0.05)]
+    pub fog_height_falloff: f32,
+    #[tune(min = 1.0, max = 1000.0, step = 1.0, unit = "m")]
+    pub fog_length: f32,
+    #[tune(min = 0.0, max = 500.0, step = 0.5, unit = "m")]
+    pub fog_start: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.05)]
+    pub fog_sky_affect: f32,
+
+    // Ground Mist (`sgl_3d::Mist`)
+    pub mist_thin_color: Vec3,
+    pub mist_dense_color: Vec3,
+    #[tune(min = 0.0, max = 1.0, step = 0.02)]
+    pub mist_opacity: f32,
+    #[tune(min = 0.1, max = 32.0, step = 0.1, unit = "m")]
+    pub mist_width: f32,
+    #[tune(min = 0.1, max = 32.0, step = 0.1, unit = "m")]
+    pub mist_height: f32,
+    pub mist_drift: Vec2,
+
+    // Color Grading (`sgl_3d::ColorGrading` + `AgxLook`: 0 = None, 1 = Punchy, 2 = Golden)
+    #[tune(min = -0.5, max = 0.5, step = 0.01)]
+    pub cg_temperature: f32,
+    #[tune(min = -0.5, max = 0.5, step = 0.01)]
+    pub cg_tint: f32,
+    #[tune(min = -3.15, max = 3.15, step = 0.05, unit = "rad")]
+    pub cg_hue: f32,
+    #[tune(min = 0.0, max = 2.0, step = 0.02)]
+    pub cg_post_saturation: f32,
+    #[tune(min = 0.0, max = 1.0, step = 0.02)]
+    pub cg_midtones_start: f32,
+    #[tune(min = 0.0, max = 2.0, step = 0.02)]
+    pub cg_midtones_end: f32,
+    #[tune(min = 0.0, max = 2.0, step = 1.0)]
+    pub cg_agx_look: u32,
+    pub cg_shadows: ColorGradingSection3d,
+    pub cg_midtones: ColorGradingSection3d,
+    pub cg_highlights: ColorGradingSection3d,
+
+    // Configurable Cascaded DDGI (`sgl_3d::DynamicGiVolume`, up to 4 cascades)
+    #[tune(min = 0.0, max = 4.0, step = 1.0)]
+    pub ddgi_cascade_count: u32,
+    pub ddgi_spacings: [f32; 4],
+    pub ddgi_probes_xz: u32,
+    pub ddgi_probes_y: u32,
+    pub ddgi_fixed_center: Vec3,
+
+    // Toggles
     pub procedural_sky: bool,
+    pub atmosphere: bool,
     pub dynamic_gi: bool,
+    pub ddgi_follow_camera: bool,
+    pub baked_lighting: bool,
+    pub auto_exposure: bool,
+}
+
+impl Environment3d {
+    /// Construct an indoor-tuned `Environment3d` with tight DDGI probe cascade spacings
+    /// (e.g. `[0.40, 0.95, 2.20, 8.0]`).
+    #[must_use]
+    pub fn indoor_tight(spacings: [f32; 4], probes_xz: u32, probes_y: u32) -> Self {
+        Self {
+            ddgi_cascade_count: 4,
+            ddgi_spacings: spacings,
+            ddgi_probes_xz: probes_xz.max(5),
+            ddgi_probes_y: probes_y.max(5),
+            dynamic_gi: true,
+            ddgi_follow_camera: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Environment3d {
@@ -419,13 +563,58 @@ impl Default for Environment3d {
         Self {
             sky_color: Vec3::new(0.45, 0.65, 0.95),
             ground_color: Vec3::new(0.18, 0.16, 0.14),
-            ambient_intensity: 1.0,
-            fog_color: Vec3::new(0.7, 0.8, 0.9),
+            hemisphere_intensity: 1.0,
+            backdrop_color: Vec3::ZERO,
+            backdrop_brightness: 1.0,
+            backdrop_yaw_rad: 0.0,
+            diffuse_env_intensity: 1.0,
+            reflection_env_intensity: 1.0,
+            exposure_stops: 0.0,
+            auto_exposure_speed_brighten: 3.0,
+            auto_exposure_speed_darken: 1.0,
+            auto_exposure_min_stops: -8.0,
+            auto_exposure_max_stops: 8.0,
+            local_exposure_highlight_contrast: 1.0,
+            local_exposure_shadow_contrast: 1.0,
+            bloom_intensity: 0.05,
+            ambient_occlusion_radius: 0.5,
+            shadow_softness: 1.0,
             fog_density: 0.0,
-            bloom_strength: 0.05,
-            exposure_ev100: 10.0,
+            fog_albedo: Vec3::new(0.7, 0.8, 0.9),
+            fog_anisotropy: 0.2,
+            fog_ambient: 0.0,
+            fog_height: 0.0,
+            fog_height_falloff: 0.0,
+            fog_length: 64.0,
+            fog_start: 0.0,
+            fog_sky_affect: 1.0,
+            mist_thin_color: Vec3::ZERO,
+            mist_dense_color: Vec3::ZERO,
+            mist_opacity: 0.0,
+            mist_width: 1.0,
+            mist_height: 1.0,
+            mist_drift: Vec2::new(-0.025 / 7.0, 0.035 / 3.0),
+            cg_temperature: 0.0,
+            cg_tint: 0.0,
+            cg_hue: 0.0,
+            cg_post_saturation: 1.0,
+            cg_midtones_start: 0.2,
+            cg_midtones_end: 0.7,
+            cg_agx_look: 0,
+            cg_shadows: ColorGradingSection3d::default(),
+            cg_midtones: ColorGradingSection3d::default(),
+            cg_highlights: ColorGradingSection3d::default(),
+            ddgi_cascade_count: 4,
+            ddgi_spacings: [1.5, 4.5, 13.5, 40.5],
+            ddgi_probes_xz: 12,
+            ddgi_probes_y: 8,
+            ddgi_fixed_center: Vec3::ZERO,
             procedural_sky: true,
+            atmosphere: false,
             dynamic_gi: true,
+            ddgi_follow_camera: true,
+            baked_lighting: true,
+            auto_exposure: false,
         }
     }
 }

@@ -1,10 +1,14 @@
 //! Value-only `#[repr(C)]` component schemas, layout hashes, JSON reflection codecs,
 //! and 3-way live reload field migration (`mycelium-schema`).
 
+pub mod bundle;
 pub mod codec;
 pub mod descriptor;
 pub mod ids;
 
+pub use bundle::{
+    BUNDLE_ALIGNMENT, BUNDLE_FILENAME, BUNDLE_MAGIC, BUNDLE_VERSION, BundleEntry, BundleReader,
+};
 pub use codec::{
     CodecError, FieldMigrationOp, MigrationPlan, RawSymbolResolver, SymbolResolver,
     decode_component_json_patch, decode_field_json, encode_component_json, encode_field_json,
@@ -16,7 +20,7 @@ pub use descriptor::{
 };
 pub use ids::{
     AssetId, BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId,
-    PodEntityId, SymbolId, fnv1a_64,
+    PodEntityId, SymbolId, fnv1a_64, normalize_asset_path,
 };
 
 #[cfg(test)]
@@ -194,5 +198,109 @@ mod tests {
             encode_component_json(&HEALTH_V2, &out_b, &syms),
             json!({ "hp": 37, "armor": 25.0, "alive": true })
         );
+    }
+
+    #[test]
+    fn asset_id_const_path_normalization_and_codec_roundtrip() {
+        const A: AssetId = AssetId::from_path("assets/textures/grime.png");
+        const B: AssetId = AssetId::from_path("./assets/textures/grime.png");
+        const C: AssetId = AssetId::from_path("/assets\\textures\\grime.png");
+        const EMPTY1: AssetId = AssetId::from_path("");
+        const EMPTY2: AssetId = AssetId::from_path("./");
+        assert_eq!(A, B);
+        assert_eq!(A, C);
+        assert!(!A.is_none());
+        assert_eq!(EMPTY1, AssetId::NONE);
+        assert_eq!(EMPTY2, AssetId::NONE);
+        assert_eq!(
+            normalize_asset_path("./assets\\textures\\grime.png").as_ref(),
+            "assets/textures/grime.png"
+        );
+
+        struct MapResolver {
+            paths: std::collections::HashMap<AssetId, String>,
+        }
+        impl SymbolResolver for MapResolver {
+            fn resolve_symbol(&self, _id: SymbolId) -> Option<&str> {
+                None
+            }
+            fn intern_symbol(&mut self, text: &str) -> SymbolId {
+                self.paths
+                    .insert(AssetId::from_path(text), text.to_string());
+                SymbolId(1)
+            }
+            fn resolve_asset_path(&self, id: AssetId) -> Option<&str> {
+                self.paths.get(&id).map(String::as_str)
+            }
+        }
+
+        let mut resolver = MapResolver {
+            paths: std::collections::HashMap::new(),
+        };
+        let mut buf = [0u8; 8];
+        decode_field_json(
+            FieldKind::AssetId,
+            &json!("./assets\\textures\\grime.png"),
+            &mut buf,
+            &mut resolver,
+            "decal.base_color_map",
+        )
+        .expect("decode path string");
+        assert_eq!(AssetId(u64::from_le_bytes(buf)), A);
+        assert_eq!(
+            encode_field_json(FieldKind::AssetId, &buf, &resolver),
+            json!("assets/textures/grime.png")
+        );
+
+        // Numeric u64 and `"none"` also decode cleanly.
+        decode_field_json(
+            FieldKind::AssetId,
+            &json!("none"),
+            &mut buf,
+            &mut resolver,
+            "decal.base_color_map",
+        )
+        .expect("decode none");
+        assert_eq!(AssetId(u64::from_le_bytes(buf)), AssetId::NONE);
+
+        decode_field_json(
+            FieldKind::AssetId,
+            &json!(12345u64),
+            &mut buf,
+            &mut resolver,
+            "decal.base_color_map",
+        )
+        .expect("decode raw u64");
+        assert_eq!(AssetId(u64::from_le_bytes(buf)), AssetId(12345));
+        assert_eq!(
+            encode_field_json(FieldKind::AssetId, &buf, &resolver),
+            json!(12345u64)
+        );
+    }
+
+    #[test]
+    fn bundle_reader_zero_copy_arc_lookup_and_hash_verify() {
+        let payload = b"hello shared bundle";
+        let hash = *blake3::hash(payload).as_bytes();
+        let path = "assets/hello.txt";
+        let mut out = Vec::new();
+        out.extend_from_slice(BUNDLE_MAGIC);
+        out.extend_from_slice(&BUNDLE_VERSION.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        out.extend_from_slice(path.as_bytes());
+        let data_offset = 128u64;
+        out.extend_from_slice(&data_offset.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hash);
+        out.resize(data_offset as usize, 0);
+        out.extend_from_slice(payload);
+        out.resize(192, 0);
+
+        let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(out);
+        let reader = BundleReader::from_arc(std::sync::Arc::clone(&arc)).expect("parse bundle");
+        assert!(std::sync::Arc::ptr_eq(reader.as_arc(), &arc));
+        assert_eq!(reader.get_str(path).unwrap(), Some("hello shared bundle"));
+        reader.verify_hashes().expect("valid hashes");
     }
 }

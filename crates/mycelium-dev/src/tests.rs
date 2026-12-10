@@ -51,7 +51,7 @@ fn bundle_packs_64_byte_aligned_and_roundtrips() {
     }
 
     let bytes = std::fs::read(&out_full).unwrap();
-    let reader = BundleReader::from_bytes(&bytes).expect("read full bundle");
+    let reader = BundleReader::from_slice(&bytes).expect("read full bundle");
     reader.verify_hashes().expect("BLAKE3 hashes match");
     assert_eq!(
         reader.get("world/regions/start.region.ron").unwrap(),
@@ -85,12 +85,12 @@ fn bundle_packs_64_byte_aligned_and_roundtrips() {
     let mut tampered = bytes.clone();
     let last = tampered.len() - 1;
     tampered[last] ^= 0xFF;
-    let _ = BundleReader::from_bytes(&tampered).unwrap();
+    let _ = BundleReader::from_slice(&tampered).unwrap();
     // Tamper inside first entry payload
     let first_off = manifest.entries[0].offset as usize;
     let mut bad_payload = bytes;
     bad_payload[first_off] ^= 0x55;
-    let bad_reader = BundleReader::from_bytes(&bad_payload).unwrap();
+    let bad_reader = BundleReader::from_slice(&bad_payload).unwrap();
     assert!(bad_reader.verify_hashes().is_err());
 }
 

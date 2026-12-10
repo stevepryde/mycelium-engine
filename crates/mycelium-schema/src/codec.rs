@@ -4,7 +4,7 @@
 use serde_json::{Map, Value as Json, json};
 
 use crate::descriptor::{FieldDescriptor, FieldKind, SchemaDescriptor};
-use crate::ids::{EntityId, SymbolId};
+use crate::ids::{AssetId, EntityId, SymbolId};
 
 /// Error produced when decoding or validating component bytes from JSON/RON data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,10 +25,23 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// Hooks allowing JSON/RON codecs to intern or resolve `SymbolId` strings against the host `Arena`.
+/// Hooks allowing JSON/RON codecs to intern or resolve `SymbolId` and `AssetId` paths against the host `Arena`.
 pub trait SymbolResolver {
     fn resolve_symbol(&self, id: SymbolId) -> Option<&str>;
     fn intern_symbol(&mut self, text: &str) -> SymbolId;
+
+    fn resolve_asset_path(&self, _id: AssetId) -> Option<&str> {
+        None
+    }
+
+    fn intern_asset_path(&mut self, path: &str) -> AssetId {
+        let norm = crate::normalize_asset_path(path);
+        if norm.is_empty() {
+            return AssetId::NONE;
+        }
+        let _ = self.intern_symbol(&norm);
+        AssetId::from_path(&norm)
+    }
 }
 
 /// No-op symbol resolver that treats `SymbolId` as raw `u32` integers when no arena is bound.
@@ -118,10 +131,20 @@ pub fn encode_field_json(kind: FieldKind, bytes: &[u8], symbols: &dyn SymbolReso
         FieldKind::U32 => json!(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         FieldKind::I32 => json!(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
         FieldKind::F32 => json!(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-        FieldKind::U64 | FieldKind::AssetId | FieldKind::BlobId => {
+        FieldKind::U64 | FieldKind::BlobId => {
             let mut arr = [0u8; 8];
             arr.copy_from_slice(&bytes[..8]);
             json!(u64::from_le_bytes(arr))
+        }
+        FieldKind::AssetId => {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&bytes[..8]);
+            let id = AssetId(u64::from_le_bytes(arr));
+            if let Some(path) = symbols.resolve_asset_path(id) {
+                Json::String(path.to_string())
+            } else {
+                json!(id.0)
+            }
         }
         FieldKind::I64 => {
             let mut arr = [0u8; 8];
@@ -262,9 +285,25 @@ pub fn decode_field_json(
                 .ok_or_else(|| err("expected i32"))?;
             dst[..4].copy_from_slice(&n.to_le_bytes());
         }
-        FieldKind::U64 | FieldKind::AssetId | FieldKind::BlobId => {
+        FieldKind::U64 | FieldKind::BlobId => {
             let n = val.as_u64().ok_or_else(|| err("expected u64"))?;
             dst[..8].copy_from_slice(&n.to_le_bytes());
+        }
+        FieldKind::AssetId => {
+            let id = if let Some(s) = val.as_str() {
+                if s.is_empty() || s.eq_ignore_ascii_case("none") {
+                    AssetId::NONE
+                } else {
+                    symbols.intern_asset_path(s)
+                }
+            } else if let Some(raw) = val.as_u64() {
+                AssetId(raw)
+            } else if val.is_null() {
+                AssetId::NONE
+            } else {
+                return Err(err("expected asset path string or AssetId u64"));
+            };
+            dst[..8].copy_from_slice(&id.0.to_le_bytes());
         }
         FieldKind::I64 => {
             let n = val.as_i64().ok_or_else(|| err("expected i64"))?;

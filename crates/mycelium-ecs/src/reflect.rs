@@ -262,8 +262,36 @@ impl World {
         self.insert_raw_internal(entity, cid, &buf)
     }
 
-    /// Patch a registered `#[derive(Tune)]` singleton from JSON (`DIR-6`, `AGT-4`).
+    /// Read a registered or built-in `#[derive(Tune)]` singleton as JSON without mutating world state (`DIR-6`, `AGT-4`).
+    #[must_use]
+    pub fn tuner_json(&self, slug: &str) -> Option<Json> {
+        if let Some(entry) = self.tuners.get_by_slug(slug) {
+            return Some(encode_component_json(
+                &entry.schema,
+                &entry.bytes,
+                &self.arena,
+            ));
+        }
+        let binding = mycelium_api::builtin_tuner_bindings()
+            .iter()
+            .find(|b| b.schema.slug == slug)?;
+        let defaults = binding.schema.default_bytes();
+        Some(encode_component_json(
+            &binding.schema,
+            &defaults,
+            &self.arena,
+        ))
+    }
+
+    /// Patch a registered or built-in `#[derive(Tune)]` singleton from JSON (`DIR-6`, `AGT-4`).
     pub fn patch_tuner_json(&mut self, slug: &str, patch: &Json) -> Result<Json, String> {
+        if self.tuners.get_by_slug(slug).is_none()
+            && let Some(binding) = mycelium_api::builtin_tuner_bindings()
+                .iter()
+                .find(|b| b.schema.slug == slug)
+        {
+            self.tuners.register_or_migrate(binding.schema);
+        }
         let entry = self
             .tuners
             .get_by_slug(slug)
@@ -294,5 +322,95 @@ impl World {
             "events": events,
             "tuners": tuners,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mycelium_api::{Decal3d, Environment3d, GraphicsSettings3d, SimRole, ToneMapping3d};
+    use mycelium_schema::{AssetId, EntityFlags, LineageId};
+    use serde_json::json;
+
+    use crate::World;
+
+    #[test]
+    fn lazy_builtin_tuner_patch_and_empty_world_digest_determinism() {
+        let w1 = World::new(42, 60, SimRole::Standalone);
+        let mut w2 = World::new(42, 60, SimRole::Standalone);
+        assert_eq!(w1.state_digest(), w2.state_digest());
+
+        // Reading lazy built-in tuners does not mutate the registry or alter empty-world digest.
+        let env_json = w2.tuner_json("environment3d").expect("lazy env tuner json");
+        assert_eq!(env_json["ddgi_cascade_count"], json!(4));
+        let gs_json = w2
+            .tuner_json("graphics_settings3d")
+            .expect("lazy graphics settings json");
+        assert_eq!(gs_json["tone_mapping"], json!(0));
+        assert!(w2.tuners().get_by_slug("environment3d").is_none());
+        assert_eq!(w1.state_digest(), w2.state_digest());
+
+        // Patching lazily registers and updates >256-byte Environment3d and GraphicsSettings3d.
+        let patched_gs = w2
+            .patch_tuner_json(
+                "graphics_settings3d",
+                &json!({ "tone_mapping": ToneMapping3d::Agx as u32, "occlusion_culling": true }),
+            )
+            .expect("patch graphics_settings3d");
+        assert_eq!(patched_gs["tone_mapping"], json!(ToneMapping3d::Agx as u32));
+        let gs = w2.get_tuner::<GraphicsSettings3d>();
+        assert_eq!(gs.tone_mapping, ToneMapping3d::Agx as u32);
+        assert!(gs.occlusion_culling);
+
+        let patched_env = w2
+            .patch_tuner_json(
+                "environment3d",
+                &json!({
+                    "exposure_stops": 1.25,
+                    "auto_exposure": true,
+                    "ddgi_spacings": [0.4, 0.95, 2.2, 6.0],
+                    "cg_agx_look": 1
+                }),
+            )
+            .expect("patch environment3d");
+        assert_eq!(patched_env["auto_exposure"], json!(true));
+        let env = w2.get_tuner::<Environment3d>();
+        assert!((env.exposure_stops - 1.25).abs() < 1e-5);
+        assert!(env.auto_exposure);
+        assert!((env.ddgi_spacings[0] - 0.4).abs() < 1e-5);
+        assert_eq!(env.cg_agx_look, 1);
+    }
+
+    #[test]
+    fn decal_asset_id_path_roundtrips_through_world_json_reflection() {
+        let mut world = World::new(7, 60, SimRole::Standalone);
+        let e = world
+            .spawn_immediate(
+                None,
+                EntityFlags::DEFAULT_STATIC,
+                Some("scorch"),
+                LineageId::DYNAMIC,
+            )
+            .unwrap();
+        world
+            .patch_component_json(
+                e,
+                "decal3d",
+                &json!({
+                    "base_color_map": "./assets\\decals\\scorch.png",
+                    "normal_fade": 0.4
+                }),
+            )
+            .expect("patch decal3d");
+
+        let decal = world.get_component::<Decal3d>(e).expect("decal3d present");
+        assert_eq!(
+            decal.base_color_map,
+            AssetId::from_path("assets/decals/scorch.png")
+        );
+        let inspected = world.inspect_entity_json(e).expect("inspect entity");
+        assert_eq!(
+            inspected["components"]["decal3d"]["base_color_map"],
+            json!("assets/decals/scorch.png")
+        );
     }
 }

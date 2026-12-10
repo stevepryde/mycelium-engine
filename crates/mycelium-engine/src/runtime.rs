@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use mycelium_api::{Camera3d, Component, LogicVTable, SimRole, WorldHost, WorldTransform3d};
 use mycelium_ecs::{MigrationReport, RewindRing, StepOutcome, World};
@@ -142,8 +143,10 @@ pub struct EngineRuntime {
     pub streaming_enabled: bool,
     pub recorded_inputs: Vec<RecordedInputEdge>,
     pub dirty_shaders: Vec<String>,
+    pub dirty_assets: Vec<String>,
     pub synced_chunk_visuals: BTreeMap<ChunkCoord, u64>,
-    pub bundle_bytes: Option<Vec<u8>>,
+    pub bundle_bytes: Option<Arc<[u8]>>,
+    pub bundle_reader: Option<mycelium_schema::BundleReader>,
     pub content_manifest_hash: [u8; 32],
     pub net_server: Option<mycelium_sim::NetServer>,
     pub net_client: Option<mycelium_sim::NetClient>,
@@ -214,10 +217,14 @@ impl EngineRuntime {
         world_manager.set_radii(manifest.sim_radius, manifest.render_radius, 1);
         world_manager.set_procgen_stages(vtable.procgen_stages.to_vec());
 
+        let bundle_arc: Option<Arc<[u8]>> = bundle_bytes.map(Arc::from);
+        let bundle_reader = bundle_arc
+            .as_ref()
+            .and_then(|arc| mycelium_schema::BundleReader::from_arc(Arc::clone(arc)).ok());
         let (has_world_content, content_manifest_hash) =
             crate::net_bundle::load_world_content_and_hash(
                 &project_root,
-                bundle_bytes.as_deref(),
+                bundle_arc.as_deref(),
                 &mut world_manager,
             )?;
         let streaming_enabled = !vtable.procgen_stages.is_empty() || has_world_content;
@@ -252,8 +259,10 @@ impl EngineRuntime {
             streaming_enabled,
             recorded_inputs: Vec::new(),
             dirty_shaders: Vec::new(),
+            dirty_assets: Vec::new(),
             synced_chunk_visuals: BTreeMap::new(),
-            bundle_bytes,
+            bundle_bytes: bundle_arc,
+            bundle_reader,
             content_manifest_hash,
             net_server: None,
             net_client: None,
@@ -483,27 +492,56 @@ impl EngineRuntime {
                 }
             } else if rel.ends_with(".wgsl") {
                 self.dirty_shaders.push(rel.clone());
+            } else if is_hot_reloadable_asset(rel) {
+                self.dirty_assets.push(rel.clone());
             }
         }
         errors
     }
 
-    /// Queue newly generated chunk visual meshes and evict unloaded chunks on `RenderBridge` (`REN-4`).
+    /// Bind this runtime's project root and shared zero-copy `game.bundle` onto `bridge.assets` (`PROJ-6`).
+    #[cfg(feature = "client")]
+    pub fn configure_render_bridge(&self, bridge: &mut mycelium_render::RenderBridge) {
+        bridge.assets.set_project_root(&self.project_root);
+        if let Some(ref reader) = self.bundle_reader {
+            bridge.assets.set_bundle(reader.clone());
+        }
+    }
+
+    /// Queue newly generated chunk visual meshes, forward hot-reloaded assets/shaders, and evict
+    /// unloaded chunks on `RenderBridge` (`REN-4`, `REN-8`, `REN-9`).
     #[cfg(all(feature = "client", feature = "render-3d"))]
     pub fn sync_chunks_to_render_bridge(
         &mut self,
         bridge: &mut mycelium_render::RenderBridge,
     ) -> Result<(), String> {
+        if !self.dirty_assets.is_empty() {
+            let changed = std::mem::take(&mut self.dirty_assets);
+            bridge.assets.notify_paths_changed(&changed);
+        }
+
         for rel in std::mem::take(&mut self.dirty_shaders) {
-            if let Some(wgsl) = self.read_project_text(&rel) {
-                let asset = mycelium_schema::AssetId(mycelium_schema::fnv1a_64(rel.as_bytes()));
-                let _ = bridge.shaders.register_or_reload_surface_shader(
-                    &mut bridge.scene,
-                    &bridge.device.queue,
-                    asset,
-                    &rel,
-                    &wgsl,
-                );
+            let asset = bridge.assets.register_path(&rel);
+            let wgsl = bridge
+                .assets
+                .load_utf8(asset)
+                .ok()
+                .or_else(|| self.read_project_text(&rel));
+            if let Some(wgsl) = wgsl
+                && bridge
+                    .shaders
+                    .register_or_reload_surface_shader(
+                        &mut bridge.scene,
+                        &bridge.device.queue,
+                        asset,
+                        &rel,
+                        &wgsl,
+                    )
+                    .is_ok()
+            {
+                bridge
+                    .precompiler
+                    .request(mycelium_render::PrecompileMode::BackgroundWarm);
             }
         }
 
@@ -580,4 +618,25 @@ impl EngineRuntime {
             },
         }
     }
+}
+
+fn is_hot_reloadable_asset(rel: &str) -> bool {
+    let Some((_, ext)) = rel.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "ktx2"
+            | "hdr"
+            | "glb"
+            | "gltf"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "ttf"
+            | "otf"
+    )
 }

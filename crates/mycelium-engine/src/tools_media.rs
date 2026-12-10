@@ -86,7 +86,9 @@ impl EngineRuntime {
                 .collect();
 
             if self.headless_render.is_none() {
-                self.headless_render = Some(RenderBridge::new_headless(384, 384, cs)?);
+                let mut bridge = RenderBridge::new_headless(384, 384, cs)?;
+                self.configure_render_bridge(&mut bridge);
+                self.headless_render = Some(bridge);
             }
             let mut bridge = self.headless_render.take().expect("initialized");
             let sync_res = self.sync_chunks_to_render_bridge(&mut bridge);
@@ -247,8 +249,11 @@ impl EngineRuntime {
             let cs = self.world_manager.chunk_size;
             let (width, height) = (256u32, 144u32);
 
-            if self.headless_render.is_none() {
-                self.headless_render = RenderBridge::new_headless(width, height, cs).ok();
+            if self.headless_render.is_none()
+                && let Ok(mut bridge) = RenderBridge::new_headless(width, height, cs)
+            {
+                self.configure_render_bridge(&mut bridge);
+                self.headless_render = Some(bridge);
             }
             if let Some(mut bridge) = self.headless_render.take() {
                 #[cfg(feature = "render-3d")]

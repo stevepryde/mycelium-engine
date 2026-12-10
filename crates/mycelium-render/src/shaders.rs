@@ -1,10 +1,18 @@
-//! Validated WGSL shader hot-swapping (`REN-9`) and hitch-free pipeline compilation (`REN-8`).
+//! Validated WGSL shader hot-swapping (`REN-9`) and hitch-free pipeline precompilation (`REN-8`).
+
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
 
 use mycelium_schema::AssetId;
 use rustc_hash::FxHashMap;
+use sgl_3d::settings::Settings;
 use sgl_3d::{
-    CompileError, HdrEffectId, MaterialId, MaterialShader, Renderer, Scene, SceneError, ShaderId,
-    ShaderSource, ViewFrame, shader::ShaderError,
+    CompileError, CompileJob, FrameInput, HdrEffectId, MaterialId, MaterialShader, Renderer, Scene,
+    SceneError, ShaderId, ShaderSource, View, ViewFrame, ViewOutput, shader::ShaderError,
 };
 
 /// Structured WGSL validation / compile diagnostic surfaced to `mycelium-dev` MCP tools (`REN-9`).
@@ -67,76 +75,30 @@ impl ShaderCompileDiagnostic {
                 line: None,
                 column: None,
             },
-            ShaderError::MissingFunction { .. } => Self {
-                label,
-                kind: "MissingFunction".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::Signature { .. } => Self {
-                label,
-                kind: "Signature".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::Forbidden { .. } => Self {
-                label,
-                kind: "Forbidden".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::Discard { .. } => Self {
-                label,
-                kind: "Discard".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::UnboundedLoop { .. } => Self {
-                label,
-                kind: "UnboundedLoop".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::LoopBudget { .. } => Self {
-                label,
-                kind: "LoopBudget".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::SceneDepthInVertex { .. } => Self {
-                label,
-                kind: "SceneDepthInVertex".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::NonUniformDerivative { .. } => Self {
-                label,
-                kind: "NonUniformDerivative".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::NameTaken { .. } => Self {
-                label,
-                kind: "NameTaken".into(),
-                message,
-                line: None,
-                column: None,
-            },
-            ShaderError::ParamsTooLarge { .. } => Self {
-                label,
-                kind: "ParamsTooLarge".into(),
-                message,
-                line: None,
-                column: None,
-            },
+            ShaderError::MissingFunction { .. } => Self::simple(label, "MissingFunction", message),
+            ShaderError::Signature { .. } => Self::simple(label, "Signature", message),
+            ShaderError::Forbidden { .. } => Self::simple(label, "Forbidden", message),
+            ShaderError::Discard { .. } => Self::simple(label, "Discard", message),
+            ShaderError::UnboundedLoop { .. } => Self::simple(label, "UnboundedLoop", message),
+            ShaderError::LoopBudget { .. } => Self::simple(label, "LoopBudget", message),
+            ShaderError::SceneDepthInVertex { .. } => {
+                Self::simple(label, "SceneDepthInVertex", message)
+            }
+            ShaderError::NonUniformDerivative { .. } => {
+                Self::simple(label, "NonUniformDerivative", message)
+            }
+            ShaderError::NameTaken { .. } => Self::simple(label, "NameTaken", message),
+            ShaderError::ParamsTooLarge { .. } => Self::simple(label, "ParamsTooLarge", message),
+        }
+    }
+
+    fn simple(label: String, kind: &str, message: String) -> Self {
+        Self {
+            label,
+            kind: kind.into(),
+            message,
+            line: None,
+            column: None,
         }
     }
 }
@@ -244,8 +206,401 @@ pub struct CompileStats {
     pub errors: Vec<CompileError>,
 }
 
-/// Run `sgl_3d::Renderer::compile` planning passes and execute `CompileJob`s across worker
-/// threads until all pipelines for `views` are compiled (`REN-8`).
+/// Pipeline precompilation mode (`REN-8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrecompileMode {
+    /// Initial load, scene transition, or gated tier change: compiles against `primary_view`
+    /// while `RenderBridge` presents a lightweight loading frame until `pending == 0`.
+    LoadingGate,
+    /// Live `dev` shader/model hot-add or settings tweak: compiles against a lazy 64x64 scratch
+    /// `sgl_3d::View` so shared `Renderer` pipelines warm without resetting `primary_view` history.
+    BackgroundWarm,
+}
+
+/// Live precompilation progress surfaced via `RenderStatus` (`REN-8`).
+#[derive(Clone, Debug, Default)]
+pub struct PrecompileProgress {
+    pub active: bool,
+    pub mode: Option<PrecompileMode>,
+    pub jobs_dispatched: usize,
+    pub pending: usize,
+    pub last_label: Option<String>,
+    pub errors: Vec<CompileError>,
+}
+
+/// Persistent native background worker pool executing `sgl_3d::CompileJob`s without per-frame
+/// thread spawning (`ARCH-4`, `REN-8`).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct CompileWorkerPool {
+    sender: Option<mpsc::Sender<CompileJob>>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for CompileWorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompileWorkerPool {
+    #[must_use]
+    pub fn new() -> Self {
+        let count = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+        Self::with_threads(count)
+    }
+
+    #[must_use]
+    pub fn with_threads(count: usize) -> Self {
+        let count = count.clamp(1, 8);
+        let (tx, rx) = mpsc::channel::<CompileJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut handles = Vec::with_capacity(count);
+        for idx in 0..count {
+            let rx = Arc::clone(&rx);
+            let in_flight = Arc::clone(&in_flight);
+            let builder = std::thread::Builder::new().name(format!("mycelium-compile-{idx}"));
+            let spawn_fn = move || {
+                loop {
+                    let next_job = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv().ok()
+                    };
+                    let Some(job) = next_job else {
+                        break;
+                    };
+                    job.run();
+                    let (lock, cvar) = &*in_flight;
+                    if let Ok(mut pending) = lock.lock() {
+                        *pending = pending.saturating_sub(1);
+                        if *pending == 0 {
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            };
+            if let Ok(handle) = builder.spawn(spawn_fn) {
+                handles.push(handle);
+            }
+        }
+        Self {
+            sender: Some(tx),
+            in_flight,
+            handles,
+        }
+    }
+
+    pub fn submit(&self, job: CompileJob) {
+        let (lock, _) = &*self.in_flight;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = pending.saturating_add(1);
+        }
+        if let Some(tx) = &self.sender
+            && let Err(err) = tx.send(job)
+        {
+            // Fallback: run inline if worker pool failed to spawn.
+            err.0.run();
+            if let Ok(mut pending) = lock.lock() {
+                *pending = pending.saturating_sub(1);
+                if *pending == 0 {
+                    self.in_flight.1.notify_all();
+                }
+            }
+        }
+    }
+
+    pub fn wait_idle(&self) {
+        let (lock, cvar) = &*self.in_flight;
+        if let Ok(mut pending) = lock.lock() {
+            while *pending > 0 {
+                pending = match cvar.wait(pending) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CompileWorkerPool {
+    fn drop(&mut self) {
+        self.sender.take();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Cross-target incremental pipeline precompiler owning a persistent native worker pool or
+/// bounded `wasm32` per-frame job queue (`REN-8`).
+pub struct PipelinePrecompiler {
+    #[cfg(not(target_arch = "wasm32"))]
+    workers: CompileWorkerPool,
+    #[cfg(target_arch = "wasm32")]
+    wasm_queue: VecDeque<CompileJob>,
+    pub wasm_jobs_per_frame: usize,
+    scratch: Option<(View, wgpu::Texture, wgpu::TextureView)>,
+    progress: PrecompileProgress,
+}
+
+impl Default for PipelinePrecompiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PipelinePrecompiler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            workers: CompileWorkerPool::new(),
+            #[cfg(target_arch = "wasm32")]
+            wasm_queue: VecDeque::new(),
+            wasm_jobs_per_frame: 8,
+            scratch: None,
+            progress: PrecompileProgress::default(),
+        }
+    }
+
+    /// Schedule incremental precompilation in `mode`.
+    pub fn request(&mut self, mode: PrecompileMode) {
+        if self.progress.active && self.progress.mode == Some(PrecompileMode::LoadingGate) {
+            return;
+        }
+        self.progress.active = true;
+        self.progress.mode = Some(mode);
+        self.progress.errors.clear();
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.progress.active
+    }
+
+    #[must_use]
+    pub fn is_loading_gate_active(&self) -> bool {
+        self.progress.active && self.progress.mode == Some(PrecompileMode::LoadingGate)
+    }
+
+    #[must_use]
+    pub fn is_background_warm_active(&self) -> bool {
+        self.progress.active && self.progress.mode == Some(PrecompileMode::BackgroundWarm)
+    }
+
+    #[must_use]
+    pub fn progress(&self) -> &PrecompileProgress {
+        &self.progress
+    }
+
+    /// Advance `LoadingGate` precompilation against `primary_view`. Returns `true` when finished (`pending == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_loading_gate(
+        &mut self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        primary_view: &mut View,
+        input: &FrameInput,
+        settings: &Settings,
+        output: ViewOutput<'_>,
+    ) -> bool {
+        let mut views = [ViewFrame {
+            view: primary_view,
+            input,
+            settings,
+            output,
+            timing: None,
+        }];
+        self.step_views(renderer, device, queue, scene, &mut views)
+    }
+
+    /// Advance `BackgroundWarm` precompilation against a lazy 64x64 scratch view so `primary_view`'s
+    /// temporal histories remain intact. Returns `true` when finished (`pending == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_background_warm(
+        &mut self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        input: &FrameInput,
+        settings: &Settings,
+    ) -> bool {
+        if self.scratch.is_none() {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mycelium precompile scratch"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            match View::new(
+                renderer,
+                device,
+                queue,
+                wgpu::TextureFormat::Rgba8Unorm,
+                [64, 64],
+                1.0,
+                settings,
+            ) {
+                Ok(view) => self.scratch = Some((view, texture, tex_view)),
+                Err(_) => {
+                    self.progress.active = false;
+                    self.progress.mode = None;
+                    return true;
+                }
+            }
+        }
+        let Some((mut scratch_view, scratch_tex, scratch_tex_view)) = self.scratch.take() else {
+            return true;
+        };
+        scratch_view.resize(device, [64, 64], 1.0, settings);
+        let done = {
+            let mut views = [ViewFrame {
+                view: &mut scratch_view,
+                input,
+                settings,
+                output: ViewOutput::Texture(&scratch_tex_view),
+                timing: None,
+            }];
+            self.step_views(renderer, device, queue, scene, &mut views)
+        };
+        self.scratch = Some((scratch_view, scratch_tex, scratch_tex_view));
+        done
+    }
+
+    fn step_views(
+        &mut self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        views: &mut [ViewFrame<'_>],
+    ) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let budget = self.wasm_jobs_per_frame.clamp(1, 32);
+            let mut ran = 0usize;
+            while ran < budget {
+                let Some(job) = self.wasm_queue.pop_front() else {
+                    break;
+                };
+                self.progress.last_label = Some(job.label().to_owned());
+                job.run();
+                self.progress.jobs_dispatched += 1;
+                ran += 1;
+            }
+            if !self.wasm_queue.is_empty() {
+                self.progress.pending = self.wasm_queue.len();
+                return false;
+            }
+        }
+
+        let compilation = renderer.compile(device, queue, scene, views);
+        self.progress.errors.extend(compilation.errors);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            for job in compilation.jobs {
+                self.progress.last_label = Some(job.label().to_owned());
+                self.workers.submit(job);
+                self.progress.jobs_dispatched += 1;
+            }
+            self.progress.pending = compilation.pending;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let budget = self.wasm_jobs_per_frame.clamp(1, 32);
+            let mut ran = 0usize;
+            for job in compilation.jobs {
+                if ran < budget {
+                    self.progress.last_label = Some(job.label().to_owned());
+                    job.run();
+                    self.progress.jobs_dispatched += 1;
+                    ran += 1;
+                } else {
+                    self.wasm_queue.push_back(job);
+                }
+            }
+            self.progress.pending = compilation.pending.max(self.wasm_queue.len());
+        }
+
+        if self.progress.pending == 0 {
+            self.progress.active = false;
+            self.progress.mode = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Synchronously compile all pipelines needed by `views` using the persistent native worker pool
+    /// (for headless tests, CLI pre-warm, and `render_offscreen_rgba8`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn compile_blocking(
+        &mut self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        views: &mut [ViewFrame<'_>],
+    ) -> CompileStats {
+        let mut stats = CompileStats::default();
+        if views.is_empty() {
+            stats.ready = true;
+            return stats;
+        }
+        const MAX_PASSES: usize = 32;
+        for _ in 0..MAX_PASSES {
+            stats.passes += 1;
+            let compilation = renderer.compile(device, queue, scene, views);
+            self.progress.errors.extend(compilation.errors.clone());
+            stats.errors.extend(compilation.errors);
+
+            if compilation.jobs.is_empty() {
+                stats.ready = compilation.pending == 0;
+                self.progress.pending = compilation.pending;
+                if stats.ready {
+                    self.progress.active = false;
+                    self.progress.mode = None;
+                    break;
+                }
+                self.workers.wait_idle();
+                continue;
+            }
+
+            let job_count = compilation.jobs.len();
+            stats.jobs_run += job_count;
+            for job in compilation.jobs {
+                self.progress.last_label = Some(job.label().to_owned());
+                self.workers.submit(job);
+                self.progress.jobs_dispatched += 1;
+            }
+            self.workers.wait_idle();
+        }
+        stats
+    }
+}
+
+/// Run `sgl_3d::Renderer::compile` planning passes and execute `CompileJob`s across a
+/// `CompileWorkerPool` until all pipelines for `views` are compiled (`REN-8`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn compile_scene_pipelines(
     renderer: &mut Renderer,
@@ -254,46 +609,8 @@ pub fn compile_scene_pipelines(
     scene: &mut Scene,
     views: &mut [ViewFrame<'_>],
 ) -> CompileStats {
-    let mut stats = CompileStats::default();
-    if views.is_empty() {
-        stats.ready = true;
-        return stats;
-    }
-
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
-    const MAX_PASSES: usize = 32;
-
-    for _ in 0..MAX_PASSES {
-        stats.passes += 1;
-        let compilation = renderer.compile(device, queue, scene, views);
-        stats.errors.extend(compilation.errors);
-
-        if compilation.jobs.is_empty() {
-            stats.ready = compilation.pending == 0;
-            if stats.ready {
-                break;
-            }
-            continue;
-        }
-
-        let job_count = compilation.jobs.len();
-        stats.jobs_run += job_count;
-        let mut jobs = compilation.jobs;
-        let chunk_len = job_count.div_ceil(workers).max(1);
-        std::thread::scope(|scope| {
-            while !jobs.is_empty() {
-                let take = chunk_len.min(jobs.len());
-                let batch: Vec<_> = jobs.drain(..take).collect();
-                scope.spawn(move || {
-                    for job in batch {
-                        job.run();
-                    }
-                });
-            }
-        });
-    }
-
-    stats
+    let mut precompiler = PipelinePrecompiler::new();
+    precompiler.compile_blocking(renderer, device, queue, scene, views)
 }
 
 /// Execute up to `max_jobs_per_slice` (`8..=16` recommended) WebGPU async compile jobs per

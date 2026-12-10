@@ -259,6 +259,8 @@ impl RenderBridge {
             &self.device.queue,
             &self.origin,
             &self.interpolator,
+            &mut self.decal_atlas,
+            &mut self.assets,
             1.0,
             cam,
             self.elapsed_seconds,
@@ -364,25 +366,59 @@ fn render_3d_multiview_pass(
     primary_output_view: &wgpu::TextureView,
     copy_offscreen_primary: bool,
 ) -> Result<Option<u64>, String> {
-    bridge.sync_3d_world(world)?;
-    let primary_input = bridge.extractor.extract(
-        world,
-        &mut bridge.scene,
-        &bridge.device.device,
-        &bridge.device.queue,
-        &bridge.origin,
-        &bridge.interpolator,
-        alpha,
-        [width, height],
-        bridge.elapsed_seconds,
-        bridge.frame_time_ms,
-    )?;
-    bridge.primary_view.resize(
-        &bridge.device.device,
-        [width, height],
-        device_scale,
-        &bridge.settings_3d,
-    );
+    let interactive = !copy_offscreen_primary;
+    let primary_input =
+        bridge.prepare_3d_frame(world, width, height, device_scale, alpha, interactive)?;
+
+    if interactive && bridge.precompiler.is_loading_gate_active() {
+        let ready = bridge.precompiler.step_loading_gate(
+            &mut bridge.renderer_3d,
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut bridge.scene,
+            &mut bridge.primary_view,
+            &primary_input,
+            &bridge.settings_3d,
+            sgl_3d::ViewOutput::Texture(primary_output_view),
+        );
+        if ready {
+            bridge
+                .decal_atlas
+                .retire_bootstrap_and_stale(&mut bridge.scene);
+        } else {
+            let mut encoder =
+                bridge
+                    .device
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mycelium loading gate clear"),
+                    });
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mycelium loading gate pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: primary_output_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.04,
+                            g: 0.04,
+                            b: 0.06,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            drop(_pass);
+            bridge.device.queue.submit(Some(encoder.finish()));
+            return Ok(None);
+        }
+    }
 
     let agent_input = if bridge.agent_view_active() {
         let av = bridge.agent_view.as_mut().expect("active");
@@ -405,11 +441,24 @@ fn render_3d_multiview_pass(
             &bridge.device.queue,
             &bridge.origin,
             &bridge.interpolator,
+            &mut bridge.decal_atlas,
+            &mut bridge.assets,
             alpha,
             cam,
             bridge.elapsed_seconds,
             bridge.frame_time_ms,
         )?)
+    } else {
+        None
+    };
+
+    if bridge.gpu_timing_enabled
+        && let Some(timing) = &mut bridge.gpu_timing
+    {
+        let _ = timing.begin_frame(&bridge.device.device, &bridge.device.queue);
+    }
+    let timing_ref = if bridge.gpu_timing_enabled {
+        bridge.gpu_timing.as_ref()
     } else {
         None
     };
@@ -434,7 +483,7 @@ fn render_3d_multiview_pass(
                     input: &primary_input,
                     settings: &bridge.settings_3d,
                     output: sgl_3d::ViewOutput::Texture(primary_output_view),
-                    timing: None,
+                    timing: timing_ref,
                 },
                 sgl_3d::ViewFrame {
                     view: &mut av.view,
@@ -464,7 +513,7 @@ fn render_3d_multiview_pass(
                 input: &primary_input,
                 settings: &bridge.settings_3d,
                 output: sgl_3d::ViewOutput::Texture(primary_output_view),
-                timing: None,
+                timing: timing_ref,
             }],
         );
     }
@@ -494,7 +543,23 @@ fn render_3d_multiview_pass(
     }
 
     bridge.device.queue.submit(Some(encoder.finish()));
+    if bridge.gpu_timing_enabled
+        && let Some(timing) = &mut bridge.gpu_timing
+    {
+        timing.submitted(&bridge.device.queue);
+    }
     bridge.renderer_3d.finish_frame(&mut bridge.scene);
+    bridge.post_finish_frame_3d(&primary_input);
+    if interactive && bridge.precompiler.is_background_warm_active() {
+        let _ = bridge.precompiler.step_background_warm(
+            &mut bridge.renderer_3d,
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut bridge.scene,
+            &primary_input,
+            &bridge.settings_3d,
+        );
+    }
     if let Some(av) = &mut bridge.agent_view {
         av.staging_ring.kick_async_maps();
     }

@@ -69,7 +69,7 @@ fn hdr_effect(uv: vec2<f32>, color: vec3<f32>, depth: f32, params: EffectParams)
     assert!(native_rep.dir.join(BUNDLE_FILENAME).is_file());
     assert!(native_rep.dir.join(NOTICES_FILENAME).is_file());
     let native_bundle_bytes = std::fs::read(native_rep.dir.join(BUNDLE_FILENAME)).unwrap();
-    let native_bundle = BundleReader::from_bytes(&native_bundle_bytes).unwrap();
+    let native_bundle = BundleReader::from_slice(&native_bundle_bytes).unwrap();
     native_bundle.verify_hashes().unwrap();
     assert!(native_bundle.get("engine.ron").is_some());
     assert!(native_bundle.get("assets/albedo.ktx2").is_some());
@@ -137,7 +137,7 @@ fn hdr_effect(uv: vec2<f32>, color: vec3<f32>, depth: f32, params: EffectParams)
     // 5. Export `server` and verify server-subset `game.bundle` + headless execution from empty folder!
     let srv_rep = export_target(&game_dir, &cfg, ExportTarget::Server).expect("export server");
     let srv_bundle_bytes = std::fs::read(srv_rep.dir.join(BUNDLE_FILENAME)).unwrap();
-    let srv_bundle = BundleReader::from_bytes(&srv_bundle_bytes).unwrap();
+    let srv_bundle = BundleReader::from_slice(&srv_bundle_bytes).unwrap();
     srv_bundle.verify_hashes().unwrap();
     assert!(srv_bundle.get("engine.ron").is_some());
     assert!(srv_bundle.get("assets/albedo.ktx2").is_none());

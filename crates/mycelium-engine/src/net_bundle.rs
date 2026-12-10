@@ -69,7 +69,7 @@ pub fn load_manifest_from_disk_or_bundle(
         return RuntimeManifest::load_or_default(project_root);
     }
     if let Some(bytes) = bundle_bytes {
-        let reader = BundleReader::from_bytes(bytes)?;
+        let reader = BundleReader::from_slice(bytes)?;
         if let Some(text) = reader.get_str("engine.ron")? {
             return ron::from_str::<RuntimeManifest>(text)
                 .map_err(|e| format!("parsing bundled engine.ron: {e}"));
@@ -105,7 +105,7 @@ pub fn load_world_content_and_hash(
         && regions.is_empty()
         && let Some(bytes) = bundle_bytes
     {
-        let reader = BundleReader::from_bytes(bytes)?;
+        let reader = BundleReader::from_slice(bytes)?;
         reader.verify_hashes()?;
         for entry in reader.entries() {
             if entry.path.starts_with("world/prefabs/") && entry.path.ends_with(".prefab.ron") {
@@ -180,14 +180,17 @@ fn collect_loose_ron(
 }
 
 impl EngineRuntime {
-    /// Read a shader or asset file from loose disk first, falling back to `self.bundle_bytes` (`PROJ-6`).
+    /// Read a shader or asset file from loose disk first, falling back to `self.bundle_reader` (`PROJ-6`).
     pub fn read_project_text(&self, rel_path: &str) -> Option<String> {
         let full = self.project_root.join(rel_path);
         if let Ok(text) = std::fs::read_to_string(&full) {
             return Some(text);
         }
+        if let Some(ref reader) = self.bundle_reader {
+            return reader.get_str(rel_path).ok().flatten().map(str::to_string);
+        }
         let bytes = self.bundle_bytes.as_deref()?;
-        let reader = BundleReader::from_bytes(bytes).ok()?;
+        let reader = BundleReader::from_slice(bytes).ok()?;
         reader.get_str(rel_path).ok().flatten().map(str::to_string)
     }
 

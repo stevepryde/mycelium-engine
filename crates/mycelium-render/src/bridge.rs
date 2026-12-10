@@ -4,23 +4,55 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use mycelium_ecs::World;
+#[cfg(feature = "render-3d")]
+use mycelium_schema::AssetId;
 use mycelium_schema::ChunkCoord;
 use winit::window::Window;
 
+use crate::asset_source::AssetSource;
 use crate::audio::AudioBridge;
 #[cfg(feature = "render-3d")]
 use crate::chunk_gpu::{ChunkSceneTable, ChunkUploadBudget};
+#[cfg(feature = "render-3d")]
+use crate::decal_atlas::DecalAtlasRegistry;
 use crate::device::RenderDevice;
 #[cfg(feature = "render-3d")]
 use crate::device::surface_configuration;
 #[cfg(feature = "render-3d")]
 use crate::extract::SceneExtractor;
+#[cfg(feature = "render-3d")]
+use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
 use crate::readback::populate_2d_draw_list;
 #[cfg(feature = "render-3d")]
 use crate::readback::{OffscreenTarget, map_read_buffer};
+#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+use crate::shaders::CompileStats;
 #[cfg(feature = "render-3d")]
-use crate::shaders::ShaderRegistry;
+use crate::shaders::{PipelinePrecompiler, PrecompileMode, ShaderRegistry};
+
+/// Runtime renderer telemetry snapshot surfaced to Director HUD and MCP tools (`REN-8`).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct RenderStatus {
+    pub loading_pipelines: bool,
+    pub pending_pipelines: usize,
+    pub compile_errors: Vec<String>,
+    pub render_size: [u32; 2],
+    pub scene_size: [u32; 2],
+    pub binding_tier: String,
+    pub antialiasing_in_effect: String,
+    pub fsr_error: Option<String>,
+    pub dynamic_gi_in_effect: String,
+    pub occlusion_culling_in_effect: bool,
+    pub ray_tracing_in_effect: bool,
+    pub ray_tracing_error: Option<String>,
+    pub drawn_triangles: Option<u64>,
+    pub drawn_sections: Option<u32>,
+    pub shadowed_local_lights: u32,
+    pub unshadowed_local_lights: u32,
+    pub gpu_frame_ms: Option<f64>,
+    pub gpu_passes: Vec<(String, f64)>,
+}
 
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
@@ -31,9 +63,11 @@ struct SurfaceState {
 }
 
 /// High-level presentation coordinator owning the shared GPU device, floating origin,
-/// spatial audio bridge, 2D canvas renderer, and optional 3D `sgl-3d` pipeline (`REN-1`..`REN-12`).
+/// shared [`AssetSource`], spatial audio bridge, 2D canvas renderer, and optional 3D `sgl-3d`
+/// pipeline (`REN-1`..`REN-12`).
 pub struct RenderBridge {
     pub device: RenderDevice,
+    pub assets: AssetSource,
     pub origin: FloatingOriginTracker,
     pub interpolator: PoseInterpolator,
     pub audio: AudioBridge,
@@ -60,12 +94,28 @@ pub struct RenderBridge {
     pub extractor: SceneExtractor,
     #[cfg(feature = "render-3d")]
     pub shaders: ShaderRegistry,
+    #[cfg(feature = "render-3d")]
+    pub decal_atlas: DecalAtlasRegistry,
+    #[cfg(feature = "render-3d")]
+    pub precompiler: PipelinePrecompiler,
+    #[cfg(feature = "render-3d")]
+    pub gate_on_compile: bool,
+    #[cfg(feature = "render-3d")]
+    pub gpu_timing: Option<sgl_3d::timing::GpuTiming>,
+    #[cfg(feature = "render-3d")]
+    pub gpu_timing_enabled: bool,
 
     surface_state: Option<SurfaceState>,
     #[cfg(feature = "render-3d")]
     pub(crate) offscreen: Option<OffscreenTarget>,
     #[cfg(feature = "render-3d")]
     pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
+    #[cfg(feature = "render-3d")]
+    dirty_assets_scratch: Vec<AssetId>,
+    #[cfg(feature = "render-3d")]
+    last_primary_size: [u32; 2],
+    #[cfg(feature = "render-3d")]
+    last_primary_scale: f32,
 }
 
 impl RenderBridge {
@@ -141,6 +191,7 @@ impl RenderBridge {
         let mut assets_2d = sgl_2d::assets::Assets::new();
         let white_tex_2d = canvas_2d.white_texture(&gpu_2d, &mut assets_2d);
         let audio = AudioBridge::new_live().unwrap_or_else(|_| AudioBridge::new_headless());
+        let assets = AssetSource::new();
 
         #[cfg(feature = "render-3d")]
         {
@@ -151,6 +202,8 @@ impl RenderBridge {
                 ..Default::default()
             };
 
+            let w = width.max(1);
+            let h = height.max(1);
             let primary_view = if let Some(ss) = &surface_state {
                 sgl_3d::View::new_surface(
                     &renderer_3d,
@@ -168,7 +221,7 @@ impl RenderBridge {
                     &device.device,
                     &device.queue,
                     wgpu::TextureFormat::Rgba8Unorm,
-                    [width.max(1), height.max(1)],
+                    [w, h],
                     device_scale,
                     &settings_3d,
                 )
@@ -180,6 +233,7 @@ impl RenderBridge {
 
             Ok(Self {
                 device,
+                assets,
                 origin: FloatingOriginTracker::new(ChunkCoord::ZERO, chunk_size),
                 interpolator: PoseInterpolator::default(),
                 audio,
@@ -197,9 +251,17 @@ impl RenderBridge {
                 chunks,
                 extractor,
                 shaders: ShaderRegistry::new(),
+                decal_atlas: DecalAtlasRegistry::new(),
+                precompiler: PipelinePrecompiler::new(),
+                gate_on_compile: false,
+                gpu_timing: None,
+                gpu_timing_enabled: false,
                 surface_state,
                 offscreen: None,
                 agent_view: None,
+                dirty_assets_scratch: Vec::new(),
+                last_primary_size: [w, h],
+                last_primary_scale: device_scale,
             })
         }
 
@@ -208,6 +270,7 @@ impl RenderBridge {
             let _ = device_scale;
             Ok(Self {
                 device,
+                assets,
                 origin: FloatingOriginTracker::new(ChunkCoord::ZERO, chunk_size),
                 interpolator: PoseInterpolator::default(),
                 audio,
@@ -220,6 +283,100 @@ impl RenderBridge {
                 surface_state,
             })
         }
+    }
+
+    /// Enable or disable optional GPU pass timestamp queries (`GpuTiming`, `REN-8`).
+    #[cfg(feature = "render-3d")]
+    pub fn set_gpu_timing_enabled(&mut self, enabled: bool) {
+        self.gpu_timing_enabled = enabled;
+        if enabled && self.gpu_timing.is_none() {
+            self.gpu_timing =
+                sgl_3d::timing::GpuTiming::new(&self.device.device, &self.device.queue);
+        }
+    }
+
+    /// Return a live snapshot of SGL `0.17.0` renderer telemetry (`REN-8`).
+    #[cfg(feature = "render-3d")]
+    pub fn render_status(&mut self) -> RenderStatus {
+        let progress = self.precompiler.progress();
+        let geom = self.primary_view.geometry_stats(&self.device.device);
+        let local_shadows = self.primary_view.local_shadow_stats();
+        let latest_timing = self.gpu_timing.as_ref().and_then(|t| t.latest());
+
+        RenderStatus {
+            loading_pipelines: progress.active,
+            pending_pipelines: progress.pending,
+            compile_errors: progress.errors.iter().map(ToString::to_string).collect(),
+            render_size: self.primary_view.render_size(),
+            scene_size: self.primary_view.scene_size(),
+            binding_tier: format!("{:?}", self.renderer_3d.binding_tier()),
+            antialiasing_in_effect: format!(
+                "{:?}",
+                self.primary_view.antialiasing_in_effect(&self.settings_3d)
+            ),
+            fsr_error: self.primary_view.fsr_error().map(str::to_owned),
+            dynamic_gi_in_effect: format!(
+                "{:?}",
+                self.renderer_3d
+                    .dynamic_gi_in_effect(&self.settings_3d, &self.scene)
+            ),
+            occlusion_culling_in_effect: self
+                .primary_view
+                .occlusion_culling_in_effect(&self.settings_3d),
+            ray_tracing_in_effect: self
+                .renderer_3d
+                .ray_tracing_in_effect(&self.settings_3d, &self.scene),
+            ray_tracing_error: self.renderer_3d.ray_tracing_error().map(str::to_owned),
+            drawn_triangles: geom.map(|g| g.total().1),
+            drawn_sections: geom.map(|g| g.total().0 as u32),
+            shadowed_local_lights: local_shadows.shadowed as u32,
+            unshadowed_local_lights: local_shadows.unshadowed as u32,
+            gpu_frame_ms: latest_timing.map(|f| f.total_ms),
+            gpu_passes: latest_timing
+                .map(|f| {
+                    f.passes
+                        .iter()
+                        .map(|p| (p.name.to_string(), p.ms))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Synchronously extract `world` and precompile all pipelines required by `primary_view` (`REN-8`).
+    #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+    pub fn precompile_blocking(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+    ) -> Result<CompileStats, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let input = self.prepare_3d_frame(world, w, h, 1.0, 1.0, false)?;
+        let needs_alloc = self
+            .offscreen
+            .as_ref()
+            .is_none_or(|o| o.width != w || o.height != h);
+        if needs_alloc {
+            self.offscreen = Some(OffscreenTarget::new(&self.device, w, h));
+        }
+        let target = self.offscreen.as_ref().expect("allocated above");
+        let stats = self.precompiler.compile_blocking(
+            &mut self.renderer_3d,
+            &self.device.device,
+            &self.device.queue,
+            &mut self.scene,
+            &mut [sgl_3d::ViewFrame {
+                view: &mut self.primary_view,
+                input: &input,
+                settings: &self.settings_3d,
+                output: sgl_3d::ViewOutput::Texture(&target.view),
+                timing: None,
+            }],
+        );
+        self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
+        Ok(stats)
     }
 
     /// Whether the primary view expects sRGB-encoded values when compositing 2D HUD overlays (`REN-1`).
@@ -252,8 +409,12 @@ impl RenderBridge {
         let gpu_2d = self.device.to_sgl_2d_gpu();
         self.canvas_2d.set_target_size(&gpu_2d, w, h);
         #[cfg(feature = "render-3d")]
-        self.primary_view
-            .resize(&self.device.device, [w, h], device_scale, &self.settings_3d);
+        {
+            self.primary_view
+                .resize(&self.device.device, [w, h], device_scale, &self.settings_3d);
+            self.last_primary_size = [w, h];
+            self.last_primary_scale = device_scale;
+        }
     }
 
     /// Reconfigure surface vsync mode.
@@ -307,7 +468,6 @@ impl RenderBridge {
 
         #[cfg(feature = "render-3d")]
         {
-            self.sync_3d_world(world)?;
             let needs_alloc = self
                 .offscreen
                 .as_ref()
@@ -315,21 +475,18 @@ impl RenderBridge {
             if needs_alloc {
                 self.offscreen = Some(OffscreenTarget::new(&self.device, w, h));
             }
-            let input = self.extractor.extract(
-                world,
-                &mut self.scene,
-                &self.device.device,
-                &self.device.queue,
-                &self.origin,
-                &self.interpolator,
-                alpha,
-                [w, h],
-                self.elapsed_seconds,
-                self.frame_time_ms,
-            )?;
+            let input = self.prepare_3d_frame(world, w, h, 1.0, alpha, false)?;
 
-            self.primary_view
-                .resize(&self.device.device, [w, h], 1.0, &self.settings_3d);
+            if self.gpu_timing_enabled
+                && let Some(timing) = &mut self.gpu_timing
+            {
+                let _ = timing.begin_frame(&self.device.device, &self.device.queue);
+            }
+            let timing_ref = if self.gpu_timing_enabled {
+                self.gpu_timing.as_ref()
+            } else {
+                None
+            };
 
             let target = self.offscreen.as_ref().expect("allocated above");
             let mut encoder =
@@ -348,7 +505,7 @@ impl RenderBridge {
                     input: &input,
                     settings: &self.settings_3d,
                     output: sgl_3d::ViewOutput::Texture(&target.view),
-                    timing: None,
+                    timing: timing_ref,
                 }],
             );
             encoder.copy_texture_to_buffer(
@@ -373,8 +530,15 @@ impl RenderBridge {
                 },
             );
             self.device.queue.submit(Some(encoder.finish()));
+            if self.gpu_timing_enabled
+                && let Some(timing) = &mut self.gpu_timing
+            {
+                timing.submitted(&self.device.queue);
+            }
             self.renderer_3d.finish_frame(&mut self.scene);
+            self.post_finish_frame_3d(&input);
 
+            let target = self.offscreen.as_ref().expect("allocated above");
             map_read_buffer(&self.device.device, &target.readback_buf).await?;
             let mapped = target
                 .readback_buf
@@ -473,12 +637,104 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
+    pub(crate) fn prepare_3d_frame(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+        device_scale: f32,
+        alpha: f32,
+        interactive: bool,
+    ) -> Result<sgl_3d::FrameInput, String> {
+        self.assets.sync_arena_symbols(world.arena());
+        if self.assets.has_dirty() {
+            self.dirty_assets_scratch.clear();
+            self.dirty_assets_scratch.extend(self.assets.drain_dirty());
+            self.decal_atlas.reload_dirty(
+                &mut self.scene,
+                &mut self.assets,
+                &self.dirty_assets_scratch,
+            );
+        }
+
+        self.sync_3d_world(world)?;
+
+        let mut need_resize = self.last_primary_size != [width, height]
+            || (self.last_primary_scale - device_scale).abs() > 1e-4;
+        if let Some(gs) = self.extractor.read_graphics_settings(world) {
+            let new_settings = graphics_settings_to_sgl(&gs);
+            if new_settings != self.settings_3d {
+                if sizing_changed(&self.settings_3d, &new_settings) {
+                    need_resize = true;
+                }
+                self.settings_3d = new_settings;
+                if interactive {
+                    let mode = if self.gate_on_compile {
+                        PrecompileMode::LoadingGate
+                    } else {
+                        PrecompileMode::BackgroundWarm
+                    };
+                    self.precompiler.request(mode);
+                }
+            }
+        }
+        if need_resize {
+            self.primary_view.resize(
+                &self.device.device,
+                [width, height],
+                device_scale,
+                &self.settings_3d,
+            );
+            self.last_primary_size = [width, height];
+            self.last_primary_scale = device_scale;
+        }
+
+        self.extractor.extract(
+            world,
+            &mut self.scene,
+            &self.device.device,
+            &self.device.queue,
+            &self.origin,
+            &self.interpolator,
+            &mut self.decal_atlas,
+            &mut self.assets,
+            &self.settings_3d,
+            alpha,
+            [width, height],
+            self.elapsed_seconds,
+            self.frame_time_ms,
+        )
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn post_finish_frame_3d(&mut self, input: &sgl_3d::FrameInput) {
+        self.extractor.mark_primary_frame_finished();
+        self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
+        let timing_ref = if self.gpu_timing_enabled {
+            self.gpu_timing.as_ref()
+        } else {
+            None
+        };
+        self.extractor.step_live_probe_refreshes(
+            &mut self.renderer_3d,
+            &self.device.device,
+            &self.device.queue,
+            &mut self.scene,
+            &mut self.primary_view,
+            input,
+            &self.settings_3d,
+            timing_ref,
+        );
+    }
+
+    #[cfg(feature = "render-3d")]
     pub(crate) fn sync_3d_world(&mut self, world: &World) -> Result<(), String> {
         let cam_chunk = self.extractor.find_primary_camera_chunk(world);
         if let Some(delta) = self.origin.update(cam_chunk) {
             self.scene
                 .move_origin(&self.device.device, &self.device.queue, delta)
                 .map_err(|err| format!("Scene::move_origin failed: {err}"))?;
+            self.extractor.on_origin_moved(delta);
         }
         self.chunks.flush(
             &mut self.scene,
@@ -502,7 +758,9 @@ impl RenderBridge {
     pub fn move_origin(&mut self, delta_metres: Vec3) -> Result<(), String> {
         self.scene
             .move_origin(&self.device.device, &self.device.queue, delta_metres)
-            .map_err(|err| format!("Scene::move_origin failed: {err}"))
+            .map_err(|err| format!("Scene::move_origin failed: {err}"))?;
+        self.extractor.on_origin_moved(delta_metres);
+        Ok(())
     }
 
     /// No-op origin shift when `render-3d` is disabled.

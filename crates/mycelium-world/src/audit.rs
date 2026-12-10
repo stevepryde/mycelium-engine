@@ -488,14 +488,14 @@ fn check_lighting(
 
     let checks = [
         (
-            !has_light && env.ambient_intensity < 0.01,
-            env.ambient_intensity,
+            !has_light && env.hemisphere_intensity < 0.01,
+            env.hemisphere_intensity,
             "Unlit ambient",
         ),
         (
-            !(-6.0..=15.5).contains(&env.exposure_ev100),
-            env.exposure_ev100,
-            "Extreme EV100",
+            !(-8.0..=8.0).contains(&env.exposure_stops),
+            env.exposure_stops,
+            "Extreme exposure stops",
         ),
         (
             visual.is_some_and(|v| v.dark_pixel_ratio > 0.92),

@@ -4,6 +4,7 @@
 extern crate self as mycelium_api;
 
 pub mod builtins;
+pub mod graphics;
 pub mod module;
 pub mod spatial;
 pub mod values;
@@ -16,16 +17,18 @@ pub use sgl_core;
 pub use sgl_physics;
 
 pub use builtins::{
-    AudioEmitter3d, Camera3d, Collider3d, CollisionEvent3d, DirectionalLight3d, Environment3d,
-    Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d, Sprite2d, Text2d, Transform2d,
-    Transform3d, WorldTransform3d,
+    AudioEmitter3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d,
+    DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, PointSpotLight3d,
+    Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
 };
+pub use graphics::*;
 pub use module::{
     ChunkGenCtx, ChunkGenOutput, ClientIntent, Component, ComponentBinding, EntityBuilder, Event,
     LOGIC_ABI_VERSION, LOGIC_MODULE_MAGIC, LogicModuleHeader, LogicVTable, ProbeDescriptor,
     ProbeOutcome, ProcGenDescriptor, ProcMeshData, RayHit3d, ScatterPlacement, SimRole, SystemCtx,
-    SystemDescriptor, SystemDomain, SystemPhase, TerrainSample, Tune, WorldHost,
-    builtin_component_bindings, builtin_event_schemas, engine_api_hash, rustc_version_hash,
+    SystemDescriptor, SystemDomain, SystemPhase, TerrainSample, Tune, TunerBinding, WorldHost,
+    builtin_component_bindings, builtin_event_schemas, builtin_tuner_bindings, engine_api_hash,
+    rustc_version_hash,
 };
 pub use mycelium_schema::{
     AssetId, BlobId, ChunkCoord, ComponentFlags, ComponentId, EntityFlags, EntityId, LineageId,
@@ -40,13 +43,15 @@ pub use values::SchemaValueType;
 pub mod prelude {
     pub use glam::{IVec2, IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 
+    pub use crate::graphics::*;
     pub use crate::{
         AssetId, AudioEmitter3d, BlobId, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput,
-        ClientIntent, Collider3d, CollisionEvent3d, Component, DirectionalLight3d, EntityFlags,
-        EntityId, Environment3d, Event, LineageId, Mesh3d, Mover2d, Mover3d, NavAgent3d,
-        PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome, ProcGenDescriptor,
-        SchemaValue, SimRole, Sprite2d, SymbolId, SystemCtx, SystemDescriptor, SystemDomain,
-        SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldTransform3d, export_game,
+        ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d, Component,
+        DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, LineageId, Mesh3d,
+        Mover2d, Mover3d, NavAgent3d, PodEntityId, PointSpotLight3d, ProbeDescriptor, ProbeOutcome,
+        ProcGenDescriptor, SchemaValue, SimRole, Sprite2d, SymbolId, SystemCtx, SystemDescriptor,
+        SystemDomain, SystemPhase, Text2d, Transform2d, Transform3d, Tune, WorldTransform3d,
+        export_game,
     };
 }
 
@@ -157,5 +162,99 @@ mod tests {
 
         let rel = t.relative_to_chunk(ChunkCoord::new(10_000, 0, -10_000), 32.0);
         assert!((rel - Vec3::new(35.5, -2.0, 10.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn sgl017_components_and_tuners_fit_stack_budget_and_roundtrip() {
+        assert!(core::mem::size_of::<GraphicsSettings3d>() <= 512);
+        assert!(core::mem::size_of::<Environment3d>() <= 512);
+        assert!(core::mem::size_of::<PointSpotLight3d>() <= 512);
+        assert!(core::mem::size_of::<Mesh3d>() <= 512);
+        assert!(core::mem::size_of::<Decal3d>() <= 512);
+        assert!(core::mem::size_of::<LiveSpecularProbe3d>() <= 512);
+        assert!(core::mem::size_of::<Glow3d>() <= 512);
+
+        // Verify GraphicsSettings3d presets and non-replicated flag.
+        assert!(
+            !<GraphicsSettings3d as Component>::SCHEMA
+                .flags
+                .contains(crate::ComponentFlags::REPLICATED)
+        );
+        assert_eq!(GraphicsSettings3d::default(), GraphicsSettings3d::high());
+        assert_eq!(GraphicsSettings3d::low().preset, RenderPreset3d::Low as u32);
+        assert_eq!(
+            GraphicsSettings3d::ultra().dynamic_gi,
+            DynamicGiQuality3d::Ultra as u32
+        );
+        assert_eq!(
+            GraphicsSettings3d::medium().reflection_method,
+            ReflectionMethod3d::Crystal as u32
+        );
+
+        // Verify Environment3d indoor_tight helper and Tune round-trip.
+        let env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 8.0], 10, 6);
+        let mut env_bytes = vec![0u8; <Environment3d as Tune>::SCHEMA.size];
+        env.write_tune_bytes(&mut env_bytes);
+        assert_eq!(Environment3d::read_tune_bytes(&env_bytes), env);
+
+        // Verify Mesh3d::shadow_only, PointSpotLight3d, Decal3d, LiveSpecularProbe3d, Glow3d.
+        let mesh = Mesh3d {
+            visible: false,
+            shadow_only: true,
+            casts_shadow: true,
+            ..Default::default()
+        };
+        let mut mesh_bytes = vec![0u8; Mesh3d::SCHEMA.size];
+        mesh.write_component_bytes(&mut mesh_bytes);
+        assert_eq!(Mesh3d::read_component_bytes(&mesh_bytes), mesh);
+
+        let decal = Decal3d {
+            base_color_map: AssetId::from_path("assets/decals/scorch.png"),
+            normal_fade: 0.5,
+            ..Default::default()
+        };
+        let mut decal_bytes = vec![0u8; Decal3d::SCHEMA.size];
+        decal.write_component_bytes(&mut decal_bytes);
+        assert_eq!(Decal3d::read_component_bytes(&decal_bytes), decal);
+
+        let probe = LiveSpecularProbe3d::default();
+        let mut probe_bytes = vec![0u8; LiveSpecularProbe3d::SCHEMA.size];
+        probe.write_component_bytes(&mut probe_bytes);
+        assert_eq!(
+            LiveSpecularProbe3d::read_component_bytes(&probe_bytes),
+            probe
+        );
+
+        let glow = Glow3d {
+            shape: GlowShape3d::TaperedPlume as u32,
+            ..Default::default()
+        };
+        let mut glow_bytes = vec![0u8; Glow3d::SCHEMA.size];
+        glow.write_component_bytes(&mut glow_bytes);
+        assert_eq!(Glow3d::read_component_bytes(&glow_bytes), glow);
+
+        // Ensure all 4 new components + 2 built-in tuners are registered.
+        let comp_slugs: Vec<&str> = crate::builtin_component_bindings()
+            .iter()
+            .map(|b| b.schema.slug)
+            .collect();
+        for slug in [
+            "graphics_settings3d",
+            "decal3d",
+            "live_specular_probe3d",
+            "glow3d",
+            "point_spot_light3d",
+        ] {
+            assert!(
+                comp_slugs.contains(&slug),
+                "missing builtin component {slug}"
+            );
+        }
+        let tuner_slugs: Vec<&str> = crate::builtin_tuner_bindings()
+            .iter()
+            .map(|b| b.schema.slug)
+            .collect();
+        assert!(tuner_slugs.contains(&"environment3d"));
+        assert!(tuner_slugs.contains(&"graphics_settings3d"));
     }
 }

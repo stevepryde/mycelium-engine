@@ -4,8 +4,8 @@
 use bytemuck::Pod;
 use glam::{Quat, Vec3};
 use mycelium_schema::{
-    BlobId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId, SchemaDescriptor, SymbolId,
-    fnv1a_64,
+    AssetId, BlobId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId, SchemaDescriptor,
+    SymbolId, fnv1a_64,
 };
 use serde::{Deserialize, Serialize};
 use sgl_core::SplitMix64;
@@ -501,7 +501,7 @@ impl<'w> SystemCtx<'w> {
     /// Read a copy of component `C` on `entity`.
     pub fn get<C: Component>(&self, entity: EntityId) -> Option<C> {
         let cid = self.resolve_id::<C>()?;
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; 512];
         let sz = core::mem::size_of::<C>();
         if sz <= buf.len() {
             if self.host.read_component_raw(entity, cid, &mut buf[..sz]) {
@@ -647,7 +647,7 @@ impl<'w> SystemCtx<'w> {
             return;
         };
         let sz = core::mem::size_of::<C>();
-        let mut stack_buf = [0u8; 256];
+        let mut stack_buf = [0u8; 512];
         if sz <= stack_buf.len() {
             component.write_component_bytes(&mut stack_buf[..sz]);
             self.host.queue_insert_raw(entity, cid, &stack_buf[..sz]);
@@ -668,7 +668,7 @@ impl<'w> SystemCtx<'w> {
     /// Emit a typed gameplay event into the double-buffered event ring (`ECS-11`).
     pub fn emit<E: Event>(&mut self, event: E) {
         let sz = core::mem::size_of::<E>();
-        let mut stack_buf = [0u8; 256];
+        let mut stack_buf = [0u8; 512];
         if sz <= stack_buf.len() {
             event.write_event_bytes(&mut stack_buf[..sz]);
             self.host
@@ -697,7 +697,7 @@ impl<'w> SystemCtx<'w> {
     /// Transmit a declared `#[derive(ClientIntent)]` RPC command tagged with `player` (`NET-4`).
     pub fn send_intent_as<I: ClientIntent>(&mut self, player: u32, intent: I) {
         let sz = core::mem::size_of::<I>();
-        let mut stack_buf = [0u8; 256];
+        let mut stack_buf = [0u8; 512];
         if sz <= stack_buf.len() {
             intent.write_intent_bytes(&mut stack_buf[..sz]);
             self.host
@@ -721,7 +721,7 @@ impl<'w> SystemCtx<'w> {
     /// Read a `#[derive(Tune)]` singleton tuning struct (returns `T::default()` if unset).
     pub fn tuner<T: Tune>(&self) -> T {
         let sz = core::mem::size_of::<T>();
-        let mut stack_buf = [0u8; 256];
+        let mut stack_buf = [0u8; 512];
         if sz <= stack_buf.len() {
             if self
                 .host
@@ -743,6 +743,16 @@ impl<'w> SystemCtx<'w> {
 
     pub fn intern_symbol(&mut self, text: &str) -> SymbolId {
         self.host.intern_symbol(text)
+    }
+
+    /// Normalize, intern into the host `Arena`, and return the deterministic `AssetId` for `path`.
+    pub fn asset(&mut self, path: &str) -> AssetId {
+        let norm = mycelium_schema::normalize_asset_path(path);
+        if norm.is_empty() {
+            return AssetId::NONE;
+        }
+        let _ = self.intern_symbol(&norm);
+        AssetId::from_path(&norm)
     }
 
     pub fn resolve_symbol(&self, id: SymbolId) -> Option<&str> {
@@ -883,6 +893,19 @@ macro_rules! export_game {
     };
 }
 
+/// Built-in or module-declared `#[derive(Tune)]` schema binding.
+#[derive(Clone, Copy, Debug)]
+pub struct TunerBinding {
+    pub schema: SchemaDescriptor,
+}
+
+impl TunerBinding {
+    #[must_use]
+    pub const fn of<T: Tune>() -> Self {
+        Self { schema: T::SCHEMA }
+    }
+}
+
 /// Returns the built-in engine component bindings registered automatically in every `World`.
 #[must_use]
 pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
@@ -891,6 +914,7 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         Mover3d, NavAgent3d, PointSpotLight3d, Sprite2d, Text2d, Transform2d, Transform3d,
         WorldTransform3d,
     };
+    use crate::graphics::{Decal3d, Glow3d, GraphicsSettings3d, LiveSpecularProbe3d};
     static BUILTINS: &[ComponentBinding] = &[
         ComponentBinding::of::<Transform2d>(),
         ComponentBinding::of::<Transform3d>(),
@@ -907,8 +931,24 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         ComponentBinding::of::<AudioEmitter3d>(),
         ComponentBinding::of::<Sprite2d>(),
         ComponentBinding::of::<Text2d>(),
+        ComponentBinding::of::<GraphicsSettings3d>(),
+        ComponentBinding::of::<Decal3d>(),
+        ComponentBinding::of::<LiveSpecularProbe3d>(),
+        ComponentBinding::of::<Glow3d>(),
     ];
     BUILTINS
+}
+
+/// Returns the built-in engine `#[derive(Tune)]` bindings resolved lazily by `World::tuner_json` / `patch_tuner_json`.
+#[must_use]
+pub fn builtin_tuner_bindings() -> &'static [TunerBinding] {
+    use crate::builtins::Environment3d;
+    use crate::graphics::GraphicsSettings3d;
+    static TUNERS: &[TunerBinding] = &[
+        TunerBinding::of::<Environment3d>(),
+        TunerBinding::of::<GraphicsSettings3d>(),
+    ];
+    TUNERS
 }
 
 /// Returns the built-in engine event descriptors registered automatically in every `World`.

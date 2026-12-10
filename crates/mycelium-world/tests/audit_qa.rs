@@ -378,8 +378,8 @@ fn audit_bounds_volumes_and_lighting_visual_health() {
 
     // Pitch-black unlit + extreme exposure + visual blowout
     world.set_tuner(Environment3d {
-        ambient_intensity: 0.0,
-        exposure_ev100: 17.0,
+        hemisphere_intensity: 0.0,
+        exposure_stops: 10.0,
         ..Default::default()
     });
     let visual = VisualHealthInput {
@@ -416,8 +416,8 @@ fn audit_bounds_volumes_and_lighting_visual_health() {
         .insert_component(sun, DirectionalLight3d::default())
         .unwrap();
     world.set_tuner(Environment3d {
-        ambient_intensity: 0.0,
-        exposure_ev100: 10.0,
+        hemisphere_intensity: 0.0,
+        exposure_stops: 0.0,
         ..Default::default()
     });
     let good_visual = VisualHealthInput {

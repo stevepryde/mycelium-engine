@@ -2,19 +2,28 @@
 
 use glam::{Mat4, Vec3};
 use mycelium_api::{
-    Camera3d, Component, DirectionalLight3d, Environment3d, Mesh3d, PointSpotLight3d, WorldHost,
-    WorldTransform3d,
+    Camera3d, Component, Decal3d, DirectionalLight3d, Environment3d, Glow3d, GraphicsSettings3d,
+    LiveSpecularProbe3d, Mesh3d, PointSpotLight3d, WorldHost, WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId};
 use rustc_hash::FxHashMap;
+use sgl_3d::settings::Settings;
+use sgl_3d::timing::GpuTiming;
 use sgl_3d::{
-    FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Scene, ShaderId,
+    FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Renderer, Scene,
+    ShaderId, View,
 };
 
+use crate::asset_source::AssetSource;
+use crate::decal_atlas::DecalAtlasRegistry;
+use crate::extract_effects::{
+    EffectsExtractorState, step_live_probe_refreshes, sync_decals, sync_glows, sync_live_probes,
+};
 use crate::lighting::{
-    TrackedLight, build_frame_input, extract_environment, extract_primary_camera,
-    material_override_for, sync_dynamic_gi_cascades, sync_point_spot_lights,
+    CachedDdgiConfig, TrackedLight, build_frame_input, extract_environment,
+    extract_graphics_settings, extract_primary_camera, material_override_for,
+    sync_dynamic_gi_cascades, sync_point_spot_lights,
 };
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
 use crate::primitives::BuiltinPrimitiveModels;
@@ -28,6 +37,7 @@ struct TrackedInstance {
     last_raw_wt: WorldTransform3d,
     last_submitted_pose: Mat4,
     last_mesh: Mesh3d,
+    last_entity_visible: bool,
     last_model: ModelId,
     last_override: MaterialOverride,
     last_shader_data: [f32; 4],
@@ -42,6 +52,10 @@ struct CachedComponentIds {
     dir_light: Option<ComponentId>,
     point_spot_light: Option<ComponentId>,
     environment: Option<ComponentId>,
+    graphics_settings: Option<ComponentId>,
+    decal: Option<ComponentId>,
+    live_probe: Option<ComponentId>,
+    glow: Option<ComponentId>,
 }
 
 /// Zero-steady-state-allocation bridge reading `mycelium_ecs::World` into `sgl_3d::Scene` (`REN-5`..`REN-7`, `REN-10`).
@@ -52,14 +66,14 @@ pub struct SceneExtractor {
     tracked_instances: FxHashMap<EntityId, TrackedInstance>,
     instance_to_entity: FxHashMap<InstanceId, (EntityId, LineageId)>,
     tracked_lights: FxHashMap<EntityId, TrackedLight>,
+    effects: EffectsExtractorState,
     stale_entities: Vec<EntityId>,
     comp_ids: CachedComponentIds,
     seen_mark: u64,
     last_world_tick: u64,
     last_camera_pos: Option<Vec3>,
     pending_camera_cut: bool,
-    last_ddgi_enabled: bool,
-    last_ddgi_center: Option<Vec3>,
+    last_ddgi: CachedDdgiConfig,
 }
 
 impl SceneExtractor {
@@ -77,14 +91,14 @@ impl SceneExtractor {
             tracked_instances: FxHashMap::default(),
             instance_to_entity: FxHashMap::default(),
             tracked_lights: FxHashMap::default(),
+            effects: EffectsExtractorState::default(),
             stale_entities: Vec::new(),
             comp_ids: CachedComponentIds::default(),
             seen_mark: 0,
             last_world_tick: 0,
             last_camera_pos: None,
             pending_camera_cut: false,
-            last_ddgi_enabled: false,
-            last_ddgi_center: None,
+            last_ddgi: CachedDdgiConfig::default(),
         })
     }
 
@@ -117,6 +131,67 @@ impl SceneExtractor {
     /// Force `camera_cut = true` on the next extracted frame.
     pub fn mark_camera_cut(&mut self) {
         self.pending_camera_cut = true;
+    }
+
+    /// Adjust tracked render-relative camera and DDGI origins after `Scene::move_origin(delta)` so
+    /// chunk crossings never trigger false `camera_cut` resets or redundant DDGI uploads (`REN-2`).
+    pub fn on_origin_moved(&mut self, delta: Vec3) {
+        if let Some(pos) = &mut self.last_camera_pos {
+            *pos -= delta;
+        }
+        for i in 0..self.last_ddgi.count {
+            self.last_ddgi.origins[i] -= delta;
+        }
+        self.effects.last_glow_vertices.clear();
+    }
+
+    /// Record that `primary_view` has completed at least one finished render frame (enabling live probe refreshes).
+    pub fn mark_primary_frame_finished(&mut self) {
+        self.effects.has_finished_primary_frame = true;
+    }
+
+    /// Number of completed live specular probe publications performed so far.
+    #[must_use]
+    pub fn published_probe_count(&self) -> u64 {
+        self.effects.published_probe_count
+    }
+
+    /// Number of active tracked live specular probes in `scene`.
+    #[must_use]
+    pub fn active_live_probe_count(&self) -> usize {
+        self.effects.tracked_probes.len()
+    }
+
+    /// Extract authored [`GraphicsSettings3d`] from `world`, or `None` if neither tuner nor entity exists.
+    pub fn read_graphics_settings(&mut self, world: &World) -> Option<GraphicsSettings3d> {
+        self.resolve_component_ids(world);
+        extract_graphics_settings(world, self.comp_ids.graphics_settings)
+    }
+
+    /// Advance at most one live specular probe refresh strictly after `Renderer::finish_frame` (`REN-7`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_live_probe_refreshes(
+        &mut self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &mut Scene,
+        primary_view: &mut View,
+        input: &FrameInput,
+        settings: &Settings,
+        gpu_timing: Option<&GpuTiming>,
+    ) {
+        step_live_probe_refreshes(
+            &mut self.effects,
+            renderer,
+            device,
+            queue,
+            scene,
+            primary_view,
+            input,
+            settings,
+            gpu_timing,
+        );
     }
 
     /// Inspect `world` to find the primary active `Camera3d`'s chunk coordinate (`REN-2`).
@@ -160,8 +235,9 @@ impl SceneExtractor {
         best_chunk
     }
 
-    /// Extract entities, lights, environment, DDGI cascades, and primary camera from `world` into
-    /// `scene` and `FrameInput` with zero steady-state heap allocations (`REN-5`..`REN-7`, `REN-10`).
+    /// Extract entities, lights, cookies, decals, live probes, glows, environment, DDGI cascades,
+    /// and primary camera from `world` into `scene` and `FrameInput` with zero steady-state heap
+    /// allocations (`REN-5`..`REN-7`, `REN-10`).
     #[allow(clippy::too_many_arguments)]
     pub fn extract(
         &mut self,
@@ -171,6 +247,9 @@ impl SceneExtractor {
         queue: &wgpu::Queue,
         origin: &FloatingOriginTracker,
         interpolator: &PoseInterpolator,
+        decal_atlas: &mut DecalAtlasRegistry,
+        assets: &mut AssetSource,
+        settings: &Settings,
         alpha: f32,
         viewport_size: [u32; 2],
         elapsed_seconds: f64,
@@ -183,6 +262,8 @@ impl SceneExtractor {
             queue,
             origin,
             interpolator,
+            decal_atlas,
+            assets,
             alpha,
         )?;
 
@@ -200,14 +281,27 @@ impl SceneExtractor {
             self.pending_camera_cut = false;
         }
 
+        sync_glows(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            camera.view,
+            self.comp_ids.glow,
+            self.comp_ids.world_transform,
+            &mut self.effects,
+        )?;
+
         let env = extract_environment(world, self.comp_ids.environment);
         sync_dynamic_gi_cascades(
             scene,
             device,
             camera.eye,
-            env.dynamic_gi,
-            &mut self.last_ddgi_enabled,
-            &mut self.last_ddgi_center,
+            origin,
+            &env,
+            settings,
+            &mut self.last_ddgi,
         );
 
         Ok(build_frame_input(
@@ -223,8 +317,8 @@ impl SceneExtractor {
         ))
     }
 
-    /// Sync ECS meshes/lights into `scene` and build a `FrameInput` for a secondary `AgentView`
-    /// camera without mutating primary-camera cut tracking or DDGI cascades (`REN-11`).
+    /// Sync ECS meshes/lights/decals/probes into `scene` and build a `FrameInput` for a secondary
+    /// `AgentView` camera without mutating primary-camera cut tracking or DDGI cascades (`REN-11`).
     #[allow(clippy::too_many_arguments)]
     pub fn extract_for_secondary_camera(
         &mut self,
@@ -234,6 +328,8 @@ impl SceneExtractor {
         queue: &wgpu::Queue,
         origin: &FloatingOriginTracker,
         interpolator: &PoseInterpolator,
+        decal_atlas: &mut DecalAtlasRegistry,
+        assets: &mut AssetSource,
         alpha: f32,
         camera: sgl_3d::Camera,
         elapsed_seconds: f64,
@@ -246,7 +342,20 @@ impl SceneExtractor {
             queue,
             origin,
             interpolator,
+            decal_atlas,
+            assets,
             alpha,
+        )?;
+        sync_glows(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            camera.view,
+            self.comp_ids.glow,
+            self.comp_ids.world_transform,
+            &mut self.effects,
         )?;
         let env = extract_environment(world, self.comp_ids.environment);
         Ok(build_frame_input(
@@ -271,6 +380,8 @@ impl SceneExtractor {
         queue: &wgpu::Queue,
         origin: &FloatingOriginTracker,
         interpolator: &PoseInterpolator,
+        decal_atlas: &mut DecalAtlasRegistry,
+        assets: &mut AssetSource,
         alpha: f32,
     ) -> Result<(), String> {
         self.resolve_component_ids(world);
@@ -301,9 +412,39 @@ impl SceneExtractor {
             device,
             queue,
             origin,
+            decal_atlas,
+            assets,
             self.comp_ids.point_spot_light,
             self.comp_ids.world_transform,
             &mut self.tracked_lights,
+            &mut self.stale_entities,
+            self.seen_mark,
+        )?;
+
+        sync_decals(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            decal_atlas,
+            assets,
+            self.comp_ids.decal,
+            self.comp_ids.world_transform,
+            &mut self.effects.tracked_decals,
+            &mut self.stale_entities,
+            self.seen_mark,
+        )?;
+
+        sync_live_probes(
+            world,
+            scene,
+            device,
+            queue,
+            origin,
+            self.comp_ids.live_probe,
+            self.comp_ids.world_transform,
+            &mut self.effects,
             &mut self.stale_entities,
             self.seen_mark,
         )
@@ -360,8 +501,10 @@ impl SceneExtractor {
                 let flags = slot.map_or(EntityFlags::DEFAULT_ACTOR, |s| s.flags);
                 let lineage = slot.map_or(LineageId::DYNAMIC, |s| s.lineage);
                 let is_static = flags.contains(EntityFlags::STATIC);
-                let visible = mesh.visible && flags.contains(EntityFlags::VISIBLE);
-                let capture_visible = visible && mesh.casts_shadow;
+                let entity_visible = flags.contains(EntityFlags::VISIBLE);
+                let camera_visible = entity_visible && mesh.visible && !mesh.shadow_only;
+                let capture_visible =
+                    entity_visible && mesh.casts_shadow && (mesh.visible || mesh.shadow_only);
                 let override_val = material_override_for(&mesh);
                 let shader_data = mesh.shader_data.to_array();
 
@@ -373,12 +516,13 @@ impl SceneExtractor {
                         if entry.last_raw_wt != wt
                             || entry.last_model != model_id
                             || entry.last_mesh != mesh
+                            || entry.last_entity_visible != entity_visible
                         {
                             let pose = origin.relative_mat4(&wt);
                             let state = InstanceState {
                                 model: model_id,
                                 pose,
-                                visible,
+                                visible: camera_visible,
                                 capture_visible,
                             };
                             if let Err(err) = scene.set_instance(queue, entry.instance_id, state) {
@@ -389,6 +533,7 @@ impl SceneExtractor {
                             entry.last_submitted_pose = pose;
                             entry.last_model = model_id;
                             entry.last_mesh = mesh;
+                            entry.last_entity_visible = entity_visible;
                         }
                     } else {
                         let interp = interpolator.interpolate(
@@ -398,17 +543,21 @@ impl SceneExtractor {
                             origin.chunk_size,
                             alpha,
                         );
-                        let prev_vis = entry.last_mesh.visible;
-                        let prev_cast = entry.last_mesh.casts_shadow;
+                        let prev_cam_vis = entry.last_entity_visible
+                            && entry.last_mesh.visible
+                            && !entry.last_mesh.shadow_only;
+                        let prev_cap_vis = entry.last_entity_visible
+                            && entry.last_mesh.casts_shadow
+                            && (entry.last_mesh.visible || entry.last_mesh.shadow_only);
                         if entry.last_submitted_pose != interp.matrix
                             || entry.last_model != model_id
-                            || prev_vis != visible
-                            || prev_cast != mesh.casts_shadow
+                            || prev_cam_vis != camera_visible
+                            || prev_cap_vis != capture_visible
                         {
                             let state = InstanceState {
                                 model: model_id,
                                 pose: interp.matrix,
-                                visible,
+                                visible: camera_visible,
                                 capture_visible,
                             };
                             if let Err(err) = scene.set_instance(queue, entry.instance_id, state) {
@@ -420,6 +569,7 @@ impl SceneExtractor {
                         }
                         entry.last_raw_wt = wt;
                         entry.last_mesh = mesh;
+                        entry.last_entity_visible = entity_visible;
                     }
 
                     if entry.last_override != override_val {
@@ -452,7 +602,7 @@ impl SceneExtractor {
                     let state = InstanceState {
                         model: model_id,
                         pose,
-                        visible,
+                        visible: camera_visible,
                         capture_visible,
                     };
                     let instance_id = match scene.add_instance(device, queue, state, mobility) {
@@ -489,6 +639,7 @@ impl SceneExtractor {
                             last_raw_wt: wt,
                             last_submitted_pose: pose,
                             last_mesh: mesh,
+                            last_entity_visible: entity_visible,
                             last_model: model_id,
                             last_override: override_val,
                             last_shader_data: shader_data,
@@ -537,6 +688,19 @@ impl SceneExtractor {
         }
         if c.environment.is_none() {
             c.environment = world.component_id_by_slug(<Environment3d as Component>::SCHEMA.slug);
+        }
+        if c.graphics_settings.is_none() {
+            c.graphics_settings =
+                world.component_id_by_slug(<GraphicsSettings3d as Component>::SCHEMA.slug);
+        }
+        if c.decal.is_none() {
+            c.decal = world.component_id_by_slug(Decal3d::SCHEMA.slug);
+        }
+        if c.live_probe.is_none() {
+            c.live_probe = world.component_id_by_slug(LiveSpecularProbe3d::SCHEMA.slug);
+        }
+        if c.glow.is_none() {
+            c.glow = world.component_id_by_slug(Glow3d::SCHEMA.slug);
         }
     }
 }

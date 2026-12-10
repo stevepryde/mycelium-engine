@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytemuck::Pod;
-use mycelium_schema::{BlobId, SymbolId, SymbolResolver, fnv1a_64};
+use mycelium_schema::{AssetId, BlobId, SymbolId, SymbolResolver, fnv1a_64};
 use rustc_hash::FxHashMap;
 
 use crate::page::{PAGE_BYTES, PageData, PagePool, make_page_mut};
@@ -140,6 +140,33 @@ impl Arena {
         self.next_symbol as usize
     }
 
+    /// Return the `(SymbolId, &str)` stored at append-only `index` (`0..self.symbol_count()`).
+    #[must_use]
+    pub fn symbol_at(&self, index: usize) -> Option<(SymbolId, &str)> {
+        if index >= self.next_symbol as usize {
+            return None;
+        }
+        let id = SymbolId(index as u32);
+        self.resolve_symbol(id).map(|s| (id, s))
+    }
+
+    /// Resolve a canonical asset path interned in this arena by its `AssetId` hash.
+    #[must_use]
+    pub fn resolve_asset_path(&self, id: AssetId) -> Option<&str> {
+        if id.is_none() {
+            return None;
+        }
+        let candidates = self.symbol_index.get(&id.0)?;
+        for &sym in candidates {
+            if let Some(s) = self.resolve_symbol(sym)
+                && AssetId::from_path(s) == id
+            {
+                return Some(s);
+            }
+        }
+        None
+    }
+
     /// Allocate an immutable byte blob in CoW 64 KiB arena pages (or large-blob storage if `> 64 KiB`).
     pub fn alloc_blob(&mut self, bytes: &[u8]) -> BlobId {
         if bytes.is_empty() {
@@ -242,6 +269,10 @@ impl SymbolResolver for Arena {
 
     fn intern_symbol(&mut self, text: &str) -> SymbolId {
         self.intern_symbol(text)
+    }
+
+    fn resolve_asset_path(&self, id: AssetId) -> Option<&str> {
+        self.resolve_asset_path(id)
     }
 }
 
