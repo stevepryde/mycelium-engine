@@ -11,8 +11,6 @@ use std::sync::mpsc;
 use glam::Mat4;
 use mycelium_schema::{AssetId, fnv1a_64};
 use rustc_hash::FxHashMap;
-#[cfg(target_arch = "wasm32")]
-use rustc_hash::FxHashSet;
 use sgl_3d::{
     AssetIds, MaterialId, ModelId, ModelMesh, PreparedModel, PreparedModelOptions, Scene,
     asset::Asset, deformation::Rig,
@@ -106,7 +104,11 @@ pub struct GlbModelRegistry {
     loaded: FxHashMap<AssetId, LoadedGlbModel>,
     failed_revisions: FxHashMap<AssetId, AssetRevision>,
     #[cfg(target_arch = "wasm32")]
-    in_flight: FxHashSet<AssetId>,
+    in_flight_counts: FxHashMap<AssetId, usize>,
+    #[cfg(target_arch = "wasm32")]
+    in_flight_total: usize,
+    #[cfg(target_arch = "wasm32")]
+    latest_requested_revision: FxHashMap<AssetId, AssetRevision>,
     #[cfg(target_arch = "wasm32")]
     tx: mpsc::Sender<DecodedBrowserGlb>,
     #[cfg(target_arch = "wasm32")]
@@ -128,7 +130,11 @@ impl GlbModelRegistry {
             loaded: FxHashMap::default(),
             failed_revisions: FxHashMap::default(),
             #[cfg(target_arch = "wasm32")]
-            in_flight: FxHashSet::default(),
+            in_flight_counts: FxHashMap::default(),
+            #[cfg(target_arch = "wasm32")]
+            in_flight_total: 0,
+            #[cfg(target_arch = "wasm32")]
+            latest_requested_revision: FxHashMap::default(),
             #[cfg(target_arch = "wasm32")]
             tx,
             #[cfg(target_arch = "wasm32")]
@@ -162,7 +168,7 @@ impl GlbModelRegistry {
     pub fn is_in_flight(&self, id: AssetId) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
-            self.in_flight.contains(&id)
+            self.in_flight_counts.get(&id).copied().unwrap_or(0) > 0
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -234,7 +240,7 @@ impl GlbModelRegistry {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (scene, device, queue);
-            if self.in_flight.contains(&asset) {
+            if self.is_in_flight(asset) {
                 return None;
             }
             let path = assets.resolve_path(asset).unwrap_or_default().to_owned();
@@ -404,11 +410,24 @@ impl GlbModelRegistry {
     ) where
         F: FnMut(&mut Scene, &wgpu::Device, &wgpu::Queue, GlbReloadEvent),
     {
-        if self.in_flight.is_empty() {
+        if self.in_flight_total == 0 {
             return;
         }
         while let Ok(decoded) = self.rx.try_recv() {
-            self.in_flight.remove(&decoded.asset_id);
+            self.in_flight_total = self.in_flight_total.saturating_sub(1);
+            if let Some(count) = self.in_flight_counts.get_mut(&decoded.asset_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.in_flight_counts.remove(&decoded.asset_id);
+                }
+            }
+            if self
+                .latest_requested_revision
+                .get(&decoded.asset_id)
+                .is_some_and(|&latest| decoded.revision < latest)
+            {
+                continue;
+            }
             match decoded.result {
                 Ok(asset_data) => {
                     if let Some(existing) = self.loaded.get_mut(&decoded.asset_id) {
@@ -501,7 +520,16 @@ impl GlbModelRegistry {
         revision: AssetRevision,
         bytes: Vec<u8>,
     ) {
-        self.in_flight.insert(asset_id);
+        self.in_flight_total = self.in_flight_total.saturating_add(1);
+        *self.in_flight_counts.entry(asset_id).or_insert(0) += 1;
+        self.latest_requested_revision
+            .entry(asset_id)
+            .and_modify(|latest| {
+                if revision > *latest {
+                    *latest = revision;
+                }
+            })
+            .or_insert(revision);
         let tx = self.tx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result =

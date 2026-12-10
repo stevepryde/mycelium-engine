@@ -375,7 +375,6 @@ fn glb_loads_from_disk_and_bundle_and_renders_skinned_pose() {
     std::fs::create_dir_all(dir.path().join("assets/chars")).unwrap();
     std::fs::write(dir.path().join(rel_path), &glb_bytes).unwrap();
     bridge.assets.set_project_root(dir.path());
-    bridge.assets.register_path(rel_path);
 
     let mut world = World::new(10, 60, SimRole::Standalone);
     spawn_lit_scene_with_camera(&mut world, ChunkCoord::ZERO, Vec3::new(0.0, 1.0, 4.0));
@@ -932,7 +931,6 @@ fn live_glb_hot_reload_replaces_geometry_via_set_model_and_preserves_on_corrupt(
     let rigid_glb = build_rigid_quad_glb([0.1, 0.2, 0.95, 1.0], 0.8);
     std::fs::write(dir.path().join(rel_path), &rigid_glb).unwrap();
     bridge.assets.set_project_root(dir.path());
-    bridge.assets.register_path(rel_path);
 
     let mut world = World::new(13, 60, SimRole::Standalone);
     spawn_lit_scene_with_camera(&mut world, ChunkCoord::ZERO, Vec3::new(0.0, 1.0, 4.0));

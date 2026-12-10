@@ -334,6 +334,7 @@ impl RenderBridge {
             &self.origin,
             &self.interpolator,
             &mut self.decal_atlas,
+            &mut self.glb_models,
             &mut self.assets,
             1.0,
             cam,

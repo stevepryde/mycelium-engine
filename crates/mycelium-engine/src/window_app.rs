@@ -323,10 +323,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         #[cfg(feature = "render-3d")]
         let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
         #[cfg(not(feature = "render-3d"))]
-        if !self.runtime.dirty_assets.is_empty() {
-            let changed = std::mem::take(&mut self.runtime.dirty_assets);
-            bridge.assets.notify_paths_changed(&changed);
-        }
+        self.runtime.sync_dirty_assets_to_bridge(bridge);
 
         #[cfg(feature = "dev")]
         if let Some(ref mut dir) = self.director {

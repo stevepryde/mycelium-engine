@@ -182,6 +182,8 @@ pub struct EngineRuntime {
     pub net_now_ms: u64,
     anchor_scratch: Vec<ChunkCoord>,
     #[cfg(feature = "dev")]
+    pub pending_virtual_assets: Vec<(String, Option<Vec<u8>>)>,
+    #[cfg(feature = "dev")]
     pub forks: BTreeMap<String, World>,
     #[cfg(feature = "dev")]
     pub next_fork_id: u64,
@@ -300,6 +302,8 @@ impl EngineRuntime {
             net_client: None,
             net_now_ms: 0,
             anchor_scratch: Vec::new(),
+            #[cfg(feature = "dev")]
+            pending_virtual_assets: Vec::new(),
             #[cfg(feature = "dev")]
             forks: BTreeMap::new(),
             #[cfg(feature = "dev")]
@@ -641,6 +645,25 @@ impl EngineRuntime {
         }
     }
 
+    /// Forward queued dirty disk paths and dev-host virtual file updates to `bridge.assets`.
+    #[cfg(feature = "client")]
+    pub fn sync_dirty_assets_to_bridge(&mut self, bridge: &mut mycelium_render::RenderBridge) {
+        #[cfg(feature = "dev")]
+        if !self.pending_virtual_assets.is_empty() {
+            for (path, maybe_bytes) in std::mem::take(&mut self.pending_virtual_assets) {
+                if let Some(bytes) = maybe_bytes {
+                    bridge.assets.insert_virtual(&path, bytes);
+                } else {
+                    bridge.assets.remove_virtual(&path);
+                }
+            }
+        }
+        if !self.dirty_assets.is_empty() {
+            let changed = std::mem::take(&mut self.dirty_assets);
+            bridge.assets.notify_paths_changed(&changed);
+        }
+    }
+
     /// Queue newly generated chunk visual meshes, forward hot-reloaded assets/shaders, and evict
     /// unloaded chunks on `RenderBridge` (`REN-4`, `REN-8`, `REN-9`).
     #[cfg(all(feature = "client", feature = "render-3d"))]
@@ -648,10 +671,7 @@ impl EngineRuntime {
         &mut self,
         bridge: &mut mycelium_render::RenderBridge,
     ) -> Result<(), String> {
-        if !self.dirty_assets.is_empty() {
-            let changed = std::mem::take(&mut self.dirty_assets);
-            bridge.assets.notify_paths_changed(&changed);
-        }
+        self.sync_dirty_assets_to_bridge(bridge);
         bridge.sync_assets_and_dirty(&self.world);
 
         for rel in std::mem::take(&mut self.dirty_shaders) {

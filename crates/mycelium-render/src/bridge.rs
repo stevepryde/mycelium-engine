@@ -3,8 +3,6 @@
 use std::sync::Arc;
 
 use glam::Vec3;
-#[cfg(feature = "render-3d")]
-use mycelium_api::WorldHost;
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ChunkCoord};
 use winit::window::Window;
@@ -796,39 +794,6 @@ impl RenderBridge {
                 }
             }
             self.hud_2d.mark_dirty(&self.dirty_assets_scratch);
-        }
-        // Pre-resolve any newly referenced `.glb` models so secondary `AgentView` passes
-        // (e.g. `observe_view`) see them even before the first primary frame.
-        #[cfg(feature = "render-3d")]
-        if let Some(mesh_cid) = self.extractor.mesh_component_id(world) {
-            let mesh_sz = <mycelium_api::Mesh3d as mycelium_api::Component>::SCHEMA.size;
-            world.for_each_read_pages(&[mesh_cid], &[], &mut |_entities, cols| {
-                let col = cols[0];
-                let count = col.len() / mesh_sz;
-                for row in 0..count {
-                    let mesh =
-                        <mycelium_api::Mesh3d as mycelium_api::Component>::read_component_bytes(
-                            &col[row * mesh_sz..(row + 1) * mesh_sz],
-                        );
-                    if mesh.primitive_kind == 3
-                        && !mesh.asset.is_none()
-                        && self.glb_models.get(mesh.asset).is_none()
-                        && let Some(loaded) = self.glb_models.get_or_load(
-                            &mut self.scene,
-                            &self.device.device,
-                            &self.device.queue,
-                            &mut self.assets,
-                            mesh.asset,
-                        )
-                    {
-                        self.extractor.sync_known_glb_model(
-                            mesh.asset,
-                            loaded.model_id,
-                            loaded.deforms,
-                        );
-                    }
-                }
-            });
         }
     }
 

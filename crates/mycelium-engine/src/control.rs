@@ -230,7 +230,33 @@ impl EngineRuntime {
     pub fn poll_control(&mut self, client: &ControlClient) -> ControlDirective {
         while let Some(msg) = client.try_recv() {
             match msg {
-                HostMessage::Welcome | HostMessage::Content { .. } => {}
+                HostMessage::Welcome => {}
+                HostMessage::Content { files } => {
+                    use base64::Engine as _;
+                    for file in files {
+                        if let Some(b64) = file.bytes_base64 {
+                            match base64::engine::general_purpose::STANDARD.decode(&b64) {
+                                Ok(bytes) => {
+                                    self.pending_virtual_assets.push((file.path, Some(bytes)));
+                                }
+                                Err(err) => {
+                                    client.send(GameMessage::Diagnostic(WireDiagnostic {
+                                        severity: Severity::Error,
+                                        message: format!(
+                                            "failed decoding HostMessage::Content `{}`: {err}",
+                                            file.path
+                                        ),
+                                        file: Some(file.path),
+                                        line: None,
+                                        column: None,
+                                    }));
+                                }
+                            }
+                        } else {
+                            self.pending_virtual_assets.push((file.path, None));
+                        }
+                    }
+                }
                 HostMessage::FilesChanged { paths } => {
                     for err in self.reload_changed_files(&paths) {
                         client.send(GameMessage::Diagnostic(WireDiagnostic {

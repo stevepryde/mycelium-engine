@@ -81,6 +81,8 @@ pub struct LayerPlaybackCursor {
     pub last_ecs_key: (u32, u64, u16),
     pub last_ecs_time: f32,
     pub last_ecs_weight: f32,
+    pub last_ecs_fade_target: f32,
+    pub last_ecs_playing: bool,
     pub render_time: f32,
     pub render_weight: f32,
     pub initialized: bool,
@@ -96,6 +98,7 @@ pub struct PoseAnimator {
     pub globals: Vec<Mat4>,
     pub joint_matrices: JointMatrices,
     pub spring_bones: Option<SpringBones>,
+    pub(crate) was_animated: bool,
     cursors: [LayerPlaybackCursor; MAX_ANIM_LAYERS],
     node_mask: Vec<bool>,
     globals_ready: Vec<bool>,
@@ -119,6 +122,7 @@ impl PoseAnimator {
             globals: Vec::new(),
             joint_matrices: JointMatrices::new(),
             spring_bones: None,
+            was_animated: false,
             cursors: [LayerPlaybackCursor::default(); MAX_ANIM_LAYERS],
             node_mask: Vec::new(),
             globals_ready: Vec::new(),
@@ -218,9 +222,14 @@ impl PoseAnimator {
                 cursor.render_weight = layer.weight.clamp(0.0, 1.0);
                 cursor.initialized = true;
             } else {
-                if (layer.time - cursor.last_ecs_time).abs() > 1e-6 {
+                let retriggered = (!cursor.last_ecs_playing && layer.playing)
+                    || (cursor.last_ecs_fade_target <= 0.0 && layer.fade_target > 0.0);
+                let faded_out = layer.fade_rate > 0.0
+                    && layer.fade_target <= 0.0
+                    && cursor.render_weight <= 0.0;
+                if (layer.time - cursor.last_ecs_time).abs() > 1e-6 || retriggered {
                     cursor.render_time = layer.time;
-                } else if layer.playing && !state.paused && dt > 0.0 {
+                } else if layer.playing && !state.paused && dt > 0.0 && !faded_out {
                     cursor.render_time += dt * layer.speed * state.playback_rate;
                 }
 
@@ -239,6 +248,8 @@ impl PoseAnimator {
             cursor.last_ecs_key = key;
             cursor.last_ecs_time = layer.time;
             cursor.last_ecs_weight = layer.weight;
+            cursor.last_ecs_fade_target = layer.fade_target;
+            cursor.last_ecs_playing = layer.playing;
 
             let w = cursor.render_weight.clamp(0.0, 1.0);
             weights[i] = w;

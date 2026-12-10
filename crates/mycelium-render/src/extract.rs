@@ -150,12 +150,6 @@ impl SceneExtractor {
         }
     }
 
-    /// Resolve and cache the `Mesh3d` component ID on `world`.
-    pub(crate) fn mesh_component_id(&mut self, world: &World) -> Option<ComponentId> {
-        self.resolve_component_ids(world);
-        self.comp_ids.mesh
-    }
-
     /// Resolve a rendered `sgl_3d::InstanceId` back to `(EntityId, LineageId)` (`REN-12`).
     #[must_use]
     pub fn lookup_entity(&self, instance: InstanceId) -> Option<(EntityId, LineageId)> {
@@ -321,7 +315,13 @@ impl SceneExtractor {
         );
         let socket_pose = parent_tracked.last_submitted_pose * bone_model_mat * local_mat;
 
-        let dc = parent_tracked.curr_wt.chunk.to_ivec3() - origin.render_origin_chunk.to_ivec3();
+        let a = parent_tracked.curr_wt.chunk.to_ivec3();
+        let b = origin.render_origin_chunk.to_ivec3();
+        let dc = glam::IVec3::new(
+            a.x.saturating_sub(b.x),
+            a.y.saturating_sub(b.y),
+            a.z.saturating_sub(b.z),
+        );
         let world_pos = if dc.x.abs() <= 4 && dc.y.abs() <= 4 && dc.z.abs() <= 4 {
             WorldPos3d::from_chunk_and_local_normalized(
                 origin.render_origin_chunk,
@@ -372,6 +372,11 @@ impl SceneExtractor {
         }
         for i in 0..self.last_ddgi.count {
             self.last_ddgi.origins[i] -= delta;
+        }
+        for anim in self.pose_animators.values_mut() {
+            if let Some(sb) = &mut anim.spring_bones {
+                sb.reset();
+            }
         }
         self.effects.last_glow_vertices.clear();
     }
@@ -646,6 +651,7 @@ impl SceneExtractor {
         origin: &FloatingOriginTracker,
         interpolator: &PoseInterpolator,
         decal_atlas: &mut DecalAtlasRegistry,
+        glb_models: &mut GlbModelRegistry,
         assets: &mut AssetSource,
         alpha: f32,
         camera: sgl_3d::Camera,
@@ -660,7 +666,7 @@ impl SceneExtractor {
             origin,
             interpolator,
             decal_atlas,
-            None,
+            Some(glb_models),
             assets,
             alpha,
             0.0,
@@ -873,27 +879,48 @@ impl SceneExtractor {
                     entry.seen_mark = mark;
                     entry.curr_wt = wt;
 
-                    // SGL3D forbids `Mobility::Static` instances on deforming models: recreate as `Moving`.
-                    if entry.mobility == Mobility::Static && model_deforms {
+                    // SGL3D forbids `Mobility::Static` on deforming models AND rejects
+                    // `Scene::set_instance` model swaps whenever either the old or new model
+                    // deforms (`SceneError::DeformingModel`). Recreate the instance cleanly.
+                    let needs_recreate = (entry.mobility == Mobility::Static && model_deforms)
+                        || (entry.last_model != model_id && (entry.is_deforming || model_deforms));
+                    if needs_recreate {
                         let old_id = entry.instance_id;
                         instance_to_entity.remove(&old_id);
                         deform_tracker.remove(old_id);
+                        pose_animators.remove(&entity);
                         let _ = scene.remove_instance(old_id);
-                        let pose = origin.relative_mat4(&wt);
+                        let new_mobility = if model_deforms || entry.mobility == Mobility::Moving {
+                            Mobility::Moving
+                        } else {
+                            Mobility::Static
+                        };
+                        let pose = if new_mobility == Mobility::Moving {
+                            interpolator
+                                .interpolate(
+                                    &entry.prev_wt,
+                                    &wt,
+                                    origin.render_origin_chunk,
+                                    origin.chunk_size,
+                                    alpha,
+                                )
+                                .matrix
+                        } else {
+                            origin.relative_mat4(&wt)
+                        };
                         let state = InstanceState {
                             model: model_id,
                             pose,
                             visible: camera_visible,
                             capture_visible,
                         };
-                        let new_id =
-                            match scene.add_instance(device, queue, state, Mobility::Moving) {
-                                Ok(id) => id,
-                                Err(err) => {
-                                    *out_err = Some(format!("add_instance(upgrade) failed: {err}"));
-                                    return;
-                                }
-                            };
+                        let new_id = match scene.add_instance(device, queue, state, new_mobility) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                *out_err = Some(format!("add_instance(upgrade) failed: {err}"));
+                                return;
+                            }
+                        };
                         if !override_val.is_identity()
                             && let Err(err) = scene.set_instance_material_override(
                                 queue,
@@ -913,8 +940,8 @@ impl SceneExtractor {
                             return;
                         }
                         entry.instance_id = new_id;
-                        entry.mobility = Mobility::Moving;
-                        entry.is_deforming = true;
+                        entry.mobility = new_mobility;
+                        entry.is_deforming = model_deforms;
                         entry.last_raw_wt = wt;
                         entry.last_submitted_pose = pose;
                         entry.last_model = model_id;
@@ -1119,7 +1146,14 @@ impl SceneExtractor {
                     let Some(parent_eid) = att.parent_entity.get() else {
                         continue;
                     };
-                    let Some(parent_tracked) = tracked.get(&parent_eid).copied() else {
+                    if world.entities().get(parent_eid).is_none() {
+                        continue;
+                    }
+                    let Some(parent_tracked) = tracked
+                        .get(&parent_eid)
+                        .copied()
+                        .filter(|p| p.seen_mark == mark)
+                    else {
                         continue;
                     };
                     let Some((model_id, model_deforms)) = resolve_mesh_model(
@@ -1158,7 +1192,8 @@ impl SceneExtractor {
                     let slot = world.entities().get(entity);
                     let flags = slot.map_or(EntityFlags::DEFAULT_ACTOR, |s| s.flags);
                     let lineage = slot.map_or(LineageId::DYNAMIC, |s| s.lineage);
-                    let entity_visible = flags.contains(EntityFlags::VISIBLE);
+                    let entity_visible =
+                        flags.contains(EntityFlags::VISIBLE) && parent_tracked.last_entity_visible;
                     let camera_visible = entity_visible && mesh.visible && !mesh.shadow_only;
                     let capture_visible =
                         entity_visible && mesh.casts_shadow && (mesh.visible || mesh.shadow_only);
@@ -1167,57 +1202,120 @@ impl SceneExtractor {
 
                     let instance_id = if let Some(entry) = tracked.get_mut(&entity) {
                         entry.seen_mark = mark;
-                        let prev_cam_vis = entry.last_entity_visible
-                            && entry.last_mesh.visible
-                            && !entry.last_mesh.shadow_only;
-                        let prev_cap_vis = entry.last_entity_visible
-                            && entry.last_mesh.casts_shadow
-                            && (entry.last_mesh.visible || entry.last_mesh.shadow_only);
-                        if entry.last_submitted_pose != socket_pose
-                            || entry.last_model != model_id
-                            || prev_cam_vis != camera_visible
-                            || prev_cap_vis != capture_visible
-                        {
+                        entry.curr_wt = parent_tracked.curr_wt;
+                        let needs_recreate = entry.mobility == Mobility::Static
+                            || (entry.last_model != model_id
+                                && (entry.is_deforming || model_deforms));
+                        if needs_recreate {
+                            let old_id = entry.instance_id;
+                            instance_to_entity.remove(&old_id);
+                            deform_tracker.remove(old_id);
+                            pose_animators.remove(&entity);
+                            let _ = scene.remove_instance(old_id);
                             let state = InstanceState {
                                 model: model_id,
                                 pose: socket_pose,
                                 visible: camera_visible,
                                 capture_visible,
                             };
-                            if let Err(err) = scene.set_instance(queue, entry.instance_id, state) {
-                                *out_err = Some(format!("set_instance(socket) failed: {err}"));
-                                return;
-                            }
-                            entry.last_submitted_pose = socket_pose;
-                            entry.last_model = model_id;
-                        }
-                        entry.is_deforming = model_deforms;
-                        entry.last_mesh = mesh;
-                        entry.last_entity_visible = entity_visible;
-
-                        if entry.last_override != override_val {
-                            let arg = (!override_val.is_identity()).then_some(override_val);
-                            if let Err(err) =
-                                scene.set_instance_material_override(queue, entry.instance_id, arg)
+                            let new_id =
+                                match scene.add_instance(device, queue, state, Mobility::Moving) {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        *out_err = Some(format!(
+                                            "add_instance(socket upgrade) failed: {err}"
+                                        ));
+                                        return;
+                                    }
+                                };
+                            if !override_val.is_identity()
+                                && let Err(err) = scene.set_instance_material_override(
+                                    queue,
+                                    new_id,
+                                    Some(override_val),
+                                )
                             {
                                 *out_err =
                                     Some(format!("set_instance_material_override failed: {err}"));
                                 return;
                             }
-                            entry.last_override = override_val;
-                        }
-                        if entry.last_shader_data != shader_data {
-                            if let Err(err) = scene.set_instance_shader_data(
-                                queue,
-                                entry.instance_id,
-                                shader_data,
-                            ) {
+                            if shader_data != [0.0; 4]
+                                && let Err(err) =
+                                    scene.set_instance_shader_data(queue, new_id, shader_data)
+                            {
                                 *out_err = Some(format!("set_instance_shader_data failed: {err}"));
                                 return;
                             }
+                            entry.instance_id = new_id;
+                            entry.mobility = Mobility::Moving;
+                            entry.is_deforming = model_deforms;
+                            entry.last_submitted_pose = socket_pose;
+                            entry.last_model = model_id;
+                            entry.last_mesh = mesh;
+                            entry.last_entity_visible = entity_visible;
+                            entry.last_override = override_val;
                             entry.last_shader_data = shader_data;
+                            instance_to_entity.insert(new_id, (entity, lineage));
+                            new_id
+                        } else {
+                            let prev_cam_vis = entry.last_entity_visible
+                                && entry.last_mesh.visible
+                                && !entry.last_mesh.shadow_only;
+                            let prev_cap_vis = entry.last_entity_visible
+                                && entry.last_mesh.casts_shadow
+                                && (entry.last_mesh.visible || entry.last_mesh.shadow_only);
+                            if entry.last_submitted_pose != socket_pose
+                                || entry.last_model != model_id
+                                || prev_cam_vis != camera_visible
+                                || prev_cap_vis != capture_visible
+                            {
+                                let state = InstanceState {
+                                    model: model_id,
+                                    pose: socket_pose,
+                                    visible: camera_visible,
+                                    capture_visible,
+                                };
+                                if let Err(err) =
+                                    scene.set_instance(queue, entry.instance_id, state)
+                                {
+                                    *out_err = Some(format!("set_instance(socket) failed: {err}"));
+                                    return;
+                                }
+                                entry.last_submitted_pose = socket_pose;
+                                entry.last_model = model_id;
+                            }
+                            entry.is_deforming = model_deforms;
+                            entry.last_mesh = mesh;
+                            entry.last_entity_visible = entity_visible;
+
+                            if entry.last_override != override_val {
+                                let arg = (!override_val.is_identity()).then_some(override_val);
+                                if let Err(err) = scene.set_instance_material_override(
+                                    queue,
+                                    entry.instance_id,
+                                    arg,
+                                ) {
+                                    *out_err = Some(format!(
+                                        "set_instance_material_override failed: {err}"
+                                    ));
+                                    return;
+                                }
+                                entry.last_override = override_val;
+                            }
+                            if entry.last_shader_data != shader_data {
+                                if let Err(err) = scene.set_instance_shader_data(
+                                    queue,
+                                    entry.instance_id,
+                                    shader_data,
+                                ) {
+                                    *out_err =
+                                        Some(format!("set_instance_shader_data failed: {err}"));
+                                    return;
+                                }
+                                entry.last_shader_data = shader_data;
+                            }
+                            entry.instance_id
                         }
-                        entry.instance_id
                     } else {
                         let state = InstanceState {
                             model: model_id,
@@ -1416,6 +1514,7 @@ fn sync_entity_deformation(
     if has_anim {
         let state = AnimationState3d::read_component_bytes(&anim_buf[..anim_sz]);
         let animator = pose_animators.entry(entity).or_default();
+        animator.was_animated = true;
         animator.evaluate_state_and_sync(
             world,
             loaded,
@@ -1427,9 +1526,10 @@ fn sync_entity_deformation(
             instance_id,
             deform_tracker,
         )?;
-    } else if !pose_animators.contains_key(&entity) {
+    } else if pose_animators.get(&entity).is_none_or(|a| a.was_animated) {
         let state = AnimationState3d::default();
         let animator = pose_animators.entry(entity).or_default();
+        animator.was_animated = false;
         animator.evaluate_state_and_sync(
             world,
             loaded,

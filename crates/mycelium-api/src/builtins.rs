@@ -885,19 +885,27 @@ impl AnimationState3d {
         if slot >= MAX_ANIM_LAYERS {
             return;
         }
+        let next_is_masked = next.bone_mask != u64::MAX || next.mask_root != SymbolId::EMPTY;
         let fade_rate = if duration_sec > 1e-4 {
             1.0 / duration_sec
         } else {
             0.0
         };
         for (idx, layer) in self.layers.iter_mut().enumerate() {
-            if idx == slot || layer.additive {
+            let layer_is_masked = layer.bone_mask != u64::MAX || layer.mask_root != SymbolId::EMPTY;
+            if idx == slot || layer.additive || (!next_is_masked && layer_is_masked) {
                 continue;
             }
             if layer.weight > 0.0 || layer.playing {
                 if fade_rate > 0.0 {
                     layer.fade_target = 0.0;
-                    layer.fade_rate = fade_rate;
+                    // Scale outgoing ramp rate by current weight so overlapping 3+ layer
+                    // cross-fades maintain sum(w_i) == 1.0 without dipping toward rest pose.
+                    layer.fade_rate = if layer.weight > 0.0 {
+                        layer.weight.max(1e-3) / duration_sec
+                    } else {
+                        fade_rate
+                    };
                 } else {
                     layer.weight = 0.0;
                     layer.fade_target = 0.0;
