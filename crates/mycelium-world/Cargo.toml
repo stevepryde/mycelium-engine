@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bevy_mikktspace.workspace = true
 blake3.workspace = true
 glam.workspace = true
 mycelium-api.workspace = true

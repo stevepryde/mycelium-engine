@@ -2,7 +2,7 @@
 //! `NavQueryBackend` traits (`WORLD-1`, `PHYS-3`..`PHYS-5`, `NAV-1`..`NAV-3`).
 
 use glam::{Vec2, Vec3};
-use mycelium_schema::{ChunkCoord, EntityId, LineageId};
+use mycelium_schema::{AssetId, ChunkCoord, EntityId, LineageId};
 use serde::{Deserialize, Serialize};
 use sgl_physics::{Contacts, MoverState, Unanswered};
 
@@ -183,14 +183,48 @@ pub struct ChunkVisualMesh {
     pub chunk: ChunkCoord,
     pub generation: u64,
     pub lineage: LineageId,
+    pub material_key: AssetId,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
     pub base_color: [f32; 4],
+    pub emissive: [f32; 3],
     pub roughness: f32,
     pub metallic: f32,
+    pub uv_scale: [f32; 2],
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub alpha_masked: bool,
+    pub emits_into_gi: bool,
+}
+
+impl Default for ChunkVisualMesh {
+    fn default() -> Self {
+        Self {
+            chunk: ChunkCoord::ZERO,
+            generation: 0,
+            lineage: LineageId::DYNAMIC,
+            material_key: AssetId::NONE,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            indices: Vec::new(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0],
+            roughness: 0.85,
+            metallic: 0.0,
+            uv_scale: [1.0, 1.0],
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            alpha_masked: false,
+            emits_into_gi: true,
+        }
+    }
 }
 
 impl ChunkVisualMesh {
@@ -200,6 +234,7 @@ impl ChunkVisualMesh {
         self.positions.len() * 12
             + self.normals.len() * 12
             + self.uvs.len() * 8
+            + self.tangents.len() * 16
             + self.colors.len() * 4
             + self.indices.len() * 4
     }

@@ -135,6 +135,7 @@ fn headless_sgl3d_renders_lit_box_and_survives_100_chunk_origin_shifts() {
         base_color: [1.0; 4],
         roughness: 0.85,
         metallic: 0.0,
+        ..ChunkVisualMesh::default()
     };
     bridge
         .chunks

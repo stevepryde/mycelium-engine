@@ -652,6 +652,7 @@ impl EngineRuntime {
             let changed = std::mem::take(&mut self.dirty_assets);
             bridge.assets.notify_paths_changed(&changed);
         }
+        bridge.sync_assets_and_dirty(&self.world);
 
         for rel in std::mem::take(&mut self.dirty_shaders) {
             let asset = bridge.assets.register_path(&rel);
@@ -679,6 +680,8 @@ impl EngineRuntime {
         }
 
         let resident = self.world_manager.resident_chunks();
+        let default_mat = bridge.chunks.default_material();
+        let ray_data = bridge.scene.ray_data();
         for &chunk in &resident {
             let Some(meshes) = self.world_manager.chunk_visuals(chunk) else {
                 continue;
@@ -689,9 +692,28 @@ impl EngineRuntime {
             if self.synced_chunk_visuals.get(&chunk).copied() == Some(first.generation) {
                 continue;
             }
-            let mat = bridge.chunks.default_material();
-            if let Ok(prepared) = mycelium_render::prepare_chunk_visual_mesh(first, mat) {
-                bridge.chunks.queue(prepared);
+            let mut submeshes = Vec::with_capacity(meshes.len());
+            let mut resolved_all = true;
+            for mesh in meshes {
+                match bridge.materials.resolve_for_chunk_mesh(
+                    &mut bridge.assets,
+                    &mut bridge.scene,
+                    &bridge.device.device,
+                    &bridge.device.queue,
+                    mesh,
+                    default_mat,
+                ) {
+                    Ok(mat) => submeshes.push((mesh.clone(), mat)),
+                    Err(_) => {
+                        resolved_all = false;
+                        break;
+                    }
+                }
+            }
+            if resolved_all {
+                bridge
+                    .chunks
+                    .submit_chunk_meshes(chunk, first.generation, submeshes, ray_data);
                 self.synced_chunk_visuals.insert(chunk, first.generation);
             }
         }
@@ -754,11 +776,15 @@ impl EngineRuntime {
 }
 
 fn is_hot_reloadable_asset(rel: &str) -> bool {
-    let Some((_, ext)) = rel.rsplit_once('.') else {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".mat.ron") {
+        return true;
+    }
+    let Some((_, ext)) = lower.rsplit_once('.') else {
         return false;
     };
     matches!(
-        ext.to_ascii_lowercase().as_str(),
+        ext,
         "png"
             | "jpg"
             | "jpeg"

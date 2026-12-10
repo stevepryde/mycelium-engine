@@ -1913,6 +1913,7 @@ dependencies = [
  "mycelium-schema",
  "mycelium-test-alloc",
  "pollster",
+ "ron",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -1972,6 +1973,7 @@ version = "0.2.0"
 name = "mycelium-world"
 version = "0.2.0"
 dependencies = [
+ "bevy_mikktspace",
  "blake3",
  "glam",
  "mycelium-api",

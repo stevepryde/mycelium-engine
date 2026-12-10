@@ -1,24 +1,43 @@
-//! Background CPU preparation and budgeted main-thread GPU admission for chunk visual meshes (`REN-4`, `REN-5`).
+//! Background CPU preparation and budgeted main-thread GPU admission for multi-submesh chunk
+//! visual meshes (`REN-4`, `REN-5`, `PG-1`).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, mpsc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
 
 use glam::{Mat4, Vec3};
 use mycelium_api::ChunkVisualMesh;
-use mycelium_schema::{ChunkCoord, LineageId};
-use rustc_hash::FxHashMap;
+use mycelium_schema::{AssetId, ChunkCoord, LineageId};
+use rustc_hash::{FxHashMap, FxHashSet};
 use sgl_3d::{
-    InstanceId, InstanceState, MaterialId, Mobility, ModelId, ModelMesh, PreparedModel, Scene,
-    asset::Vertex,
+    InstanceId, InstanceState, MaterialId, Mobility, ModelId, ModelMesh, PreparedModel,
+    PreparedModelOptions, RayData, Scene, asset::Vertex,
 };
+
+use crate::asset_source::AssetSource;
+use crate::materials::PbrMaterialRegistry;
 
 /// Maximum triangles admitted per frame before halting bulk static chunk streaming (`REN-5`).
 pub const MAX_CHUNK_TRIANGLES_PER_FRAME: usize = 1 << 21;
+
+/// SGL3D per-`ModelMesh` section limit (`65,536` sections × `128` triangles per section).
+const MAX_TRIANGLES_PER_MODEL_MESH: usize = 65_536 * 128;
+
+#[cfg(not(target_arch = "wasm32"))]
+const CHUNK_PREP_WORKERS: usize = 2;
 
 /// Pure-CPU prepared chunk payload ready for main-thread admission into `sgl_3d::Scene` (`REN-4`).
 pub struct PreparedChunkUpload {
     pub chunk: ChunkCoord,
     pub generation: u64,
+    pub visual_revision: u64,
     pub lineage: LineageId,
     pub byte_size: usize,
     pub triangle_count: usize,
+    pub mesh_count: usize,
     pub prepared_model: Option<PreparedModel>,
 }
 
@@ -56,21 +75,129 @@ struct ResidentChunk {
     model: ModelId,
     instance: InstanceId,
     generation: u64,
+    visual_revision: u64,
     lineage: LineageId,
 }
 
-/// Convert a [`ChunkVisualMesh`] into SGL3D [`Vertex`] data on any CPU thread.
+struct ChunkVisualSource {
+    generation: u64,
+    visual_revision: u64,
+    meshes: Arc<Vec<ChunkVisualMesh>>,
+    material_keys: FxHashSet<AssetId>,
+    ray_data: RayData,
+}
+
+struct ChunkPrepWorkItem {
+    chunk: ChunkCoord,
+    generation: u64,
+    visual_revision: u64,
+    submeshes: Vec<(ChunkVisualMesh, MaterialId)>,
+    options: PreparedModelOptions,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ChunkPrepWorkerPool {
+    queue: Arc<(Mutex<VecDeque<ChunkPrepWorkItem>>, Condvar, Mutex<bool>)>,
+    rx: mpsc::Receiver<Result<PreparedChunkUpload, (ChunkCoord, String)>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ChunkPrepWorkerPool {
+    fn new(num_threads: usize) -> Self {
+        let queue = Arc::new((
+            Mutex::new(VecDeque::new()),
+            Condvar::new(),
+            Mutex::new(false),
+        ));
+        let (tx, rx) = mpsc::channel();
+        let mut threads = Vec::with_capacity(num_threads);
+        for idx in 0..num_threads {
+            let q = Arc::clone(&queue);
+            let tx_c = tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("mycelium-chunk-prep-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let item = {
+                            let (lock, cv, stop) = &*q;
+                            let mut guard = lock.lock().unwrap();
+                            loop {
+                                if *stop.lock().unwrap() {
+                                    return;
+                                }
+                                if let Some(job) = guard.pop_front() {
+                                    break job;
+                                }
+                                guard = cv.wait(guard).unwrap();
+                            }
+                        };
+                        let result = execute_prep_work_item(item);
+                        let _ = tx_c.send(result);
+                    }
+                })
+                .expect("spawn chunk prep worker");
+            threads.push(handle);
+        }
+        Self { queue, rx, threads }
+    }
+
+    fn submit(&self, item: ChunkPrepWorkItem) {
+        let (lock, cv, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap();
+        guard.push_back(item);
+        cv.notify_one();
+    }
+
+    fn try_recv(&self) -> Option<Result<PreparedChunkUpload, (ChunkCoord, String)>> {
+        self.rx.try_recv().ok()
+    }
+
+    fn recv_blocking(&self) -> Option<Result<PreparedChunkUpload, (ChunkCoord, String)>> {
+        self.rx.recv().ok()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ChunkPrepWorkerPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cv, stop) = &*self.queue;
+            let _guard = lock.lock().unwrap();
+            *stop.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn execute_prep_work_item(
+    item: ChunkPrepWorkItem,
+) -> Result<PreparedChunkUpload, (ChunkCoord, String)> {
+    match prepare_chunk_visual_meshes(item.chunk, item.generation, &item.submeshes, item.options) {
+        Ok(mut upload) => {
+            upload.visual_revision = item.visual_revision;
+            Ok(upload)
+        }
+        Err(err) => Err((item.chunk, err)),
+    }
+}
+
+/// Convert a [`ChunkVisualMesh`] into SGL3D [`Vertex`] data on any CPU thread, orthonormalizing
+/// tangent frames against each vertex normal to match `sgl_3d::asset::tangent_off_normal`.
 #[must_use]
 pub fn build_chunk_sgl_vertices(mesh: &ChunkVisualMesh) -> Vec<Vertex> {
     let mut out = Vec::with_capacity(mesh.positions.len());
     let base = mesh.base_color;
     for (i, &pos) in mesh.positions.iter().enumerate() {
         let raw_normal = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-        let normal = Vec3::from_array(raw_normal)
+        let normal_vec = Vec3::from_array(raw_normal)
             .try_normalize()
             .filter(|n| n.is_finite())
-            .unwrap_or(Vec3::Y)
-            .to_array();
+            .unwrap_or(Vec3::Y);
+        let normal = normal_vec.to_array();
         let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
         let color = if let Some(&c) = mesh.colors.get(i) {
             [
@@ -82,6 +209,7 @@ pub fn build_chunk_sgl_vertices(mesh: &ChunkVisualMesh) -> Vec<Vertex> {
         } else {
             base.map(|v| v.clamp(0.0, 1.0))
         };
+        let tangent = orthonormalize_tangent(normal_vec, mesh.tangents.get(i).copied());
         out.push(Vertex {
             position: pos,
             normal,
@@ -90,63 +218,160 @@ pub fn build_chunk_sgl_vertices(mesh: &ChunkVisualMesh) -> Vec<Vertex> {
             color,
             lightmap_uv: [0.0; 2],
             lightmap_bounds: [0.0, 0.0, 1.0, 1.0],
-            tangent: [0.0; 4],
+            tangent,
         });
     }
     out
 }
 
-/// Pack a [`ChunkVisualMesh`] into a `Send` [`PreparedChunkUpload`] using [`PreparedModel::new`]
-/// on any worker thread with zero `wgpu` locks (`REN-4`).
-pub fn prepare_chunk_visual_mesh(
-    mesh: &ChunkVisualMesh,
-    material: MaterialId,
+#[inline]
+fn orthonormalize_tangent(normal: Vec3, raw: Option<[f32; 4]>) -> [f32; 4] {
+    let Some(t) = raw else {
+        return [0.0; 4];
+    };
+    if !t.iter().all(|v| v.is_finite()) || t[3].abs() < 0.5 {
+        return [0.0; 4];
+    }
+    let Some(t_norm) = Vec3::new(t[0], t[1], t[2]).try_normalize() else {
+        return [0.0; 4];
+    };
+    let proj = t_norm - normal * normal.dot(t_norm);
+    if proj.length_squared() > f32::EPSILON {
+        let u = proj.normalize();
+        [u.x, u.y, u.z, if t[3] >= 0.0 { 1.0 } else { -1.0 }]
+    } else {
+        [0.0; 4]
+    }
+}
+
+/// Pack multiple [`ChunkVisualMesh`] submeshes into a single `Send` [`PreparedChunkUpload`],
+/// batching submeshes that share an identical [`MaterialId`] into one [`ModelMesh`] while
+/// respecting SGL3D's per-mesh section limit (`REN-4`, `PG-1`).
+pub fn prepare_chunk_visual_meshes(
+    chunk: ChunkCoord,
+    generation: u64,
+    meshes: &[(ChunkVisualMesh, MaterialId)],
+    options: PreparedModelOptions,
 ) -> Result<PreparedChunkUpload, String> {
-    if mesh.positions.is_empty() || mesh.indices.is_empty() {
+    let lineage = meshes
+        .iter()
+        .find(|(m, _)| !m.positions.is_empty() && !m.indices.is_empty())
+        .or_else(|| meshes.first())
+        .map_or(LineageId::DYNAMIC, |(m, _)| m.lineage);
+
+    let mut groups: Vec<(MaterialId, Vec<Vertex>, Vec<u32>)> = Vec::new();
+    let mut active_group_for_mat: FxHashMap<MaterialId, usize> = FxHashMap::default();
+    let mut total_bytes = 0usize;
+    let mut total_triangles = 0usize;
+
+    for (mesh, material) in meshes {
+        if mesh.positions.is_empty() || mesh.indices.is_empty() {
+            continue;
+        }
+        if !mesh.indices.len().is_multiple_of(3) {
+            return Err(format!(
+                "chunk {chunk:?} index count {} is not a multiple of 3",
+                mesh.indices.len()
+            ));
+        }
+        let sub_vertices = build_chunk_sgl_vertices(mesh);
+        let sub_tris = mesh.indices.len() / 3;
+        total_bytes = total_bytes.saturating_add(mesh.estimated_byte_size());
+        total_triangles = total_triangles.saturating_add(sub_tris);
+
+        let can_append = active_group_for_mat.get(material).copied().and_then(|idx| {
+            let (_, verts, indices) = &groups[idx];
+            let current_tris = indices.len() / 3;
+            if current_tris.saturating_add(sub_tris) <= MAX_TRIANGLES_PER_MODEL_MESH
+                && verts.len().saturating_add(sub_vertices.len()) <= u32::MAX as usize
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        });
+
+        if let Some(group_idx) = can_append {
+            let (_, group_verts, group_indices) = &mut groups[group_idx];
+            let base = group_verts.len() as u32;
+            group_verts.extend(sub_vertices);
+            group_indices.reserve(mesh.indices.len());
+            group_indices.extend(mesh.indices.iter().map(|&idx| base + idx));
+        } else {
+            let new_idx = groups.len();
+            groups.push((*material, sub_vertices, mesh.indices.clone()));
+            active_group_for_mat.insert(*material, new_idx);
+        }
+    }
+
+    if groups.is_empty() {
         return Ok(PreparedChunkUpload {
-            chunk: mesh.chunk,
-            generation: mesh.generation,
-            lineage: mesh.lineage,
+            chunk,
+            generation,
+            visual_revision: 0,
+            lineage,
             byte_size: 0,
             triangle_count: 0,
+            mesh_count: 0,
             prepared_model: None,
         });
     }
-    if !mesh.indices.len().is_multiple_of(3) {
-        return Err(format!(
-            "chunk {:?} index count {} is not a multiple of 3",
-            mesh.chunk,
-            mesh.indices.len()
-        ));
-    }
 
-    let vertices = build_chunk_sgl_vertices(mesh);
-    let triangle_count = mesh.indices.len() / 3;
-    let byte_size = mesh.estimated_byte_size();
-    let prepared = PreparedModel::new(vec![ModelMesh {
-        vertices,
-        indices: mesh.indices.clone(),
-        material,
-        deformation: Default::default(),
-    }])
-    .map_err(|err| format!("failed to prepare chunk {:?}: {err}", mesh.chunk))?;
+    let model_meshes: Vec<ModelMesh> = groups
+        .into_iter()
+        .map(|(material, vertices, indices)| ModelMesh {
+            vertices,
+            indices,
+            material,
+            deformation: Default::default(),
+        })
+        .collect();
+    let mesh_count = model_meshes.len();
+
+    let prepared = PreparedModel::with_options(model_meshes, options)
+        .map_err(|err| format!("failed to prepare chunk {chunk:?}: {err}"))?;
 
     Ok(PreparedChunkUpload {
-        chunk: mesh.chunk,
-        generation: mesh.generation,
-        lineage: mesh.lineage,
-        byte_size,
-        triangle_count,
+        chunk,
+        generation,
+        visual_revision: 0,
+        lineage,
+        byte_size: total_bytes,
+        triangle_count: total_triangles,
+        mesh_count,
         prepared_model: Some(prepared),
     })
 }
 
-/// Manages pending worker-prepared chunks and resident static `sgl_3d` chunk instances (`REN-4`, `REN-5`).
+/// Pack a single [`ChunkVisualMesh`] into a `Send` [`PreparedChunkUpload`] using
+/// [`PreparedModel::with_options`] on any worker thread with zero `wgpu` locks (`REN-4`).
+pub fn prepare_chunk_visual_mesh(
+    mesh: &ChunkVisualMesh,
+    material: MaterialId,
+) -> Result<PreparedChunkUpload, String> {
+    prepare_chunk_visual_meshes(
+        mesh.chunk,
+        mesh.generation,
+        &[(mesh.clone(), material)],
+        PreparedModelOptions::default(),
+    )
+}
+
+/// Manages background `PreparedModel` packing, pending worker-prepared chunks, resident static
+/// `sgl_3d` chunk instances, and material hot-reload rebuilds (`REN-4`, `REN-5`, `PG-1`).
 pub struct ChunkSceneTable {
     default_material: MaterialId,
     pending: Vec<PreparedChunkUpload>,
     resident: FxHashMap<ChunkCoord, ResidentChunk>,
     instance_lookup: FxHashMap<InstanceId, (ChunkCoord, LineageId)>,
+    chunk_sources: FxHashMap<ChunkCoord, ChunkVisualSource>,
+    next_visual_revision: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    workers: Option<ChunkPrepWorkerPool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    in_flight_jobs: usize,
+    #[cfg(target_arch = "wasm32")]
+    pending_wasm_jobs: VecDeque<ChunkPrepWorkItem>,
 }
 
 impl ChunkSceneTable {
@@ -181,6 +406,14 @@ impl ChunkSceneTable {
             pending: Vec::new(),
             resident: FxHashMap::default(),
             instance_lookup: FxHashMap::default(),
+            chunk_sources: FxHashMap::default(),
+            next_visual_revision: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            workers: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            in_flight_jobs: 0,
+            #[cfg(target_arch = "wasm32")]
+            pending_wasm_jobs: VecDeque::new(),
         }
     }
 
@@ -192,6 +425,18 @@ impl ChunkSceneTable {
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    #[must_use]
+    pub fn in_flight_count(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.in_flight_jobs
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.pending_wasm_jobs.len()
+        }
     }
 
     #[must_use]
@@ -210,14 +455,160 @@ impl ChunkSceneTable {
     }
 
     #[must_use]
+    pub fn resident_model(&self, chunk: ChunkCoord) -> Option<ModelId> {
+        self.resident.get(&chunk).map(|r| r.model)
+    }
+
+    #[must_use]
     pub fn lookup_instance(&self, instance: InstanceId) -> Option<(ChunkCoord, LineageId)> {
         self.instance_lookup.get(&instance).copied()
+    }
+
+    /// Retain chunk submesh sources for material hot-reload and dispatch multi-submesh
+    /// `PreparedModel` packing onto background workers (or `wasm32` slice queue) (`REN-4`).
+    pub fn submit_chunk_meshes(
+        &mut self,
+        chunk: ChunkCoord,
+        generation: u64,
+        submeshes: Vec<(ChunkVisualMesh, MaterialId)>,
+        ray_data: RayData,
+    ) {
+        let mut raw_meshes = Vec::with_capacity(submeshes.len());
+        let mut material_keys = FxHashSet::default();
+        for (m, _) in &submeshes {
+            if !m.material_key.is_none() {
+                material_keys.insert(m.material_key);
+            }
+            raw_meshes.push(m.clone());
+        }
+        let visual_revision = self.next_visual_revision;
+        self.next_visual_revision = self.next_visual_revision.saturating_add(1);
+        self.chunk_sources.insert(
+            chunk,
+            ChunkVisualSource {
+                generation,
+                visual_revision,
+                meshes: Arc::new(raw_meshes),
+                material_keys,
+                ray_data,
+            },
+        );
+        self.dispatch_work_item(ChunkPrepWorkItem {
+            chunk,
+            generation,
+            visual_revision,
+            submeshes,
+            options: PreparedModelOptions { ray_data },
+        });
+    }
+
+    /// Re-resolve materials and dispatch `Scene::set_model` rebuilds for every tracked chunk
+    /// referencing any key in `invalidated_keys` (`PG-1`, `REN-4`).
+    pub fn rebuild_chunks_for_materials(
+        &mut self,
+        invalidated_keys: &FxHashSet<AssetId>,
+        materials: &mut PbrMaterialRegistry,
+        assets: &mut AssetSource,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<usize, String> {
+        if invalidated_keys.is_empty() || self.chunk_sources.is_empty() {
+            return Ok(0);
+        }
+        let mut affected: Vec<ChunkCoord> = self
+            .chunk_sources
+            .iter()
+            .filter_map(|(&chunk, src)| {
+                src.material_keys
+                    .iter()
+                    .any(|k| invalidated_keys.contains(k))
+                    .then_some(chunk)
+            })
+            .collect();
+        if affected.is_empty() {
+            return Ok(0);
+        }
+        affected.sort();
+
+        let default_mat = self.default_material;
+        let mut rebuilt = 0usize;
+        for chunk in affected {
+            let Some((generation, meshes, ray_data)) = self
+                .chunk_sources
+                .get(&chunk)
+                .map(|s| (s.generation, Arc::clone(&s.meshes), s.ray_data))
+            else {
+                continue;
+            };
+            let mut submeshes = Vec::with_capacity(meshes.len());
+            for mesh in meshes.iter() {
+                let mat_id = materials.resolve_for_chunk_mesh(
+                    assets,
+                    scene,
+                    device,
+                    queue,
+                    mesh,
+                    default_mat,
+                )?;
+                submeshes.push((mesh.clone(), mat_id));
+            }
+            let visual_revision = self.next_visual_revision;
+            self.next_visual_revision = self.next_visual_revision.saturating_add(1);
+            if let Some(src) = self.chunk_sources.get_mut(&chunk) {
+                src.visual_revision = visual_revision;
+            }
+            self.dispatch_work_item(ChunkPrepWorkItem {
+                chunk,
+                generation,
+                visual_revision,
+                submeshes,
+                options: PreparedModelOptions { ray_data },
+            });
+            rebuilt += 1;
+        }
+        Ok(rebuilt)
+    }
+
+    /// Block until all in-flight background chunk preparation jobs have completed and entered
+    /// the pending upload queue (deterministic test / offline render helper).
+    pub fn flush_workers_blocking(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            while self.in_flight_jobs > 0 {
+                let next = self.workers.as_ref().and_then(|pool| pool.recv_blocking());
+                let Some(result) = next else {
+                    self.in_flight_jobs = 0;
+                    break;
+                };
+                self.in_flight_jobs = self.in_flight_jobs.saturating_sub(1);
+                match result {
+                    Ok(upload) => self.queue(upload),
+                    Err((chunk, err)) => {
+                        log::warn!("chunk {chunk:?} background prepare failed: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            while let Some(item) = self.pending_wasm_jobs.pop_front() {
+                match execute_prep_work_item(item) {
+                    Ok(upload) => self.queue(upload),
+                    Err((chunk, err)) => {
+                        log::warn!("chunk {chunk:?} prepare failed: {err}");
+                    }
+                }
+            }
+        }
     }
 
     /// Queue a worker-prepared chunk upload, superseding any older pending upload for the same chunk.
     pub fn queue(&mut self, upload: PreparedChunkUpload) {
         if let Some(existing) = self.pending.iter_mut().find(|p| p.chunk == upload.chunk) {
-            if upload.generation >= existing.generation {
+            if (upload.generation, upload.visual_revision)
+                >= (existing.generation, existing.visual_revision)
+            {
                 *existing = upload;
             }
             return;
@@ -237,6 +628,8 @@ impl ChunkSceneTable {
         chunk_size: f32,
         budget: ChunkUploadBudget,
     ) -> Result<ChunkFlushStats, String> {
+        self.drain_completed_workers(budget.max_chunks_per_frame);
+
         let mut stats = ChunkFlushStats::default();
         if self.pending.is_empty() {
             return Ok(stats);
@@ -247,7 +640,9 @@ impl ChunkSceneTable {
         self.pending.sort_by(|a, b| {
             let da = (a.chunk.to_ivec3() - cam).as_i64vec3().length_squared();
             let db = (b.chunk.to_ivec3() - cam).as_i64vec3().length_squared();
-            db.cmp(&da).then_with(|| b.generation.cmp(&a.generation))
+            db.cmp(&da)
+                .then_with(|| b.generation.cmp(&a.generation))
+                .then_with(|| b.visual_revision.cmp(&a.visual_revision))
         });
 
         let mut static_edits = 0usize;
@@ -272,7 +667,8 @@ impl ChunkSceneTable {
 
             let upload = self.pending.pop().expect("checked last");
             if let Some(&res) = self.resident.get(&upload.chunk)
-                && upload.generation < res.generation
+                && (upload.generation, upload.visual_revision)
+                    < (res.generation, res.visual_revision)
             {
                 continue;
             }
@@ -292,6 +688,7 @@ impl ChunkSceneTable {
                                 format!("set_model failed for chunk {:?}: {err}", upload.chunk)
                             })?;
                         res.generation = upload.generation;
+                        res.visual_revision = upload.visual_revision;
                         res.lineage = upload.lineage;
                         self.instance_lookup
                             .insert(res.instance, (upload.chunk, upload.lineage));
@@ -324,6 +721,7 @@ impl ChunkSceneTable {
                                 model,
                                 instance,
                                 generation: upload.generation,
+                                visual_revision: upload.visual_revision,
                                 lineage: upload.lineage,
                             },
                         );
@@ -344,6 +742,7 @@ impl ChunkSceneTable {
 
     /// Remove a resident chunk's instance and model from `scene`.
     pub fn evict_chunk(&mut self, scene: &mut Scene, chunk: ChunkCoord) -> Result<bool, String> {
+        self.chunk_sources.remove(&chunk);
         let Some(res) = self.resident.remove(&chunk) else {
             return Ok(false);
         };
@@ -371,6 +770,7 @@ impl ChunkSceneTable {
                 && (c.y - center.y).abs() <= radius_y
         };
         self.pending.retain(|p| in_window(p.chunk));
+        self.chunk_sources.retain(|&c, _| in_window(c));
 
         let to_evict: Vec<ChunkCoord> = self
             .resident
@@ -385,5 +785,70 @@ impl ChunkSceneTable {
             }
         }
         Ok(evicted)
+    }
+
+    fn dispatch_work_item(&mut self, item: ChunkPrepWorkItem) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pool = self
+                .workers
+                .get_or_insert_with(|| ChunkPrepWorkerPool::new(CHUNK_PREP_WORKERS));
+            pool.submit(item);
+            self.in_flight_jobs = self.in_flight_jobs.saturating_add(1);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.pending_wasm_jobs.push_back(item);
+        }
+    }
+
+    fn drain_completed_workers(&mut self, max_wasm_slice: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = max_wasm_slice;
+            if self.in_flight_jobs == 0 {
+                return;
+            }
+            let Some(pool) = &self.workers else {
+                self.in_flight_jobs = 0;
+                return;
+            };
+            while let Some(result) = pool.try_recv() {
+                self.in_flight_jobs = self.in_flight_jobs.saturating_sub(1);
+                match result {
+                    Ok(upload) => {
+                        if let Some(existing) =
+                            self.pending.iter_mut().find(|p| p.chunk == upload.chunk)
+                        {
+                            if (upload.generation, upload.visual_revision)
+                                >= (existing.generation, existing.visual_revision)
+                            {
+                                *existing = upload;
+                            }
+                        } else {
+                            self.pending.push(upload);
+                        }
+                    }
+                    Err((chunk, err)) => {
+                        log::warn!("chunk {chunk:?} background prepare failed: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let budget = max_wasm_slice.max(1);
+            for _ in 0..budget {
+                let Some(item) = self.pending_wasm_jobs.pop_front() else {
+                    break;
+                };
+                match execute_prep_work_item(item) {
+                    Ok(upload) => self.queue(upload),
+                    Err((chunk, err)) => {
+                        log::warn!("chunk {chunk:?} prepare failed: {err}");
+                    }
+                }
+            }
+        }
     }
 }

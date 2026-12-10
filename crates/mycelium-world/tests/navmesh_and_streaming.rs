@@ -117,6 +117,7 @@ fn nav_test_stage(ctx: &mut ChunkGenCtx, out: &mut ChunkGenOutput) {
             positions,
             indices,
             walkable_collider: true,
+            ..Default::default()
         });
     } else if ctx.chunk == ChunkCoord::new(1, 0, 0) {
         // Raised platform at x = 0..8, z = 13..19, y = 1.0 continuing from chunk (0,0,0) stairs!
@@ -136,6 +137,7 @@ fn nav_test_stage(ctx: &mut ChunkGenCtx, out: &mut ChunkGenOutput) {
             positions,
             indices,
             walkable_collider: true,
+            ..Default::default()
         });
     }
 }

@@ -17,7 +17,7 @@ use crate::lineage::{LineageTable, OriginKind};
 use crate::procgen_mesh::apply_terrain_stamp;
 use crate::region::{RegionRegistry, StampOp};
 
-pub use crate::procgen_mesh::triangulate_height_grid;
+pub use crate::procgen_mesh::{ensure_mikktspace_tangents, triangulate_height_grid};
 
 /// Default terrain sample resolution per chunk axis when a region stamp creates terrain on an empty chunk.
 pub const DEFAULT_TERRAIN_GRID_RES: u32 = 17;
@@ -292,7 +292,7 @@ pub fn evaluate_chunk(
     let mut combined_indices: Vec<u32> = Vec::new();
     let mut mesh_lineage = terrain_lineage;
 
-    for (pm, lin) in proc_meshes {
+    for (mut pm, lin) in proc_meshes {
         mesh_lineage = lin;
         if pm.walkable_collider {
             let base = combined_positions.len() as u32;
@@ -302,18 +302,34 @@ pub fn evaluate_chunk(
                 combined_indices.extend(pm.indices.iter().map(|&idx| base + idx));
             }
         }
+        ensure_mikktspace_tangents(
+            &mut pm.positions,
+            &mut pm.normals,
+            &mut pm.uvs,
+            &mut pm.colors,
+            &mut pm.indices,
+            &mut pm.tangents,
+        );
         visual_meshes.push(ChunkVisualMesh {
             chunk,
             generation,
             lineage: lin,
+            material_key: pm.material_key,
             positions: pm.positions,
             normals: pm.normals,
             uvs: pm.uvs,
+            tangents: pm.tangents,
             colors: pm.colors,
             indices: pm.indices,
-            base_color: [1.0, 1.0, 1.0, 1.0],
-            roughness: 0.75,
-            metallic: 0.0,
+            base_color: pm.base_color,
+            emissive: pm.emissive,
+            roughness: pm.roughness,
+            metallic: pm.metallic,
+            uv_scale: pm.uv_scale,
+            alpha_cutoff: pm.alpha_cutoff,
+            double_sided: pm.double_sided,
+            alpha_masked: pm.alpha_masked,
+            emits_into_gi: pm.emits_into_gi,
         });
     }
 

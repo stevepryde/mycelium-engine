@@ -84,6 +84,7 @@ fn flat_terrain_with_optional_island(ctx: &mut ChunkGenCtx, out: &mut ChunkGenOu
             positions,
             indices,
             walkable_collider: true,
+            ..Default::default()
         });
     }
 }

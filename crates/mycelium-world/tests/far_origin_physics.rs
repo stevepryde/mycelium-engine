@@ -68,6 +68,7 @@ fn build_ramp_and_stairs_mesh() -> ProcMeshData {
         colors,
         indices,
         walkable_collider: true,
+        ..Default::default()
     }
 }
 

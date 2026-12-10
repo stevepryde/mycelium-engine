@@ -119,6 +119,7 @@ fn worker_prepared_chunks_throttle_to_budget_nearest_first() {
             base_color: [1.0; 4],
             roughness: 0.85,
             metallic: 0.0,
+            ..ChunkVisualMesh::default()
         }
     };
 

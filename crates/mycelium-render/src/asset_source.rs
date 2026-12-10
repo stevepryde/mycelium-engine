@@ -22,6 +22,15 @@ const KTX2_MAGIC: [u8; 12] = [
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetRevision(pub u64);
 
+/// Storage layer that fulfilled an [`AssetSource`] read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssetOrigin {
+    Virtual,
+    LooseDisk,
+    CompiledCache,
+    Bundle,
+}
+
 /// Raw bytes returned by [`AssetSource::load_bytes`] without unnecessary copying for bundled or
 /// virtual assets.
 #[derive(Clone, Debug)]
@@ -150,7 +159,9 @@ impl AssetSource {
     pub fn set_project_root(&mut self, project_root: impl Into<PathBuf>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.project_root = Some(project_root.into());
+            let root = project_root.into();
+            self.index_project_disk_assets(&root);
+            self.project_root = Some(root);
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -169,6 +180,7 @@ impl AssetSource {
             }
             let id = AssetId::from_path(&norm);
             self.id_to_path.entry(id).or_insert_with(|| norm.clone());
+            self.register_material_and_stem_aliases(&norm);
 
             // Also alias stripped `"assets/"` prefix (e.g. `"textures/foo.png"` -> `"assets/textures/foo.png"`).
             if let Some(stripped) = norm.strip_prefix("assets/") {
@@ -216,9 +228,11 @@ impl AssetSource {
             return AssetId::NONE;
         }
         let id = AssetId::from_path(&norm);
+        let norm_owned = norm.into_owned();
         self.id_to_path
             .entry(id)
-            .or_insert_with(|| norm.into_owned());
+            .or_insert_with(|| norm_owned.clone());
+        self.register_material_and_stem_aliases(&norm_owned);
         let rev = self.bump_revision(id);
         self.virtual_files.insert(
             id,
@@ -228,6 +242,7 @@ impl AssetSource {
             },
         );
         self.mark_dirty(id);
+        self.mark_material_aliases_dirty(&norm_owned);
         id
     }
 
@@ -258,6 +273,7 @@ impl AssetSource {
                     .entry(stripped_id)
                     .or_insert_with(|| owned.clone());
             }
+            self.register_material_and_stem_aliases(&owned);
             self.id_to_path.insert(id, owned);
         }
         id
@@ -313,8 +329,10 @@ impl AssetSource {
             self.id_to_path
                 .entry(id)
                 .or_insert_with(|| norm_str.to_string());
+            self.register_material_and_stem_aliases(norm_str);
             self.bump_revision(id);
             self.mark_dirty(id);
+            self.mark_material_aliases_dirty(norm_str);
 
             if let Some(stripped) = norm_str.strip_prefix("assets/") {
                 let sid = AssetId::from_path(stripped);
@@ -405,23 +423,82 @@ impl AssetSource {
         self.dirty.drain(..)
     }
 
+    /// Return whether an asset exists at `rel_path` in virtual overlays, loose disk / cache, or `game.bundle`.
+    #[must_use]
+    pub fn exists_path(&self, rel_path: &str) -> bool {
+        let norm = normalize_asset_path(rel_path);
+        if norm.is_empty() {
+            return false;
+        }
+        let norm_str = norm.as_ref();
+        let id = AssetId::from_path(norm_str);
+        if self.virtual_files.contains_key(&id) {
+            return true;
+        }
+        if let Some(stripped) = norm_str.strip_prefix("assets/")
+            && self
+                .virtual_files
+                .contains_key(&AssetId::from_path(stripped))
+        {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(root) = &self.project_root
+            && resolve_disk_path_with_origin(root, norm_str).is_some()
+        {
+            return true;
+        }
+        if let Some(bundle) = &self.bundle {
+            if let Some(alias) = self.bundle_aliases.get(&id)
+                && bundle.get(alias).is_some()
+            {
+                return true;
+            }
+            if bundle.get(norm_str).is_some() {
+                return true;
+            }
+            if !norm_str.starts_with("assets/") {
+                let prefixed = format!("assets/{norm_str}");
+                if bundle.get(&prefixed).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Load raw bytes for `id` with priority: `virtual_files` -> loose disk -> `game.bundle`.
     pub fn load_bytes(&mut self, id: AssetId) -> Result<AssetBytes<'_>, AssetSourceError> {
+        self.load_bytes_with_origin(id).map(|(bytes, _)| bytes)
+    }
+
+    /// Load raw bytes and storage [`AssetOrigin`] for `id`.
+    pub fn load_bytes_with_origin(
+        &mut self,
+        id: AssetId,
+    ) -> Result<(AssetBytes<'_>, AssetOrigin), AssetSourceError> {
         if id.is_none() {
             return Err(AssetSourceError::EmptyAssetId);
         }
         if self.virtual_files.contains_key(&id) {
             let entry = &self.virtual_files[&id];
-            return Ok(AssetBytes::Borrowed(&entry.bytes));
+            return Ok((AssetBytes::Borrowed(&entry.bytes), AssetOrigin::Virtual));
         }
 
         let Some(rel_path) = self.id_to_path.get(&id).cloned() else {
             return Err(AssetSourceError::UnknownAssetId(id));
         };
 
+        // Check virtual entry under the canonical path if `id` was an alias (e.g. material slug).
+        let canonical_id = AssetId::from_path(&rel_path);
+        if canonical_id != id && self.virtual_files.contains_key(&canonical_id) {
+            let entry = &self.virtual_files[&canonical_id];
+            return Ok((AssetBytes::Borrowed(&entry.bytes), AssetOrigin::Virtual));
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(root) = &self.project_root
-            && let Some(disk_path) = resolve_disk_path(root, &rel_path)
+            && let Some((disk_path, origin)) = resolve_disk_path_with_origin(root, &rel_path)
         {
             let mtime = std::fs::metadata(&disk_path)
                 .ok()
@@ -439,27 +516,36 @@ impl AssetSource {
                     revision: rev,
                 },
             );
-            return Ok(AssetBytes::Owned(bytes));
+            return Ok((AssetBytes::Owned(bytes), origin));
         }
 
         if let Some(bundle) = &self.bundle {
             if let Some(alias) = self.bundle_aliases.get(&id)
                 && let Some(slice) = bundle.get(alias)
             {
-                return Ok(AssetBytes::Borrowed(slice));
+                return Ok((AssetBytes::Borrowed(slice), AssetOrigin::Bundle));
             }
             if let Some(slice) = bundle.get(&rel_path) {
-                return Ok(AssetBytes::Borrowed(slice));
+                return Ok((AssetBytes::Borrowed(slice), AssetOrigin::Bundle));
             }
             if !rel_path.starts_with("assets/") {
                 let prefixed = format!("assets/{rel_path}");
                 if let Some(slice) = bundle.get(&prefixed) {
-                    return Ok(AssetBytes::Borrowed(slice));
+                    return Ok((AssetBytes::Borrowed(slice), AssetOrigin::Bundle));
                 }
             }
         }
 
         Err(AssetSourceError::NotFound { id, path: rel_path })
+    }
+
+    /// Load raw bytes and storage [`AssetOrigin`] by project-relative path.
+    pub fn load_bytes_by_path(
+        &mut self,
+        rel_path: &str,
+    ) -> Result<(AssetBytes<'_>, AssetOrigin), AssetSourceError> {
+        let id = self.register_path(rel_path);
+        self.load_bytes_with_origin(id)
     }
 
     /// Load and validate a UTF-8 text asset (e.g. `.wgsl` shader or `.ron` descriptor).
@@ -496,13 +582,137 @@ impl AssetSource {
         &mut self,
         id: AssetId,
     ) -> Result<sgl_3d::asset::Image, AssetSourceError> {
+        self.load_sgl3d_image_with_origin(id).map(|(img, _, _)| img)
+    }
+
+    /// Load and decode an image asset into `sgl_3d::asset::Image`, returning its [`AssetOrigin`]
+    /// and whether the source payload was KTX2-encoded.
+    #[cfg(feature = "render-3d")]
+    pub fn load_sgl3d_image_with_origin(
+        &mut self,
+        id: AssetId,
+    ) -> Result<(sgl_3d::asset::Image, AssetOrigin, bool), AssetSourceError> {
         let path_for_err = self
             .id_to_path
             .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("AssetId({:#x})", id.0));
-        let bytes = self.load_bytes(id)?;
-        decode_sgl3d_image_bytes(bytes.as_slice(), &path_for_err)
+        let (bytes, origin) = self.load_bytes_with_origin(id)?;
+        let is_ktx2 = bytes.as_slice().starts_with(&KTX2_MAGIC);
+        let img = decode_sgl3d_image_bytes(bytes.as_slice(), &path_for_err)?;
+        Ok((img, origin, is_ktx2))
+    }
+
+    fn register_material_and_stem_aliases(&mut self, norm: &str) {
+        if let Some(prefix) = strip_suffix_ignore_ascii_case(norm, ".mat.ron") {
+            let inner = prefix.strip_prefix("assets/").unwrap_or(prefix);
+            if let Some(slug) = inner.strip_prefix("materials/")
+                && !slug.is_empty()
+            {
+                let slug_id = AssetId::from_path(slug);
+                self.id_to_path
+                    .entry(slug_id)
+                    .or_insert_with(|| norm.to_string());
+                let mat_slug = format!("materials/{slug}");
+                let mat_slug_id = AssetId::from_path(&mat_slug);
+                self.id_to_path
+                    .entry(mat_slug_id)
+                    .or_insert_with(|| norm.to_string());
+            }
+            if !norm.starts_with("assets/") {
+                let full = format!("assets/{norm}");
+                let full_id = AssetId::from_path(&full);
+                self.id_to_path
+                    .entry(full_id)
+                    .or_insert_with(|| norm.to_string());
+            }
+            return;
+        }
+
+        // Register texture kit stems (e.g. `"assets/textures/brick_albedo.png"` -> `"assets/textures/brick"`).
+        for ext in [".ktx2", ".png", ".jpg", ".jpeg"] {
+            if let Some(without_ext) = strip_suffix_ignore_ascii_case(norm, ext) {
+                for suffix in [
+                    "_albedo",
+                    "_basecolor",
+                    "_normal",
+                    "_nrm",
+                    "_orm",
+                    "_arm",
+                    "_emissive",
+                ] {
+                    if let Some(stem) = strip_suffix_ignore_ascii_case(without_ext, suffix)
+                        && !stem.is_empty()
+                    {
+                        let stem_id = AssetId::from_path(stem);
+                        self.id_to_path
+                            .entry(stem_id)
+                            .or_insert_with(|| stem.to_string());
+                        if let Some(stripped) = stem.strip_prefix("assets/") {
+                            let stripped_id = AssetId::from_path(stripped);
+                            self.id_to_path
+                                .entry(stripped_id)
+                                .or_insert_with(|| stem.to_string());
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn mark_material_aliases_dirty(&mut self, norm: &str) {
+        if let Some(prefix) = strip_suffix_ignore_ascii_case(norm, ".mat.ron") {
+            let inner = prefix.strip_prefix("assets/").unwrap_or(prefix);
+            if let Some(slug) = inner.strip_prefix("materials/")
+                && !slug.is_empty()
+            {
+                let slug_id = AssetId::from_path(slug);
+                self.bump_revision(slug_id);
+                self.mark_dirty(slug_id);
+                let mat_slug = format!("materials/{slug}");
+                let mat_slug_id = AssetId::from_path(&mat_slug);
+                self.bump_revision(mat_slug_id);
+                self.mark_dirty(mat_slug_id);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn index_project_disk_assets(&mut self, root: &Path) {
+        let scan_roots = [
+            (root.join("assets"), "assets"),
+            (root.join(".mycelium/cache/assets"), "assets"),
+        ];
+        for (base_dir, prefix) in scan_roots {
+            if !base_dir.is_dir() {
+                continue;
+            }
+            let mut stack = vec![base_dir.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.is_file()
+                        && let Ok(rel) = path.strip_prefix(&base_dir)
+                    {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        let full_rel = format!("{prefix}/{rel_str}");
+                        self.register_path(&full_rel);
+                        if let Some(stem) = strip_suffix_ignore_ascii_case(&full_rel, ".ktx2") {
+                            for ext in ["png", "jpg", "jpeg"] {
+                                let raw = format!("{stem}.{ext}");
+                                self.register_path(&raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn bump_revision(&mut self, id: AssetId) -> AssetRevision {
@@ -532,26 +742,26 @@ fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a st
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_disk_path(root: &Path, rel: &str) -> Option<PathBuf> {
+fn resolve_disk_path_with_origin(root: &Path, rel: &str) -> Option<(PathBuf, AssetOrigin)> {
     let direct = root.join(rel);
     if direct.is_file() {
-        return Some(direct);
+        return Some((direct, AssetOrigin::LooseDisk));
     }
     if !rel.starts_with("assets/") {
         let under_assets = root.join("assets").join(rel);
         if under_assets.is_file() {
-            return Some(under_assets);
+            return Some((under_assets, AssetOrigin::LooseDisk));
         }
     }
     let cache_root = root.join(".mycelium/cache");
     let cache_direct = cache_root.join(rel);
     if cache_direct.is_file() {
-        return Some(cache_direct);
+        return Some((cache_direct, AssetOrigin::CompiledCache));
     }
     if !rel.starts_with("assets/") {
         let cache_assets = cache_root.join("assets").join(rel);
         if cache_assets.is_file() {
-            return Some(cache_assets);
+            return Some((cache_assets, AssetOrigin::CompiledCache));
         }
     }
 
@@ -561,22 +771,22 @@ fn resolve_disk_path(root: &Path, rel: &str) -> Option<PathBuf> {
             let ktx_rel = format!("{stem}.ktx2");
             let c1 = cache_root.join(&ktx_rel);
             if c1.is_file() {
-                return Some(c1);
+                return Some((c1, AssetOrigin::CompiledCache));
             }
             if !ktx_rel.starts_with("assets/") {
                 let c2 = cache_root.join("assets").join(&ktx_rel);
                 if c2.is_file() {
-                    return Some(c2);
+                    return Some((c2, AssetOrigin::CompiledCache));
                 }
             }
             let r1 = root.join(&ktx_rel);
             if r1.is_file() {
-                return Some(r1);
+                return Some((r1, AssetOrigin::LooseDisk));
             }
             if !ktx_rel.starts_with("assets/") {
                 let r2 = root.join("assets").join(&ktx_rel);
                 if r2.is_file() {
-                    return Some(r2);
+                    return Some((r2, AssetOrigin::LooseDisk));
                 }
             }
         }

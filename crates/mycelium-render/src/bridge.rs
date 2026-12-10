@@ -26,6 +26,8 @@ use crate::extract::SceneExtractor;
 use crate::glb_loader::GlbModelRegistry;
 #[cfg(feature = "render-3d")]
 use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
+#[cfg(feature = "render-3d")]
+use crate::materials::PbrMaterialRegistry;
 use crate::origin::{FloatingOriginTracker, PoseInterpolator};
 use crate::readback::populate_2d_draw_list;
 #[cfg(feature = "render-3d")]
@@ -95,6 +97,8 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     pub chunks: ChunkSceneTable,
     #[cfg(feature = "render-3d")]
+    pub materials: PbrMaterialRegistry,
+    #[cfg(feature = "render-3d")]
     pub extractor: SceneExtractor,
     #[cfg(feature = "render-3d")]
     pub shaders: ShaderRegistry,
@@ -118,6 +122,8 @@ pub struct RenderBridge {
     pub(crate) agent_view: Option<crate::agent_view::AgentViewState>,
     #[cfg(feature = "render-3d")]
     dirty_assets_scratch: Vec<AssetId>,
+    #[cfg(feature = "render-3d")]
+    invalidated_materials_scratch: rustc_hash::FxHashSet<AssetId>,
     #[cfg(feature = "render-3d")]
     last_primary_size: [u32; 2],
     #[cfg(feature = "render-3d")]
@@ -255,6 +261,7 @@ impl RenderBridge {
                 settings_3d,
                 chunk_budget: ChunkUploadBudget::default(),
                 chunks,
+                materials: PbrMaterialRegistry::new(),
                 extractor,
                 shaders: ShaderRegistry::new(),
                 decal_atlas: DecalAtlasRegistry::new(),
@@ -267,6 +274,7 @@ impl RenderBridge {
                 offscreen: None,
                 agent_view: None,
                 dirty_assets_scratch: Vec::new(),
+                invalidated_materials_scratch: rustc_hash::FxHashSet::default(),
                 last_primary_size: [w, h],
                 last_primary_scale: device_scale,
             })
@@ -644,7 +652,7 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    pub(crate) fn sync_assets_and_dirty(&mut self, world: &World) {
+    pub fn sync_assets_and_dirty(&mut self, world: &World) {
         self.assets.sync_arena_symbols(world.arena());
         #[cfg(target_arch = "wasm32")]
         {
@@ -677,6 +685,24 @@ impl RenderBridge {
                         .handle_glb_reload_event(scene, device, queue, event);
                 },
             );
+            self.invalidated_materials_scratch.clear();
+            self.materials.invalidate_dirty_assets(
+                &self.assets,
+                &self.dirty_assets_scratch,
+                &mut self.invalidated_materials_scratch,
+            );
+            if !self.invalidated_materials_scratch.is_empty()
+                && let Err(err) = self.chunks.rebuild_chunks_for_materials(
+                    &self.invalidated_materials_scratch,
+                    &mut self.materials,
+                    &mut self.assets,
+                    &mut self.scene,
+                    &self.device.device,
+                    &self.device.queue,
+                )
+            {
+                log::warn!("chunk material hot-reload rebuild failed: {err}");
+            }
         }
         // Pre-resolve any newly referenced `.glb` models so secondary `AgentView` passes
         // (e.g. `observe_view`) see them even before the first primary frame.
@@ -778,6 +804,7 @@ impl RenderBridge {
     pub(crate) fn post_finish_frame_3d(&mut self, input: &sgl_3d::FrameInput) {
         self.extractor.mark_primary_frame_finished();
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
+        self.materials.collect_retired(&mut self.scene);
         let timing_ref = if self.gpu_timing_enabled {
             self.gpu_timing.as_ref()
         } else {
@@ -813,6 +840,7 @@ impl RenderBridge {
             self.origin.chunk_size,
             self.chunk_budget,
         )?;
+        self.materials.collect_retired(&mut self.scene);
         Ok(())
     }
 

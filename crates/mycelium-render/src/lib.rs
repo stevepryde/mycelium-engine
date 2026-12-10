@@ -26,6 +26,8 @@ pub mod glb_loader;
 pub mod input;
 #[cfg(feature = "render-3d")]
 pub mod lighting;
+#[cfg(feature = "render-3d")]
+pub mod materials;
 pub mod offline_audio;
 pub mod origin;
 #[cfg(feature = "render-3d")]
@@ -45,13 +47,14 @@ pub use agent_view::{
     AgentCameraPose, ObserveChannel, ObserveOutput, ObservePinMarker, ObservePreset, PickedPixel,
     pick_pixel,
 };
-pub use asset_source::{AssetBytes, AssetRevision, AssetSource, AssetSourceError};
+pub use asset_source::{AssetBytes, AssetOrigin, AssetRevision, AssetSource, AssetSourceError};
 pub use audio::AudioBridge;
 pub use bridge::{RenderBridge, RenderStatus};
 #[cfg(feature = "render-3d")]
 pub use chunk_gpu::{
     ChunkFlushStats, ChunkSceneTable, ChunkUploadBudget, MAX_CHUNK_TRIANGLES_PER_FRAME,
     PreparedChunkUpload, build_chunk_sgl_vertices, prepare_chunk_visual_mesh,
+    prepare_chunk_visual_meshes,
 };
 pub use clip_recorder::{ClipCaptureReport, encode_clip_artifacts};
 #[cfg(feature = "render-3d")]
@@ -68,6 +71,11 @@ pub use glb_loader::{GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
 pub use input::{InputMapper, rescale_deadzone, rescale_radial_deadzone};
 #[cfg(feature = "render-3d")]
 pub use lighting::{build_frame_input, graphics_settings_to_sgl};
+#[cfg(feature = "render-3d")]
+pub use materials::{
+    MaterialVariantKey, PbrMaterialDef, PbrMaterialRegistry, ProceduralFallbackKind,
+    ResolvedMaterialInfo, validate_and_fix_normal_map,
+};
 pub use offline_audio::{
     AudioTelemetry, OfflineAudioBouncer, SAMPLE_RATE_HZ, SilentStretch, VoiceEventLog,
 };

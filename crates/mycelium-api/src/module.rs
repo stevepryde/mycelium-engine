@@ -281,15 +281,52 @@ pub struct ScatterPlacement {
 }
 
 /// Procedural triangle mesh buffer emitted by a `ProcGenStage` (`PG-1`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcMeshData {
     pub tag: &'static str,
+    pub material_key: AssetId,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// Optional `[tx, ty, tz, handedness]` tangents; auto-generated via MikkTSpace in `evaluate_chunk` when empty.
+    pub tangents: Vec<[f32; 4]>,
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
+    pub base_color: [f32; 4],
+    pub emissive: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub uv_scale: [f32; 2],
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub alpha_masked: bool,
+    pub emits_into_gi: bool,
     pub walkable_collider: bool,
+}
+
+impl Default for ProcMeshData {
+    fn default() -> Self {
+        Self {
+            tag: "",
+            material_key: AssetId::NONE,
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            indices: Vec::new(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0],
+            roughness: 0.75,
+            metallic: 0.0,
+            uv_scale: [1.0, 1.0],
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            alpha_masked: false,
+            emits_into_gi: true,
+            walkable_collider: false,
+        }
+    }
 }
 
 /// Collected deterministic output of one `ProcGenStage` for a single chunk (`PG-1`).
