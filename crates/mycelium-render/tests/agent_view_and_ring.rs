@@ -7,8 +7,9 @@
 use glam::{Quat, Vec2, Vec3, Vec4};
 use mycelium_api::sgl_physics::{Contacts, MoverState, Unanswered};
 use mycelium_api::{
-    Camera3d, DirectionalLight3d, Environment3d, GroundHit3d, Mesh3d, Mover2d, Mover3d, RayHit3d,
-    SimRole, SpatialQueryBackend, WorldHost, WorldPos3d, WorldTransform3d,
+    Camera3d, DirectionalLight3d, Environment3d, GroundHit3d, Mesh3d, Mover2d, Mover3d,
+    OverlapHit3d, RayHit3d, SimRole, SpatialQueryBackend, SphereCastHit3d, WorldHost, WorldPos3d,
+    WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_render::{
@@ -95,11 +96,37 @@ impl SpatialQueryBackend for MockSpatialBackend {
         best.map(|(t, n, entity, lineage)| RayHit3d {
             entity: Some(entity),
             distance: t,
-            point: WorldPos3d::from_absolute_f32(origin_abs + dir * t, self.chunk_size),
+            point: WorldPos3d::from_chunk_and_local_normalized(
+                ChunkCoord::ZERO,
+                origin_abs + dir * t,
+                self.chunk_size,
+            ),
             normal: n,
             collider_id: entity.raw(),
             lineage,
         })
+    }
+
+    fn cast_sphere3d(
+        &self,
+        _origin: WorldPos3d,
+        _radius: f32,
+        _dir: Vec3,
+        _max_dist: f32,
+        _mask: u32,
+        _ignore_collider_id: u64,
+    ) -> Option<SphereCastHit3d> {
+        None
+    }
+
+    fn overlap_sphere3d_slice(
+        &self,
+        _center: WorldPos3d,
+        _radius: f32,
+        _mask: u32,
+        _out: &mut [OverlapHit3d],
+    ) -> usize {
+        0
     }
 
     fn ground_under3d(
