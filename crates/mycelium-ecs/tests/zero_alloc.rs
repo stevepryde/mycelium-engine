@@ -100,6 +100,7 @@ static ZA_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: ZA_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

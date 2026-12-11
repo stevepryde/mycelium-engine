@@ -247,6 +247,7 @@ mod tests {
         intents: &[],
         systems: &[],
         procgen_stages: &[],
+        procedural_models: None,
         probes: &[],
     };
 

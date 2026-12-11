@@ -140,6 +140,15 @@ impl SceneExtractor {
         self.asset_models.insert(asset, model);
     }
 
+    #[must_use]
+    pub(crate) fn registered_asset_model(&self, asset: AssetId) -> Option<ModelId> {
+        self.asset_models.get(&asset).copied()
+    }
+
+    pub(crate) fn unregister_asset_model(&mut self, asset: AssetId) -> Option<ModelId> {
+        self.asset_models.remove(&asset)
+    }
+
     pub fn register_asset_shader(&mut self, asset: AssetId, shader: ShaderId) {
         self.asset_shaders.insert(asset, shader);
     }

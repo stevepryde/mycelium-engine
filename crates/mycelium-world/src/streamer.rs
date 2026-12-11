@@ -383,6 +383,9 @@ impl WorldManager {
             phys.collider_owners
                 .insert(crate::physics::STATIC_MESH_COLLIDER_ID, (None, mesh_lin));
         }
+        for (collider, lineage, _) in job.eval.static_colliders {
+            phys.insert_static_collider(collider, None, map_lin(lineage));
+        }
         self.physics.insert_chunk(phys);
 
         for tile in job.nav_tiles {

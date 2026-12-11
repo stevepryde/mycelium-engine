@@ -34,7 +34,7 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
   *Why:* Eliminates `f32` rendering jitter and preserves `sgl-physics` `MoverSettings::skin` ULP precision across multi-kilometre open worlds without resetting SGL3D shadow caches or TAA history.
 - **D-16** Chunk content evaluates as a deterministic three-layer stack: `Layer 0 (Rust ProcGen)` ⊕ `Layer 1 (Spatial Region Modifiers/Splines/Stamps in .region.ron)` ⊕ `Layer 2 (Persistent Dynamic Entities)`.
   *Why:* Scales to large procedural worlds without 200k-line hand-placed scene files while allowing localized non-destructive edits that hot-remesh only affected chunks on worker threads.
-- **D-17** Static mesh/terrain collision is partitioned per chunk (`sgl_physics::TriangleSet` or `HeightField` per chunk + chunk-indexed `ColliderSet` broadphase), composing only overlapping chunks per query.
+- **D-17** Static mesh/terrain collision is partitioned per chunk (`sgl_physics::TriangleSet` or `HeightField` per chunk + chunk-indexed `ColliderSet` broadphase for authored solids), composing only overlapping chunks per query.
   *Why:* Respects `sgl-physics`'s immutable `TriangleSet` design and hard `MAX_QUERY_TRIANGLES = 4,096` / `MAX_QUERY_CELLS = 4,096` caps (`Unanswered` prevention) while keeping chunk remeshing `O(1)` in world size.
 - **D-18** `sgl-physics` kinematic simulation (`move_and_slide`, `MoverState`) is the built-in 3D/2D movement foundation; `rapier3d` (`enhanced-determinism`) is an optional `physics-rigid` Cargo feature.
   *Why:* Matches SGL's physics philosophy — deterministic, cheap, easily predicted character/arcade movement by default, rigid-body solver cost only for games built around stacking, joints, or ragdolls.

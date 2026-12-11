@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use sgl_core::SplitMix64;
 
 use crate::input::PlayerAim;
-use crate::spatial::{GroundHit3d, OverlapHit3d, SphereCastHit3d, WorldPos3d};
+use crate::spatial::{ChunkVisualMesh, GroundHit3d, OverlapHit3d, SphereCastHit3d, WorldPos3d};
 
 /// Magic word `"MYCELOGI"` identifying a valid Mycelium `LogicModuleHeader` (`HOT-1`).
 pub const LOGIC_MODULE_MAGIC: u64 = 0x4D59_4345_4C4F_4749;
 /// Current binary ABI version of `LogicModuleHeader` + `LogicVTable`.
-pub const LOGIC_ABI_VERSION: u32 = 1;
+pub const LOGIC_ABI_VERSION: u32 = 2;
 
 /// Exact `rustc --version --verbose` FNV-1a 64-bit hash baked when compiling `mycelium-api`.
 pub const fn rustc_version_hash() -> u64 {
@@ -354,6 +354,12 @@ pub struct ChunkGenOutput {
     pub height_samples: Vec<TerrainSample>,
     pub scatter: Vec<ScatterPlacement>,
     pub meshes: Vec<ProcMeshData>,
+    /// Authored static collision volumes in chunk-local coordinates.
+    /// IDs must be unique across the chunk's stages and distinct from entity and terrain IDs.
+    pub static_colliders: Vec<sgl_physics::Collider<Vec3>>,
+    /// Bake navigation from this stage's mesh surfaces and obstacles. Use its explicit volumes
+    /// for gameplay collision instead of deriving physical colliders from the render triangles.
+    pub nav_from_meshes: bool,
 }
 
 /// Context passed to a background worker thread running a `ProcGenStage` (`PG-1`).
@@ -389,6 +395,9 @@ pub struct ProbeDescriptor {
     pub step_bot: fn(&mut SystemCtx<'_>, u64) -> Option<ProbeOutcome>,
 }
 
+/// Enumerate deterministic asset models as an asset path and material-path/submesh pairs.
+pub type ProceduralModels = fn(&mut dyn FnMut(&str, &[(String, ChunkVisualMesh)]));
+
 /// Complete gameplay module table shared between static `rlib` linkage and `dev-hot` `cdylib` swaps (`HOT-1`).
 #[derive(Clone, Copy, Debug)]
 pub struct LogicVTable {
@@ -399,6 +408,7 @@ pub struct LogicVTable {
     pub intents: &'static [SchemaDescriptor],
     pub systems: &'static [SystemDescriptor],
     pub procgen_stages: &'static [ProcGenDescriptor],
+    pub procedural_models: Option<ProceduralModels>,
     pub probes: &'static [ProbeDescriptor],
 }
 
@@ -1134,7 +1144,7 @@ macro_rules! export_game {
         tuners: [$($tune:ty),* $(,)?],
         systems: [$($sys:expr),* $(,)?],
         procgen: [$($pg:expr),* $(,)?],
-        probes: [$($probe:expr),* $(,)?] $(,)?
+        probes: [$($probe:expr),* $(,)?] $(,)? $(procedural_models: $models:expr $(,)?)?
     ) => {
         $crate::export_game!(
             components: [$($comp),*],
@@ -1144,6 +1154,7 @@ macro_rules! export_game {
             systems: [$($sys),*],
             procgen: [$($pg),*],
             probes: [$($probe),*],
+            $(procedural_models: $models,)?
         );
     };
     (
@@ -1153,7 +1164,7 @@ macro_rules! export_game {
         intents: [$($intent:ty),* $(,)?],
         systems: [$($sys:expr),* $(,)?],
         procgen: [$($pg:expr),* $(,)?],
-        probes: [$($probe:expr),* $(,)?] $(,)?
+        probes: [$($probe:expr),* $(,)?] $(,)? $(procedural_models: $models:expr $(,)?)?
     ) => {
         #[allow(dead_code)]
         pub static MYCELIUM_HEADER: $crate::LogicModuleHeader =
@@ -1189,6 +1200,7 @@ macro_rules! export_game {
             intents: __MYCELIUM_INTENTS,
             systems: __MYCELIUM_SYSTEMS,
             procgen_stages: __MYCELIUM_PROCGEN,
+            procedural_models: $crate::export_game!(@models $($models)?),
             probes: __MYCELIUM_PROBES,
         };
 
@@ -1197,6 +1209,8 @@ macro_rules! export_game {
             &MYCELIUM_VTABLE
         }
     };
+    (@models $models:expr) => { Some($models) };
+    (@models) => { None };
 }
 
 /// Built-in or module-declared `#[derive(Tune)]` schema binding.

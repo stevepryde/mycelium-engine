@@ -29,6 +29,7 @@ pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
 pub use module::{
     ChunkGenCtx, ChunkGenOutput, ClientIntent, Component, ComponentBinding, EntityBuilder, Event,
     LOGIC_ABI_VERSION, LOGIC_MODULE_MAGIC, LogicModuleHeader, LogicVTable, ProbeDescriptor,
+    ProceduralModels,
     ProbeOutcome, ProcGenDescriptor, ProcMeshData, RayHit3d, ScatterPlacement, SimRole, SystemCtx,
     SystemDescriptor, SystemDomain, SystemPhase, TerrainSample, Tune, TunerBinding, WorldHost,
     builtin_component_bindings, builtin_event_schemas, builtin_tuner_bindings, engine_api_hash,

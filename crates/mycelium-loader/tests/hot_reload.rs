@@ -9,6 +9,7 @@ static STATIC_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: &[],
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

@@ -1314,6 +1314,7 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         intents: &[],
         systems: TAPE_SYSTEMS,
         procgen_stages: TAPE_PROCGEN,
+        procedural_models: None,
         probes: &[],
     };
 

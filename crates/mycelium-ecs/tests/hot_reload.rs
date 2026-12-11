@@ -214,6 +214,7 @@ static V1_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: V1_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -228,6 +229,7 @@ static V2_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: V2_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -532,6 +534,7 @@ static STATS_V1_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: STATS_V1_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -544,6 +547,7 @@ static STATS_V2_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: &[],
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -677,6 +681,7 @@ static SPARK_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: SPARK_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

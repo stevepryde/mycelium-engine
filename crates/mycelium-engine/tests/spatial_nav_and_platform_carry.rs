@@ -47,6 +47,7 @@ static ENGINE_CRUSH_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: ENGINE_CRUSH_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -411,6 +412,7 @@ mod mcp_and_probe_tests {
         intents: &[],
         systems: &[],
         procgen_stages: PROBE_STAGES,
+        procedural_models: None,
         probes: PROBES,
     };
 

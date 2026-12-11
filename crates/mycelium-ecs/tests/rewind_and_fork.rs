@@ -48,6 +48,7 @@ static REWIND_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: REWIND_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

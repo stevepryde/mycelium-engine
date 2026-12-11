@@ -408,6 +408,7 @@ static QUERY_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: QUERY_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

@@ -208,6 +208,7 @@ static EVENT_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: EVENT_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

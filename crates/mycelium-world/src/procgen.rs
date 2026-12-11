@@ -11,7 +11,7 @@ use mycelium_api::{
 };
 use mycelium_schema::{ChunkCoord, LineageId, fnv1a_64};
 use sgl_core::{SplitMix64, derive_stream_seed};
-use sgl_physics::{HeightField, MAX_HEIGHT_SAMPLES, MAX_TRIANGLES, TriangleSet};
+use sgl_physics::{Collider, HeightField, MAX_HEIGHT_SAMPLES, MAX_TRIANGLES, TriangleSet};
 
 use crate::lineage::{LineageTable, OriginKind};
 use crate::procgen_mesh::apply_terrain_stamp;
@@ -58,9 +58,11 @@ pub struct EvaluatedChunk {
     pub terrain_field: Option<Arc<HeightField>>,
     pub terrain_y_bounds: Option<(f32, f32)>,
     pub static_mesh: Option<Arc<TriangleSet>>,
+    pub nav_bake_mesh: Option<Arc<TriangleSet>>,
     pub nav_walkable_mesh: Option<Arc<TriangleSet>>,
     pub has_custom_nav_mesh: bool,
     pub static_mesh_bounds: Option<(Vec3, Vec3)>,
+    pub static_colliders: Vec<(Collider<Vec3>, LineageId, bool)>,
     pub scatter: Vec<EvaluatedScatter>,
     pub prefab_spawns: Vec<StampedPrefabRequest>,
 }
@@ -101,7 +103,8 @@ pub fn evaluate_chunk(
     let mut terrain_samples: Vec<TerrainSample> = Vec::new();
     let mut terrain_stage_slug = String::from("terrain");
     let mut scatter_items: Vec<(ScatterPlacement, LineageId)> = Vec::new();
-    let mut proc_meshes: Vec<(ProcMeshData, LineageId)> = Vec::new();
+    let mut proc_meshes: Vec<(ProcMeshData, LineageId, bool)> = Vec::new();
+    let mut static_colliders = Vec::new();
 
     // Layer 0: Base Procedural Generators (`PG-1`).
     for stage in &ordered_stages {
@@ -125,6 +128,7 @@ pub fn evaluate_chunk(
             &mut terrain_stage_slug,
             &mut scatter_items,
             &mut proc_meshes,
+            &mut static_colliders,
         );
     }
 
@@ -164,6 +168,7 @@ pub fn evaluate_chunk(
                         &mut terrain_stage_slug,
                         &mut scatter_items,
                         &mut proc_meshes,
+                        &mut static_colliders,
                     );
                 }
             }
@@ -297,7 +302,12 @@ pub fn evaluate_chunk(
     let mut has_custom_nav_mesh = false;
     let mut mesh_lineage = terrain_lineage;
 
-    for (mut pm, lin) in proc_meshes {
+    let separates_collision = proc_meshes.iter().any(|(mesh, _, nav_only)| {
+        mesh.walkable_collider && *nav_only
+    });
+    let mut physical_positions = Vec::new();
+    let mut physical_indices = Vec::new();
+    for (mut pm, lin, nav_only) in proc_meshes {
         mesh_lineage = lin;
         if pm.walkable_collider {
             let base = combined_positions.len() as u32;
@@ -305,6 +315,14 @@ pub fn evaluate_chunk(
             if combined_indices.len() / 3 + tri_add < MAX_TRIANGLES {
                 combined_positions.extend(pm.positions.iter().map(|&p| Vec3::from_array(p)));
                 combined_indices.extend(pm.indices.iter().map(|&idx| base + idx));
+            }
+            if separates_collision
+                && !nav_only
+                && physical_indices.len() / 3 + tri_add < MAX_TRIANGLES
+            {
+                let base = physical_positions.len() as u32;
+                physical_positions.extend(pm.positions.iter().map(|&p| Vec3::from_array(p)));
+                physical_indices.extend(pm.indices.iter().map(|&idx| base + idx));
             }
             if pm.nav_walkable {
                 let nbase = nav_positions.len() as u32;
@@ -375,16 +393,19 @@ pub fn evaluate_chunk(
         None
     };
 
-    let static_mesh = if !combined_indices.is_empty() {
-        TriangleSet::new(
-            &combined_positions,
-            &combined_indices,
-            &[crate::physics::STATIC_MESH_COLLIDER_ID],
-        )
-        .ok()
-        .map(Arc::new)
+    let triangle_set = |positions: &[Vec3], indices: &[u32]| {
+        if indices.is_empty() {
+            return None;
+        }
+        TriangleSet::new(positions, indices, &[crate::physics::STATIC_MESH_COLLIDER_ID])
+            .ok()
+            .map(Arc::new)
+    };
+    let nav_bake_mesh = triangle_set(&combined_positions, &combined_indices);
+    let static_mesh = if separates_collision {
+        triangle_set(&physical_positions, &physical_indices)
     } else {
-        None
+        nav_bake_mesh.clone()
     };
 
     let nav_walkable_mesh = if has_custom_nav_mesh {
@@ -400,7 +421,7 @@ pub fn evaluate_chunk(
             None
         }
     } else {
-        static_mesh.clone()
+        nav_bake_mesh.clone()
     };
 
     let scatter = scatter_items
@@ -428,9 +449,11 @@ pub fn evaluate_chunk(
         terrain_field,
         terrain_y_bounds,
         static_mesh,
+        nav_bake_mesh,
         nav_walkable_mesh,
         has_custom_nav_mesh,
         static_mesh_bounds,
+        static_colliders,
         scatter,
         prefab_spawns,
     }
@@ -446,7 +469,8 @@ fn ingest_stage_output(
     terrain_samples: &mut Vec<TerrainSample>,
     terrain_stage_slug: &mut String,
     scatter_items: &mut Vec<(ScatterPlacement, LineageId)>,
-    proc_meshes: &mut Vec<(ProcMeshData, LineageId)>,
+    proc_meshes: &mut Vec<(ProcMeshData, LineageId, bool)>,
+    static_colliders: &mut Vec<(Collider<Vec3>, LineageId, bool)>,
 ) {
     if out.height_grid_resolution >= 2
         && out.height_samples.len()
@@ -467,6 +491,20 @@ fn ingest_stage_output(
         scatter_items.push((sp.clone(), lin));
     }
 
+    if !out.static_colliders.is_empty() {
+        let lin = lineage.register(OriginKind::ProcGen {
+            stage_slug: stage_slug.to_string(),
+            chunk,
+            rule_tag: "static_colliders".to_string(),
+            instance_seed: fnv1a_64(b"static_colliders"),
+        });
+        static_colliders.extend(
+            out.static_colliders
+                .iter()
+                .map(|collider| (*collider, lin, !out.nav_from_meshes)),
+        );
+    }
+
     for pm in &out.meshes {
         let lin = lineage.register(OriginKind::ProcGen {
             stage_slug: stage_slug.to_string(),
@@ -474,6 +512,6 @@ fn ingest_stage_output(
             rule_tag: pm.tag.to_string(),
             instance_seed: fnv1a_64(pm.tag.as_bytes()),
         });
-        proc_meshes.push((pm.clone(), lin));
+        proc_meshes.push((pm.clone(), lin, out.nav_from_meshes));
     }
 }

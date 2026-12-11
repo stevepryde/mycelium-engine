@@ -169,6 +169,7 @@ static PANIC_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: PANIC_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

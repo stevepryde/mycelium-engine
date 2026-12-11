@@ -214,6 +214,7 @@ static CRUSH_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: CRUSH_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

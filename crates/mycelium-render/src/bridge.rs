@@ -107,6 +107,14 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     pub extractor: SceneExtractor,
     #[cfg(feature = "render-3d")]
+    procedural_model_generation: Option<u64>,
+    #[cfg(feature = "render-3d")]
+    procedural_models_dirty: bool,
+    #[cfg(feature = "render-3d")]
+    procedural_model_assets: Vec<AssetId>,
+    #[cfg(feature = "render-3d")]
+    retired_procedural_models: Vec<sgl_3d::ModelId>,
+    #[cfg(feature = "render-3d")]
     pub shaders: ShaderRegistry,
     #[cfg(feature = "render-3d")]
     pub decal_atlas: DecalAtlasRegistry,
@@ -294,6 +302,10 @@ impl RenderBridge {
                 chunks,
                 materials: PbrMaterialRegistry::new(),
                 extractor,
+                procedural_model_generation: None,
+                procedural_models_dirty: false,
+                procedural_model_assets: Vec::new(),
+                retired_procedural_models: Vec::new(),
                 shaders: ShaderRegistry::new(),
                 decal_atlas: DecalAtlasRegistry::new(),
                 glb_models: GlbModelRegistry::new(),
@@ -1053,7 +1065,99 @@ impl RenderBridge {
         Ok(())
     }
 
+    #[cfg(feature = "render-3d")]
+    pub fn sync_procedural_models(
+        &mut self,
+        generation: u64,
+        models: Option<mycelium_api::ProceduralModels>,
+    ) {
+        if self.procedural_model_generation == Some(generation) && !self.procedural_models_dirty {
+            return;
+        }
+        let mut active_assets = Vec::new();
+        if let Some(models) = models {
+            models(&mut |path, meshes| {
+                let asset = self.assets.register_path(path);
+                active_assets.push(asset);
+                if let Err(err) = self.upload_procedural_model(asset, meshes) {
+                    log::error!("procedural model {path}: {err}");
+                }
+            });
+        }
+        let previous = std::mem::replace(&mut self.procedural_model_assets, active_assets);
+        for asset in previous {
+            if !self.procedural_model_assets.contains(&asset)
+                && let Some(model) = self.extractor.unregister_asset_model(asset)
+            {
+                self.retired_procedural_models.push(model);
+            }
+        }
+        self.procedural_model_generation = Some(generation);
+        self.procedural_models_dirty = false;
+    }
+
+    #[cfg(feature = "render-3d")]
+    fn upload_procedural_model(
+        &mut self,
+        asset: AssetId,
+        meshes: &[(String, mycelium_api::ChunkVisualMesh)],
+    ) -> Result<(), String> {
+        use crate::chunk_gpu::prepare_chunk_visual_meshes;
+        use sgl_3d::PreparedModelOptions;
+
+        let default_material = self.extractor.primitives().default_material;
+        let device = &self.device.device;
+        let queue = &self.device.queue;
+        let mut submeshes = Vec::with_capacity(meshes.len());
+        for (material_path, mesh) in meshes {
+            let mut mesh = mesh.clone();
+            mesh.material_key = self.assets.register_path(material_path);
+            let material = self.materials.resolve_for_chunk_mesh(
+                &mut self.assets,
+                &mut self.scene,
+                device,
+                queue,
+                &mesh,
+                default_material,
+            )?;
+            submeshes.push((mesh, material));
+        }
+        let model = prepare_chunk_visual_meshes(
+            ChunkCoord::ZERO,
+            0,
+            &submeshes,
+            PreparedModelOptions {
+                ray_data: self.scene.ray_data(),
+            },
+        )?
+        .prepared_model
+        .ok_or_else(|| "no renderable submeshes".to_string())?;
+        if let Some(id) = self.extractor.registered_asset_model(asset) {
+            self.scene
+                .set_model(device, queue, id, model)
+                .map_err(|err| err.to_string())?;
+        } else {
+            let id = self
+                .scene
+                .add_model(device, queue, model)
+                .map_err(|err| err.to_string())?;
+            self.extractor.register_asset_model(asset, id);
+        }
+        Ok(())
+    }
+
     pub fn sync_assets_and_dirty(&mut self, world: &World) {
+        #[cfg(feature = "render-3d")]
+        self.retired_procedural_models.retain(|&model| {
+            match self.scene.remove_model(model) {
+                Ok(()) => false,
+                Err(sgl_3d::SceneError::ModelInUse) => true,
+                Err(err) => {
+                    log::warn!("retiring procedural model: {err}");
+                    false
+                }
+            }
+        });
         self.assets.sync_arena_symbols(world.arena());
         #[cfg(all(feature = "render-3d", target_arch = "wasm32"))]
         {
@@ -1095,6 +1199,7 @@ impl RenderBridge {
                     &self.dirty_assets_scratch,
                     &mut self.invalidated_materials_scratch,
                 );
+                self.procedural_models_dirty |= !self.invalidated_materials_scratch.is_empty();
                 if !self.invalidated_materials_scratch.is_empty()
                     && let Err(err) = self.chunks.rebuild_chunks_for_materials(
                         &self.invalidated_materials_scratch,

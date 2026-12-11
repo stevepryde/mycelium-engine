@@ -254,6 +254,7 @@ fn tape_aim_replay_parity_legacy_tape_and_engine_ron_hot_reload() {
         intents: &[],
         systems: AIM_TAPE_SYSTEMS,
         procgen_stages: &[],
+        procedural_models: None,
         probes: &[],
     };
 

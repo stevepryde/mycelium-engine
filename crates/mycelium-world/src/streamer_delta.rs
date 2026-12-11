@@ -257,7 +257,7 @@ pub(crate) fn execute_chunk_job(item: ChunkWorkItem) -> CompletedChunkJob {
     let mut phys = ChunkPhysicsData::new(item.chunk, item.chunk_size);
     phys.terrain_field = eval.terrain_field.clone();
     phys.terrain_y_bounds = eval.terrain_y_bounds;
-    phys.static_mesh = eval.static_mesh.clone();
+    phys.static_mesh = eval.nav_bake_mesh.clone();
     phys.nav_walkable_mesh = eval.nav_walkable_mesh.clone();
     phys.has_custom_nav_mesh = eval.has_custom_nav_mesh;
     phys.static_mesh_bounds = eval.static_mesh_bounds;
@@ -274,6 +274,12 @@ pub(crate) fn execute_chunk_job(item: ChunkWorkItem) -> CompletedChunkJob {
             crate::physics::STATIC_MESH_COLLIDER_ID,
             (None, eval.mesh_lineage),
         );
+    }
+
+    for &(collider, lineage, bake_nav) in &eval.static_colliders {
+        if bake_nav {
+            phys.insert_static_collider(collider, None, lineage);
+        }
     }
 
     let mut nav_tiles = Vec::with_capacity(item.profiles.len());

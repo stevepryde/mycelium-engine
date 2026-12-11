@@ -60,6 +60,7 @@ static V1_VTABLE: LogicVTable = LogicVTable {
     intents: SCALE_INTENTS,
     systems: SCALE_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -71,6 +72,7 @@ static V2_VTABLE: LogicVTable = LogicVTable {
     intents: SCALE_INTENTS,
     systems: SCALE_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

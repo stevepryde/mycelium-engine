@@ -102,6 +102,7 @@ static TEST_VTABLE: LogicVTable = LogicVTable {
     intents: TEST_INTENTS,
     systems: TEST_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 
@@ -823,6 +824,7 @@ static AIM_VTABLE: LogicVTable = LogicVTable {
     intents: &[],
     systems: AIM_SYSTEMS,
     procgen_stages: &[],
+    procedural_models: None,
     probes: &[],
 };
 

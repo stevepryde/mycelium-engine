@@ -949,6 +949,11 @@ impl EngineRuntime {
             }
         }
         #[cfg(feature = "render-3d")]
+        bridge.sync_procedural_models(
+            self.logic.generation(),
+            self.logic.active_vtable().procedural_models,
+        );
+        #[cfg(feature = "render-3d")]
         for rel in self.collect_initial_shader_paths() {
             let asset = bridge.assets.register_path(&rel);
             let wgsl = bridge
@@ -1018,6 +1023,10 @@ impl EngineRuntime {
     ) -> Result<(), String> {
         self.sync_dirty_assets_to_bridge(bridge);
         bridge.sync_assets_and_dirty(&self.world);
+        bridge.sync_procedural_models(
+            self.logic.generation(),
+            self.logic.active_vtable().procedural_models,
+        );
 
         if !self.dirty_shaders.is_empty() {
             let mut dirty = std::mem::take(&mut self.dirty_shaders);
