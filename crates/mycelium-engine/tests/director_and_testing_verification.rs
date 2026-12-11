@@ -442,20 +442,26 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         dir.flycam.fov_y_degrees = 60.0;
     }
 
-    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Right, true);
+    // Starting a mouse-look gesture off-center leaves the camera pointing forward.
     harness.cursor_moved(Some(&mut bridge), 600.0, 150.0);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Right, true);
     harness.frame(&mut bridge, 1.0 / 60.0);
-    // At 60° vertical FOV, these pixel offsets are 0.385 right and 0.289 up
-    // on the view plane one metre ahead of the camera.
-    let expected = Vec3::new(0.3849, 0.2887, -1.0).normalize();
-    let turned = harness.director().unwrap().flycam.forward();
-    assert!(turned.distance(expected) < 1e-3, "drag aimed at {turned:?}");
-    harness.frame(&mut bridge, 1.0 / 60.0);
-    assert!(harness.director().unwrap().flycam.forward().distance(expected) < 1e-3);
-    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Right, false);
     assert!(harness.director().unwrap().flycam.forward().distance(Vec3::NEG_Z) < 1e-3);
+
+    // Drag right and up, then release before the next frame. The turn still applies.
+    harness.cursor_moved(Some(&mut bridge), 700.0, 100.0);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Right, false);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    let turned = harness.director().unwrap().flycam.forward();
+    assert!(turned.x > 0.2 && turned.y > 0.1, "drag aimed at {turned:?}");
+
+    // Moving the pointer with the button up leaves the new heading alone.
+    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert!(harness.director().unwrap().flycam.forward().distance(turned) < 1e-3);
+    let flycam = &mut harness.director_mut().unwrap().flycam;
+    flycam.yaw_rad = 0.0;
+    flycam.pitch_rad = 0.0;
 
     // 2. Move cursor over viewport center `(400, 300)` -> hover hits `test_crate` and sets hover `sgl_3d::Outline` (`DIR-3`).
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
