@@ -2,7 +2,7 @@
 
 use glam::{Quat, Vec3};
 use mycelium_api::{
-    AudioEmitter3d, Camera3d, Component, PlaySoundEvent, WorldHost, WorldPos3d, WorldTransform3d,
+    AudioEmitter3d, AudioSettings, Camera3d, Component, PlaySoundEvent, WorldHost, WorldPos3d, WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ComponentId, EntityId};
@@ -47,6 +47,7 @@ struct TrackedEmitterEntry {
 #[derive(Clone, Copy, Debug, Default)]
 struct AudioCompIds {
     emitter: Option<ComponentId>,
+    settings: Option<ComponentId>,
     camera: Option<ComponentId>,
     transform: Option<ComponentId>,
 }
@@ -66,6 +67,7 @@ pub struct AudioBridge {
     sound_drain_scratch: Vec<PlaySoundEvent>,
     user_gesture_unlocked: bool,
     oneshots_played: u64,
+    muted: bool,
 }
 
 impl AudioBridge {
@@ -94,6 +96,7 @@ impl AudioBridge {
             sound_drain_scratch: Vec::with_capacity(64),
             user_gesture_unlocked: false,
             oneshots_played: 0,
+            muted: false,
         }
     }
 
@@ -237,6 +240,25 @@ impl AudioBridge {
         }
 
         self.resolve_component_ids(world);
+        let mut settings = None;
+        if let Some(cid) = self.comp_ids.settings {
+            world.for_each_read_pages(&[cid], &[], &mut |entities, cols| {
+                let size = AudioSettings::SCHEMA.size;
+                for (row, &eid) in entities.iter().enumerate() {
+                    if settings.is_none_or(|(previous, _)| eid < previous) {
+                        let value = AudioSettings::read_component_bytes(
+                            &cols[0][row * size..(row + 1) * size],
+                        );
+                        settings = Some((eid, value.muted));
+                    }
+                }
+            });
+        }
+        let muted = settings.is_some_and(|(_, muted)| muted);
+        if muted != self.muted {
+            self.engine.set_muted(muted);
+            self.muted = muted;
+        }
         self.seen_mark = self.seen_mark.wrapping_add(1).max(1);
         let mark = self.seen_mark;
 
@@ -399,6 +421,9 @@ impl AudioBridge {
     fn resolve_component_ids(&mut self, world: &World) {
         if self.comp_ids.emitter.is_none() {
             self.comp_ids.emitter = world.component_id_by_slug(AudioEmitter3d::SCHEMA.slug);
+        }
+        if self.comp_ids.settings.is_none() {
+            self.comp_ids.settings = world.component_id_by_slug(AudioSettings::SCHEMA.slug);
         }
         if self.comp_ids.camera.is_none() {
             self.comp_ids.camera = world.component_id_by_slug(Camera3d::SCHEMA.slug);

@@ -26,7 +26,7 @@ Compiled only when `feature = "dev"` is enabled (`D-11`). Drawn on the `sgl-2d` 
 - **DIR-1 — Non-Intrusive Co-Play & Status Bar.** During normal play, zero chrome covers the screen except a subtle single-line bottom status pill shown *only* when simulation is paused, rewound, input-locked by an agent test, or holding a failed compile/reload count.
 - **DIR-2 — God Mode Toggle (`Tab`).** Pressing `Tab` toggles **Director Mode**:
   - Detaches `DirectorView` free-cam from the player avatar (WASD + QE vertical + mouse look, mouse-wheel logarithmic speed from `0.5 m/s` to `500 m/s`, `Shift` 4× boost, double-click surface to glide-focus, `Ctrl+Click` to teleport player avatar to cursor).
-  - Hold the right mouse button and move the pointer to turn the flycam. Pressing or releasing the button keeps the current heading.
+  - Hold the right mouse button and move the pointer to turn the flycam. Pointer travel maps through the viewport projection from its center, so the turn matches the drag distance at the current field of view. Pressing or releasing the button keeps the current heading.
   - Simulation can either keep running while flying or toggle pause via `Space`.
 - **DIR-3 — Hybrid Picking & `sgl-3d` Outlines.** Under the Director cursor, the engine resolves the hovered target using GPU `SourceId` + linear depth (`REN-12`, exact on skinned/shader-deformed meshes) combined with `SpatialQuery::pick_ray` (`PHYS-5`, catching invisible triggers, colliders, lights, and audio emitters), highlighting the hovered and selected targets via `sgl_3d::Outline` (`SelectionId`, including translucent occluded silhouette lines).
 - **DIR-4 — Spatial Deixis: Pins (`@1`, `@<name>`) & Volumes (`@zone_1`) (`D-12`).**

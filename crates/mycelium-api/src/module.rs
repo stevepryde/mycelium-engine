@@ -1230,7 +1230,7 @@ impl TunerBinding {
 #[must_use]
 pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
     use crate::builtins::{
-        AnimationState3d, AudioEmitter3d, AuditPlacement3d, BoneAttachment3d, Camera3d, Collider3d,
+        AnimationState3d, AudioEmitter3d, AudioSettings, AuditPlacement3d, BoneAttachment3d, Camera3d, Collider3d,
         DirectionalLight3d, Environment3d, Mesh3d, Mover2d, Mover3d, NavAgent3d, NavLink3d,
         PointSpotLight3d, Sprite2d, Text2d, Transform2d, Transform3d, WorldTransform3d,
     };
@@ -1253,6 +1253,7 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         ComponentBinding::of::<PointSpotLight3d>(),
         ComponentBinding::of::<Environment3d>(),
         ComponentBinding::of::<AudioEmitter3d>(),
+        ComponentBinding::of::<AudioSettings>(),
         ComponentBinding::of::<Sprite2d>(),
         ComponentBinding::of::<Text2d>(),
         ComponentBinding::of::<GraphicsSettings3d>(),

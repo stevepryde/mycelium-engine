@@ -453,7 +453,13 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     harness.mouse_input(Some(&mut bridge), MouseButton::Right, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
     let turned = harness.director().unwrap().flycam.forward();
-    assert!(turned.x > 0.2 && turned.y > 0.1, "drag aimed at {turned:?}");
+    // In an 800×600 viewport at 60° vertical FOV, 100 right and 50 up
+    // correspond to this point on the view plane one metre away.
+    let target = Vec3::new(0.19245, 0.096225, -1.0).normalize();
+    assert!(
+        turned.distance(target) < 1e-4,
+        "100×50 pixel drag aimed along {turned:?}, expected {target:?}"
+    );
 
     // Moving the pointer with the button up leaves the new heading alone.
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);

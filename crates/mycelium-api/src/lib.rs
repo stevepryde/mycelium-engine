@@ -18,7 +18,7 @@ pub use sgl_core;
 pub use sgl_physics;
 
 pub use builtins::{
-    AnimationClipLayer3d, AnimationState3d, AudioEmitter3d, AuditPlacement3d, BoneAttachment3d,
+    AnimationClipLayer3d, AnimationState3d, AudioEmitter3d, AudioSettings, AuditPlacement3d, BoneAttachment3d,
     Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d, CrushEvent3d,
     DirectionalLight3d, Environment3d, MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d, NavAgent3d,
     NavLink3d, PlacementMode3d, PlaySoundEvent, PointSpotLight3d, Sprite2d, TEXT_ALIGN_CENTER,
@@ -51,7 +51,7 @@ pub mod prelude {
 
     pub use crate::graphics::*;
     pub use crate::{
-        AnimationClipLayer3d, AnimationState3d, AssetId, AudioEmitter3d, AuditPlacement3d, BlobId,
+        AnimationClipLayer3d, AnimationState3d, AssetId, AudioEmitter3d, AudioSettings, AuditPlacement3d, BlobId,
         BoneAttachment3d, Camera3d, ChunkCoord, ChunkGenCtx, ChunkGenOutput, ClientIntent,
         Collider3d, CollisionEvent3d, ColorGradingSection3d, Component, CrushEvent3d,
         DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event, GroundHit3d, LAYER_ACTOR,

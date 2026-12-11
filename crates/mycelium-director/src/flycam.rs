@@ -116,6 +116,18 @@ impl DirectorFlycam {
         Vec3::new(-sy * cp, sp, -cy * cp).normalize_or(Vec3::NEG_Z)
     }
 
+    /// Set the camera heading from a world-space direction.
+    pub fn set_heading(&mut self, direction: Vec3) {
+        if let Some(unit) = direction.try_normalize() {
+            self.yaw_rad = (-unit.x).atan2(-unit.z);
+            self.pitch_rad = unit
+                .y
+                .clamp(-1.0, 1.0)
+                .asin()
+                .clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        }
+    }
+
     /// Unit camera-right vector in right-handed Y-up space.
     #[must_use]
     pub fn right(&self) -> Vec3 {

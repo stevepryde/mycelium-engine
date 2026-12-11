@@ -789,6 +789,14 @@ impl Default for Environment3d {
     }
 }
 
+/// Local master sound preference. A world without this component plays normally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
+#[component(slug = "audio_settings")]
+#[repr(C)]
+pub struct AudioSettings {
+    pub muted: bool,
+}
+
 /// 3D spatial or 2D ambient (`range <= 0.0`) audio emitter (`CAP-4`).
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 #[component(slug = "audio_emitter3d", replicated)]

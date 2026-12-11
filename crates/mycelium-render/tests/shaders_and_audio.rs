@@ -2,7 +2,7 @@
 //! `ShaderRegistry` loop-budget / WGSL validation with hot-swap rollback (`REN-9`).
 
 use glam::{Quat, Vec3};
-use mycelium_api::{AudioEmitter3d, Camera3d, SimRole, WorldHost, WorldTransform3d};
+use mycelium_api::{AudioEmitter3d, AudioSettings, Camera3d, SimRole, WorldHost, WorldTransform3d};
 use mycelium_ecs::World;
 use mycelium_render::{AudioBridge, FloatingOriginTracker};
 use mycelium_schema::{AssetId, ChunkCoord, EntityFlags, SymbolId};
@@ -74,6 +74,14 @@ fn audio_bridge_computes_chunk_relative_attenuation_at_large_coordinates() {
         mix.pan
     );
     assert!(mix.right_gain > mix.left_gain);
+
+    world.insert_component(cam_e, AudioSettings { muted: true }).unwrap();
+    audio.sync_from_world(&world, &origin);
+    assert_eq!(audio.emitter_mix(emitter_e).unwrap().gain, 0.0);
+
+    world.insert_component(cam_e, AudioSettings { muted: false }).unwrap();
+    audio.sync_from_world(&world, &origin);
+    assert_eq!(audio.emitter_mix(emitter_e).unwrap().gain, mix.gain);
 }
 
 fn build_pcm16_wav(sample_rate: u32, freq_hz: f32, num_frames: usize) -> Vec<u8> {

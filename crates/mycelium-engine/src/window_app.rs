@@ -14,6 +14,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use crate::control;
 use crate::runtime::EngineRuntime;
 
+#[cfg(feature = "dev")]
+struct DirectorDrag {
+    cursor: glam::Vec2,
+    view: mycelium_director::DirectorFlycam,
+}
+
 /// Interactive `FrameCallback` hosting [`EngineRuntime`], [`mycelium_render::InputMapper`],
 /// and optional dev Director Mode / control-channel supervision.
 pub(crate) struct ClientWindowApp {
@@ -33,7 +39,7 @@ pub(crate) struct ClientWindowApp {
     #[cfg(feature = "dev")]
     director: Option<mycelium_director::DirectorController>,
     #[cfg(feature = "dev")]
-    director_drag_cursor: Option<glam::Vec2>,
+    director_drag: Option<DirectorDrag>,
     #[cfg(feature = "dev")]
     ctrl_held: bool,
     // The last rendered hover ring identifies which hit a press can latch.
@@ -99,7 +105,7 @@ impl ClientWindowApp {
             #[cfg(feature = "dev")]
             director: None,
             #[cfg(feature = "dev")]
-            director_drag_cursor: None,
+            director_drag: None,
             #[cfg(feature = "dev")]
             ctrl_held: false,
             #[cfg(feature = "dev")]
@@ -157,7 +163,7 @@ impl ClientWindowApp {
         };
         let mouse_pos = self.ui_input_state.mouse_pos;
         if !dir.active
-            || self.director_drag_cursor.is_some()
+            || self.director_drag.is_some()
             || !mouse_pos.cmpge(glam::Vec2::ZERO).all()
             || !mouse_pos.cmplt(viewport).all()
             || Self::pointer_over_director_panels(dir, mouse_pos, viewport)
@@ -455,7 +461,7 @@ impl ClientWindowApp {
                         b.extractor.mark_camera_cut();
                     }
                 } else if was_active && !dir.active {
-                    self.director_drag_cursor = None;
+                    self.director_drag = None;
                     self.lmb_down_pos = None;
                     self.lmb_down_hit = None;
                     self.lmb_dragging_zone = false;
@@ -548,7 +554,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             self.input_mapper.clear_transient_inputs();
             #[cfg(feature = "dev")]
             {
-                self.director_drag_cursor = None;
+                self.director_drag = None;
                 self.ctrl_held = false;
                 self.director_preview_cursor = None;
                 self.lmb_down_pos = None;
@@ -572,7 +578,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         if let WindowEvent::CursorLeft { .. } = event {
             self.ui_input_state.mouse_pos = glam::Vec2::splat(-1.0);
             self.director_preview_cursor = None;
-            self.director_drag_cursor = None;
+            self.director_drag = None;
             self.lmb_down_hit = None;
             return;
         }
@@ -589,9 +595,14 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 self.ui_input_state.mouse_pos = logical;
                 let viewport = self.logical_viewport(bridge.as_deref());
                 if self.is_director_active() {
-                    if let Some(previous) = &mut self.director_drag_cursor {
-                        self.director_flycam_input.look_delta += logical - *previous;
-                        *previous = logical;
+                    if let Some(drag) = &self.director_drag
+                        && let Some(dir) = &mut self.director
+                    {
+                        // Read mouse travel in the same projection as the displayed view. The
+                        // virtual pointer starts at the center, regardless of where RMB went down.
+                        let point = viewport * 0.5 + (logical - drag.cursor);
+                        let (_, direction) = drag.view.unproject_cursor_ray(point, viewport);
+                        dir.flycam.set_heading(direction);
                         return;
                     }
                     let ui_captured = self
@@ -687,7 +698,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                             self.lmb_down_pos = None;
                             self.lmb_dragging_zone = false;
                             self.last_click_time = None;
-                        } else if self.director_drag_cursor.is_none() {
+                        } else if self.director_drag.is_none() {
                             self.lmb_down_pos = Some(mouse_pos);
                             self.lmb_dragging_zone = false;
                             // Keep the target the user saw on press, even if the next frame
@@ -748,7 +759,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                     ..
                 } => {
                     if !state.is_pressed() {
-                        self.director_drag_cursor = None;
+                        self.director_drag = None;
                     } else {
                         let viewport = self.logical_viewport(bridge.as_deref());
                         let cursor = self.ui_input_state.mouse_pos;
@@ -760,7 +771,10 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                         {
                             dir.flycam.cancel_glide();
                             dir.deixis.cancel_zone_drag();
-                            self.director_drag_cursor = Some(cursor);
+                            self.director_drag = Some(DirectorDrag {
+                                cursor,
+                                view: dir.flycam.clone(),
+                            });
                             self.director_preview_cursor = None;
                             self.lmb_down_pos = None;
                             self.lmb_down_hit = None;
@@ -895,7 +909,6 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         if director_active && let Some(ref mut dir) = self.director {
             dir.flycam
                 .step(&self.director_flycam_input, dt_seconds, dir.chunk_size);
-            self.director_flycam_input.look_delta = glam::Vec2::ZERO;
             self.director_flycam_input.scroll_steps = 0.0;
             let synced = dir
                 .sync_focus_state(self.runtime.world.tick(), self.runtime.paused)
