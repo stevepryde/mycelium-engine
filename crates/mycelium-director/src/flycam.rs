@@ -116,6 +116,18 @@ impl DirectorFlycam {
         Vec3::new(-sy * cp, sp, -cy * cp).normalize_or(Vec3::NEG_Z)
     }
 
+    /// Aim along a world-space ray while keeping the flycam upright.
+    pub fn aim_along(&mut self, ray: Vec3) {
+        if let Some(ray) = ray.try_normalize() {
+            self.yaw_rad = (-ray.x).atan2(-ray.z);
+            self.pitch_rad = ray
+                .y
+                .clamp(-1.0, 1.0)
+                .asin()
+                .clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        }
+    }
+
     /// Unit camera-right vector in right-handed Y-up space.
     #[must_use]
     pub fn right(&self) -> Vec3 {

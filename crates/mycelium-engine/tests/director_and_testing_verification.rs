@@ -420,6 +420,8 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         .spawn_prefab("visual_lamp", &mut rt.world, &mut rt.world_manager.lineage)
         .expect("spawn visual_lamp");
 
+    assert!(rt.world.set_entity_lineage(lamp_eid, LineageId::DYNAMIC));
+
     let mut harness = DirectorWindowHarness::new(rt);
     harness.init(&mut bridge);
     assert!(!harness.is_director_active());
@@ -439,6 +441,21 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         dir.flycam.pitch_rad = 0.0;
         dir.flycam.fov_y_degrees = 60.0;
     }
+
+    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Right, true);
+    harness.cursor_moved(Some(&mut bridge), 600.0, 150.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    // At 60° vertical FOV, these pixel offsets are 0.385 right and 0.289 up
+    // on the view plane one metre ahead of the camera.
+    let expected = Vec3::new(0.3849, 0.2887, -1.0).normalize();
+    let turned = harness.director().unwrap().flycam.forward();
+    assert!(turned.distance(expected) < 1e-3, "drag aimed at {turned:?}");
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert!(harness.director().unwrap().flycam.forward().distance(expected) < 1e-3);
+    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Right, false);
+    assert!(harness.director().unwrap().flycam.forward().distance(Vec3::NEG_Z) < 1e-3);
 
     // 2. Move cursor over viewport center `(400, 300)` -> hover hits `test_crate` and sets hover `sgl_3d::Outline` (`DIR-3`).
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
@@ -474,8 +491,24 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     let (aabb_min, aabb_max) = pin1.world_aabb.expect("pin world_aabb");
     assert!((aabb_min[0] - 15.5).abs() < 1e-3 && (aabb_max[0] - 16.5).abs() < 1e-3);
 
+    // Look down through the dynamic lamp toward the procedurally generated floor.
+    {
+        let dir = harness.director_mut().unwrap();
+        dir.flycam.local_pos.y = 3.5;
+        dir.flycam.pitch_rad = -0.5;
+        let (origin, ray) = dir
+            .flycam
+            .unproject_cursor_ray(Vec2::new(76.0, 239.0), Vec2::new(800.0, 600.0));
+        let floor = harness
+            .runtime()
+            .world_manager
+            .pick_ray3d(origin, ray, 500.0, u32::MAX)
+            .expect("floor behind collider-less lamp");
+        assert_ne!(floor.lineage, LineageId::DYNAMIC);
+    }
+
     // A click between cursor motion and the next hover frame cannot pin either object.
-    harness.cursor_moved(Some(&mut bridge), 54.0, 239.0);
+    harness.cursor_moved(Some(&mut bridge), 76.0, 239.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     assert_eq!(harness.runtime().director_focus.pins.len(), 1);
@@ -483,12 +516,16 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     // The collider-less lamp is outlined on hover alongside the pinned crate.
     harness.frame(&mut bridge, 1.0 / 60.0);
     assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
+    // A small pointer movement while clicking the visible preview must still pin the lamp.
+    harness.cursor_moved(Some(&mut bridge), 78.0, 239.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+    harness.cursor_moved(Some(&mut bridge), 80.0, 239.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     let [_, lamp_pin] = harness.runtime().director_focus.pins.as_slice() else {
         panic!("expected both pins");
     };
     assert_eq!(lamp_pin.entity, Some(lamp_eid.raw()));
+    assert!(matches!(lamp_pin.lineage, mycelium_protocol::LineageInfo::Dynamic));
     let lamp_pos = WorldPos3d::new(lamp_pin.chunk, lamp_pin.local_pos);
 
     // Put terrain behind the lamp's delete control and move off both meshes.
