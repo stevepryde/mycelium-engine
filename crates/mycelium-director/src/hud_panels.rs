@@ -540,9 +540,11 @@ pub(crate) fn draw_agent_pip(
 ) {
     frame.panel(pip_rect);
     if let Some(handle) = tex {
-        let mut inst = SpriteInstance::new(handle, pip_rect.min + pip_rect.size() * 0.5);
-        inst.scale = pip_rect.size();
-        frame.sprite(inst);
+        // The render bridge uploads this texture at the inset's logical size.
+        frame.sprite(SpriteInstance::new(
+            handle,
+            pip_rect.min + pip_rect.size() * 0.5,
+        ));
     }
     frame.border(pip_rect, 2.0, [0.45, 0.76, 1.0, 1.0]);
     let tag = Rect::new(pip_rect.min.x + 4.0, pip_rect.min.y + 4.0, 92.0, 18.0);

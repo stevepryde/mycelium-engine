@@ -223,6 +223,15 @@ fn active_director_mode_renders_toolbar_pins_and_agent_pip() {
     dir.toggle_director();
     dir.show_agent_pip = true;
     dir.tuner.open = true;
+    let preview = assets.insert(
+        "agent-preview.png".into(),
+        Texture {
+            width: 240,
+            height: 135,
+            rgba: vec![255; 240 * 135 * 4],
+        },
+    );
+    dir.agent_pip_texture = Some(preview);
 
     let mut world = World::new(2, 60, SimRole::Standalone);
     world.set_tuner(Environment3d::default());
@@ -284,4 +293,22 @@ fn active_director_mode_renders_toolbar_pins_and_agent_pip() {
     let pip = dir.agent_pip_rect.expect("240x135 AgentView PiP rect");
     assert_eq!(pip.size(), Vec2::new(AGENT_PIP_WIDTH, AGENT_PIP_HEIGHT));
     assert!(pip.max.x <= viewport.x && pip.max.y <= viewport.y);
+
+    let sprite = draw_list
+        .screen
+        .iter()
+        .find(|sprite| sprite.texture == preview)
+        .expect("AgentView image in Director overlay");
+    let texture = assets.get(preview).expect("AgentView texture");
+    let source_size = sprite.src.map_or(
+        Vec2::new(texture.width as f32, texture.height as f32),
+        |rect| rect.size(),
+    );
+    let half_size = source_size * sprite.scale.abs() * 0.5;
+    assert_eq!(sprite.pos - half_size, pip.min, "preview's top-left edge");
+    assert_eq!(
+        sprite.pos + half_size,
+        pip.max,
+        "preview's bottom-right edge"
+    );
 }
