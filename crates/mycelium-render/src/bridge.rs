@@ -1261,7 +1261,15 @@ impl RenderBridge {
             self.last_primary_scale = device_scale;
         }
 
-        let mut input = self.extractor.extract_with_glb(
+        let camera_override = self.director_camera_override.map(|pose| {
+            let aspect = width.max(1) as f32 / height.max(1) as f32;
+            pose.to_sgl_camera(
+                self.origin.render_origin_chunk,
+                self.origin.chunk_size,
+                aspect,
+            )
+        });
+        let mut input = self.extractor.extract_primary_frame(
             world,
             &mut self.scene,
             &self.device.device,
@@ -1269,22 +1277,15 @@ impl RenderBridge {
             &self.origin,
             &self.interpolator,
             &mut self.decal_atlas,
-            &mut self.glb_models,
+            Some(&mut self.glb_models),
             &mut self.assets,
             &self.settings_3d,
             alpha,
             [width, height],
+            camera_override,
             self.elapsed_seconds,
             self.frame_time_ms,
         )?;
-        if let Some(pose) = self.director_camera_override {
-            let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-            input.camera = pose.to_sgl_camera(
-                self.origin.render_origin_chunk,
-                self.origin.chunk_size,
-                aspect,
-            );
-        }
         input.outline = self.prepare_director_outline();
         Ok(input)
     }
@@ -1451,5 +1452,71 @@ fn resample_rgba8_box_bilinear(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "render-3d", not(target_arch = "wasm32")))]
+mod tests {
+    use glam::Vec3;
+    use mycelium_api::{Camera3d, Environment3d, SimRole, WorldHost, WorldPos3d, WorldTransform3d};
+    use mycelium_ecs::World;
+    use mycelium_schema::{ChunkCoord, EntityFlags, SymbolId};
+
+    use super::RenderBridge;
+    use crate::AgentCameraPose;
+
+    #[test]
+    fn camera_following_probes_move_with_the_director_view() {
+        let Ok(mut bridge) = RenderBridge::new_headless(64, 64, 32.0) else {
+            eprintln!("skipping Director lighting test: no GPU adapter");
+            return;
+        };
+
+        let mut world = World::new(99, 60, SimRole::Standalone);
+        world.set_tuner(Environment3d::indoor_tight([0.4, 1.0, 2.0, 8.0], 5, 5));
+        let player_eye = Vec3::new(2.0, 2.0, 2.0);
+        let director_eye = Vec3::new(24.0, 2.0, 2.0);
+        let cam_e = world.reserve_entity();
+        world.queue_spawn(cam_e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+        world.flush_commands();
+        world.insert_component(cam_e, Camera3d::default()).unwrap();
+        world
+            .insert_component(
+                cam_e,
+                WorldTransform3d {
+                    local_position: player_eye,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut observe = |pose, eye: Vec3| {
+            bridge.director_camera_override = pose;
+            bridge
+                .prepare_3d_frame(&world, 64, 64, 1.0, 1.0, false)
+                .unwrap();
+            let fine = bridge
+                .scene
+                .dynamic_gi_volumes()
+                .next()
+                .expect("fine DDGI volume");
+            let max =
+                fine.origin + fine.spacing * Vec3::from_array(fine.probes.map(|n| (n - 1) as f32));
+            assert!(
+                eye.cmpge(fine.origin).all() && eye.cmple(max).all(),
+                "the rendered eye {eye} lies outside the nearby probes at {} to {max}",
+                fine.origin
+            );
+        };
+        observe(None, player_eye);
+        observe(
+            Some(AgentCameraPose {
+                eye: WorldPos3d::new(ChunkCoord::ZERO, director_eye),
+                look_at: WorldPos3d::new(ChunkCoord::ZERO, director_eye + Vec3::NEG_Z),
+                ..AgentCameraPose::default()
+            }),
+            director_eye,
+        );
+        observe(None, player_eye);
     }
 }

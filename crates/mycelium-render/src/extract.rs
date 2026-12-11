@@ -14,8 +14,8 @@ use rustc_hash::FxHashMap;
 use sgl_3d::settings::Settings;
 use sgl_3d::timing::GpuTiming;
 use sgl_3d::{
-    FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Renderer, Scene,
-    ShaderId, View,
+    Camera, FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Renderer,
+    Scene, ShaderId, View,
 };
 
 use crate::asset_source::AssetSource;
@@ -511,7 +511,7 @@ impl SceneExtractor {
         elapsed_seconds: f64,
         frame_time_ms: f32,
     ) -> Result<FrameInput, String> {
-        self.extract_inner(
+        self.extract_primary_frame(
             world,
             scene,
             device,
@@ -524,6 +524,7 @@ impl SceneExtractor {
             settings,
             alpha,
             viewport_size,
+            None,
             elapsed_seconds,
             frame_time_ms,
         )
@@ -551,7 +552,7 @@ impl SceneExtractor {
         elapsed_seconds: f64,
         frame_time_ms: f32,
     ) -> Result<FrameInput, String> {
-        self.extract_inner(
+        self.extract_primary_frame(
             world,
             scene,
             device,
@@ -564,13 +565,14 @@ impl SceneExtractor {
             settings,
             alpha,
             viewport_size,
+            None,
             elapsed_seconds,
             frame_time_ms,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn extract_inner(
+    pub(crate) fn extract_primary_frame(
         &mut self,
         world: &World,
         scene: &mut Scene,
@@ -584,6 +586,7 @@ impl SceneExtractor {
         settings: &Settings,
         alpha: f32,
         viewport_size: [u32; 2],
+        camera_override: Option<Camera>,
         elapsed_seconds: f64,
         frame_time_ms: f32,
     ) -> Result<FrameInput, String> {
@@ -618,6 +621,7 @@ impl SceneExtractor {
             &mut self.camera_poses,
             &mut self.last_camera_pos,
         );
+        let camera = camera_override.unwrap_or(camera);
         if self.pending_camera_cut {
             cam_cut = true;
             self.pending_camera_cut = false;
