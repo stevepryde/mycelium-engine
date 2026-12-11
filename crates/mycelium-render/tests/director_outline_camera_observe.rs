@@ -791,6 +791,13 @@ mod render_3d_tests {
         world.queue_spawn(sun_e, None, EntityFlags::DEFAULT_STATIC, SymbolId::EMPTY);
         let box_e = world.reserve_entity();
         world.queue_spawn(box_e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+        let second_box = world.reserve_entity();
+        world.queue_spawn(
+            second_box,
+            None,
+            EntityFlags::DEFAULT_ACTOR,
+            SymbolId::EMPTY,
+        );
         world.flush_commands();
 
         world
@@ -840,6 +847,19 @@ mod render_3d_tests {
                 },
             )
             .unwrap();
+        world
+            .insert_component(
+                second_box,
+                WorldTransform3d {
+                    local_position: Vec3::new(1.9, 0.5, 0.0),
+                    scale: Vec3::splat(0.65),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(second_box, Mesh3d::default())
+            .unwrap();
 
         let same_pose = AgentCameraPose {
             eye: WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(0.0, 0.5, 5.0)),
@@ -872,35 +892,39 @@ mod render_3d_tests {
             .into_rgba8()
             .into_raw();
 
-        // 2. Enable Director outline on `box_e`: PrimaryView must show a clear outline,
-        //    while AgentView remains completely free of the outline!
-        bridge.set_director_outline(Some((
-            box_e,
-            [1.0, 0.9, 0.05, 1.0],
-            [0.1, 0.8, 1.0, 0.5],
-            5.0,
-        )));
-        let primary_outlined = bridge
+        // 2. Both boxes are outlined on PrimaryView while AgentView stays clean.
+        let style = |selection| sgl_3d::Outline {
+            selection,
+            visible_color: [1.0, 0.9, 0.05, 1.0],
+            hidden_color: [0.1, 0.8, 1.0, 0.5],
+            width: 5.0,
+        };
+        bridge.set_director_outline([box_e, second_box], style);
+        bridge
             .render_offscreen_rgba8(&world, 128, 128, 1.0)
             .expect("primary outlined");
         // Steady-state second outlined frame (reuses `director_selection_id` without `set_selection`).
         let primary_outlined_2 = bridge
             .render_offscreen_rgba8(&world, 128, 128, 1.0)
             .expect("primary outlined steady");
-        let outline_changed_px = primary_plain
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(primary_outlined_2.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| {
-                (i32::from(a[0]) - i32::from(b[0])).abs() > 60
-                    || (i32::from(a[1]) - i32::from(b[1])).abs() > 60
-            })
-            .count();
-        let _ = primary_outlined;
+        let changed_pixels = |frame: &[u8], columns: std::ops::Range<usize>| {
+            primary_plain
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(frame.as_chunks::<4>().0)
+                .enumerate()
+                .filter(|(i, (a, b))| {
+                    columns.contains(&(i % 128))
+                        && a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 60)
+                })
+                .count()
+        };
+        let first_changes = changed_pixels(&primary_outlined_2, 0..90);
+        let second_changes = changed_pixels(&primary_outlined_2, 90..128);
         assert!(
-            outline_changed_px >= 100,
-            "Director outline must visibly alter silhouette pixels on PrimaryView, got {outline_changed_px} changed pixels"
+            first_changes >= 100 && second_changes >= 100,
+            "both boxes must show a visible outline, got {first_changes} and {second_changes} changed pixels"
         );
 
         let agent_during_outline_out = bridge
@@ -935,23 +959,20 @@ mod render_3d_tests {
             "Director outline must NEVER leak into AgentView"
         );
 
+        bridge.set_director_outline([box_e], style);
+        let primary_one_outline = bridge
+            .render_offscreen_rgba8(&world, 128, 128, 1.0)
+            .expect("primary with one outline");
+        assert!(changed_pixels(&primary_one_outline, 0..90) >= 100);
+        assert_eq!(changed_pixels(&primary_one_outline, 90..128), 0);
+
         bridge.clear_director_outline();
-        assert_eq!(bridge.director_outline(), None);
         let primary_cleared = bridge
             .render_offscreen_rgba8(&world, 128, 128, 1.0)
             .expect("primary cleared");
-        let cleared_diff_px = primary_plain
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(primary_cleared.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| {
-                (i32::from(a[0]) - i32::from(b[0])).abs() > 60
-                    || (i32::from(a[1]) - i32::from(b[1])).abs() > 60
-            })
-            .count();
         assert_eq!(
-            cleared_diff_px, 0,
+            changed_pixels(&primary_cleared, 0..128),
+            0,
             "clear_director_outline must restore clean PrimaryView"
         );
 

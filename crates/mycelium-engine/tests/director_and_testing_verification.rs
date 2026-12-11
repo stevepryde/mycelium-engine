@@ -12,9 +12,8 @@
 
 use std::path::Path;
 
-use mycelium_api::TerrainSample;
 use mycelium_api::prelude::*;
-use mycelium_director::{SELECTION_OUTLINE_HIDDEN_COLOR, SELECTION_OUTLINE_VISIBLE_COLOR};
+use mycelium_api::{SpatialQueryBackend, TerrainSample};
 use mycelium_engine::mycelium_render::RenderBridge;
 use mycelium_engine::{
     DirectorWindowHarness, EngineRuntime, RuntimeManifest, run_cli_audit, run_cli_replay_tapes,
@@ -454,55 +453,12 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
             .and_then(|h| h.entity),
         Some(crate_eid)
     );
-    assert_eq!(
-        bridge.director_outline(),
-        Some((
-            crate_eid,
-            [0.45, 0.78, 1.0, 0.95],
-            [0.45, 0.78, 1.0, 0.25],
-            1.5
-        ))
-    );
+    assert_eq!(bridge.director_outline_entities(), &[crate_eid]);
 
-    // Also verify collider-less `visual_lamp` at `(12.0, 1.2, 16.0)` is picked via hybrid `pick_pixel_with_world`!
-    {
-        let dir = harness.director_mut().unwrap();
-        dir.flycam.local_pos = Vec3::new(12.0, 1.2, 21.0);
-    }
-    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
-    harness.frame(&mut bridge, 1.0 / 60.0);
-    assert_eq!(
-        harness
-            .director()
-            .unwrap()
-            .deixis
-            .hovered
-            .as_ref()
-            .and_then(|h| h.entity),
-        Some(lamp_eid),
-        "collider-less Mesh3d prop must be picked in Director hover"
-    );
-
-    // Point back at `test_crate` and place `@1` via single Left-Click (`DIR-4`).
-    {
-        let dir = harness.director_mut().unwrap();
-        dir.flycam.local_pos = Vec3::new(16.0, 0.5, 22.0);
-    }
-    harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    // Place `@1` on the previewed crate.
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
-
-    // Selection outline (`2.5 px` gold) is now active on `crate_eid`!
-    assert_eq!(
-        bridge.director_outline(),
-        Some((
-            crate_eid,
-            SELECTION_OUTLINE_VISIBLE_COLOR,
-            SELECTION_OUTLINE_HIDDEN_COLOR,
-            2.5
-        ))
-    );
 
     let pins = &harness.runtime().director_focus.pins;
     assert_eq!(pins.len(), 1);
@@ -517,6 +473,58 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     assert!(pin1.components.as_ref().is_some_and(|c| c.get("mesh3d").is_some()));
     let (aabb_min, aabb_max) = pin1.world_aabb.expect("pin world_aabb");
     assert!((aabb_min[0] - 15.5).abs() < 1e-3 && (aabb_max[0] - 16.5).abs() < 1e-3);
+
+    // A click between cursor motion and the next hover frame cannot pin either object.
+    harness.cursor_moved(Some(&mut bridge), 54.0, 239.0);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    assert_eq!(harness.runtime().director_focus.pins.len(), 1);
+
+    // The collider-less lamp is outlined on hover alongside the pinned crate.
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    let [_, lamp_pin] = harness.runtime().director_focus.pins.as_slice() else {
+        panic!("expected both pins");
+    };
+    assert_eq!(lamp_pin.entity, Some(lamp_eid.raw()));
+    let lamp_pos = WorldPos3d::new(lamp_pin.chunk, lamp_pin.local_pos);
+
+    // Put terrain behind the lamp's delete control and move off both meshes.
+    {
+        let dir = harness.director_mut().unwrap();
+        dir.flycam.local_pos.y = 3.5;
+        dir.flycam.pitch_rad = -0.35;
+    }
+    harness.cursor_moved(Some(&mut bridge), 6.0, 60.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
+    let dir = harness.director().unwrap();
+    let viewport = Vec2::new(800.0, 600.0);
+    let delete_pos = dir
+        .flycam
+        .project_world_point(lamp_pos, viewport, dir.chunk_size)
+        .unwrap()
+        + Vec2::new(118.0, 0.0);
+    let (origin, ray) = dir.flycam.unproject_cursor_ray(delete_pos, viewport);
+    assert!(
+        harness
+            .runtime()
+            .world_manager
+            .pick_ray3d(origin, ray, 500.0, u32::MAX)
+            .is_some(),
+        "the delete control must overlap a pinnable surface"
+    );
+    harness.cursor_moved(Some(&mut bridge), delete_pos.x as f64, delete_pos.y as f64);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    let [remaining] = harness.runtime().director_focus.pins.as_slice() else {
+        panic!("the X click must remove only the lamp pin");
+    };
+    assert_eq!(remaining.entity, Some(crate_eid.raw()));
+    assert_eq!(bridge.director_outline_entities(), &[crate_eid]);
 
     // 3. Click-Drag `@zone_1` cylinder volume (`DIR-4`).
     {
@@ -555,8 +563,8 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         dir.flycam.pitch_rad = 0.0;
     }
     let start_z = harness.director().unwrap().flycam.local_pos.z;
-    // Wait >320ms equivalent is not needed because cursor moved >8px since last single click!
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     // Second click immediately at the same pixel triggers double-click glide!
@@ -610,15 +618,16 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         (player_after.x - 24.0).abs() < 1.0 && player_after.z < 20.0,
         "player avatar should teleport onto clicked floor target, got {player_after:?}"
     );
-    // Notice `@2` placed a pin on walkable floor or we can verify `nav_island` on a floor pin:
+    // A plain click on the previewed floor keeps spatial pinning and NavMesh metadata.
+    let pins_before = harness.runtime().director_focus.pins.len();
+    harness.cursor_moved(Some(&mut bridge), 420.0, 310.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
-    let floor_pin = harness
-        .runtime()
-        .director_focus
-        .pins
-        .last()
-        .expect("floor pin");
+    let pins = &harness.runtime().director_focus.pins;
+    assert_eq!(pins.len(), pins_before + 1);
+    let floor_pin = &pins[pins_before];
+    assert_eq!(floor_pin.entity, None);
     assert!(floor_pin.walkable);
     assert_eq!(floor_pin.nav_island, Some(0));
 
@@ -704,7 +713,7 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     harness.key_event(Some(&mut bridge), KeyCode::Tab, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
     assert!(!harness.is_director_active());
-    assert!(bridge.director_outline().is_none());
+    assert!(bridge.director_outline_entities().is_empty());
 }
 
 #[test]
