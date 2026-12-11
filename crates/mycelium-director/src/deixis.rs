@@ -290,9 +290,7 @@ impl DeixisState {
         };
         self.pins.push(pin.clone());
         self.selected_pin = Some(name);
-        if let Some(eid) = hit.entity {
-            self.selected_entity = Some(eid);
-        }
+        self.selected_entity = hit.entity;
         pin
     }
 
@@ -365,6 +363,7 @@ impl DeixisState {
                 .is_some_and(|s| s == name || s == norm)
             {
                 self.selected_pin = None;
+                self.selected_entity = None;
             }
             if self
                 .renaming_pin
@@ -382,6 +381,7 @@ impl DeixisState {
     pub fn clear_pins(&mut self) {
         self.pins.clear();
         self.selected_pin = None;
+        self.selected_entity = None;
         self.renaming_pin = None;
         self.rename_draft.clear();
     }

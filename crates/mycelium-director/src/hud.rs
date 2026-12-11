@@ -57,6 +57,7 @@ pub struct DirectorController {
     pub chunk_size: f32,
     pub project_root: Option<PathBuf>,
     scrubber_dragging: bool,
+    pin_controls: Vec<Rect>,
 }
 
 impl DirectorController {
@@ -80,6 +81,7 @@ impl DirectorController {
             chunk_size: 32.0,
             project_root: None,
             scrubber_dragging: false,
+            pin_controls: Vec::new(),
         }
     }
 
@@ -89,9 +91,18 @@ impl DirectorController {
         if !self.active {
             self.scrubber_dragging = false;
             self.deixis.renaming_pin = None;
+            self.pin_controls.clear();
             self.ui.cancel_interactions();
             self.ui.clear_focus();
         }
+    }
+
+    /// Whether the pointer is over a pin control drawn in the latest HUD frame.
+    #[must_use]
+    pub fn pointer_over_pin_control(&self, pos: Vec2) -> bool {
+        self.pin_controls.iter().any(|rect| {
+            pos.x >= rect.min.x && pos.x < rect.max.x && pos.y >= rect.min.y && pos.y < rect.max.y
+        })
     }
 
     /// Handle a `winit` keyboard press/release for `Tab` (God Mode), `F2` (`#[tune]` drawer),
@@ -190,15 +201,6 @@ impl DirectorController {
             return false;
         }
 
-        draw_spatial_overlays(
-            &self.flycam,
-            &self.deixis,
-            self.chunk_size,
-            draw_list,
-            white_tex,
-            viewport,
-        );
-
         let scrubber_y = scrubber_y_for(viewport);
         let pip_rect = if self.show_agent_pip {
             Some(Rect::new(
@@ -220,6 +222,7 @@ impl DirectorController {
             self.chunk_size,
             ui_input,
             viewport,
+            &mut self.pin_controls,
         );
         draw_toolbar(
             &mut frame,
@@ -266,6 +269,19 @@ impl DirectorController {
         }
 
         frame.end();
+        let hover_cursor = (self.deixis.hovered.is_some()
+            && !self.ui.pointer_captured()
+            && !self.pointer_over_pin_control(ui_input.mouse_pos))
+        .then_some(ui_input.mouse_pos);
+        draw_spatial_overlays(
+            &self.flycam,
+            &self.deixis,
+            self.chunk_size,
+            draw_list,
+            white_tex,
+            viewport,
+            hover_cursor,
+        );
         reconstructed
     }
 }

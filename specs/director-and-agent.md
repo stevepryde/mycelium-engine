@@ -30,6 +30,7 @@ Compiled only when `feature = "dev"` is enabled (`D-11`). Drawn on the `sgl-2d` 
 - **DIR-3 — Hybrid Picking & `sgl-3d` Outlines.** Under the Director cursor, the engine resolves the hovered target using GPU `SourceId` + linear depth (`REN-12`, exact on skinned/shader-deformed meshes) combined with `SpatialQuery::pick_ray` (`PHYS-5`, catching invisible triggers, colliders, lights, and audio emitters), highlighting the hovered and selected targets via `sgl_3d::Outline` (`SelectionId`, including translucent occluded silhouette lines).
 - **DIR-4 — Spatial Deixis: Pins (`@1`, `@<name>`) & Volumes (`@zone_1`) (`D-12`).**
   - **Left-Click** places a numbered 3D **Pin** (`@1`, `@2`, ..., renamable inline via `sgl_2d::ui::line_edit`, cleared with `Right-Click` or `Clear Pins`).
+  - The cursor previews one target with a hover ring and a silhouette outline when it has a rendered mesh. A world click can pin only the preview shown at that cursor position. All pinned meshes keep their outlines until their last pin is removed. Pin labels and their delete buttons consume clicks before world picking.
   - **Click-Drag** on terrain/surfaces paints an axis-aligned or camera-aligned 3D **Volume** (`@zone_1`: box or cylinder with draggable height/radius handles).
   - Every `@pin` and `@zone` immediately syncs to `mycelium-dev`'s `DirectorFocus` state with:
     - Exact `(ChunkCoord, LocalPos)`, global `DVec3`, surface normal, and surface material,

@@ -36,6 +36,9 @@ pub(crate) struct ClientWindowApp {
     director_rmb_held: bool,
     #[cfg(feature = "dev")]
     ctrl_held: bool,
+    // Only the cursor position from the last hover frame may use its pick.
+    #[cfg(feature = "dev")]
+    director_preview_cursor: Option<glam::Vec2>,
     #[cfg(feature = "dev")]
     lmb_down_pos: Option<glam::Vec2>,
     #[cfg(feature = "dev")]
@@ -98,6 +101,8 @@ impl ClientWindowApp {
             #[cfg(feature = "dev")]
             ctrl_held: false,
             #[cfg(feature = "dev")]
+            director_preview_cursor: None,
+            #[cfg(feature = "dev")]
             lmb_down_pos: None,
             #[cfg(feature = "dev")]
             lmb_dragging_zone: false,
@@ -110,7 +115,10 @@ impl ClientWindowApp {
             #[cfg(feature = "dev")]
             director_flycam_input: mycelium_director::FlycamInput::default(),
             #[cfg(feature = "dev")]
-            ui_input_state: mycelium_director::sgl_2d::ui::UiInput::default(),
+            ui_input_state: mycelium_director::sgl_2d::ui::UiInput {
+                mouse_pos: glam::Vec2::splat(-1.0),
+                ..Default::default()
+            },
         }
     }
 
@@ -143,14 +151,19 @@ impl ClientWindowApp {
         let Some(ref mut dir) = self.director else {
             return;
         };
-        if !dir.active || dir.ui.pointer_captured() {
+        let mouse_pos = self.ui_input_state.mouse_pos;
+        if !dir.active
+            || !mouse_pos.cmpge(glam::Vec2::ZERO).all()
+            || !mouse_pos.cmplt(viewport).all()
+            || Self::pointer_over_director_panels(dir, mouse_pos, viewport)
+        {
+            dir.deixis.hovered = None;
             return;
         }
         self.runtime
             .world_manager
             .physics
             .sync_from_world(&self.runtime.world);
-        let mouse_pos = self.ui_input_state.mouse_pos;
         #[cfg(feature = "render-3d")]
         let gpu_hit = {
             let cs = dir.chunk_size;
@@ -197,6 +210,55 @@ impl ClientWindowApp {
     }
 
     #[cfg(feature = "dev")]
+    fn click_director_preview(
+        &mut self,
+        bridge: Option<&mut mycelium_render::RenderBridge>,
+        mouse_pos: glam::Vec2,
+    ) {
+        if self.director_preview_cursor != Some(mouse_pos.floor()) {
+            return;
+        }
+        let Some(dir) = &mut self.director else {
+            return;
+        };
+        let Some(hit) = dir.deixis.hovered.as_ref().filter(|hit| {
+            hit.entity
+                .is_none_or(|e| self.runtime.world.entities().is_alive(e))
+        }) else {
+            return;
+        };
+        let now = web_time::Instant::now();
+        let is_double_click = self.last_click_time.is_some_and(|prev| {
+            now.saturating_duration_since(prev) <= Duration::from_millis(320)
+                && (mouse_pos - self.last_click_pos).length() <= 8.0
+        });
+        if is_double_click {
+            self.last_click_time = None;
+            dir.flycam
+                .begin_glide_to(hit.position, (hit.distance * 0.35).clamp(1.5, 12.0));
+            return;
+        }
+
+        self.last_click_time = Some(now);
+        self.last_click_pos = mouse_pos;
+        let hit = hit.clone();
+        let rel_thumb = dir.deixis.next_default_thumbnail_path();
+        let thumb_path = self
+            .runtime
+            .capture_pin_thumbnail(bridge, &rel_thumb, hit.position);
+        let wm = &self.runtime.world_manager;
+        dir.deixis.place_pin(
+            &hit,
+            wm,
+            &|lin| self.runtime.resolve_lineage_info(lin),
+            thumb_path,
+        );
+        if let Some(pin) = dir.deixis.pins.last_mut() {
+            self.runtime.enrich_spatial_pin(pin, dir.chunk_size);
+        }
+    }
+
+    #[cfg(feature = "dev")]
     fn cursor_world_pos_or_ray(
         dir: &mycelium_director::DirectorController,
         cursor_px: glam::Vec2,
@@ -214,7 +276,7 @@ impl ClientWindowApp {
     }
 
     #[cfg(feature = "dev")]
-    fn pointer_over_director_ui(
+    fn pointer_over_director_panels(
         dir: &mycelium_director::DirectorController,
         mouse_pos: glam::Vec2,
         viewport: glam::Vec2,
@@ -360,6 +422,10 @@ impl ClientWindowApp {
             let was_active = dir.active;
             let was_paused = self.runtime.paused;
             if !repeat && dir.handle_winit_key(code, pressed) {
+                if was_active != dir.active {
+                    self.director_preview_cursor = None;
+                    self.last_click_time = None;
+                }
                 if !was_active && dir.active {
                     // Snap the detached flycam onto the live gameplay Camera3d so opening
                     // Director Mode never jumps to ChunkCoord::ZERO or unloads floor chunks.
@@ -390,6 +456,7 @@ impl ClientWindowApp {
                     self.director_rmb_held = false;
                     self.lmb_down_pos = None;
                     self.lmb_dragging_zone = false;
+                    dir.deixis.hovered = None;
                     dir.deixis.cancel_zone_drag();
                     self.director_flycam_input = mycelium_director::FlycamInput::default();
                     self.ui_input_state.mouse_down = false;
@@ -480,15 +547,27 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             {
                 self.director_rmb_held = false;
                 self.ctrl_held = false;
+                self.director_preview_cursor = None;
                 self.lmb_down_pos = None;
                 self.lmb_dragging_zone = false;
+                self.last_click_time = None;
                 self.director_flycam_input = mycelium_director::FlycamInput::default();
-                self.ui_input_state = mycelium_director::sgl_2d::ui::UiInput::default();
+                self.ui_input_state = mycelium_director::sgl_2d::ui::UiInput {
+                    mouse_pos: glam::Vec2::splat(-1.0),
+                    ..Default::default()
+                };
                 if let Some(ref mut dir) = self.director {
                     dir.deixis.cancel_zone_drag();
                     dir.ui.cancel_interactions();
                 }
             }
+            return;
+        }
+
+        #[cfg(feature = "dev")]
+        if let WindowEvent::CursorLeft { .. } = event {
+            self.ui_input_state.mouse_pos = glam::Vec2::splat(-1.0);
+            self.director_preview_cursor = None;
             return;
         }
 
@@ -516,12 +595,12 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                         }
                         self.lmb_down_pos = None;
                         self.lmb_dragging_zone = false;
-                    } else {
+                    } else if let Some(down_pos) = self.lmb_down_pos
+                        && (logical - down_pos).length() >= 6.0
+                    {
+                        self.director_preview_cursor = None;
                         self.refresh_director_hover(viewport);
-                        if let Some(down_pos) = self.lmb_down_pos
-                            && (logical - down_pos).length() >= 6.0
-                            && let Some(ref mut dir) = self.director
-                        {
+                        if let Some(ref mut dir) = self.director {
                             if !self.lmb_dragging_zone {
                                 let anchor = Self::cursor_world_pos_or_ray(
                                     dir,
@@ -583,10 +662,10 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 } => {
                     let viewport = self.logical_viewport(bridge.as_deref());
                     let mouse_pos = self.ui_input_state.mouse_pos;
-                    let ui_captured = self
-                        .director
-                        .as_ref()
-                        .is_some_and(|d| Self::pointer_over_director_ui(d, mouse_pos, viewport));
+                    let ui_captured = self.director.as_ref().is_some_and(|d| {
+                        d.pointer_over_pin_control(mouse_pos)
+                            || Self::pointer_over_director_panels(d, mouse_pos, viewport)
+                    });
 
                     if state.is_pressed() {
                         self.ui_input_state.mouse_pressed = true;
@@ -594,8 +673,8 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                         if ui_captured {
                             self.lmb_down_pos = None;
                             self.lmb_dragging_zone = false;
+                            self.last_click_time = None;
                         } else {
-                            self.refresh_director_hover(viewport);
                             self.lmb_down_pos = Some(mouse_pos);
                             self.lmb_dragging_zone = false;
                         }
@@ -609,7 +688,6 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                                 dir.deixis.cancel_zone_drag();
                             }
                         } else if self.lmb_down_pos.take().is_some() {
-                            self.refresh_director_hover(viewport);
                             if self.lmb_dragging_zone {
                                 self.lmb_dragging_zone = false;
                                 if let Some(ref mut dir) = self.director {
@@ -634,52 +712,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                                     self.teleport_local_avatar(target);
                                 }
                             } else {
-                                let now = web_time::Instant::now();
-                                let is_double_click = self.last_click_time.is_some_and(|prev| {
-                                    now.saturating_duration_since(prev)
-                                        <= Duration::from_millis(320)
-                                        && (mouse_pos - self.last_click_pos).length() <= 8.0
-                                });
-                                if is_double_click {
-                                    self.last_click_time = None;
-                                    if let Some(ref mut dir) = self.director
-                                        && let Some(hit) = dir.deixis.hovered.clone()
-                                    {
-                                        dir.flycam.begin_glide_to(
-                                            hit.position,
-                                            (hit.distance * 0.35).clamp(1.5, 12.0),
-                                        );
-                                    }
-                                } else {
-                                    self.last_click_time = Some(now);
-                                    self.last_click_pos = mouse_pos;
-                                    let maybe_hit = self.director.as_ref().and_then(|d| {
-                                        d.deixis
-                                            .hovered
-                                            .clone()
-                                            .map(|h| (h, d.deixis.next_default_thumbnail_path()))
-                                    });
-                                    if let Some((hit, rel_thumb)) = maybe_hit {
-                                        let thumb_path = self.runtime.capture_pin_thumbnail(
-                                            bridge,
-                                            &rel_thumb,
-                                            hit.position,
-                                        );
-                                        if let Some(ref mut dir) = self.director {
-                                            let cs = dir.chunk_size;
-                                            let wm = &self.runtime.world_manager;
-                                            let _ = dir.deixis.place_pin(
-                                                &hit,
-                                                wm,
-                                                &|lin| self.runtime.resolve_lineage_info(lin),
-                                                thumb_path,
-                                            );
-                                            if let Some(last_pin) = dir.deixis.pins.last_mut() {
-                                                self.runtime.enrich_spatial_pin(last_pin, cs);
-                                            }
-                                        }
-                                    }
-                                }
+                                self.click_director_preview(bridge, mouse_pos);
                             }
                             self.sync_and_broadcast_director_focus();
                         }
@@ -920,30 +953,6 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                     }
                 }
 
-                #[cfg(feature = "render-3d")]
-                if dir.active {
-                    let outline = if let Some(sel) = dir.deixis.selected_entity {
-                        Some((
-                            sel,
-                            mycelium_director::SELECTION_OUTLINE_VISIBLE_COLOR,
-                            mycelium_director::SELECTION_OUTLINE_HIDDEN_COLOR,
-                            2.5,
-                        ))
-                    } else {
-                        dir.deixis.hovered.as_ref().and_then(|h| h.entity).map(|hov| {
-                            (
-                                hov,
-                                [0.45, 0.78, 1.0, 0.95],
-                                [0.45, 0.78, 1.0, 0.25],
-                                1.5,
-                            )
-                        })
-                    };
-                    bridge.set_director_outline(outline);
-                } else {
-                    bridge.clear_director_outline();
-                }
-
                 let mut ui_input = std::mem::take(&mut self.ui_input_state);
                 self.ui_input_state.mouse_pos = ui_input.mouse_pos;
                 self.ui_input_state.mouse_down = ui_input.mouse_down;
@@ -1013,9 +1022,40 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                         client.send(mycelium_protocol::GameMessage::DirectorFocus(synced));
                     }
                 }
+                if !dir.active
+                    || reconstructed
+                    || dir.pointer_over_pin_control(ui_input.mouse_pos)
+                    || Self::pointer_over_director_panels(dir, ui_input.mouse_pos, viewport)
+                {
+                    dir.deixis.hovered = None;
+                }
+                self.director_preview_cursor = dir
+                    .deixis
+                    .hovered
+                    .as_ref()
+                    .map(|_| ui_input.mouse_pos.floor());
+
                 #[cfg(feature = "render-3d")]
                 {
                     bridge.director_camera_override = if dir.active {
+                        use mycelium_director::DeixisState;
+                        use mycelium_schema::EntityId;
+
+                        let hover = dir.deixis.hovered.as_ref().and_then(|hit| hit.entity);
+                        let mut pinned = dir
+                            .deixis
+                            .pins
+                            .iter()
+                            .filter_map(|pin| pin.entity.and_then(EntityId::from_raw))
+                            .peekable();
+                        // SGL outlines one selection per view. The cursor ring identifies the hover.
+                        let style = if pinned.peek().is_some() {
+                            DeixisState::build_selection_outline
+                        } else {
+                            DeixisState::build_hover_outline
+                        };
+                        bridge.set_director_outline(pinned.chain(hover), style);
+
                         let eye = dir.flycam.world_pos();
                         let look_at = eye.add_offset(dir.flycam.forward() * 10.0, dir.chunk_size);
                         Some(mycelium_render::AgentCameraPose {
@@ -1026,6 +1066,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                             ..mycelium_render::AgentCameraPose::default()
                         })
                     } else {
+                        bridge.clear_director_outline();
                         None
                     };
                 }

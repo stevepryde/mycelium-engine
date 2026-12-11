@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use glam::Vec3;
 use mycelium_ecs::World;
+#[cfg(feature = "render-3d")]
+use mycelium_schema::EntityId;
 use mycelium_schema::{AssetId, ChunkCoord};
 use winit::window::Window;
 
@@ -129,11 +131,13 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     director_selection_id: Option<sgl_3d::SelectionId>,
     #[cfg(feature = "render-3d")]
-    director_outlined_entity: Option<mycelium_schema::EntityId>,
+    director_outline_entities: Vec<EntityId>,
     #[cfg(feature = "render-3d")]
-    director_outlined_instance: Option<sgl_3d::InstanceId>,
+    director_outline_instances: Vec<sgl_3d::InstanceId>,
     #[cfg(feature = "render-3d")]
-    director_outline_spec: Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)>,
+    director_outline_scratch: Vec<sgl_3d::InstanceId>,
+    #[cfg(feature = "render-3d")]
+    director_outline_style: Option<fn(sgl_3d::SelectionId) -> sgl_3d::Outline>,
     /// Latest raw `(width, height, rgba8)` frame rendered by `AgentView` `observe_view` (`DIR-7`, `CAP-3`).
     pub last_agent_rgba: Option<(u32, u32, Vec<u8>)>,
     dirty_assets_scratch: Vec<AssetId>,
@@ -302,9 +306,10 @@ impl RenderBridge {
                 agent_view: None,
                 director_camera_override: None,
                 director_selection_id: None,
-                director_outlined_entity: None,
-                director_outlined_instance: None,
-                director_outline_spec: None,
+                director_outline_entities: Vec::new(),
+                director_outline_instances: Vec::new(),
+                director_outline_scratch: Vec::new(),
+                director_outline_style: None,
                 last_agent_rgba: None,
                 dirty_assets_scratch: Vec::new(),
                 invalidated_materials_scratch: rustc_hash::FxHashSet::default(),
@@ -347,32 +352,34 @@ impl RenderBridge {
         }
     }
 
-    /// Set or clear the active Director Mode selection/hover outline
-    /// (`(entity, visible_color, hidden_color, width)`) rendered exclusively on `PrimaryView` (`DIR-3`).
+    /// Outline the rendered instances of these Director Mode targets on `PrimaryView` (`DIR-3`).
     #[cfg(feature = "render-3d")]
     pub fn set_director_outline(
         &mut self,
-        outline: Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)>,
+        entities: impl IntoIterator<Item = EntityId>,
+        style: fn(sgl_3d::SelectionId) -> sgl_3d::Outline,
     ) {
-        self.director_outline_spec = outline;
-        if outline.is_none() {
-            self.release_director_selection();
-        }
+        let targets = &mut self.director_outline_entities;
+        targets.clear();
+        targets.extend(entities);
+        targets.sort_unstable();
+        targets.dedup();
+        self.director_outline_style = Some(style);
     }
 
     /// Clear any active Director Mode selection/hover outline (`DIR-3`).
     #[cfg(feature = "render-3d")]
     pub fn clear_director_outline(&mut self) {
-        self.set_director_outline(None);
+        self.director_outline_entities.clear();
+        self.director_outline_style = None;
+        self.release_director_selection();
     }
 
-    /// Current Director Mode selection/hover outline specification, if active (`DIR-3`).
+    /// Current Director Mode targets requested for outlining (`DIR-3`).
     #[cfg(feature = "render-3d")]
     #[must_use]
-    pub const fn director_outline(
-        &self,
-    ) -> Option<(mycelium_schema::EntityId, [f32; 4], [f32; 4], f32)> {
-        self.director_outline_spec
+    pub fn director_outline_entities(&self) -> &[EntityId] {
+        &self.director_outline_entities
     }
 
     #[cfg(feature = "render-3d")]
@@ -380,8 +387,45 @@ impl RenderBridge {
         if let Some(sel_id) = self.director_selection_id.take() {
             let _ = self.scene.remove_selection(sel_id);
         }
-        self.director_outlined_entity = None;
-        self.director_outlined_instance = None;
+        self.director_outline_instances.clear();
+    }
+
+    #[cfg(feature = "render-3d")]
+    fn prepare_director_outline(&mut self) -> Option<sgl_3d::Outline> {
+        let style = self.director_outline_style?;
+        self.director_outline_scratch.clear();
+        self.director_outline_scratch.extend(
+            self.director_outline_entities
+                .iter()
+                .filter_map(|&entity| self.extractor.instance_for_entity(entity)),
+        );
+        if self.director_outline_scratch.is_empty() {
+            self.release_director_selection();
+            return None;
+        }
+        if self.director_outline_instances != self.director_outline_scratch {
+            if let Some(selection) = self.director_selection_id {
+                if self
+                    .scene
+                    .set_selection(selection, &self.director_outline_scratch)
+                    .is_err()
+                {
+                    self.release_director_selection();
+                    return None;
+                }
+            } else {
+                self.director_selection_id = self
+                    .scene
+                    .add_selection(&self.director_outline_scratch)
+                    .ok();
+            }
+            self.director_selection_id?;
+            std::mem::swap(
+                &mut self.director_outline_instances,
+                &mut self.director_outline_scratch,
+            );
+        }
+        self.director_selection_id.map(style)
     }
 
     /// Downsample/resample `src_rgba` (`src_w × src_h` tight RGBA8) into a `240 × 135` `sgl-2d`
@@ -1136,49 +1180,7 @@ impl RenderBridge {
                 aspect,
             );
         }
-        if let Some((eid, vis, hid, width_px)) = self.director_outline_spec {
-            if let Some(inst_id) = self.extractor.instance_for_entity(eid) {
-                let sel_id = match self.director_selection_id {
-                    Some(existing_sel) => {
-                        if self.director_outlined_entity != Some(eid)
-                            || self.director_outlined_instance != Some(inst_id)
-                        {
-                            if self.scene.set_selection(existing_sel, &[inst_id]).is_ok() {
-                                self.director_outlined_entity = Some(eid);
-                                self.director_outlined_instance = Some(inst_id);
-                                Some(existing_sel)
-                            } else {
-                                self.release_director_selection();
-                                None
-                            }
-                        } else {
-                            Some(existing_sel)
-                        }
-                    }
-                    None => match self.scene.add_selection(&[inst_id]) {
-                        Ok(new_sel) => {
-                            self.director_selection_id = Some(new_sel);
-                            self.director_outlined_entity = Some(eid);
-                            self.director_outlined_instance = Some(inst_id);
-                            Some(new_sel)
-                        }
-                        Err(_) => None,
-                    },
-                };
-                if let Some(selection) = sel_id {
-                    input.outline = Some(sgl_3d::Outline {
-                        selection,
-                        width: width_px,
-                        visible_color: vis,
-                        hidden_color: hid,
-                    });
-                }
-            } else {
-                self.release_director_selection();
-            }
-        } else {
-            self.release_director_selection();
-        }
+        input.outline = self.prepare_director_outline();
         Ok(input)
     }
 

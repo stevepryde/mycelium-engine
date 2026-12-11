@@ -32,6 +32,7 @@ pub(crate) fn draw_spatial_overlays(
     draw_list: &mut DrawList,
     white_tex: Handle<Texture>,
     viewport: Vec2,
+    hover_cursor: Option<Vec2>,
 ) {
     let pin_overlay = Overlay {
         white: white_tex,
@@ -49,6 +50,9 @@ pub(crate) fn draw_spatial_overlays(
                 Rect::new(screen.x - 2.0, screen.y - 2.0, 4.0, 4.0),
             );
         }
+    }
+    if let Some(cursor) = hover_cursor {
+        pin_overlay.circle(&mut draw_list.screen, cursor, 8.0, 16, 2.0);
     }
 
     let zone_overlay = Overlay {
@@ -172,7 +176,9 @@ pub(crate) fn draw_pin_labels(
     chunk_size: f32,
     ui_input: &UiInput,
     viewport: Vec2,
+    pin_controls: &mut Vec<Rect>,
 ) {
+    pin_controls.clear();
     let style = TextStyle::new(12.0, [0.91, 0.93, 0.96, 1.0]);
     let mut pending_delete: Option<String> = None;
     for i in 0..deixis.pins.len() {
@@ -185,7 +191,7 @@ pub(crate) fn draw_pin_labels(
             continue;
         };
         let badge = Rect::new(screen.x + 10.0, screen.y - 10.0, 96.0, 20.0);
-        let del_rect = Rect::new(badge.max.x + 2.0, screen.y - 10.0, 20.0, 20.0);
+        pin_controls.push(badge);
         if deixis.renaming_pin.as_deref() == Some(name.as_str()) {
             let mut draft = std::mem::take(&mut deixis.rename_draft);
             frame.line_edit("pin_rename", badge, &mut draft, 48, 12.0);
@@ -203,13 +209,11 @@ pub(crate) fn draw_pin_labels(
             frame.rounded_rect(badge, 4.0, [0.10, 0.12, 0.15, 0.88], 1.0, PIN_COLOR);
             if frame.button(&btn_id, badge, &name, 12.0) {
                 deixis.selected_pin = Some(name.clone());
-                if let Some(raw) = pin_entity
-                    && let Some(eid) = mycelium_schema::EntityId::from_raw(raw)
-                {
-                    deixis.selected_entity = Some(eid);
-                }
+                deixis.selected_entity = pin_entity.and_then(mycelium_schema::EntityId::from_raw);
                 deixis.begin_rename_pin(&name);
             }
+            let del_rect = Rect::new(badge.max.x + 2.0, screen.y - 10.0, 20.0, 20.0);
+            pin_controls.push(del_rect);
             let del_id = format!("pin_del_{i}");
             if frame.button(&del_id, del_rect, "x", 11.0) {
                 pending_delete = Some(name.clone());
