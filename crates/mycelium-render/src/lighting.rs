@@ -31,7 +31,7 @@ use crate::asset_source::AssetSource;
 use crate::decal_atlas::DecalAtlasRegistry;
 use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
 
-/// Cached snapped cascaded DDGI configuration used to skip redundant GPU uploads (`ARCH-4`).
+/// Cached cascaded DDGI configuration used to skip redundant GPU uploads (`ARCH-4`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CachedDdgiConfig {
     pub count: usize,
@@ -479,7 +479,20 @@ pub(crate) fn sync_dynamic_gi_cascades(
             spacing * ((probes[1] - 1) as f32) * 0.5,
             spacing * ((probes[2] - 1) as f32) * 0.5,
         );
-        origins[i] = ((anchor - half_extent) / spacing).round() * spacing;
+        // Pass origins unsnapped so SGL snaps probes to its lattice while keeping
+        // continuous `InstalledVolume::fade` across cascade handovers.
+        origins[i] = anchor - half_extent;
+    }
+
+    let stationary = last.count == count
+        && last.probes == probes
+        && last.spacings[..count] == spacings[..count]
+        && origins[..count]
+            .iter()
+            .zip(&last.origins[..count])
+            .all(|(a, b)| (*a - *b).abs().cmple(Vec3::splat(1e-4)).all());
+    if stationary {
+        return;
     }
 
     let new_cfg = CachedDdgiConfig {
@@ -488,9 +501,6 @@ pub(crate) fn sync_dynamic_gi_cascades(
         probes,
         origins,
     };
-    if new_cfg == *last {
-        return;
-    }
 
     let mut cascades = [DynamicGiVolume {
         origin: Vec3::ZERO,
@@ -808,5 +818,107 @@ pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::Mate
             alpha: mesh.base_color.w.clamp(0.0, 1.0),
             emissive: mesh.emissive.max(Vec3::ZERO).to_array(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RenderBridge;
+
+    #[test]
+    fn ddgi_cascades_pass_unsnapped_origins_across_sub_spacing_camera_motion() {
+        let Ok(mut bridge) = RenderBridge::new_headless(64, 64, 32.0) else {
+            eprintln!("skipping unsnapped DDGI origin test: no GPU adapter");
+            return;
+        };
+
+        let mut env = Environment3d::indoor_tight([1.0, 2.0, 4.0, 8.0], 5, 5);
+        env.ddgi_cascade_count = 2;
+        env.ddgi_follow_camera = true;
+        let settings = Settings {
+            dynamic_gi: DynamicGiQuality::High,
+            ..Settings::default()
+        };
+        let origin = FloatingOriginTracker::new(mycelium_api::ChunkCoord::ZERO, 32.0);
+        let mut last = CachedDdgiConfig::default();
+
+        let base_eye = Vec3::new(0.0, 1.0, 0.0);
+        sync_dynamic_gi_cascades(
+            &mut bridge.scene,
+            &bridge.device.device,
+            base_eye,
+            &origin,
+            &env,
+            &settings,
+            &mut last,
+        );
+        let initial: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
+        assert_eq!(initial.len(), 2);
+        assert!((initial[0].origin - Vec3::new(-2.0, -1.0, -2.0)).length() <= 1e-5);
+        assert!((initial[1].origin - Vec3::new(-4.0, -3.0, -4.0)).length() <= 1e-5);
+
+        // Move the camera by a sub-spacing fraction (< 0.5 spacing on every axis).
+        // Pre-rounding would keep both cascade origins unchanged; passing them
+        // unsnapped lets SGL preserve continuous cascade handover fades.
+        let delta = Vec3::new(0.37, 0.19, -0.23);
+        let moved_eye = base_eye + delta;
+        sync_dynamic_gi_cascades(
+            &mut bridge.scene,
+            &bridge.device.device,
+            moved_eye,
+            &origin,
+            &env,
+            &settings,
+            &mut last,
+        );
+        let moved: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
+        assert_eq!(moved.len(), 2);
+        assert!(
+            (moved[0].origin - (Vec3::new(-2.0, -1.0, -2.0) + delta)).length() <= 1e-5,
+            "cascade 0 origin was snapped: got {}, expected {}",
+            moved[0].origin,
+            Vec3::new(-2.0, -1.0, -2.0) + delta
+        );
+        assert!(
+            (moved[1].origin - (Vec3::new(-4.0, -3.0, -4.0) + delta)).length() <= 1e-5,
+            "cascade 1 origin was snapped: got {}, expected {}",
+            moved[1].origin,
+            Vec3::new(-4.0, -3.0, -4.0) + delta
+        );
+
+        // Sub-threshold stationary jitter (< 1e-4) skips redundant uploads.
+        let saved_origin = last.origins[0];
+        sync_dynamic_gi_cascades(
+            &mut bridge.scene,
+            &bridge.device.device,
+            moved_eye + Vec3::splat(1e-5),
+            &origin,
+            &env,
+            &settings,
+            &mut last,
+        );
+        assert_eq!(last.origins[0], saved_origin);
+
+        // Cumulative slow creep across frames unlatches as soon as total drift
+        // from the last applied origin exceeds 1e-4 m (no unbounded drift).
+        for step in 1..=2 {
+            sync_dynamic_gi_cascades(
+                &mut bridge.scene,
+                &bridge.device.device,
+                moved_eye + Vec3::splat(8e-5 * step as f32),
+                &origin,
+                &env,
+                &settings,
+                &mut last,
+            );
+        }
+        let crept: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
+        assert!(
+            (crept[0].origin - (saved_origin + Vec3::splat(1.6e-4))).length() <= 1e-6,
+            "cumulative slow creep stayed latched: got {}, expected {}",
+            crept[0].origin,
+            saved_origin + Vec3::splat(1.6e-4)
+        );
     }
 }
