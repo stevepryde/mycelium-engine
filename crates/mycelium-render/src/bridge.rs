@@ -510,7 +510,7 @@ impl RenderBridge {
         Some(handle)
     }
 
-    /// Return a live snapshot of SGL `0.17.0` renderer telemetry (`REN-8`).
+    /// Return a live snapshot of SGL renderer telemetry (`REN-8`).
     #[cfg(feature = "render-3d")]
     pub fn render_status(&mut self) -> RenderStatus {
         let progress = self.precompiler.progress();

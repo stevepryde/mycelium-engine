@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.17+`). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
+Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.18`). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
 
 Never assume a person writes Rust/RON/WGSL by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
 

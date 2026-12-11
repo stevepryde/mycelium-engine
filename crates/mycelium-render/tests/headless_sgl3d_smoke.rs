@@ -1,4 +1,4 @@
-//! Headless `sgl-3d` 0.17.0 GPU smoke and visual parity tests (`REN-1`, `REN-2`, `REN-4`, `REN-5`, `REN-7`, `REN-8`).
+//! Headless `sgl-3d` GPU smoke and visual parity tests (`REN-1`, `REN-2`, `REN-4`, `REN-5`, `REN-7`, `REN-8`).
 
 #[cfg(feature = "render-3d")]
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {

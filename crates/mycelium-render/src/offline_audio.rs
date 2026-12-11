@@ -9,7 +9,7 @@ use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ChunkCoord, EntityId};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use sgl_audio::{Listener3d, SpatialMix, spatialize};
+use sgl_audio::{Listener3d, SpatialMix, Spatialization, spatialize};
 
 use crate::asset_source::{AssetRevision, AssetSource};
 use crate::clip_recorder::{
@@ -657,7 +657,7 @@ fn compute_mix(
     match pos_opt {
         Some(pos) => {
             let rel = pos.relative_to(listener_chunk, chunk_size);
-            spatialize(listener, rel, range, volume)
+            spatialize(listener, rel, range, volume, Spatialization::Stereo)
         }
         None => SpatialMix::centered(volume),
     }

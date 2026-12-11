@@ -30,15 +30,15 @@ mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-test-alloc = { path = "crates/mycelium-test-alloc" }
 
 # Published SGL 0.17.0 workspace dependencies (D-26, ARCH-11)
-sgl-core = "0.17.0"
-sgl-physics = "0.17.0"
-sgl-net = "0.17.0"
-sgl-input = "0.17.0"
-sgl-2d = "0.17.0"
-sgl-audio = "0.17.0"
-sgl-3d = "0.17.0"
-sgl-post-fx = "0.17.0"
-sgl-webgpu = "0.17.0"
+sgl-core = "0.18.0"
+sgl-physics = "0.18.0"
+sgl-net = "0.18.0"
+sgl-input = "0.18.0"
+sgl-2d = "0.18.0"
+sgl-audio = "0.18.0"
+sgl-3d = "0.18.0"
+sgl-post-fx = "0.18.0"
+sgl-webgpu = "0.18.0"
 
 # Shared third-party dependencies aligned with SGL
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
