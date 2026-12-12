@@ -58,3 +58,5 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
   *Why:* Each game pins its exact engine revision, strips `dev` machinery cleanly on export, and avoids collisions with the `mycelium` crate name on crates.io.
 - **D-28** Automated asset ingestion daemon in `mycelium-dev` compiles raw source assets (`assets/`) into content-addressed cached runtime artifacts (validated green-up normals, MikkTSpace tangents, meshopt + LODs, KTX2 BC7/ASTC, PMREM, collision hulls) and packs `game.bundle` + combined third-party licence notices on export.
   *Why:* Agents drop raw generated `.glb`/`.png`/`.wav` assets into `assets/` and get optimal GPU/streaming formats and hot-swaps automatically without manual GUI asset steps.
+
+- **D-29** SGL3D removed baked diffuse lighting. Use live scene lights and runtime GI. Omit the baked-light flags and lightmap vertex data. Reflection probes remain independent. Rebuild the host and game logic together after the component schema change.

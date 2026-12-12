@@ -96,8 +96,6 @@ fn make_vertex(position: Vec3, normal: Vec3, uv: [f32; 2]) -> Vertex {
         uv,
         uv1: [0.0; 2],
         color: [1.0; 4],
-        lightmap_uv: [0.0; 2],
-        lightmap_bounds: [0.0, 0.0, 1.0, 1.0],
         tangent: [0.0; 4],
     }
 }

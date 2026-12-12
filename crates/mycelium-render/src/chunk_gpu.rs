@@ -249,8 +249,6 @@ pub fn build_chunk_sgl_vertices(mesh: &ChunkVisualMesh) -> Vec<Vertex> {
             uv,
             uv1: [0.0; 2],
             color,
-            lightmap_uv: [0.0; 2],
-            lightmap_bounds: [0.0, 0.0, 1.0, 1.0],
             tangent,
         });
     }

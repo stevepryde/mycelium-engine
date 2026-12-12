@@ -629,7 +629,6 @@ pub(crate) fn to_sgl_light(
             0.0
         },
         range: comp.range.max(0.05),
-        baked: comp.baked,
         specular: comp.specular.max(0.0),
         fog_energy: comp.fog_energy.max(0.0),
         casts_shadow: comp.casts_shadow,
@@ -797,7 +796,6 @@ pub fn build_frame_input(
         yaw: env.backdrop_yaw_rad,
         intensity: env.reflection_env_intensity.max(0.0),
     };
-    input.baked_lighting = env.baked_lighting;
     input.atmosphere = env.atmosphere;
     input.fog = Fog {
         density: env.fog_density.max(0.0),

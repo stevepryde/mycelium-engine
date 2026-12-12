@@ -3166,7 +3166,7 @@ dependencies = [
 [[package]]
 name = "sgl-2d"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3190,7 +3190,7 @@ dependencies = [
 [[package]]
 name = "sgl-3d"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3218,7 +3218,7 @@ dependencies = [
 [[package]]
 name = "sgl-audio"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "glam",
  "js-sys",
@@ -3231,7 +3231,7 @@ dependencies = [
 [[package]]
 name = "sgl-core"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3241,7 +3241,7 @@ dependencies = [
 [[package]]
 name = "sgl-input"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -3255,7 +3255,7 @@ dependencies = [
 [[package]]
 name = "sgl-net"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -3269,7 +3269,7 @@ dependencies = [
 [[package]]
 name = "sgl-physics"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "sgl-core",
 ]
@@ -3277,7 +3277,7 @@ dependencies = [
 [[package]]
 name = "sgl-post-fx"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3286,7 +3286,7 @@ dependencies = [
 [[package]]
 name = "sgl-webgpu"
 version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=812ca776e64bc4edcc5875c672fea4c2b307b6ae#812ca776e64bc4edcc5875c672fea4c2b307b6ae"
+source = "git+https://github.com/stevepryde/sgl.git?rev=2e56d81c9a29fcc873cfe791e17db7b9612db729#2e56d81c9a29fcc873cfe791e17db7b9612db729"
 dependencies = [
  "js-sys",
  "log",

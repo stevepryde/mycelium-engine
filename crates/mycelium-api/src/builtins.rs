@@ -557,7 +557,6 @@ pub struct PointSpotLight3d {
     pub shape: u32,
     pub casts_shadow: bool,
     pub visible: bool,
-    pub baked: bool,
 }
 
 impl Default for PointSpotLight3d {
@@ -576,7 +575,6 @@ impl Default for PointSpotLight3d {
             shape: 0,
             casts_shadow: false,
             visible: true,
-            baked: false,
         }
     }
 }
@@ -717,7 +715,6 @@ pub struct Environment3d {
     pub ddgi_follow_camera: bool,
     /// Pin the coarsest DDGI cascade to `[ddgi_coarse_min, ddgi_coarse_max]` while finer cascades follow the camera.
     pub ddgi_coarse_fixed: bool,
-    pub baked_lighting: bool,
     pub auto_exposure: bool,
 }
 
@@ -820,7 +817,6 @@ impl Default for Environment3d {
             dynamic_gi: true,
             ddgi_follow_camera: true,
             ddgi_coarse_fixed: false,
-            baked_lighting: true,
             auto_exposure: false,
         }
     }
