@@ -401,6 +401,17 @@ impl RenderBridge {
             self.origin.chunk_size,
             w as f32 / h as f32,
         );
+        let director_eye = self.director_camera_override.map(|pose| {
+            pose.eye
+                .relative_to(self.origin.render_origin_chunk, self.origin.chunk_size)
+        });
+        let av = self.agent_view.as_mut().expect("agent_view initialized");
+        av.settings.dynamic_gi = self
+            .extractor
+            .read_graphics_settings(world)
+            .map_or(self.settings_3d.dynamic_gi, |gs| {
+                crate::lighting::graphics_settings_to_sgl(&gs).dynamic_gi
+            });
         let input = self.extractor.extract_for_secondary_camera(
             world,
             &mut self.scene,
@@ -411,6 +422,8 @@ impl RenderBridge {
             &mut self.decal_atlas,
             &mut self.glb_models,
             &mut self.assets,
+            &av.settings,
+            director_eye,
             1.0,
             cam,
             self.elapsed_seconds,
@@ -426,7 +439,6 @@ impl RenderBridge {
                 &self.device.queue,
             );
         }
-        let av = self.agent_view.as_mut().expect("agent_view initialized");
         av.ensure_size(&self.device, w, h, aa);
         let mut encoder =
             self.device
@@ -612,6 +624,7 @@ fn render_3d_multiview_pass(
 
     let agent_input = if bridge.agent_view_active() {
         let av = bridge.agent_view.as_mut().expect("active");
+        av.settings.dynamic_gi = bridge.settings_3d.dynamic_gi;
         let aspect = (av.target.width.max(1) as f32) / (av.target.height.max(1) as f32);
         let cam = av.pose.to_sgl_camera(
             bridge.origin.render_origin_chunk,

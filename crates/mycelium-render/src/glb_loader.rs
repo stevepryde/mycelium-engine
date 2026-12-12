@@ -253,7 +253,7 @@ impl GlbModelRegistry {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (scene, device, queue);
+            let _ = queue;
             if self.is_in_flight(asset) {
                 return None;
             }
@@ -268,7 +268,13 @@ impl GlbModelRegistry {
                 }
             };
             let rev_after = assets.revision(asset);
-            self.spawn_browser_decode(asset, path, rev_after, owned);
+            self.spawn_browser_decode(
+                asset,
+                path,
+                rev_after,
+                owned,
+                crate::materials::baseline_ray_storage(scene, device),
+            );
             None
         }
     }
@@ -302,10 +308,11 @@ impl GlbModelRegistry {
         #[cfg(not(target_arch = "wasm32"))]
         let asset_data = sgl_3d::asset::load_slice(&owned).map_err(|err| err.to_string())?;
         #[cfg(target_arch = "wasm32")]
-        let asset_data =
-            sgl_3d::asset::load_slice_in_browser(&owned, sgl_3d::asset::LoadOptions::default())
-                .await
-                .map_err(|err| err.to_string())?;
+        let asset_data = decode_browser_model(
+            &owned,
+            crate::materials::baseline_ray_storage(scene, device),
+        )
+        .await?;
 
         let loaded = admit_new_asset(scene, device, queue, asset, path, rev_after, asset_data)?;
         let model_id = loaded.model_id;
@@ -394,7 +401,7 @@ impl GlbModelRegistry {
 
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = (&mut on_event, &*scene, device, queue);
+                let _ = (&mut on_event, queue);
                 let owned = match assets.load_bytes(asset) {
                     Ok(bytes) => bytes.into_owned(),
                     Err(err) => {
@@ -407,7 +414,13 @@ impl GlbModelRegistry {
                     }
                 };
                 let rev_after = assets.revision(asset);
-                self.spawn_browser_decode(asset, path, rev_after, owned);
+                self.spawn_browser_decode(
+                    asset,
+                    path,
+                    rev_after,
+                    owned,
+                    crate::materials::baseline_ray_storage(scene, device),
+                );
             }
         }
     }
@@ -533,6 +546,7 @@ impl GlbModelRegistry {
         path: String,
         revision: AssetRevision,
         bytes: Vec<u8>,
+        baseline: bool,
     ) {
         self.in_flight_total = self.in_flight_total.saturating_add(1);
         *self.in_flight_counts.entry(asset_id).or_insert(0) += 1;
@@ -546,10 +560,7 @@ impl GlbModelRegistry {
             .or_insert(revision);
         let tx = self.tx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result =
-                sgl_3d::asset::load_slice_in_browser(&bytes, sgl_3d::asset::LoadOptions::default())
-                    .await
-                    .map_err(|err| err.to_string());
+            let result = decode_browser_model(&bytes, baseline).await;
             let _ = tx.send(DecodedBrowserGlb {
                 asset_id,
                 path,
@@ -558,6 +569,17 @@ impl GlbModelRegistry {
             });
         });
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn decode_browser_model(bytes: &[u8], baseline: bool) -> Result<Asset, String> {
+    if baseline {
+        // Opaque browser bitmaps cannot be shared by content or filtered on the CPU.
+        sgl_3d::asset::load_slice(bytes)
+    } else {
+        sgl_3d::asset::load_slice_in_browser(bytes, sgl_3d::asset::LoadOptions::default()).await
+    }
+    .map_err(|err| err.to_string())
 }
 
 fn admit_new_asset(
@@ -569,6 +591,12 @@ fn admit_new_asset(
     revision: AssetRevision,
     mut asset_data: Asset,
 ) -> Result<LoadedGlbModel, String> {
+    crate::materials::fit_decoded_maps(
+        scene,
+        device,
+        &asset_data.materials,
+        &mut asset_data.images,
+    )?;
     let deforms = asset_data.meshes.iter().any(|m| !m.deformation.is_rigid());
     let rig = std::mem::take(&mut asset_data.rig);
     let ids = scene
@@ -601,6 +629,7 @@ where
         return Err("glTF mesh references out-of-range material index".to_string());
     }
 
+    crate::materials::fit_decoded_maps(scene, device, &new_asset.materials, &mut new_asset.images)?;
     let new_deforms = new_asset.meshes.iter().any(|m| !m.deformation.is_rigid());
     let new_rig = std::mem::take(&mut new_asset.rig);
     let new_materials = scene

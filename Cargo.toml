@@ -129,12 +129,12 @@ strip = "symbols"
 
 # Track latest SGL main during active 0.18 co-development (ARCH-11, D-26).
 [patch.crates-io]
-sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
-sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "2e56d81c9a29fcc873cfe791e17db7b9612db729" }
+sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }
+sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "490e83da523d934e9f107c079e5fd312f970b723" }

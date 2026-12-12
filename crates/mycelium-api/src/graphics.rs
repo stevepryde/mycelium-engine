@@ -473,7 +473,7 @@ impl GraphicsSettings3d {
             soft_shadows: SoftShadows3d::Off as u32,
             ambient_occlusion: AmbientOcclusionQuality3d::Medium as u32,
             screen_space_reflections: ScreenSpaceReflections3d::Half as u32,
-            reflection_method: ReflectionMethod3d::Crystal as u32,
+            reflection_method: ReflectionMethod3d::Velvet as u32,
             world_space_reflections: WorldSpaceReflections3d::Off as u32,
             planar_reflections: PlanarReflections3d::Quarter as u32,
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
@@ -511,7 +511,7 @@ impl GraphicsSettings3d {
             soft_shadows: SoftShadows3d::Off as u32,
             ambient_occlusion: AmbientOcclusionQuality3d::Off as u32,
             screen_space_reflections: ScreenSpaceReflections3d::Off as u32,
-            reflection_method: ReflectionMethod3d::Crystal as u32,
+            reflection_method: ReflectionMethod3d::Velvet as u32,
             world_space_reflections: WorldSpaceReflections3d::Off as u32,
             planar_reflections: PlanarReflections3d::Off as u32,
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
@@ -595,6 +595,9 @@ pub struct LiveSpecularProbe3d {
     pub warmup_refreshes: u32,
     /// Frames between periodic refreshes after warmup (`0` = static after warmup, `1` = continuous).
     pub refresh_interval_frames: u32,
+    /// Increment after a change in the captured room. Multiple requests
+    /// before the next capture are served by the same publication.
+    pub refresh_revision: u32,
     pub use_box_proxy: bool,
     pub active: bool,
 }
@@ -613,6 +616,7 @@ impl Default for LiveSpecularProbe3d {
             refresh_pace: ProbeRefreshPace3d::FacePerCall as u32,
             warmup_refreshes: 2,
             refresh_interval_frames: 0,
+            refresh_revision: 0,
             use_box_proxy: true,
             active: true,
         }

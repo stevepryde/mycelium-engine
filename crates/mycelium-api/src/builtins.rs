@@ -445,6 +445,9 @@ pub struct Mesh3d {
     pub shader: AssetId,
     pub base_color: Vec4,
     pub emissive: Vec3,
+    /// False for a fixture whose emission is already represented by a scene light.
+    /// Affects diffuse GI only. The camera and reflections keep the visible glow.
+    pub emits_into_gi: bool,
     pub shader_data: Vec4,
     pub primitive_kind: u32,
     pub casts_shadow: bool,
@@ -463,6 +466,7 @@ impl Default for Mesh3d {
             shader: AssetId::NONE,
             base_color: Vec4::ONE,
             emissive: Vec3::ZERO,
+            emits_into_gi: true,
             shader_data: Vec4::ZERO,
             primitive_kind: 0,
             casts_shadow: true,
@@ -546,6 +550,8 @@ pub struct PointSpotLight3d {
     #[tune(min = 0.1, max = 500.0, step = 0.5, unit = "m")]
     pub range: f32,
     pub radius: f32,
+    /// Full width and height of a rectangular source in local X and Y, in metres.
+    pub rect_size: Vec2,
     pub inner_angle_deg: f32,
     pub outer_angle_deg: f32,
     #[tune(min = 0.0, max = 16.0, step = 0.05)]
@@ -567,6 +573,7 @@ impl Default for PointSpotLight3d {
             intensity: 800.0,
             range: 16.0,
             radius: 0.05,
+            rect_size: Vec2::ONE,
             inner_angle_deg: 20.0,
             outer_angle_deg: 35.0,
             fog_energy: 1.0,
@@ -712,6 +719,9 @@ pub struct Environment3d {
     pub procedural_sky: bool,
     pub atmosphere: bool,
     pub dynamic_gi: bool,
+    /// Suppress unoccluded sky diffuse and specular when GI cannot supply
+    /// visibility. The backdrop, directional light and hemisphere stay authored.
+    pub sky_requires_gi: bool,
     pub ddgi_follow_camera: bool,
     /// Pin the coarsest DDGI cascade to `[ddgi_coarse_min, ddgi_coarse_max]` while finer cascades follow the camera.
     pub ddgi_coarse_fixed: bool,
@@ -729,6 +739,7 @@ impl Environment3d {
             ddgi_probes_xz: probes_xz.max(5),
             ddgi_probes_y: probes_y.max(5),
             dynamic_gi: true,
+            sky_requires_gi: true,
             ddgi_follow_camera: true,
             ..Self::default()
         }
@@ -815,6 +826,7 @@ impl Default for Environment3d {
             procedural_sky: true,
             atmosphere: false,
             dynamic_gi: true,
+            sky_requires_gi: false,
             ddgi_follow_camera: true,
             ddgi_coarse_fixed: false,
             auto_exposure: false,

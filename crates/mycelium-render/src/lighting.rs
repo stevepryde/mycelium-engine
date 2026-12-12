@@ -212,19 +212,11 @@ pub(crate) fn sizing_changed(a: &Settings, b: &Settings) -> bool {
         || a.shadow_quality != b.shadow_quality
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn extract_primary_camera(
+pub(crate) fn primary_camera(
     world: &World,
     cam_cid: Option<ComponentId>,
     wt_cid: Option<ComponentId>,
-    origin: &FloatingOriginTracker,
-    interpolator: &PoseInterpolator,
-    alpha: f32,
-    viewport_size: [u32; 2],
-    camera_poses: &mut FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
-    last_camera_pos: &mut Option<Vec3>,
-) -> (Camera, u32, bool) {
-    let aspect = (viewport_size[0].max(1) as f32) / (viewport_size[1].max(1) as f32);
+) -> Option<(EntityId, Camera3d, WorldTransform3d)> {
     let mut best: Option<(i32, EntityId, Camera3d, WorldTransform3d)> = None;
     if let (Some(cam_cid), Some(wt_cid)) = (cam_cid, wt_cid) {
         let required = [cam_cid, wt_cid];
@@ -253,7 +245,24 @@ pub(crate) fn extract_primary_camera(
         });
     }
 
-    let Some((_, entity, cam, wt)) = best else {
+    best.map(|(_, entity, camera, wt)| (entity, camera, wt))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_primary_camera(
+    world: &World,
+    cam_cid: Option<ComponentId>,
+    wt_cid: Option<ComponentId>,
+    origin: &FloatingOriginTracker,
+    interpolator: &PoseInterpolator,
+    alpha: f32,
+    viewport_size: [u32; 2],
+    camera_poses: &mut FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
+    last_camera_pos: &mut Option<Vec3>,
+) -> (Camera, u32, bool) {
+    let aspect = (viewport_size[0].max(1) as f32) / (viewport_size[1].max(1) as f32);
+    let best = primary_camera(world, cam_cid, wt_cid);
+    let Some((entity, cam, wt)) = best else {
         if !camera_poses.is_empty() {
             camera_poses.retain(|eid, _| world.entities().is_alive(*eid));
         }
@@ -443,6 +452,7 @@ pub(crate) fn sync_dynamic_gi_cascades(
     last: &mut CachedDdgiConfig,
 ) {
     let enabled = env.dynamic_gi
+        && scene.ray_data() != sgl_3d::RayData::Disabled
         && env.ddgi_cascade_count > 0
         && settings.dynamic_gi != DynamicGiQuality::Off;
     if !enabled {
@@ -604,8 +614,8 @@ pub(crate) fn to_sgl_light(
         2 => LightShape::Rect {
             direction,
             width_axis,
-            width: comp.radius.max(0.1),
-            height: comp.radius.max(0.1),
+            width: comp.rect_size.x.max(0.01),
+            height: comp.rect_size.y.max(0.01),
         },
         _ => LightShape::Point {
             radius: comp.radius.max(0.0),
@@ -861,7 +871,7 @@ pub fn build_frame_input(
 }
 
 pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::MaterialOverride {
-    if mesh.base_color == glam::Vec4::ONE && mesh.emissive == Vec3::ZERO {
+    if mesh.base_color == glam::Vec4::ONE && mesh.emissive == Vec3::ZERO && mesh.emits_into_gi {
         sgl_3d::MaterialOverride::default()
     } else {
         sgl_3d::MaterialOverride {
@@ -872,6 +882,7 @@ pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::Mate
             ],
             alpha: mesh.base_color.w.clamp(0.0, 1.0),
             emissive: mesh.emissive.max(Vec3::ZERO).to_array(),
+            emits_into_gi: mesh.emits_into_gi,
         }
     }
 }
@@ -880,6 +891,43 @@ pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::Mate
 mod tests {
     use super::*;
     use crate::RenderBridge;
+
+    #[test]
+    fn rotated_strip_keeps_its_footprint_through_ecs_extraction() {
+        // A 4 m strip across Z, hanging 0.5 m across X. Reusing the point
+        // radius or dropping roll makes its world-space corner land elsewhere.
+        let strip = PointSpotLight3d {
+            shape: 2,
+            rect_size: glam::Vec2::new(4.0, 0.5),
+            ..PointSpotLight3d::default()
+        };
+        let mut bytes = vec![0; PointSpotLight3d::SCHEMA.size];
+        strip.write_component_bytes(&mut bytes);
+        let wt = WorldTransform3d {
+            rotation: glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)
+                * glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            ..WorldTransform3d::default()
+        };
+        let origin = FloatingOriginTracker::new(mycelium_api::ChunkCoord::ZERO, 32.0);
+        let light = to_sgl_light(
+            &PointSpotLight3d::read_component_bytes(&bytes),
+            &wt,
+            &origin,
+            None,
+        );
+        let LightShape::Rect {
+            direction,
+            width_axis,
+            width,
+            height,
+        } = light.shape
+        else {
+            panic!("lost the rectangular area light");
+        };
+        let corner = (width_axis * width + direction.cross(width_axis) * height) * 0.5;
+        assert!(direction.distance(Vec3::NEG_Y) < 1e-5);
+        assert!(corner.distance(Vec3::new(0.25, 0., -2.)) < 1e-5);
+    }
 
     #[test]
     fn ddgi_cascades_pass_unsnapped_origins_across_sub_spacing_camera_motion() {

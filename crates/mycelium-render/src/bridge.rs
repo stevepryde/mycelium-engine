@@ -48,6 +48,7 @@ pub struct RenderStatus {
     pub loading_pipelines: bool,
     pub pending_pipelines: usize,
     pub compile_errors: Vec<String>,
+    pub chunk_error: Option<String>,
     pub render_size: [u32; 2],
     pub scene_size: [u32; 2],
     pub binding_tier: String,
@@ -105,6 +106,8 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     pub materials: PbrMaterialRegistry,
     #[cfg(feature = "render-3d")]
+    chunk_error: Option<String>,
+    #[cfg(feature = "render-3d")]
     pub extractor: SceneExtractor,
     #[cfg(feature = "render-3d")]
     procedural_model_generation: Option<u64>,
@@ -158,6 +161,21 @@ pub struct RenderBridge {
 }
 
 impl RenderBridge {
+    /// Also surface errors to windowed clients whose frame loop continues
+    /// while individual chunks retry. Log once per distinct failure.
+    #[cfg(feature = "render-3d")]
+    pub fn report_chunk_error(&mut self, error: Option<&str>) {
+        if self.chunk_error.as_deref() != error {
+            if let Some(message) = error {
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!("mycelium-render: {message}");
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::error_1(&message.into());
+            }
+            self.chunk_error = error.map(str::to_owned);
+        }
+    }
+
     /// Initialize a headless [`RenderBridge`] (no window surface) for offscreen tests,
     /// `AgentView`, and `myce audit` (`REN-1`).
     #[cfg(not(target_arch = "wasm32"))]
@@ -301,6 +319,7 @@ impl RenderBridge {
                 chunk_budget: ChunkUploadBudget::default(),
                 chunks,
                 materials: PbrMaterialRegistry::new(),
+                chunk_error: None,
                 extractor,
                 procedural_model_generation: None,
                 procedural_models_dirty: false,
@@ -521,6 +540,7 @@ impl RenderBridge {
         RenderStatus {
             loading_pipelines: progress.active,
             pending_pipelines: progress.pending,
+            chunk_error: self.chunk_error.clone(),
             compile_errors: progress.errors.iter().map(ToString::to_string).collect(),
             render_size: self.primary_view.render_size(),
             scene_size: self.primary_view.scene_size(),

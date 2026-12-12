@@ -1081,9 +1081,28 @@ impl EngineRuntime {
 
         self.world_manager
             .collect_resident_chunks_into(&mut self.resident_chunks_scratch);
+        let mut failure = None;
+        self.stale_chunks_scratch.clear();
+        for &chunk in self.synced_chunk_visuals.keys() {
+            if self.world_manager.chunk_state(chunk) != mycelium_world::ChunkState::Resident {
+                self.stale_chunks_scratch.push(chunk);
+            }
+        }
+        for idx in 0..self.stale_chunks_scratch.len() {
+            let chunk = self.stale_chunks_scratch[idx];
+            self.synced_chunk_visuals.remove(&chunk);
+            if let Err(err) = bridge.chunks.evict_chunk(&mut bridge.scene, chunk) {
+                failure.get_or_insert(err);
+            }
+        }
+        if !self.stale_chunks_scratch.is_empty() {
+            bridge
+                .materials
+                .release_unused(&mut bridge.scene, &bridge.chunks);
+        }
         let default_mat = bridge.chunks.default_material();
         let ray_data = bridge.scene.ray_data();
-        for idx in 0..self.resident_chunks_scratch.len() {
+        'chunks: for idx in 0..self.resident_chunks_scratch.len() {
             let chunk = self.resident_chunks_scratch[idx];
             let Some(meshes) = self.world_manager.chunk_visuals(chunk) else {
                 continue;
@@ -1100,9 +1119,8 @@ impl EngineRuntime {
                 continue;
             }
             let mut submeshes = Vec::with_capacity(meshes.len());
-            let mut resolved_all = true;
             for mesh in meshes {
-                match bridge.materials.resolve_for_chunk_mesh(
+                let mat = match bridge.materials.resolve_for_chunk_mesh(
                     &mut bridge.assets,
                     &mut bridge.scene,
                     &bridge.device.device,
@@ -1110,33 +1128,24 @@ impl EngineRuntime {
                     mesh,
                     default_mat,
                 ) {
-                    Ok(mat) => submeshes.push((mesh.clone(), mat)),
-                    Err(_) => {
-                        resolved_all = false;
-                        break;
+                    Ok(id) => id,
+                    Err(err) => {
+                        failure.get_or_insert_with(|| {
+                            format!("chunk {chunk:?} material {:?}: {err}", mesh.material_key)
+                        });
+                        continue 'chunks;
                     }
-                }
+                };
+                submeshes.push((mesh.clone(), mat));
             }
-            if resolved_all {
-                bridge
-                    .chunks
-                    .submit_chunk_meshes(chunk, first.generation, submeshes, ray_data);
-                self.synced_chunk_visuals.insert(chunk, first.generation);
-            }
+            bridge
+                .chunks
+                .submit_chunk_meshes(chunk, first.generation, submeshes, ray_data);
+            self.synced_chunk_visuals.insert(chunk, first.generation);
         }
 
-        self.stale_chunks_scratch.clear();
-        for &chunk in self.synced_chunk_visuals.keys() {
-            if self.world_manager.chunk_state(chunk) != mycelium_world::ChunkState::Resident {
-                self.stale_chunks_scratch.push(chunk);
-            }
-        }
-        for idx in 0..self.stale_chunks_scratch.len() {
-            let chunk = self.stale_chunks_scratch[idx];
-            self.synced_chunk_visuals.remove(&chunk);
-            let _ = bridge.chunks.evict_chunk(&mut bridge.scene, chunk);
-        }
-        Ok(())
+        bridge.report_chunk_error(failure.as_deref());
+        failure.map_or(Ok(()), Err)
     }
 
     #[cfg(feature = "dev")]

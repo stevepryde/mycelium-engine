@@ -46,11 +46,31 @@ pub(crate) struct TrackedProbe {
     pub remaining_warmup: u32,
     pub frames_since_publish: u32,
     pub dirty_refresh: bool,
+    sky_dirty: bool,
     pub seen_mark: u64,
+}
+
+/// The sun and sky drive SGL's filtered environment. Camera height can
+/// also start a filter cycle without changing the room's lighting.
+#[derive(Clone, Copy, PartialEq)]
+struct ProbeSky {
+    sky: sgl_3d::FrameEnvironment,
+    sun: [Option<sgl_3d::DirectionalLight>; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ProbeLighting {
+    backdrop: sgl_3d::Backdrop,
+    hemisphere: sgl_3d::HemisphereLight,
+    diffuse: sgl_3d::EnvironmentLight,
+    reflection: sgl_3d::EnvironmentLight,
+    atmosphere: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct EffectsExtractorState {
+    last_lighting: Option<ProbeLighting>,
+    last_sky: Option<ProbeSky>,
     pub tracked_decals: FxHashMap<EntityId, TrackedDecal>,
     pub tracked_probes: FxHashMap<EntityId, TrackedProbe>,
     pub scene_probe_face_size: Option<u32>,
@@ -347,6 +367,7 @@ pub(crate) fn sync_live_probes(
                                     remaining_warmup: comp.warmup_refreshes,
                                     frames_since_publish: 0,
                                     dirty_refresh: false,
+                                    sky_dirty: false,
                                     seen_mark: mark,
                                 },
                             );
@@ -379,6 +400,8 @@ pub(crate) fn sync_live_probes(
         }
     }
     if state.tracked_probes.is_empty() {
+        state.last_lighting = None;
+        state.last_sky = None;
         state.scene_probe_face_size = None;
         state.in_flight_probe = None;
     }
@@ -405,7 +428,26 @@ pub(crate) fn step_live_probe_refreshes(
         return;
     }
 
+    let sky = ProbeSky {
+        sky: input.environment,
+        sun: input.directional_lights,
+    };
+    let lighting = ProbeLighting {
+        backdrop: input.backdrop,
+        hemisphere: input.hemisphere_light,
+        diffuse: input.diffuse_environment,
+        reflection: input.reflection_environment,
+        atmosphere: input.atmosphere,
+    };
+    let sky_changed = state.last_sky.replace(sky).is_some_and(|old| old != sky);
+    let lighting_changed = state
+        .last_lighting
+        .replace(lighting)
+        .is_some_and(|old| old != lighting);
+    let pending_sky = primary_view.sky_environment_pending();
     for entry in state.tracked_probes.values_mut() {
+        entry.sky_dirty |= sky_changed;
+        entry.dirty_refresh |= lighting_changed;
         entry.frames_since_publish = entry.frames_since_publish.saturating_add(1);
     }
 
@@ -425,7 +467,13 @@ pub(crate) fn step_live_probe_refreshes(
         for (&entity, entry) in &state.tracked_probes {
             let needs_periodic = entry.last_comp.refresh_interval_frames > 0
                 && entry.frames_since_publish >= entry.last_comp.refresh_interval_frames;
-            if entry.remaining_warmup > 0 || entry.dirty_refresh || needs_periodic {
+            // Check at selection time: a new sky cycle can begin between
+            // two probes, and room updates must keep moving through it.
+            if entry.remaining_warmup > 0
+                || entry.dirty_refresh
+                || needs_periodic
+                || (entry.sky_dirty && !pending_sky)
+            {
                 state.probe_order_scratch.push(entity);
             }
         }
@@ -445,11 +493,14 @@ pub(crate) fn step_live_probe_refreshes(
     let Some(entity) = target_entity else {
         return;
     };
-    let Some(entry) = state.tracked_probes.get(&entity).copied() else {
+    let Some(entry) = state.tracked_probes.get_mut(&entity) else {
         return;
     };
 
-    match renderer.refresh_specular_probe(
+    // Consume only the request that started this capture. A room may
+    // change after the first face. Its new request must survive publication.
+    let starting = state.in_flight_probe != Some(entity);
+    let result = renderer.refresh_specular_probe(
         device,
         queue,
         scene,
@@ -459,13 +510,20 @@ pub(crate) fn step_live_probe_refreshes(
         gpu_timing,
         entry.probe_id,
         entry.pace,
-    ) {
+    );
+    if matches!(result, Ok(ProbeRefresh::Published | ProbeRefresh::InFlight)) {
+        if starting {
+            entry.dirty_refresh = false;
+            entry.sky_dirty = false;
+        }
+        // A face taken under an unfinished sky only obliges this probe
+        // to recapture once filtering completes.
+        entry.sky_dirty |= pending_sky;
+    }
+    match result {
         Ok(ProbeRefresh::Published) => {
-            if let Some(tracked) = state.tracked_probes.get_mut(&entity) {
-                tracked.remaining_warmup = tracked.remaining_warmup.saturating_sub(1);
-                tracked.dirty_refresh = false;
-                tracked.frames_since_publish = 0;
-            }
+            entry.remaining_warmup = entry.remaining_warmup.saturating_sub(1);
+            entry.frames_since_publish = 0;
             state.in_flight_probe = None;
             state.last_published_probe = Some(entity);
             state.published_probe_count = state.published_probe_count.saturating_add(1);

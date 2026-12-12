@@ -196,11 +196,6 @@ mod tests {
             GraphicsSettings3d::ultra().dynamic_gi,
             DynamicGiQuality3d::Ultra as u32
         );
-        assert_eq!(
-            GraphicsSettings3d::medium().reflection_method,
-            ReflectionMethod3d::Crystal as u32
-        );
-
         // Verify Environment3d indoor_tight helper and Tune round-trip.
         let env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 8.0], 10, 6);
         let mut env_bytes = vec![0u8; <Environment3d as Tune>::SCHEMA.size];

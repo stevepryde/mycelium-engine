@@ -13,6 +13,60 @@ use sgl_3d::{AlphaMode, MaterialId, Scene};
 
 use crate::asset_source::{AssetOrigin, AssetSource};
 
+// Every resident image chain shares one storage binding with geometry.
+pub(crate) fn baseline_ray_storage(scene: &Scene, device: &wgpu::Device) -> bool {
+    scene.ray_data() != sgl_3d::RayData::Disabled
+        && device.limits().max_storage_buffer_binding_size
+            <= wgpu::Limits::default().max_storage_buffer_binding_size
+}
+
+pub(crate) fn fit_decoded_maps(
+    scene: &Scene,
+    device: &wgpu::Device,
+    materials: &[SglMaterial],
+    images: &mut [SglImage],
+) -> Result<(), String> {
+    if !baseline_ray_storage(scene, device) {
+        return Ok(());
+    }
+    for (index, map) in images.iter_mut().enumerate() {
+        let SglImage::Rgba8(image) = map else {
+            continue;
+        };
+        if image.width().max(image.height()) <= 512 {
+            continue;
+        }
+        let references =
+            |texture: Option<MaterialTexture>| texture.is_some_and(|t| t.image == index);
+        if materials
+            .iter()
+            .any(|m| m.alpha != AlphaMode::Opaque && references(m.base_texture))
+        {
+            continue;
+        }
+        let srgb = materials.iter().any(|m| {
+            [
+                m.base_texture,
+                m.emissive_texture,
+                m.specular_color_texture,
+                m.sheen_color_texture,
+                m.diffuse_transmission_color_texture,
+            ]
+            .into_iter()
+            .any(references)
+        });
+        let chain = sgl_3d::asset::Rgba8MipChain::new(std::mem::take(image))
+            .map_err(|err| format!("texture {index}: {err}"))?;
+        *image = chain
+            .levels(srgb)
+            .iter()
+            .find(|level| level.width().max(level.height()) <= 512)
+            .expect("complete mip chain")
+            .clone();
+    }
+    Ok(())
+}
+
 const FALLBACK_TEXTURE_SIZE: u32 = 32;
 
 /// Fallback synthesis policy when a material kit or any referenced texture map is missing.
@@ -576,8 +630,10 @@ impl PbrMaterialRegistry {
             ..Default::default()
         };
 
+        let materials = [sgl_mat];
+        fit_decoded_maps(scene, device, &materials, &mut images)?;
         let ids = scene
-            .add_materials(device, queue, &[sgl_mat], &images)
+            .add_materials(device, queue, &materials, &images)
             .map_err(|err| {
                 format!(
                     "failed to upload PBR material kit `{}`: {err}",
@@ -680,6 +736,33 @@ impl PbrMaterialRegistry {
             }
         }
         freed
+    }
+
+    /// On a streaming eviction, discard unused variants before the next
+    /// level competes for the same GPU storage. Scene rejects removals
+    /// referenced by a resident model, jobs protect their own inputs.
+    pub fn release_unused(
+        &mut self,
+        scene: &mut Scene,
+        chunks: &crate::chunk_gpu::ChunkSceneTable,
+    ) {
+        let protected = |id| chunks.is_material_pending_or_in_flight(id);
+        self.collect_retired_if(scene, protected);
+        self.variants.retain(|_, &mut id| {
+            if protected(id) || scene.remove_material(id).is_err() {
+                return true;
+            }
+            self.info_by_id.remove(&id);
+            false
+        });
+        self.path_dependencies.retain(|_, keys| {
+            keys.retain(|key| self.variants.contains_key(key));
+            !keys.is_empty()
+        });
+        self.asset_dependencies.retain(|_, keys| {
+            keys.retain(|key| self.variants.contains_key(key));
+            !keys.is_empty()
+        });
     }
 
     /// Free retired `MaterialId`s no longer referenced by any `sgl_3d` model mesh.

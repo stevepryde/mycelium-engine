@@ -344,6 +344,29 @@ fn graphics_settings_presets_extended_environment_and_render_status() {
             .count();
         assert!(lit > 400, "expected non-black frame for {tm:?}, got {lit}");
         let status = bridge.render_status();
+        // A low-end client in a predominantly indoor scene cannot gate
+        // unoccluded sky lighting on visibility. The Director uses the same
+        // fallback as the primary frame, and lifting quality restores IBL.
+        let camera = mycelium_render::AgentCameraPose::default().to_sgl_camera(
+            bridge.origin.render_origin_chunk,
+            bridge.origin.chunk_size,
+            1.,
+        );
+        let secondary =
+            bridge
+                .extractor
+                .build_secondary_frame_input(&world, &bridge.origin, camera, 0., 16.);
+        assert!(matches!(
+            secondary.backdrop,
+            sgl_3d::Backdrop::Environment { .. }
+        ));
+        if bridge.scene.dynamic_gi_volumes().next().is_none() {
+            assert_eq!(secondary.diffuse_environment.intensity, 0.);
+            assert_eq!(secondary.reflection_environment.intensity, 0.);
+        } else {
+            assert!(secondary.diffuse_environment.intensity > 0.);
+            assert!(secondary.reflection_environment.intensity > 0.);
+        }
         assert_eq!(status.antialiasing_in_effect, expected_aa);
         assert!(status.render_size[0] > 0 && status.render_size[1] > 0);
     }
@@ -910,6 +933,302 @@ fn live_specular_probe_and_glow3d_all_shapes_render_and_publish() {
     assert!(
         bright_pixels > 50,
         "expected bright additive Glow3d pixels, got {bright_pixels}"
+    );
+
+    // No periodic updates. A change mid-capture needs a second, coherent
+    // cube. Several edits in that interval must not start several captures.
+    let before = bridge.extractor.published_probe_count();
+    let mut probe = world.get_component::<LiveSpecularProbe3d>(probe_e).unwrap();
+    probe.refresh_pace = ProbeRefreshPace3d::FacePerCall as u32;
+    for frame in 0..21 {
+        if matches!(frame, 0 | 2 | 3) {
+            probe.refresh_revision += 1;
+            world.insert_component(probe_e, probe).unwrap();
+        }
+        bridge
+            .render_offscreen_rgba8(&world, 128, 128, 1.0)
+            .unwrap();
+    }
+    assert_eq!(bridge.extractor.published_probe_count() - before, 2);
+    let mut light = world.get_component::<DirectionalLight3d>(sun).unwrap();
+    light.illuminance = 0.;
+    world.insert_component(sun, light).unwrap();
+    for _ in 0..14 {
+        bridge
+            .render_offscreen_rgba8(&world, 128, 128, 1.0)
+            .unwrap();
+    }
+    assert_eq!(bridge.extractor.published_probe_count() - before, 3);
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn sealed_room_blocks_sky_and_a_door_changes_the_reflection_without_ssr() {
+    use glam::{Quat, Vec3};
+    use mycelium_api::{
+        Camera3d, DirectionalLight3d, Environment3d, GraphicsSettings3d, LiveSpecularProbe3d,
+        Mesh3d, ProbeRefreshPace3d, SimRole, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::{AgentCameraPose, ObserveChannel, ObservePreset, RenderBridge};
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let mut bridge = match RenderBridge::new_headless(64, 64, 32.) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping sealed room test: no wgpu adapter ({err})");
+            return;
+        }
+    };
+    let mut world = World::new(37, 60, SimRole::Standalone);
+    let mut spawn = |position, scale, actor| {
+        let flags = if actor {
+            EntityFlags::DEFAULT_ACTOR
+        } else {
+            EntityFlags::DEFAULT_STATIC
+        };
+        let entity = world
+            .spawn_immediate(None, flags, None, LineageId::DYNAMIC)
+            .unwrap();
+        world
+            .insert_component(
+                entity,
+                WorldTransform3d {
+                    local_position: position,
+                    scale,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        entity
+    };
+    // The only reflected source is behind the eye. An opaque door covers it.
+    let camera = spawn(Vec3::ZERO, Vec3::ONE, true);
+    let sun = spawn(Vec3::ZERO, Vec3::ONE, false);
+    let probe = spawn(Vec3::ZERO, Vec3::ONE, false);
+    let door = spawn(Vec3::Z * 2., Vec3::new(5., 5., 0.2), true);
+    let emitter = spawn(Vec3::Z * 3., Vec3::new(5., 5., 0.2), false);
+    let walls = [
+        spawn(Vec3::NEG_Z * 2., Vec3::new(5., 5., 0.2), false),
+        spawn(Vec3::NEG_X * 2., Vec3::new(0.2, 5., 7.), false),
+        spawn(Vec3::X * 2., Vec3::new(0.2, 5., 7.), false),
+        spawn(Vec3::NEG_Y * 2., Vec3::new(5., 0.2, 7.), false),
+        spawn(Vec3::Y * 2., Vec3::new(5., 0.2, 7.), false),
+    ];
+    // Orthographic projection isolates the surface light from SGL's aerial
+    // perspective, which adds scattered sky light even with zero IBL.
+    world
+        .insert_component(
+            camera,
+            Camera3d {
+                orthographic: true,
+                ortho_height: 2.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for wall in walls.into_iter().chain([door]) {
+        world.insert_component(wall, Mesh3d::default()).unwrap();
+    }
+    let mut env = Environment3d {
+        hemisphere_intensity: 0.,
+        diffuse_env_intensity: 10.,
+        reflection_env_intensity: 10.,
+        sky_requires_gi: true,
+        ddgi_cascade_count: 1,
+        ddgi_probes_xz: 5,
+        ddgi_probes_y: 5,
+        ..Environment3d::default()
+    };
+    world.set_tuner(env);
+    world
+        .insert_component(
+            sun,
+            WorldTransform3d {
+                // Put the sun behind the receiver to exclude direct radiance.
+                rotation: Quat::from_rotation_x(-3. * std::f32::consts::FRAC_PI_4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(sun, DirectionalLight3d::default())
+        .unwrap();
+
+    // An inspection before any primary frame must use current GI settings,
+    // without anchoring the lattice to the inspection camera.
+    let inspect = |bridge: &mut RenderBridge, world: &World| {
+        bridge
+            .observe_view(
+                world,
+                None,
+                &AgentCameraPose::default(),
+                ObservePreset::Single,
+                64,
+                64,
+                &[ObserveChannel::Rgb],
+                &[],
+            )
+            .unwrap();
+    };
+    world.set_tuner(GraphicsSettings3d::high());
+    inspect(&mut bridge, &world);
+    if bridge.scene.ray_data() != sgl_3d::RayData::Disabled {
+        let volume = bridge
+            .scene
+            .dynamic_gi_volumes()
+            .next()
+            .expect("first inspection needs the primary cascade");
+        let center = volume.origin + volume.spacing * 2.;
+        assert!(
+            center.length() < 0.01,
+            "inspection moved the primary cascade to {center:?}"
+        );
+    }
+    world.set_tuner(GraphicsSettings3d::low());
+    inspect(&mut bridge, &world);
+    assert!(bridge.scene.dynamic_gi_volumes().next().is_none());
+    let frame = |bridge: &mut RenderBridge, world: &World| {
+        let px = bridge.render_offscreen_rgba8(world, 64, 64, 1.).unwrap();
+        mean_rgb_in_rect(&px, 64, 29, 29, 35, 35)
+    };
+    let dark = frame(&mut bridge, &world);
+    world.set_tuner(Environment3d {
+        sky_requires_gi: false,
+        diffuse_env_intensity: 0.,
+        reflection_env_intensity: 0.,
+        ..env
+    });
+    let zero = frame(&mut bridge, &world);
+    env.sky_requires_gi = false;
+    world.set_tuner(env);
+    let exposed = frame(&mut bridge, &world);
+    eprintln!("sky dark={dark:?}, explicit zero={zero:?}, exposed={exposed:?}");
+    assert!(
+        dark.iter().all(|&c| c < 3.)
+            && dark
+                .into_iter()
+                .zip(zero)
+                .all(|(c, reference)| (c - reference).abs() < 1.)
+            && exposed[2] > dark[2] + 20.,
+        "sky reached a sealed receiver or the control had no sky: {dark:?}, {exposed:?}"
+    );
+
+    // No warmup or periodic capture. A sun edit must wait for the final atlas.
+    let mut live = LiveSpecularProbe3d {
+        face_size: 64,
+        refresh_pace: ProbeRefreshPace3d::Whole as u32,
+        warmup_refreshes: 0,
+        refresh_interval_frames: 0,
+        ..Default::default()
+    };
+    world.insert_component(probe, live).unwrap();
+    frame(&mut bridge, &world);
+    let before = bridge.extractor.published_probe_count();
+    world
+        .insert_component(
+            sun,
+            DirectionalLight3d {
+                illuminance: 5000.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    frame(&mut bridge, &world);
+    assert!(bridge.primary_view.sky_environment_pending());
+    for _ in 0..32 {
+        if !bridge.primary_view.sky_environment_pending() {
+            break;
+        }
+        assert_eq!(bridge.extractor.published_probe_count(), before);
+        frame(&mut bridge, &world);
+    }
+    assert_eq!(bridge.extractor.published_probe_count(), before + 1);
+
+    // A camera climb also starts a filter cycle. An independent hemisphere
+    // edit and a time-sliced room capture must both publish while it runs.
+    let mut eye = world.get_component::<WorldTransform3d>(camera).unwrap();
+    eye.local_position.y = 1.5;
+    world.insert_component(camera, eye).unwrap();
+    frame(&mut bridge, &world);
+    assert!(bridge.primary_view.sky_environment_pending());
+    env.hemisphere_intensity = 0.25;
+    world.set_tuner(env);
+    frame(&mut bridge, &world);
+    assert_eq!(bridge.extractor.published_probe_count(), before + 2);
+    live.refresh_revision += 1;
+    live.refresh_pace = ProbeRefreshPace3d::FacePerCall as u32;
+    world.insert_component(probe, live).unwrap();
+    for _ in 0..7 {
+        frame(&mut bridge, &world);
+    }
+    assert!(bridge.primary_view.sky_environment_pending());
+    assert_eq!(bridge.extractor.published_probe_count(), before + 3);
+    // Both captures borrowed an incomplete atlas. The settled sky must
+    // replace them once, without starting a loop of additional captures.
+    for _ in 0..32 {
+        frame(&mut bridge, &world);
+    }
+    assert!(!bridge.primary_view.sky_environment_pending());
+    assert_eq!(bridge.extractor.published_probe_count(), before + 4);
+    eye.local_position.y = 0.;
+    world.insert_component(camera, eye).unwrap();
+    env.hemisphere_intensity = 0.;
+    live.refresh_pace = ProbeRefreshPace3d::Whole as u32;
+
+    // Remove every source except the panel hidden behind the door. At Low,
+    // neither SSR nor diffuse GI can convey it to the wall facing the viewer.
+    env.procedural_sky = false;
+    env.backdrop_color = Vec3::ZERO;
+    world.set_tuner(env);
+    world
+        .insert_component(
+            sun,
+            DirectionalLight3d {
+                visible: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            emitter,
+            Mesh3d {
+                emissive: Vec3::new(20., 0., 0.),
+                emits_into_gi: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Each refresh includes the previous cube's reflected bounce. Start
+    // with a fresh probe so the preceding bright-sky rig cannot light the door.
+    world.insert_component(camera, Camera3d::default()).unwrap();
+    world
+        .insert_component(
+            probe,
+            LiveSpecularProbe3d {
+                active: false,
+                ..live
+            },
+        )
+        .unwrap();
+    frame(&mut bridge, &world);
+    live.warmup_refreshes = 1;
+    world.insert_component(probe, live).unwrap();
+    frame(&mut bridge, &world);
+    let closed = frame(&mut bridge, &world);
+    let mut transform = world.get_component::<WorldTransform3d>(door).unwrap();
+    transform.local_position.y = 6.;
+    world.insert_component(door, transform).unwrap();
+    let held = frame(&mut bridge, &world);
+    live.refresh_revision += 1;
+    world.insert_component(probe, live).unwrap();
+    frame(&mut bridge, &world);
+    let open = frame(&mut bridge, &world);
+    eprintln!("door closed={closed:?}, held={held:?}, open={open:?}");
+    assert!(
+        closed[0] < 3. && held[0] < 3. && open[0] > open[1] + 20.,
+        "only the refreshed probe should show red: closed {closed:?}, held {held:?}, open {open:?}"
     );
 }
 

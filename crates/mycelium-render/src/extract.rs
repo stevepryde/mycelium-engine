@@ -27,7 +27,7 @@ use crate::extract_effects::{
 use crate::glb_loader::{GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
 use crate::lighting::{
     CachedDdgiConfig, TrackedLight, build_frame_input, extract_environment,
-    extract_graphics_settings, extract_primary_camera, material_override_for,
+    extract_graphics_settings, extract_primary_camera, material_override_for, primary_camera,
     sync_dynamic_gi_cascades, sync_point_spot_lights,
 };
 use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
@@ -454,41 +454,8 @@ impl SceneExtractor {
     #[must_use]
     pub fn find_primary_camera_chunk(&mut self, world: &World) -> ChunkCoord {
         self.resolve_component_ids(world);
-        let (Some(cam_cid), Some(wt_cid)) = (self.comp_ids.camera, self.comp_ids.world_transform)
-        else {
-            return ChunkCoord::ZERO;
-        };
-        let mut best_priority = i32::MIN;
-        let mut best_entity: Option<EntityId> = None;
-        let mut best_chunk = ChunkCoord::ZERO;
-        let required = [cam_cid, wt_cid];
-        world.for_each_read_pages(&required, &[], &mut |entities, cols| {
-            let cam_sz = Camera3d::SCHEMA.size;
-            let wt_sz = WorldTransform3d::SCHEMA.size;
-            for (row, &entity) in entities.iter().enumerate() {
-                let cam =
-                    Camera3d::read_component_bytes(&cols[0][row * cam_sz..(row + 1) * cam_sz]);
-                if !cam.active {
-                    continue;
-                }
-                let better = match best_entity {
-                    None => true,
-                    Some(prev) => {
-                        cam.priority > best_priority
-                            || (cam.priority == best_priority && entity < prev)
-                    }
-                };
-                if better {
-                    let wt = WorldTransform3d::read_component_bytes(
-                        &cols[1][row * wt_sz..(row + 1) * wt_sz],
-                    );
-                    best_priority = cam.priority;
-                    best_entity = Some(entity);
-                    best_chunk = wt.chunk;
-                }
-            }
-        });
-        best_chunk
+        primary_camera(world, self.comp_ids.camera, self.comp_ids.world_transform)
+            .map_or(ChunkCoord::ZERO, |(_, _, wt)| wt.chunk)
     }
 
     /// Extract entities, lights, cookies, decals, live probes, glows, environment, DDGI cascades,
@@ -652,6 +619,7 @@ impl SceneExtractor {
             &mut self.last_ddgi,
         );
 
+        let env = self.resolve_sky_light(env);
         Ok(build_frame_input(
             world,
             self.comp_ids.dir_light,
@@ -667,7 +635,8 @@ impl SceneExtractor {
     }
 
     /// Sync ECS meshes/lights/decals/probes into `scene` and build a `FrameInput` for a secondary
-    /// `AgentView` camera without mutating primary-camera cut tracking or DDGI cascades (`REN-11`).
+    /// `AgentView` camera. The primary camera anchors DDGI even when the
+    /// inspection is the first view. Leave cut and interpolation history alone.
     #[allow(clippy::too_many_arguments)]
     pub fn extract_for_secondary_camera(
         &mut self,
@@ -680,6 +649,8 @@ impl SceneExtractor {
         decal_atlas: &mut DecalAtlasRegistry,
         glb_models: &mut GlbModelRegistry,
         assets: &mut AssetSource,
+        settings: &Settings,
+        director_eye: Option<Vec3>,
         alpha: f32,
         camera: sgl_3d::Camera,
         elapsed_seconds: f64,
@@ -711,7 +682,23 @@ impl SceneExtractor {
             self.comp_ids.world_transform,
             &mut self.effects,
         )?;
-        Ok(self.build_secondary_frame_input(world, origin, camera, elapsed_seconds, frame_time_ms))
+        let eye = director_eye.unwrap_or_else(|| {
+            primary_camera(world, self.comp_ids.camera, self.comp_ids.world_transform)
+                .map_or(Vec3::new(0., 2., 6.), |(_, _, wt)| {
+                    origin.relative_transform(&wt)
+                })
+        });
+        let env = extract_environment(world, self.comp_ids.environment);
+        sync_dynamic_gi_cascades(
+            scene,
+            device,
+            eye,
+            origin,
+            &env,
+            settings,
+            &mut self.last_ddgi,
+        );
+        Ok(self.secondary_frame_input(world, origin, camera, elapsed_seconds, frame_time_ms, env))
     }
 
     /// Build a `FrameInput` for a secondary `AgentView` camera reusing the scene already synced
@@ -728,6 +715,19 @@ impl SceneExtractor {
     ) -> FrameInput {
         self.resolve_component_ids(world);
         let env = extract_environment(world, self.comp_ids.environment);
+        self.secondary_frame_input(world, origin, camera, elapsed_seconds, frame_time_ms, env)
+    }
+
+    fn secondary_frame_input(
+        &self,
+        world: &World,
+        origin: &FloatingOriginTracker,
+        camera: Camera,
+        elapsed_seconds: f64,
+        frame_time_ms: f32,
+        env: Environment3d,
+    ) -> FrameInput {
+        let env = self.resolve_sky_light(env);
         build_frame_input(
             world,
             self.comp_ids.dir_light,
@@ -740,6 +740,15 @@ impl SceneExtractor {
             frame_time_ms,
             &env,
         )
+    }
+
+    // Primary and secondary cameras share the scene's actual GI availability.
+    fn resolve_sky_light(&self, mut env: Environment3d) -> Environment3d {
+        if env.sky_requires_gi && self.last_ddgi.count == 0 {
+            env.diffuse_env_intensity = 0.;
+            env.reflection_env_intensity = 0.;
+        }
+        env
     }
 
     #[allow(clippy::too_many_arguments)]

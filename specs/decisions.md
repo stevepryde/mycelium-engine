@@ -60,3 +60,5 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
   *Why:* Agents drop raw generated `.glb`/`.png`/`.wav` assets into `assets/` and get optimal GPU/streaming formats and hot-swaps automatically without manual GUI asset steps.
 
 - **D-29** SGL3D removed baked diffuse lighting. Use live scene lights and runtime GI. Omit the baked-light flags and lightmap vertex data. Reflection probes remain independent. Rebuild the host and game logic together after the component schema change.
+
+- **D-30** Preserve rectangular light dimensions and per-instance GI emission from the game. Keep live reflection capture bounded to one refresh step per frame. Games request recapture when partitions move or room lights switch. The renderer refreshes all active probes when shared lighting changes and waits for SGL to finish filtering the sky. Rebuild the host and game logic together for the new component schemas.

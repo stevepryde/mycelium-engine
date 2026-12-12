@@ -63,7 +63,7 @@ macro_rules! impl_pod_schema_value {
 
             #[inline]
             fn read_le(bytes: &[u8]) -> Self {
-                *bytemuck::from_bytes(&bytes[..core::mem::size_of::<$ty>()])
+                bytemuck::pod_read_unaligned(&bytes[..core::mem::size_of::<$ty>()])
             }
 
             #[inline]
@@ -123,5 +123,22 @@ impl<T: SchemaValueType + Default, const N: usize> SchemaValueType for [T; N] {
         for (i, item) in self.iter().enumerate() {
             item.write_le(&mut bytes[i * stride..(i + 1) * stride]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SchemaValueType, Vec3};
+
+    #[test]
+    fn reads_vector_from_unaligned_field_bytes() {
+        // Byte buffers need not inherit the alignment of the original component.
+        // A one-byte prefix here makes the field unaligned on every allocation.
+        #[repr(align(16))]
+        struct Record([u8; 13]);
+        let record = Record([
+            0xff, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x3f,
+        ]);
+        assert_eq!(Vec3::read_le(&record.0[1..]), Vec3::new(1.0, -2.0, 0.5));
     }
 }
