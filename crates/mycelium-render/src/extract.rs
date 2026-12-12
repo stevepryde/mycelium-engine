@@ -391,7 +391,7 @@ impl SceneExtractor {
             entry.last_submitted_pose.w_axis -= shift;
         }
         for i in 0..self.last_ddgi.count {
-            self.last_ddgi.origins[i] -= delta;
+            self.last_ddgi.cascades[i].origin -= delta;
         }
         for anim in self.pose_animators.values_mut() {
             if let Some(sb) = &mut anim.spring_bones {

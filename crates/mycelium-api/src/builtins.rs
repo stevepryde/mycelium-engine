@@ -251,7 +251,7 @@ pub struct NavAgent3d {
     pub path_blocked: bool,
 }
 
-    impl Default for NavAgent3d {
+impl Default for NavAgent3d {
     fn default() -> Self {
         Self {
             goal_chunk: ChunkCoord::ZERO,
@@ -698,15 +698,25 @@ pub struct Environment3d {
     #[tune(min = 0.0, max = 4.0, step = 1.0)]
     pub ddgi_cascade_count: u32,
     pub ddgi_spacings: [f32; 4],
+    /// Optional per-cascade vertical (`Y`) probe spacing in metres (`<= 0.0` falls back to `ddgi_spacings[i]`).
+    pub ddgi_spacings_y: [f32; 4],
     pub ddgi_probes_xz: u32,
     pub ddgi_probes_y: u32,
     pub ddgi_fixed_center: Vec3,
+    /// World-space minimum corner of an optional level-fitted coarsest DDGI cascade (`ddgi_coarse_fixed`).
+    pub ddgi_coarse_min: Vec3,
+    /// World-space maximum corner of an optional level-fitted coarsest DDGI cascade (`ddgi_coarse_fixed`).
+    pub ddgi_coarse_max: Vec3,
+    /// Maximum probe counts `[nx, ny, nz]` for the level-fitted coarsest DDGI cascade.
+    pub ddgi_coarse_probes: [u32; 3],
 
     // Toggles
     pub procedural_sky: bool,
     pub atmosphere: bool,
     pub dynamic_gi: bool,
     pub ddgi_follow_camera: bool,
+    /// Pin the coarsest DDGI cascade to `[ddgi_coarse_min, ddgi_coarse_max]` while finer cascades follow the camera.
+    pub ddgi_coarse_fixed: bool,
     pub baked_lighting: bool,
     pub auto_exposure: bool,
 }
@@ -725,6 +735,28 @@ impl Environment3d {
             ddgi_follow_camera: true,
             ..Self::default()
         }
+    }
+
+    /// Override per-cascade vertical (`Y`) probe spacings so flat multi-room levels keep probe planes inside low rooms.
+    #[must_use]
+    pub const fn with_ddgi_spacings_y(mut self, spacings_y: [f32; 4]) -> Self {
+        self.ddgi_spacings_y = spacings_y;
+        self
+    }
+
+    /// Fit the coarsest DDGI cascade across world-space `[min, max]` (up to `max_probes`, e.g. `[16, 10, 16]`)
+    /// while finer camera-following cascades nest inside it (`REN-7`).
+    #[must_use]
+    pub fn with_coarse_bounds(mut self, min: Vec3, max: Vec3, max_probes: [u32; 3]) -> Self {
+        self.ddgi_coarse_min = min;
+        self.ddgi_coarse_max = max;
+        self.ddgi_coarse_probes = [
+            max_probes[0].clamp(2, 64),
+            max_probes[1].clamp(2, 64),
+            max_probes[2].clamp(2, 64),
+        ];
+        self.ddgi_coarse_fixed = true;
+        self
     }
 }
 
@@ -776,13 +808,18 @@ impl Default for Environment3d {
             cg_highlights: ColorGradingSection3d::default(),
             ddgi_cascade_count: 4,
             ddgi_spacings: [1.5, 4.5, 13.5, 40.5],
+            ddgi_spacings_y: [0.0; 4],
             ddgi_probes_xz: 12,
             ddgi_probes_y: 8,
             ddgi_fixed_center: Vec3::ZERO,
+            ddgi_coarse_min: Vec3::ZERO,
+            ddgi_coarse_max: Vec3::ZERO,
+            ddgi_coarse_probes: [16, 10, 16],
             procedural_sky: true,
             atmosphere: false,
             dynamic_gi: true,
             ddgi_follow_camera: true,
+            ddgi_coarse_fixed: false,
             baked_lighting: true,
             auto_exposure: false,
         }
