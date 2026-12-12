@@ -361,6 +361,10 @@ impl SceneExtractor {
         Some((world_pos, socket_pose))
     }
 
+    pub(crate) fn needs_glow_warmup(&self) -> bool {
+        self.effects.has_dormant_glows && !self.effects.had_active_glows
+    }
+
     /// Snapshot current `curr_wt` into `prev_wt` across all tracked entities before advancing a fixed sim tick.
     pub fn capture_previous_poses(&mut self) {
         for tracked in self.tracked_instances.values_mut() {

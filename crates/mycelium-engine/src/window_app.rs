@@ -527,7 +527,9 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             self.runtime.sync_dirty_assets_to_bridge(bridge);
         }
         #[cfg(feature = "render-3d")]
-        if bridge.gate_on_compile {
+        // Startup must plan against the real surface before the first render.
+        // BackgroundWarm runs after rendering and cannot prevent a cold stall.
+        if bridge.surface_physical_size().is_some() {
             bridge
                 .precompiler
                 .request(mycelium_render::PrecompileMode::LoadingGate);
@@ -878,25 +880,18 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
 
             const MAX_STARTUP_WAIT_FRAMES: u32 = 180;
-            let chunks_settled = (self.runtime.world_manager.pending_chunk_count() == 0
-                || self.startup_gate_frames >= MAX_STARTUP_WAIT_FRAMES)
-                && bridge.chunks.pending_upload_count() == 0;
-            let glbs_settled = bridge.glb_models.pending_async_count() == 0
-                || self.startup_gate_frames >= MAX_STARTUP_WAIT_FRAMES;
-            if !chunks_settled || !glbs_settled {
-                bridge
-                    .precompiler
-                    .request(mycelium_render::PrecompileMode::LoadingGate);
-            }
-
-            let _ = bridge.render_surface_frame(&self.runtime.world, 1.0);
+            let _ = bridge.render_startup_frame(
+                &self.runtime.world,
+                self.runtime.world_manager.pending_chunk_count() != 0,
+                self.startup_gate_frames >= MAX_STARTUP_WAIT_FRAMES,
+            );
             #[cfg(target_arch = "wasm32")]
             if !self.dom_boot_overlay_hidden {
                 crate::browser::hide_browser_boot_overlay();
                 self.dom_boot_overlay_hidden = true;
             }
             self.startup_gate_frames = self.startup_gate_frames.saturating_add(1);
-            if chunks_settled && glbs_settled && !bridge.precompiler.is_loading_gate_active() {
+            if !bridge.precompiler.is_loading_gate_active() {
                 self.startup_gate_active = false;
                 bridge.extractor.mark_camera_cut();
             }

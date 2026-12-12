@@ -197,8 +197,16 @@ impl RenderBridge {
 
         let target_tex = self.offscreen.as_ref().expect("allocated").texture.clone();
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let agent_frame_id =
-            render_3d_multiview_pass(self, world, alpha, w, h, 1.0, &target_view, true)?;
+        let agent_frame_id = render_3d_multiview_pass(
+            self,
+            world,
+            alpha,
+            w,
+            h,
+            1.0,
+            &target_view,
+            FrameTarget::Offscreen,
+        )?;
 
         let target = self.offscreen.as_ref().expect("allocated");
         map_read_buffer(&self.device.device, &target.readback_buf).await?;
@@ -515,31 +523,14 @@ impl RenderBridge {
 
 /// Shared single-pass `[PrimaryView]` or `[PrimaryView, AgentView]` renderer used by both
 /// `render_surface_frame` and `render_primary_and_agent_offscreen_async` (`REN-11`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_3d_surface_pass(
-    bridge: &mut RenderBridge,
-    world: &World,
-    alpha: f32,
-    width: u32,
-    height: u32,
-    device_scale: f32,
-    frame_view: &wgpu::TextureView,
-) -> Result<(), String> {
-    let _ = render_3d_multiview_pass(
-        bridge,
-        world,
-        alpha,
-        width,
-        height,
-        device_scale,
-        frame_view,
-        false,
-    )?;
-    Ok(())
+pub(crate) enum FrameTarget {
+    Offscreen,
+    Surface,
+    Startup { streaming: bool, timed_out: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_3d_multiview_pass(
+pub(crate) fn render_3d_multiview_pass(
     bridge: &mut RenderBridge,
     world: &World,
     alpha: f32,
@@ -547,28 +538,48 @@ fn render_3d_multiview_pass(
     height: u32,
     device_scale: f32,
     primary_output_view: &wgpu::TextureView,
-    copy_offscreen_primary: bool,
+    target: FrameTarget,
 ) -> Result<Option<u64>, String> {
+    let copy_offscreen_primary = matches!(target, FrameTarget::Offscreen);
     let interactive = !copy_offscreen_primary;
     let primary_input =
         bridge.prepare_3d_frame(world, width, height, device_scale, alpha, interactive)?;
 
     if interactive && bridge.precompiler.is_loading_gate_active() {
-        let ready = bridge.precompiler.step_loading_gate(
-            &mut bridge.renderer_3d,
-            &bridge.device.device,
-            &bridge.device.queue,
-            &mut bridge.scene,
-            &mut bridge.primary_view,
-            &primary_input,
-            &bridge.settings_3d,
-            sgl_3d::ViewOutput::Texture(primary_output_view),
-        );
-        if ready {
+        let ready = bridge.plan_with_glows(|bridge| {
+            bridge.precompiler.step_loading_gate(
+                &mut bridge.renderer_3d,
+                &bridge.device.device,
+                &bridge.device.queue,
+                &mut bridge.scene,
+                &mut bridge.primary_view,
+                &primary_input,
+                &bridge.settings_3d,
+                sgl_3d::ViewOutput::Texture(primary_output_view),
+            )
+        })?;
+        // Extraction can start model loads and drain chunk uploads. Decide
+        // after preparation so a late arrival gets its own planning pass.
+        let waiting = match target {
+            FrameTarget::Startup {
+                streaming,
+                timed_out,
+            } => {
+                bridge.chunks.pending_upload_count() != 0
+                    || (!timed_out && (streaming || bridge.glb_models.pending_async_count() != 0))
+            }
+            _ => false,
+        };
+        if ready && !waiting {
             bridge
                 .decal_atlas
                 .retire_bootstrap_and_stale(&mut bridge.scene);
         } else {
+            if ready {
+                bridge
+                    .precompiler
+                    .request(crate::PrecompileMode::LoadingGate);
+            }
             let mut encoder =
                 bridge
                     .device

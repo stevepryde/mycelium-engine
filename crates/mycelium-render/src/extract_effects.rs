@@ -84,6 +84,7 @@ pub(crate) struct EffectsExtractorState {
     pub last_glow_vertices: Vec<Glow>,
     pub glow_poses: FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
     pub had_active_glows: bool,
+    pub has_dormant_glows: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,6 +658,7 @@ pub(crate) fn sync_glows(
     state: &mut EffectsExtractorState,
 ) -> Result<(), String> {
     state.glow_vertices.clear();
+    state.has_dormant_glows = false;
 
     if let (Some(glow_cid), Some(wt_cid)) = (glow_cid, wt_cid) {
         let cam_right = Vec3::new(
@@ -696,6 +698,7 @@ pub(crate) fn sync_glows(
                 }
                 let glow = Glow3d::read_component_bytes(&cols[0][row * g_sz..(row + 1) * g_sz]);
                 if !glow.visible || glow.color.w <= 0.0 {
+                    state.has_dormant_glows = true;
                     continue;
                 }
                 let wt = WorldTransform3d::read_component_bytes(

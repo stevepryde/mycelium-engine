@@ -24,6 +24,8 @@ use crate::extract::SceneExtractor;
 use crate::glb_loader::GlbModelRegistry;
 use crate::hud_2d::Hud2dCompositor;
 #[cfg(feature = "render-3d")]
+use crate::agent_view::FrameTarget;
+#[cfg(feature = "render-3d")]
 use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 #[cfg(feature = "render-3d")]
 use crate::materials::PbrMaterialRegistry;
@@ -578,6 +580,31 @@ impl RenderBridge {
         }
     }
 
+    /// SGL plans additive pipelines only when the scene has glow vertices.
+    /// Reserve a quad for an inactive effect during planning only. Never
+    /// replace active effects or present the temporary geometry.
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn plan_with_glows<T>(
+        &mut self,
+        plan: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, String> {
+        if !self.extractor.needs_glow_warmup() {
+            return Ok(plan(self));
+        }
+        self.scene
+            .update_effects(
+                &self.device.device,
+                &self.device.queue,
+                &[sgl_3d::effects::Glow::default(); 6],
+            )
+            .map_err(|e| format!("preparing glow pipeline: {e}"))?;
+        let result = plan(self);
+        self.scene
+            .update_effects(&self.device.device, &self.device.queue, &[])
+            .map_err(|e| format!("clearing glow warmup: {e}"))?;
+        Ok(result)
+    }
+
     /// Synchronously extract `world` and precompile all pipelines required by `primary_view` (`REN-8`).
     #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
     pub fn precompile_blocking(
@@ -596,20 +623,22 @@ impl RenderBridge {
         if needs_alloc {
             self.offscreen = Some(OffscreenTarget::new(&self.device, w, h));
         }
-        let target = self.offscreen.as_ref().expect("allocated above");
-        let stats = self.precompiler.compile_blocking(
-            &mut self.renderer_3d,
-            &self.device.device,
-            &self.device.queue,
-            &mut self.scene,
-            &mut [sgl_3d::ViewFrame {
-                view: &mut self.primary_view,
-                input: &input,
-                settings: &self.settings_3d,
-                output: sgl_3d::ViewOutput::Texture(&target.view),
-                timing: None,
-            }],
-        );
+        let stats = self.plan_with_glows(|bridge| {
+            let target = bridge.offscreen.as_ref().expect("allocated above");
+            bridge.precompiler.compile_blocking(
+                &mut bridge.renderer_3d,
+                &bridge.device.device,
+                &bridge.device.queue,
+                &mut bridge.scene,
+                &mut [sgl_3d::ViewFrame {
+                    view: &mut bridge.primary_view,
+                    input: &input,
+                    settings: &bridge.settings_3d,
+                    output: sgl_3d::ViewOutput::Texture(&target.view),
+                    timing: None,
+                }],
+            )
+        })?;
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
         Ok(stats)
     }
@@ -982,6 +1011,40 @@ impl RenderBridge {
 
     /// Render one frame to the configured window surface (`REN-1`, `REN-2`, `REN-11`).
     pub fn render_surface_frame(&mut self, world: &World, alpha: f32) -> Result<(), String> {
+        self.render_surface(
+            world,
+            alpha,
+            #[cfg(feature = "render-3d")]
+            FrameTarget::Surface,
+        )
+    }
+
+    /// Keep presenting the loading overlay until startup streaming and
+    /// compilation have both caught up with the extracted scene.
+    #[cfg(feature = "render-3d")]
+    pub fn render_startup_frame(
+        &mut self,
+        world: &World,
+        streaming: bool,
+        timed_out: bool,
+    ) -> Result<(), String> {
+        self.precompiler.request(PrecompileMode::LoadingGate);
+        self.render_surface(
+            world,
+            1.0,
+            FrameTarget::Startup {
+                streaming,
+                timed_out,
+            },
+        )
+    }
+
+    fn render_surface(
+        &mut self,
+        world: &World,
+        alpha: f32,
+        #[cfg(feature = "render-3d")] target: FrameTarget,
+    ) -> Result<(), String> {
         let Some(ss) = self.surface_state.as_mut() else {
             return Err("render_surface_frame called on a headless RenderBridge".into());
         };
@@ -1014,7 +1077,7 @@ impl RenderBridge {
             .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
 
         #[cfg(feature = "render-3d")]
-        crate::agent_view::render_3d_surface_pass(
+        crate::agent_view::render_3d_multiview_pass(
             self,
             world,
             alpha,
@@ -1022,6 +1085,7 @@ impl RenderBridge {
             height,
             device_scale,
             &frame_view,
+            target,
         )?;
 
         #[cfg(not(feature = "render-3d"))]

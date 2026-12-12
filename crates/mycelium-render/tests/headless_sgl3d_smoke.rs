@@ -1407,7 +1407,15 @@ fn pipeline_precompiler_blocking_compiles_full_scene_cleanly() {
             },
         )
         .unwrap();
-    world.insert_component(glow_e, Glow3d::default()).unwrap();
+    world
+        .insert_component(
+            glow_e,
+            Glow3d {
+                visible: false,
+                ..Glow3d::default()
+            },
+        )
+        .unwrap();
 
     let stats = bridge
         .precompile_blocking(&world, 128, 128)
@@ -1421,6 +1429,21 @@ fn pipeline_precompiler_blocking_compiles_full_scene_cleanly() {
     let status = bridge.render_status();
     assert_eq!(status.pending_pipelines, 0);
     assert!(!status.loading_pipelines);
+
+    // A first flash must not discover a new pipeline on the rendering thread.
+    world
+        .insert_component(
+            glow_e,
+            Glow3d {
+                visible: true,
+                color: glam::Vec4::ONE,
+                ..Glow3d::default()
+            },
+        )
+        .unwrap();
+    let flash = bridge.precompile_blocking(&world, 128, 128).unwrap();
+    assert!(flash.ready && flash.errors.is_empty());
+    assert_eq!(flash.jobs_run, 0, "first glow triggered compilation");
 }
 
 #[cfg(not(feature = "render-3d"))]
