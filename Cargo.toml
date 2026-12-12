@@ -29,7 +29,7 @@ mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-test-alloc = { path = "crates/mycelium-test-alloc" }
 
-# Published SGL 0.17.0 workspace dependencies (D-26, ARCH-11)
+# Published SGL 0.18.0 workspace dependencies (D-26, ARCH-11)
 sgl-core = "0.18.0"
 sgl-physics = "0.18.0"
 sgl-net = "0.18.0"
@@ -126,3 +126,15 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+# Track latest SGL main during active 0.18 co-development (ARCH-11, D-26).
+[patch.crates-io]
+sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
+sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "812ca776e64bc4edcc5875c672fea4c2b307b6ae" }
