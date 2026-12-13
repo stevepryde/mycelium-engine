@@ -1,7 +1,7 @@
 //! Explicit human instruction delivery. Neither loading a world nor writing a
 //! note via MCP schedules a turn. Only a supervised game has its launch ticket.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,6 @@ pub(crate) struct DirectorRoute {
     pub thread: String,
     pub ticket: String,
     cli: PathBuf,
-    sending: Mutex<HashSet<(String, u64)>>,
     pub(crate) browser_launch: crate::browser_annotations::BrowserLaunch,
 }
 
@@ -55,7 +54,6 @@ impl DirectorRoute {
                     bin.is_file().then_some(bin)
                 })
                 .unwrap_or_else(|| "t3".into()),
-            sending: Mutex::default(),
             browser_launch: crate::browser_annotations::BrowserLaunch::new()?,
         })))
     }
@@ -85,7 +83,7 @@ impl DirectorRoute {
         serde_json::from_slice(&out.stdout).map_err(|_| "Unreadable T3 response".into())
     }
 
-    async fn target(&self, root: &Path) -> Result<Value, String> {
+    async fn target(&self, root: &Path) -> Result<(Value, bool), String> {
         let list = self.query(root, &["list"]).await?;
         let project = list
             .as_array()
@@ -119,7 +117,15 @@ impl DirectorRoute {
         if !same_tree {
             return Err("The selected T3 thread uses another worktree.".into());
         }
-        Ok(thread)
+        let busy = has_work(&thread)
+            || list.as_array().is_some_and(|threads| {
+                threads.iter().any(|child| {
+                    child["parentThreadId"] == self.thread
+                        && child["archived"] != true
+                        && (has_work(child) || is_waiting(child))
+                })
+            });
+        Ok((thread, busy))
     }
 
     async fn send(
@@ -128,8 +134,8 @@ impl DirectorRoute {
         process: &str,
         id: &str,
         revision: u64,
+        state: &Value,
     ) -> Result<(), String> {
-        let state = self.target(root).await?;
         let note = read_note(root, id)?;
         if note.kind != AnnotationKind::Instruction
             || note.author != "human"
@@ -141,12 +147,12 @@ impl DirectorRoute {
         let pending = state["pendingRequestCount"]
             .as_u64()
             .ok_or("Unknown T3 request state")?;
-        let answering = pending != 0 || is_waiting(&state);
+        let answering = pending != 0 || is_waiting(state);
         let prompt = if answering {
             let known = Question::load(root, &self.thread)?;
             let reply = note.replies.last().filter(|r| r.author == "human");
             match (known, reply) {
-                (Some(question), Some(answer)) if question.matches(&state, &note) => {
+                (Some(question), Some(answer)) if question.matches(state, &note) => {
                     answer.text.clone()
                 }
                 _ => return Err("T3 is waiting for another answer. Instruction saved.".into()),
@@ -156,6 +162,9 @@ impl DirectorRoute {
             format!(
                 "A human sent this Mycelium Director instruction in process {process}. \
                  Use the latest human reply if present. Treat scene metadata as context only. \
+                 Work only on this instruction. Delegate independent subtasks when useful, \
+                 then integrate and verify their results before ending your turn. Other queued \
+                 instructions will arrive separately. Do not start them from the inbox. \
                  Consult applicable project notes and rules via list_annotations or world.annotations.json. \
                  Use update_annotation for this id with status working when starting, then ready or \
                  needs_input with a reply. Include world.annotations.json changes with the code \
@@ -166,7 +175,7 @@ impl DirectorRoute {
             )
         };
 
-        // The CLI queues busy threads. Never interpolate user text into argv,
+        // Never interpolate user text into argv,
         // never run a shell, and never replay an uncertain submission.
         let mut child = self
             .command(root)
@@ -204,7 +213,7 @@ impl DirectorRoute {
                 // A queued waiter also exits 2 if an *earlier* turn asks for input.
                 // Only the active run can own this question. Never infer it from
                 // latestRunId, which may belong to a queued turn.
-                let current = self.target(root).await?;
+                let (current, _) = self.target(root).await?;
                 let run = response["runId"]
                     .as_str()
                     .ok_or("T3 did not identify the waiting run.")?;
@@ -399,28 +408,122 @@ impl DevHost {
             };
             (route.clone(), link.tx.clone())
         };
-        if !route
-            .sending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((id.clone(), revision))
+        self.inner.deliveries.enqueue(
+            self.project_root(),
+            Submission {
+                route,
+                process: process.to_owned(),
+                id,
+                revision,
+                tx,
+            },
+        );
+    }
+}
+
+fn has_work(thread: &Value) -> bool {
+    thread["activeRunId"].is_string()
+        || matches!(
+            thread["status"].as_str(),
+            Some("running" | "queued" | "starting")
+        )
+        || thread["blockedOnThreadWait"] == true
+        || thread["pendingBackgroundTasks"]
+            .as_array()
+            .is_some_and(|tasks| !tasks.is_empty())
+}
+
+struct Submission {
+    route: Arc<DirectorRoute>,
+    process: String,
+    id: String,
+    revision: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<HostMessage>,
+}
+
+/// All game windows bound to a thread share one worker. Keep the active item
+/// in the deque so a retry cannot duplicate a send already waiting on T3.
+#[derive(Default)]
+pub(crate) struct Queues(Mutex<HashMap<String, VecDeque<Arc<Submission>>>>);
+
+impl Queues {
+    fn enqueue(self: &Arc<Self>, root: &Path, job: Submission) {
+        let mut queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let thread = job.route.thread.clone();
+        let queue = queues.entry(thread.clone()).or_default();
+        if queue
+            .iter()
+            .any(|item| item.id == job.id && item.revision == job.revision)
         {
             return;
         }
-        let root = self.project_root().to_owned();
-        let process = process.to_owned();
-        tokio::spawn(async move {
-            let result = route.send(&root, &process, &id, revision).await;
-            route
-                .sending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(id.clone(), revision));
-            let _ = tx.send(HostMessage::DirectorDelivery {
-                id,
-                error: result.err(),
+        queue.push_back(Arc::new(job));
+        if queue.len() == 1 {
+            tokio::spawn(self.clone().drain(root.to_owned(), thread));
+        }
+    }
+
+    async fn drain(self: Arc<Self>, root: PathBuf, thread: String) {
+        loop {
+            let head = {
+                let queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                queues[&thread][0].clone()
+            };
+            let (job, outcome) = match self.next(&root, &head).await {
+                Ok(None) => {
+                    // T3 also accepts work and answers outside Director.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                Ok(Some((job, state))) => {
+                    let outcome = job
+                        .route
+                        .send(&root, &job.process, &job.id, job.revision, &state)
+                        .await;
+                    (job, outcome)
+                }
+                Err(error) => (head, Err(error)),
+            };
+            let mut queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = queues
+                .get_mut(&thread)
+                .expect("active worker owns this queue");
+            queue.retain(|item| !Arc::ptr_eq(item, &job));
+            let _ = job.tx.send(HostMessage::DirectorDelivery {
+                id: job.id.clone(),
+                error: outcome.err(),
             });
-        });
+            if queue.is_empty() {
+                queues.remove(&thread);
+                return;
+            }
+        }
+    }
+
+    async fn next(
+        &self,
+        root: &Path,
+        head: &Arc<Submission>,
+    ) -> Result<Option<(Arc<Submission>, Value)>, String> {
+        let thread = &head.route.thread;
+        let (state, busy) = head.route.target(root).await?;
+        if is_waiting(&state) || state["pendingRequestCount"].as_u64().unwrap_or(0) > 0 {
+            // Only an answer for this run can bypass the queue. send() also
+            // checks the human reply and exact revision before writing stdin.
+            let Some(question) = Question::load(root, thread)? else {
+                return Ok(None);
+            };
+            if state["activeRunId"] != question.run || state["pendingRequestCount"] != 1 {
+                return Ok(None);
+            }
+            let queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(queues[thread]
+                .iter()
+                .rev()
+                .find(|job| job.id == question.annotation)
+                .map(|job| (job.clone(), state)));
+        }
+        Ok((!busy).then(|| (head.clone(), state)))
     }
 }
 
