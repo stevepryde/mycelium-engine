@@ -701,3 +701,84 @@ fn agent_view_include_hud_toggle_and_director_ui_isolation() {
         "multiview AgentView must NOT include Director UI chrome, got {agent_dir_px:?}"
     );
 }
+
+#[test]
+fn hdr_effect_follows_game_view_and_leaves_clean_capture_alone() {
+    use mycelium_api::HdrEffect3d;
+
+    let Ok(mut bridge) = RenderBridge::new_headless(96, 96, 32.) else {
+        eprintln!("skipping HDR effect test without a GPU adapter");
+        return;
+    };
+    let mut world = spawn_lit_3d_scene();
+    let entity = world.reserve_entity();
+    world.queue_spawn(entity, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    world.flush_commands();
+    let path = "shaders/tint.wgsl";
+    let shader = bridge.assets.register_path(path);
+    bridge
+        .shaders
+        .register_or_reload_hdr_effect(
+            &mut bridge.scene,
+            shader,
+            path,
+            r"
+        struct EffectParams { tint: vec4<f32>, }
+        fn hdr_effect(color: vec3<f32>, ctx: EffectContext, params: EffectParams) -> vec3<f32> {
+            return params.tint.rgb;
+        }
+    ",
+        )
+        .unwrap();
+    let mut effect = HdrEffect3d {
+        shader,
+        params: Vec4::X,
+        enabled: false,
+    };
+    world.insert_component(entity, effect).unwrap();
+    bridge.precompile_blocking(&world, 96, 96).unwrap();
+    let render = |bridge: &mut RenderBridge, world: &World| {
+        let frame = bridge.render_offscreen_rgba8(world, 96, 96, 1.).unwrap();
+        pixel_at(&frame, 96, 48, 48)
+    };
+    let red = |p: [u8; 4]| i32::from(p[0]) - i32::from(p[1]) > 90;
+    assert!(
+        !red(render(&mut bridge, &world)),
+        "planning drew an inactive effect"
+    );
+    effect.enabled = true;
+    world.insert_component(entity, effect).unwrap();
+    assert!(
+        red(render(&mut bridge, &world)),
+        "the primary frame lost its scene effect"
+    );
+
+    let pose = AgentCameraPose {
+        eye: WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(0., 2., 6.)),
+        look_at: WorldPos3d::new(ChunkCoord::ZERO, Vec3::new(0., 0.5, 0.)),
+        ..Default::default()
+    };
+    for include_hud in [true, false] {
+        let output = bridge
+            .observe_view_with_hud(
+                &world,
+                None,
+                &pose,
+                ObservePreset::Single,
+                96,
+                96,
+                &[ObserveChannel::Rgb],
+                &[],
+                include_hud,
+            )
+            .unwrap();
+        let image = image::load_from_memory(&output.channels["rgb"])
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(
+            red(image.get_pixel(48, 48).0),
+            include_hud,
+            "unexpected capture tint"
+        );
+    }
+}

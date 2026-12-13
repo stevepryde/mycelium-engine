@@ -312,6 +312,18 @@ graphics_enum! {
     default = Billboard;
 }
 
+/// Optional local presentation singleton for the resolved 3D view, before the HUD.
+/// Use a WGSL shader whose `EffectParams` contains one `vec4<f32>`. Set the
+/// asset at startup, even if disabled, to warm the pipeline in the loading gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Component)]
+#[component(slug = "hdr_effect3d")]
+#[repr(C)]
+pub struct HdrEffect3d {
+    pub shader: AssetId,
+    pub params: Vec4,
+    pub enabled: bool,
+}
+
 /// Complete `sgl_3d::settings::Settings` runtime quality and feature configuration (`REN-8`).
 ///
 /// Local presentation state (not replicated across multiplayer peers). Tunable live via Director HUD or MCP.

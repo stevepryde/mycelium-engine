@@ -622,7 +622,8 @@ impl RenderBridge {
     ) -> Result<CompileStats, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let input = self.prepare_3d_frame(world, w, h, 1.0, 1.0, false)?;
+        let mut input = self.prepare_3d_frame(world, w, h, 1.0, 1.0, false)?;
+        input.hdr_effect = self.shaders.frame_effect(world, &self.scene, true);
         let needs_alloc = self
             .offscreen
             .as_ref()
@@ -1399,6 +1400,9 @@ impl RenderBridge {
             self.elapsed_seconds,
             self.frame_time_ms,
         )?;
+        if self.director_camera_override.is_none() {
+            input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
+        }
         input.outline = self.prepare_director_outline();
         Ok(input)
     }

@@ -7,6 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
+use mycelium_api::{Component, HdrEffect3d, WorldHost};
+use mycelium_ecs::World;
 use mycelium_schema::AssetId;
 use rustc_hash::FxHashMap;
 use sgl_3d::settings::Settings;
@@ -126,6 +128,33 @@ impl ShaderRegistry {
     #[must_use]
     pub fn hdr_effect_id(&self, asset: AssetId) -> Option<HdrEffectId> {
         self.hdr_effects.get(&asset).copied()
+    }
+
+    /// Resolve the active generation here. World snapshots hold only the asset
+    /// path and values, and can be rendered with an independent SGL scene.
+    pub(crate) fn frame_effect(
+        &self,
+        world: &World,
+        scene: &Scene,
+        planning: bool,
+    ) -> Option<sgl_3d::HdrEffect> {
+        if self.hdr_effects.is_empty() {
+            return None;
+        }
+        let cid = world.component_id_by_slug(HdrEffect3d::SCHEMA.slug)?;
+        let mut selected = None;
+        world.for_each_read_pages(&[cid], &[], &mut |entities, cols| {
+            if selected.is_none() && !entities.is_empty() {
+                selected = Some(HdrEffect3d::read_component_bytes(
+                    &cols[0][..HdrEffect3d::SCHEMA.size],
+                ));
+            }
+        });
+        let effect = selected.filter(|e| e.enabled || planning)?;
+        let id = self.hdr_effect_id(effect.shader)?;
+        scene
+            .hdr_effect(id, bytemuck::bytes_of(&effect.params.to_array()))
+            .ok()
     }
 
     /// Track `material` as using surface shader `asset` so hot-reloads rebind it automatically.

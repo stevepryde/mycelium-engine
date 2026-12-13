@@ -437,7 +437,7 @@ impl RenderBridge {
             .map_or(self.settings_3d.dynamic_gi, |gs| {
                 crate::lighting::graphics_settings_to_sgl(&gs).dynamic_gi
             });
-        let input = self.extractor.extract_for_secondary_camera(
+        let mut input = self.extractor.extract_for_secondary_camera(
             world,
             &mut self.scene,
             &self.device.device,
@@ -455,6 +455,7 @@ impl RenderBridge {
             self.frame_time_ms,
         )?;
         if include_hud {
+            input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
             self.hud_2d.extract_game_hud_for_agent(
                 world,
                 &mut self.assets,
@@ -563,6 +564,8 @@ pub(crate) fn render_3d_multiview_pass(
         bridge.prepare_3d_frame(world, width, height, device_scale, alpha, interactive)?;
 
     if interactive && bridge.precompiler.is_loading_gate_active() {
+        let mut planning = primary_input;
+        planning.hdr_effect = bridge.shaders.frame_effect(world, &bridge.scene, true);
         let ready = bridge.plan_with_glows(|bridge| {
             bridge.precompiler.step_loading_gate(
                 &mut bridge.renderer_3d,
@@ -570,7 +573,7 @@ pub(crate) fn render_3d_multiview_pass(
                 &bridge.device.queue,
                 &mut bridge.scene,
                 &mut bridge.primary_view,
-                &primary_input,
+                &planning,
                 &bridge.settings_3d,
                 sgl_3d::ViewOutput::Texture(primary_output_view),
             )
@@ -665,13 +668,17 @@ pub(crate) fn render_3d_multiview_pass(
             1.0,
             &av.settings,
         );
-        Some(bridge.extractor.build_secondary_frame_input(
+        let mut input = bridge.extractor.build_secondary_frame_input(
             world,
             &bridge.origin,
             cam,
             bridge.elapsed_seconds,
             bridge.frame_time_ms,
-        ))
+        );
+        if av.include_hud {
+            input.hdr_effect = bridge.shaders.frame_effect(world, &bridge.scene, false);
+        }
+        Some(input)
     } else {
         None
     };
