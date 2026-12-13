@@ -37,6 +37,8 @@ pub(crate) struct ProcessRecord {
     pub page_url: Option<String>,
     pub running: bool,
     pub exit_status: Option<String>,
+    pub native_executable: Option<PathBuf>,
+    pub last_recovery: Option<Instant>,
     pub child: Option<ChildHandle>,
     pub link: Option<ControlLink>,
     pub logs: VecDeque<LogLine>,
@@ -64,6 +66,9 @@ pub(crate) struct HostInner {
     pub compiler: Arc<Compiler>,
     pub processes: Mutex<HashMap<String, ProcessRecord>>,
     pub deliveries: Arc<crate::delivery::Queues>,
+    pub web_build: Arc<Mutex<()>>,
+    pub edits: tokio::sync::watch::Sender<()>,
+    pub rebuild_web: tokio::sync::watch::Sender<u64>,
     pub page_dirs: Mutex<HashMap<String, PathBuf>>,
     pub role_counters: Mutex<HashMap<String, u64>>,
     pub latest_focus: Mutex<Option<DirectorFocusState>>,
@@ -96,6 +101,9 @@ impl DevHost {
                 compiler,
                 processes: Mutex::new(HashMap::new()),
                 deliveries: Arc::default(),
+                web_build: Arc::default(),
+                edits: tokio::sync::watch::channel(()).0,
+                rebuild_web: tokio::sync::watch::channel(0).0,
                 page_dirs: Mutex::new(HashMap::new()),
                 role_counters: Mutex::new(HashMap::new()),
                 latest_focus: Mutex::new(None),
@@ -194,6 +202,8 @@ impl DevHost {
                 page_url: None,
                 running: true,
                 exit_status: None,
+                native_executable: None,
+                last_recovery: None,
                 child: None,
                 link: None,
                 logs: VecDeque::new(),
@@ -228,6 +238,7 @@ impl DevHost {
     pub fn sync_from_watcher(&self) {
         let report = self.inner.compiler.sync_changes_detailed();
         self.broadcast_sync_report(&report);
+        self.inner.edits.send_replace(());
     }
 
     pub(crate) fn broadcast_sync_report(&self, report: &SyncReport) {
@@ -256,6 +267,9 @@ impl DevHost {
             if rust.success
                 && let Some(dylib_path) = &rust.dylib_path
             {
+                if procs.values().any(|p| p.browser && p.running) {
+                    self.inner.rebuild_web.send_replace(rust.generation);
+                }
                 let path_str = dylib_path.display().to_string();
                 for rec in procs.values() {
                     if !rec.browser
@@ -306,7 +320,7 @@ impl DevHost {
                     "exit_status": rec.exit_status,
                     "pid": rec.pid,
                     "connected": rec.link.is_some(),
-                    "director_bound": rec.director_route.is_some(),
+                    "director_bound": rec.director_route.as_ref().and_then(|r| r.bound_thread()).is_some(),
                     "data_dir": rec.data_dir.as_ref().map(|p| p.display().to_string()),
                     "url": rec.page_url,
                     "last_tick": rec.last_tick,
@@ -348,7 +362,7 @@ impl DevHost {
 
     pub async fn restart_process(&self, process: Option<&str>) -> Result<Value, String> {
         let id = self.resolve_process_id(process)?;
-        let (role, thread) = {
+        let (role, route) = {
             let procs = self
                 .inner
                 .processes
@@ -356,17 +370,16 @@ impl DevHost {
                 .unwrap_or_else(|e| e.into_inner());
             procs
                 .get(&id)
-                .map(|r| {
-                    (
-                        r.role.clone(),
-                        r.director_route.as_ref().map(|route| route.thread.clone()),
-                    )
-                })
+                .map(|r| (r.role.clone(), r.director_route.clone()))
                 .ok_or_else(|| format!("unknown process `{id}`"))?
         };
         let _ = self.stop_process(Some(&id)).await?;
-        self.start_process_with_thread(&role, Some(&id), thread.as_deref())
+        let fresh = route
+            .map(|r| crate::delivery::DirectorRoute::for_session(r.bound_thread()))
+            .transpose()?;
+        self.start_routed_process(&role, Some(&id), fresh)
             .await
+            .map_err(crate::host_launch::LaunchError::message)
     }
 
     pub fn read_logs(

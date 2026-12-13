@@ -453,3 +453,66 @@ fn timeline_does_not_retarget_an_in_progress_annotation() {
     press_track(&mut dir);
     assert_eq!(dir.rewind.scrubbed_tick, Some(30));
 }
+
+#[test]
+fn agent_activity_can_be_checked_without_replacing_a_draft() {
+    use mycelium_protocol::{AgentConnection, AgentStatus, RewindClipBookmark};
+    let mut assets = Assets::<Texture>::new();
+    let white = white_texture(&mut assets);
+    let mut text = TextRenderer::new(include_bytes!(
+        "../../mycelium-render/assets/IBMPlexSans-Regular.ttf"
+    ))
+    .unwrap();
+    let mut draw_list = DrawList::new();
+    let mut dir = DirectorController::new(&mut assets);
+    dir.toggle_director();
+    let mut world = World::new(1, 60, SimRole::Standalone);
+    let ring = RewindRing::new();
+    let viewport = Vec2::new(640., 360.);
+    dir.editor.select_clip(
+        RewindClipBookmark {
+            name: "@clip_1".into(),
+            start_tick: 0,
+            end_tick: 5,
+        },
+        viewport * 0.5,
+    );
+    dir.editor.insert_text("Look at the landing");
+    dir.agent_status = AgentStatus {
+        connection: AgentConnection::Busy,
+        active: Some("Move the crate".into()),
+        queued: 2,
+    };
+    let mut frame = |dir: &mut DirectorController, pressed| {
+        draw_list.clear();
+        dir.build_hud(
+            &mut text,
+            &mut draw_list,
+            white,
+            &UiInput {
+                mouse_pos: Vec2::new(366., 24.),
+                mouse_pressed: pressed,
+                mouse_down: pressed,
+                mouse_released: !pressed,
+                ..Default::default()
+            },
+            viewport,
+            StatusBarFlags::default(),
+            &mut world,
+            &ring,
+        );
+        let _ = text.end_frame(&mut assets, &mut draw_list);
+    };
+    frame(&mut dir, false);
+    frame(&mut dir, true);
+    frame(&mut dir, false);
+    assert!(dir.editor.inbox_open && !dir.editor.captures_keyboard());
+    // A disconnect must not turn the next click into a submit or lose the draft.
+    dir.agent_status = AgentStatus::default();
+    frame(&mut dir, false);
+    frame(&mut dir, true);
+    frame(&mut dir, false);
+    assert!(dir.editor.captures_keyboard());
+    assert_eq!(dir.editor.draft, "Look at the landing");
+    assert!(dir.editor.command.is_none());
+}

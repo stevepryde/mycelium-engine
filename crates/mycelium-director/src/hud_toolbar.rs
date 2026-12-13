@@ -1,6 +1,7 @@
 //! Compact toolbar and contextual help. Secondary tools share one drawer.
 
 use glam::Vec2;
+use mycelium_protocol::{AgentConnection, AgentStatus};
 use sgl_2d::canvas::draw::Rect;
 use sgl_2d::canvas::text::{HAlign, TextStyle, VAlign};
 use sgl_2d::ui::{UiFrame, UiInput};
@@ -39,6 +40,7 @@ impl Default for Toolbar {
 
 pub(crate) struct ToolbarState<'a> {
     pub status: StatusBarFlags,
+    pub agent: &'a AgentStatus,
     pub flycam: &'a DirectorFlycam,
     pub rewind: &'a RewindScrubber,
     pub paused: bool,
@@ -64,6 +66,15 @@ fn label(frame: &mut UiFrame<'_>, rect: Rect, text: &str, color: [f32; 4]) {
         HAlign::Left,
         VAlign::Center,
     );
+}
+
+pub(crate) fn agent_label(connection: AgentConnection) -> (&'static str, [f32; 4]) {
+    match connection {
+        AgentConnection::Offline => ("Agent offline", [0.69, 0.74, 0.81, 1.]),
+        AgentConnection::Connected => ("Agent online", [0.40, 0.90, 0.66, 1.]),
+        AgentConnection::Busy => ("Agent busy", BLUE),
+        AgentConnection::NeedsInput => ("Needs input", GOLD),
+    }
 }
 
 impl Toolbar {
@@ -150,18 +161,30 @@ impl Toolbar {
 
         let help = Rect::new(bar.max.x - 36.0, 12.0, 30.0, 26.0);
         let tools = Rect::new(help.min.x - 63.0, 12.0, 58.0, 26.0);
-        let width = if compact { 76.0 } else { 132.0 };
+        let short_notes = viewport.x < 640.;
+        let width = if viewport.x < 360. {
+            50.
+        } else if short_notes {
+            76.
+        } else {
+            132.
+        };
         let notes = Rect::new(tools.min.x - width - 5.0, 12.0, width, 26.0);
+        let agent_clicked = self.agent_button(frame, area, notes, bounds, state.agent);
         self.label.clear();
-        let noun = if compact { "Notes" } else { "Annotations" };
-        let _ = write!(self.label, "{noun}  {}", state.editor.annotations.len());
+        let noun = if short_notes { "Notes" } else { "Annotations" };
+        self.label.push_str(noun);
+        if width >= 76. {
+            let _ = write!(self.label, "  {}", state.editor.annotations.len());
+        }
         if frame.toggle_button(
             "dir_notes",
             notes,
             &self.label,
             12.0,
             state.editor.inbox_open,
-        ) {
+        ) || agent_clicked
+        {
             self.menu = Menu::None;
             self.guide = false;
             *state.tuning = false;
@@ -238,6 +261,63 @@ impl Toolbar {
                 );
             }
         }
+    }
+
+    fn agent_button(
+        &mut self,
+        frame: &mut UiFrame<'_>,
+        area: Rect,
+        notes: Rect,
+        bounds: Rect,
+        agent: &AgentStatus,
+    ) -> bool {
+        let available = notes.min.x - area.max.x - 10.;
+        if available < 14. {
+            return false;
+        }
+        let (name, color) = agent_label(agent.connection);
+        self.label.clear();
+        self.label.push_str(name);
+        if agent.queued > 0 {
+            let _ = write!(self.label, "   {} waiting", agent.queued);
+        }
+        let room = available - 24.;
+        if frame.measure_text(&self.label, 12.).x > room {
+            self.label.clear();
+            self.label.push_str(match agent.connection {
+                AgentConnection::Offline => "Offline",
+                AgentConnection::Connected => "Online",
+                AgentConnection::Busy => "Busy",
+                AgentConnection::NeedsInput => "Reply",
+            });
+            if agent.queued > 0 {
+                let _ = write!(self.label, " +{}", agent.queued);
+            }
+        }
+        let text_width = frame.measure_text(&self.label, 12.).x;
+        let width = (text_width + 24.).min(available);
+        let rect = Rect::new(notes.min.x - width - 5., 12., width, 26.);
+        let clicked = frame.button("dir_agent", rect, "", 12.);
+        let x = rect.min.x + (width - 8.).min(14.) * 0.5;
+        frame.rounded_rect(Rect::new(x, 21., 8., 8.), 4., color, 0., color);
+        if text_width <= room {
+            label(
+                frame,
+                Rect::new(x + 13., 12., text_width, 26.),
+                &self.label,
+                TEXT,
+            );
+        }
+        let hint = match agent.connection {
+            AgentConnection::Offline if agent.queued == 0 => {
+                "Agent offline. Requests are saved for retry."
+            }
+            AgentConnection::Offline => "Agent offline. Waiting to reconnect.",
+            AgentConnection::NeedsInput => "Open Annotations to answer the agent.",
+            _ => "View the current instruction and queue.",
+        };
+        frame.tooltip(rect, bounds, hint, 12.);
+        clicked
     }
 
     fn drawer(

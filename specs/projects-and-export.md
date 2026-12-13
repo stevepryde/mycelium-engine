@@ -37,8 +37,11 @@ my-game/
 
 - **PROJ-1 — Version-Pinned Dev Host Delegation.** Running `myce dev` (or bare `myce`) inside a game repository builds and executes `shells/dev` so the MCP server, asset compiler, and `LogicVTable` ABI always match the exact `mycelium-engine` revision pinned in the game's `Cargo.lock`.
 - **PROJ-2 — Non-Interactive Agent & CI Subcommands.** Every workflow operation works both via MCP and via stateless CLI commands:
-  - `myce new <dir> [--engine <path>] [--port <n>] [--2d]`
-  - `myce dev [--headless] [--no-open]` (starts `mycelium-dev` MCP supervisor)
+  - `myce new <dir> [--engine <path>] [--port <n>] [--2d]` uses an explicit checkout, the local checkout the CLI was built from when available, or the Git source. Copy the selected engine’s SGL patches into the new Cargo workspace so the renderer uses the same revision.
+  - `myce dev [--web | --host-only] [--port <n>] [--no-open]` starts or reuses a background host and the requested game. Default to native standalone. Web opens the page unless suppressed or already connected. Host-only (also `--headless`) launches no game.
+  - `myce status` reports the MCP endpoint, game connections, agent availability, current instruction and waiting count. `myce stop` shuts down only this checkout. Both work without invoking Cargo, including during compilation or with broken sources.
+  - Find the nearest ancestor with `engine.ron`. Serialize concurrent starts and keep the authenticated loopback control endpoint and log under the checkout's ignored `.mycelium/`. A stale record after a dead host must permit fresh startup.
+  - Generated agent guides map “Start the game” to a supervised session with a connection check. “Finish the session” includes saving decisions, checking outstanding requests, reviewing, testing and committing session work including annotations, and stopping the session. Shutdown alone never commits or pushes.
   - `myce check` (verifies `game-logic` native + `wasm32`, validates all `.ron` schemas, `.wgsl` loop budgets, and dependency boundaries)
   - `myce test [filter]` (runs Rust unit/probe tests + replays all `tapes/*.tape.ron` digest checks headlessly)
   - `myce audit [--region <slug> | --chunks <min..max>]` (boots headless offscreen renderer, runs `audit_region` QA lints, exits non-zero on failure)

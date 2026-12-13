@@ -385,6 +385,7 @@ impl EngineRuntime {
                 Ok(msg) => msg,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.agent_status = Default::default();
                     self.forks.clear();
                     break;
                 }
@@ -394,6 +395,7 @@ impl EngineRuntime {
                     #[cfg(target_arch = "wasm32")]
                     client.annotation_replies.borrow_mut().push_back(msg);
                 }
+                HostMessage::AgentStatus { status } => self.agent_status = status,
                 HostMessage::DirectorDelivery { id, error } => {
                     if let Some(error) = error {
                         self.delivery_errors.push_back(format!("{id}: {error}"));

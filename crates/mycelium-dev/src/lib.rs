@@ -18,6 +18,8 @@ mod host_launch;
 pub mod mcp;
 pub mod notices;
 pub mod pages;
+mod session;
+pub use session::{run_cli_session, run_dev_session};
 pub mod watch;
 mod watchdog;
 pub mod wgsl_check;
@@ -145,6 +147,11 @@ pub async fn start_dev_host(
         }
     });
     let watchdog_task = host.spawn_watchdog();
+    let monitor = tokio::spawn(host.clone().monitor_agents());
+    let web_rebuild = tokio::spawn(
+        host.clone()
+            .rebuild_pages(host.inner.rebuild_web.subscribe()),
+    );
 
     let watch_host = host.clone();
     let watcher = compiler::spawn_watcher(&root, move || watch_host.sync_from_watcher()).ok();
@@ -169,7 +176,14 @@ pub async fn start_dev_host(
         control_addr,
         web_addr,
         host,
-        tasks: vec![control_task, web_task, watchdog_task, mcp_task],
+        tasks: vec![
+            control_task,
+            web_task,
+            watchdog_task,
+            mcp_task,
+            monitor,
+            web_rebuild,
+        ],
         _watcher: watcher,
     })
 }
@@ -192,8 +206,13 @@ pub async fn serve_project(
 
 /// Synchronous entry point called by `shells/dev` (`PROJ-1`).
 pub fn run_dev_host(project_root: PathBuf, port_override: Option<u16>) -> Result<(), String> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime init: {e}"))?;
-    runtime.block_on(serve_project(project_root, port_override))
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(port) = port_override
+        && !args.iter().any(|arg| arg == "--port")
+    {
+        args.extend(["--port".to_owned(), port.to_string()]);
+    }
+    run_dev_session(project_root, &args)
 }
 
 async fn wait_for_shutdown_signal() -> std::io::Result<()> {

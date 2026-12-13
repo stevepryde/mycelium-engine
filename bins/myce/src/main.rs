@@ -6,13 +6,11 @@ mod scaffold;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-use mycelium_dev::{ExportTarget, export_target, load_engine_config, run_dev_host};
+use mycelium_dev::{ExportTarget, export_target, load_engine_config, run_cli_session};
 use scaffold::{ScaffoldOptions, scaffold_project};
-
-const ENV_IN_DEV_SHELL: &str = "MYCE_IN_DEV_SHELL";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,12 +26,16 @@ fn main() -> ExitCode {
 fn dispatch(args: &[String]) -> Result<(), String> {
     let strs: Vec<&str> = args.iter().map(String::as_str).collect();
     match strs.as_slice() {
-        [] => cmd_dev(&[]),
+        []
+        | [
+            "dev" | "status" | "stop" | "--serve-session" | "--web" | "--host-only" | "--headless"
+            | "--port" | "--no-open",
+            ..,
+        ] => run_cli_session(&find_project_root()?, args),
         ["--help"] | ["-h"] | ["help"] => {
             print_help();
             Ok(())
         }
-        ["dev", rest @ ..] => cmd_dev(rest),
         ["new", rest @ ..] => cmd_new(rest),
         ["check"] => {
             let root = find_project_root()?;
@@ -58,64 +60,6 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             args.join(" ")
         )),
     }
-}
-
-fn cmd_dev(args: &[&str]) -> Result<(), String> {
-    let mut port_override: Option<u16> = None;
-    let mut headless = false;
-    let mut no_open = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            "--port" => {
-                let raw = args
-                    .get(i + 1)
-                    .ok_or_else(|| "`--port` requires a u16 port number".to_string())?;
-                port_override = Some(
-                    raw.parse::<u16>()
-                        .map_err(|_| format!("invalid port `{raw}`"))?,
-                );
-                i += 2;
-            }
-            "--headless" => {
-                headless = true;
-                i += 1;
-            }
-            "--no-open" => {
-                no_open = true;
-                i += 1;
-            }
-            other => return Err(format!("unexpected argument `{other}` for `myce dev`")),
-        }
-    }
-
-    let root = find_project_root()?;
-    let dev_shell_manifest = root.join("shells/dev/Cargo.toml");
-    if dev_shell_manifest.is_file() && std::env::var_os(ENV_IN_DEV_SHELL).is_none() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let mut cmd = Command::new(cargo);
-        cmd.current_dir(&root)
-            .env(ENV_IN_DEV_SHELL, "1")
-            .args(["run", "-p", "dev"]);
-        if headless {
-            cmd.env("MYCELIUM_HEADLESS", "1");
-        }
-        if no_open {
-            cmd.env("MYCELIUM_NO_OPEN", "1");
-        }
-        if let Some(port) = port_override {
-            cmd.args(["--", "--port", &port.to_string()]);
-        }
-        let status = cmd
-            .status()
-            .map_err(|e| format!("failed to launch shells/dev: {e}"))?;
-        if !status.success() {
-            return Err(format!("shells/dev exited with {status}"));
-        }
-        return Ok(());
-    }
-
-    run_dev_host(root, port_override)
 }
 
 fn cmd_new(args: &[&str]) -> Result<(), String> {
@@ -154,9 +98,18 @@ fn cmd_new(args: &[&str]) -> Result<(), String> {
         }
     }
 
+    // A CLI installed from a checkout should use that local engine while
+    // it is available, including revisions not yet published to Git.
+    let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let engine = engine_path.as_deref().or_else(|| {
+        local
+            .join("crates/mycelium-engine/Cargo.toml")
+            .is_file()
+            .then_some(local.as_path())
+    });
     scaffold_project(&ScaffoldOptions {
         dir: &dir,
-        engine_path: engine_path.as_deref(),
+        engine_path: engine,
         port,
         mode_2d,
     })?;
@@ -178,16 +131,10 @@ fn cmd_export(target_raw: &str) -> Result<(), String> {
 
 fn find_project_root() -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
-    let mut cur: &Path = &cwd;
-    loop {
-        if cur.join("engine.ron").is_file() || cur.join("Cargo.toml").is_file() {
-            return Ok(cur.to_path_buf());
-        }
-        match cur.parent() {
-            Some(p) => cur = p,
-            None => return Ok(cwd),
-        }
-    }
+    cwd.ancestors()
+        .find(|dir| dir.join("engine.ron").is_file())
+        .map(std::path::Path::to_owned)
+        .ok_or_else(|| "No engine.ron found. Run myce inside a Mycelium game.".to_owned())
 }
 
 fn print_help() {
@@ -195,7 +142,9 @@ fn print_help() {
         "myce — Mycelium Engine CLI\n\n\
         USAGE:\n  \
         myce new <dir> [--engine <path>] [--port <n>] [--2d]\n  \
-        myce [dev] [--port <n>] [--headless] [--no-open]\n  \
+        myce [dev] [--web | --host-only] [--port <n>] [--no-open]\n  \
+        myce status\n  \
+        myce stop\n  \
         myce check\n  \
         myce test [filter]\n  \
         myce audit [--region <slug>] [--chunks <min..max>]\n  \

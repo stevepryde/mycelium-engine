@@ -239,6 +239,7 @@ async fn sync_initial_dev_content(
                     return Err("myce dev requested shutdown during browser boot".to_string());
                 }
                 other @ (HostMessage::BrowserAnnotations { .. }
+                | HostMessage::AgentStatus { .. }
                 | HostMessage::DirectorDelivery { .. }
                 | HostMessage::FilesChanged { .. }
                 | HostMessage::BuildDiagnostics { .. }

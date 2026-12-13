@@ -192,6 +192,8 @@ pub struct EngineRuntime {
     #[cfg(feature = "dev")]
     pub pending_virtual_assets: Vec<(String, Option<Arc<[u8]>>)>,
     #[cfg(feature = "dev")]
+    pub agent_status: mycelium_protocol::AgentStatus,
+    #[cfg(feature = "dev")]
     pub delivery_errors: std::collections::VecDeque<String>,
     #[cfg(feature = "dev")]
     pub(crate) history: crate::history::DirectorHistory,
@@ -430,6 +432,8 @@ impl EngineRuntime {
             virtual_files: initial_virtual_files,
             #[cfg(feature = "dev")]
             pending_virtual_assets: Vec::new(),
+            #[cfg(feature = "dev")]
+            agent_status: Default::default(),
             #[cfg(feature = "dev")]
             delivery_errors: std::collections::VecDeque::new(),
             #[cfg(feature = "dev")]

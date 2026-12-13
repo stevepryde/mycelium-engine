@@ -881,9 +881,15 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         if let Some(ref client) = self.control {
             match self.runtime.poll_control_with_bridge(client, Some(bridge)) {
                 control::ControlDirective::Continue => {}
-                control::ControlDirective::Restart | control::ControlDirective::Shutdown => {
+                control::ControlDirective::Restart => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.web_annotations.reload_pending = true;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     return false;
                 }
+                control::ControlDirective::Shutdown => return false,
             }
         }
 
@@ -923,11 +929,17 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         }
 
         #[cfg(all(feature = "dev", target_arch = "wasm32"))]
-        self.poll_web_annotations(dt_seconds);
+        {
+            self.poll_web_annotations(dt_seconds);
+            self.reload_when_saved();
+        }
         let director_active = self.is_director_active();
 
         #[cfg(feature = "dev")]
         if director_active && let Some(ref mut dir) = self.director {
+            if dir.agent_status != self.runtime.agent_status {
+                dir.agent_status.clone_from(&self.runtime.agent_status);
+            }
             dir.flycam.look_sensitivity = self.runtime.manifest.input.mouse_sensitivity;
             dir.flycam
                 .step(&self.director_flycam_input, dt_seconds, dir.chunk_size);

@@ -31,6 +31,10 @@ impl BrowserLaunch {
         })
     }
 
+    pub(crate) fn issued(&self) -> bool {
+        self.issued.load(Ordering::Acquire)
+    }
+
     pub(crate) fn issue(&self) -> Option<&str> {
         (!self.issued.swap(true, Ordering::AcqRel)).then_some(&self.proof.0)
     }

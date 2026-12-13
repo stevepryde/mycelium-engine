@@ -9,15 +9,17 @@ use mycelium_protocol::{HostMessage, Severity, WireDiagnostic};
 use serde_json::Value;
 
 use crate::compiler::parse_rustc_json_diagnostics;
-use crate::host::{ChildHandle, DevHost, format_compile_errors};
+use crate::host::{ChildHandle, DevHost, ProcessRecord, format_compile_errors};
 
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
+// A bad startup state or a persistent bug must not open windows in a loop.
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(30);
+
 struct WedgedProcess {
     id: String,
-    role: String,
-    thread: Option<String>,
     pid: Option<u32>,
+    last_pong: Instant,
     child: Option<ChildHandle>,
 }
 
@@ -55,32 +57,30 @@ impl DevHost {
         let mut wedged: Vec<WedgedProcess> = Vec::new();
 
         {
-            let procs = self
+            let mut procs = self
                 .inner
                 .processes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for rec in procs.values() {
+            for rec in procs.values_mut() {
                 if rec.browser || !rec.running {
                     continue;
                 }
-                let Some(link) = &rec.link else {
+                self.poll_native_exit(rec);
+                if !rec.running {
                     continue;
-                };
+                }
                 if let Some(last_pong) = rec.last_pong_at
                     && now.duration_since(last_pong) > threshold
+                    && (rec.link.is_some() || rec.child.is_some())
                 {
                     wedged.push(WedgedProcess {
                         id: rec.id.clone(),
-                        role: rec.role.clone(),
-                        thread: rec
-                            .director_route
-                            .as_ref()
-                            .map(|route| route.thread.clone()),
                         pid: rec.pid,
+                        last_pong,
                         child: rec.child.clone(),
                     });
-                } else {
+                } else if let Some(link) = &rec.link {
                     let _ = link.tx.send(HostMessage::HeartbeatPing { seq });
                 }
             }
@@ -88,54 +88,115 @@ impl DevHost {
 
         for item in wedged {
             let sample_trace = sample_hung_process(item.pid).await;
-            let msg = match &sample_trace {
-                Some(trace) => format!(
-                    "watchdog: process `{}` hung (> {} ms without HeartbeatPong); stack sample:\n{trace}",
-                    item.id,
-                    threshold.as_millis()
-                ),
-                None => format!(
-                    "watchdog: process `{}` hung (> {} ms without HeartbeatPong); terminating and respawning",
-                    item.id,
-                    threshold.as_millis()
-                ),
-            };
-            self.inner
-                .compiler
-                .record_runtime_diagnostic(WireDiagnostic {
-                    severity: Severity::Error,
-                    message: msg.clone(),
-                    file: None,
-                    line: None,
-                    column: None,
-                });
             {
                 let mut procs = self
                     .inner
                     .processes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(rec) = procs.get_mut(&item.id) {
-                    rec.push_log(true, msg);
-                    rec.running = false;
-                    rec.link = None;
-                    rec.child = None;
-                    rec.watchdog_restarts += 1;
+                // Sampling can take seconds. Respect a late heartbeat, a clean
+                // window close, or an explicit stop/restart in the meantime.
+                let Some(rec) = procs.get_mut(&item.id) else {
+                    continue;
+                };
+                if !rec.running || rec.pid != item.pid || rec.last_pong_at != Some(item.last_pong) {
+                    continue;
+                }
+                self.poll_native_exit(rec);
+                if !rec.running || rec.pid != item.pid {
+                    continue;
                 }
             }
-            if let Some(child_arc) = item.child {
-                terminate_child(child_arc).await;
+            if let Some(child) = item.child {
+                terminate_child(child).await;
             }
-            let _ = self
-                .start_process_with_thread(&item.role, Some(&item.id), item.thread.as_deref())
-                .await;
+            let mut procs = self
+                .inner
+                .processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = procs.get_mut(&item.id)
+                && rec.running
+                && rec.pid == item.pid
+            {
+                rec.running = false;
+                rec.link = None;
+                rec.child = None;
+                rec.pid = None;
+                let mut reason = format!(
+                    "hung (> {} ms without HeartbeatPong)",
+                    threshold.as_millis()
+                );
+                if let Some(trace) = sample_trace {
+                    reason.push_str(&format!("; stack sample:\n{trace}"));
+                }
+                self.recover_native(rec, reason);
+            }
         }
+    }
+
+    pub(crate) fn poll_native_exit(&self, rec: &mut ProcessRecord) {
+        // A crashed game usually loses its socket before this tick.
+        // Check the actual child even when the control link is gone.
+        if let Some(status) = rec
+            .child
+            .as_ref()
+            .and_then(|child| child.try_lock().ok()?.try_wait().ok().flatten())
+        {
+            let unexpected = !status.success() && rec.last_pong_at.is_some();
+            rec.running = false;
+            rec.link = None;
+            rec.child = None;
+            rec.pid = None;
+            rec.exit_status = Some(status.to_string());
+            if unexpected {
+                self.recover_native(rec, format!("exited unexpectedly ({status})"));
+            }
+        }
+    }
+
+    fn recover_native(&self, rec: &mut ProcessRecord, reason: String) {
+        let mut msg = format!("watchdog: process `{}` {reason}", rec.id);
+        // A repeatedly hung game can consume the entire cooldown while
+        // unresponsive. Count only time up to its last actual heartbeat.
+        if rec
+            .last_recovery
+            .zip(rec.last_pong_at)
+            .is_some_and(|(last, healthy)| {
+                healthy.saturating_duration_since(last) < RECOVERY_COOLDOWN
+            })
+        {
+            msg.push_str(". Repeated failure. Automatic restart paused.");
+        } else {
+            rec.watchdog_restarts += 1;
+            rec.last_recovery = Some(Instant::now());
+            if rec.native_executable.is_some() {
+                match self.spawn_native_child(rec) {
+                    Ok(_) => msg.push_str(". Restarted the last built game."),
+                    Err(error) => msg.push_str(&format!(". Restart failed: {error}")),
+                }
+            }
+        }
+        rec.push_log(true, msg.clone());
+        self.inner
+            .compiler
+            .record_runtime_diagnostic(WireDiagnostic {
+                severity: Severity::Error,
+                message: msg,
+                file: None,
+                line: None,
+                column: None,
+            });
     }
 }
 
 pub(crate) async fn terminate_child(child_arc: ChildHandle) {
     let mut child = child_arc.lock().await;
-    if child.try_wait().ok().flatten().is_some() {
+    // Give the game time to handle Shutdown and flush its save slot.
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(1), child.wait()).await,
+        Ok(Ok(_))
+    ) {
         return;
     }
     let _ = child.start_kill();
@@ -234,4 +295,70 @@ fn find_bin_artifact(stdout: &str, package: &str) -> Option<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::control::ControlLink;
+    use crate::delivery::DirectorRoute;
+    use mycelium_protocol::EngineConfig;
+    use tokio::sync::mpsc;
+
+    // A disconnected socket is ambiguous. Only the child's exit status
+    // distinguishes an ordinary window close from a crash.
+    #[tokio::test]
+    async fn recover_disconnected_crash_once_and_respect_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = EngineConfig::default();
+        config.roles.get_mut("standalone").unwrap().args = vec![
+            "-c".into(),
+            "test -n \"$MYCELIUM_DIRECTOR_TICKET\" || exit 42; test -e close && exit 0; exit 1"
+                .into(),
+        ];
+        let host = DevHost::new(dir.path().into(), config, String::new(), String::new());
+        host.register_external_process("play", "standalone", false);
+        let start = || {
+            let mut processes = host.inner.processes.lock().unwrap();
+            let game = processes.get_mut("play").unwrap();
+            game.native_executable = Some("/bin/sh".into());
+            game.data_dir = Some(dir.path().into());
+            game.director_route = DirectorRoute::for_launch(Some("active")).unwrap();
+            game.last_recovery = None;
+            host.spawn_native_child(game).unwrap()
+        };
+
+        let mut child = start();
+        for conn_id in 1..=3 {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let pid = child.lock().await.id();
+            host.attach_connection(
+                "play",
+                "standalone",
+                pid,
+                ControlLink {
+                    conn_id,
+                    tx,
+                    pending: Default::default(),
+                },
+                None,
+            )
+            .unwrap();
+            assert!(matches!(rx.recv().await, Some(HostMessage::Welcome)));
+            host.detach_connection("play", conn_id, None);
+            let exit = child.lock().await.wait().await.unwrap();
+            assert_eq!(exit.code(), Some(if conn_id == 3 { 0 } else { 1 }));
+            host.watchdog_step(Duration::from_secs(60)).await;
+            let restarted = host.inner.processes.lock().unwrap()["play"].child.clone();
+            match conn_id {
+                1 => child = restarted.expect("the host should recover the first crash"),
+                2 => {
+                    assert!(restarted.is_none(), "a crash loop must stop");
+                    std::fs::write(dir.path().join("close"), "").unwrap();
+                    child = start();
+                }
+                _ => assert!(restarted.is_none(), "a clean close must stay closed"),
+            }
+        }
+    }
 }

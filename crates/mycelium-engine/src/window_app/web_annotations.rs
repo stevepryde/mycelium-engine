@@ -12,6 +12,7 @@ use super::ClientWindowApp;
 #[derive(Default)]
 pub(super) struct WebAnnotations {
     pub(super) clipboard: super::clipboard::browser::Clipboard,
+    pub(super) reload_pending: bool,
     next_refresh: f32,
     pending: Option<Draft>,
 }
@@ -38,6 +39,18 @@ impl From<&AnnotationEditor> for Draft {
 }
 
 impl ClientWindowApp {
+    pub(super) fn reload_when_saved(&mut self) {
+        if self.web_annotations.reload_pending
+            && self.web_annotations.pending.is_none()
+            && !self.director.as_ref().is_some_and(|d| d.editor.has_draft())
+        {
+            self.web_annotations.reload_pending = false;
+            if let Some(window) = web_sys::window() {
+                let _ = window.location().reload();
+            }
+        }
+    }
+
     pub(super) fn poll_web_annotations(&mut self, dt_seconds: f32) {
         let Some(dir) = &mut self.director else {
             return;

@@ -40,7 +40,7 @@ where
         }
     })?;
 
-    for sub in ["crates", "world", "shaders", "assets"] {
+    for sub in ["crates", "shells", "world", "shaders", "assets"] {
         let path = project_root.join(sub);
         if path.is_dir() {
             let _ = watcher.watch(&path, RecursiveMode::Recursive);

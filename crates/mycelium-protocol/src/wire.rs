@@ -5,7 +5,7 @@ use mycelium_schema::ChunkCoord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
@@ -45,11 +45,32 @@ impl Hello {
     }
 }
 
+/// The agent bound to this game's Director inbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentConnection {
+    #[default]
+    Offline,
+    Connected,
+    Busy,
+    NeedsInput,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub connection: AgentConnection,
+    pub active: Option<String>,
+    pub queued: usize,
+}
+
 /// Message from `mycelium-dev` to a supervised game process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
     Welcome,
+    AgentStatus {
+        status: AgentStatus,
+    },
     BrowserAnnotations {
         submitted: bool,
         result: Result<Vec<DirectorAnnotation>, String>,

@@ -19,6 +19,31 @@ use crate::watchdog::build_native_shell;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(crate) enum LaunchError {
+    Build(String),
+    Other(String),
+}
+
+impl From<String> for LaunchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for LaunchError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl LaunchError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Build(message) | Self::Other(message) => message,
+        }
+    }
+}
+
 impl DevHost {
     pub async fn start_process(&self, role: &str, name: Option<&str>) -> Result<Value, String> {
         self.start_process_with_thread(role, name, None).await
@@ -30,6 +55,18 @@ impl DevHost {
         name: Option<&str>,
         director_thread: Option<&str>,
     ) -> Result<Value, String> {
+        let route = crate::delivery::DirectorRoute::for_launch(director_thread)?;
+        self.start_routed_process(role, name, route)
+            .await
+            .map_err(LaunchError::message)
+    }
+
+    pub(crate) async fn start_routed_process(
+        &self,
+        role: &str,
+        name: Option<&str>,
+        route: Option<Arc<crate::delivery::DirectorRoute>>,
+    ) -> Result<Value, LaunchError> {
         let role_cfg = self.inner.config.roles.get(role).cloned().ok_or_else(|| {
             let known: Vec<&str> = self.inner.config.roles.keys().map(String::as_str).collect();
             format!("unknown role `{role}`; defined roles: {}", known.join(", "))
@@ -52,11 +89,10 @@ impl DevHost {
             if let Some(existing) = procs.get(&id)
                 && existing.running
             {
-                return Err(format!("process `{id}` is already running"));
+                return Err(format!("process `{id}` is already running").into());
             }
         }
 
-        let route = crate::delivery::DirectorRoute::for_launch(director_thread)?;
         if role_cfg.browser {
             self.start_browser_process(&id, role, &role_cfg, route)
                 .await
@@ -71,16 +107,19 @@ impl DevHost {
         role: &str,
         role_cfg: &RoleConfig,
         route: Option<Arc<crate::delivery::DirectorRoute>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, LaunchError> {
         let root = self.inner.project_root.clone();
         let role_owned = role.to_string();
         let cfg_clone = role_cfg.clone();
         let title = self.inner.config.title.clone();
+        let web_build = self.inner.web_build.clone();
         let page_dir = tokio::task::spawn_blocking(move || {
+            let _guard = web_build.lock().unwrap_or_else(|e| e.into_inner());
             build_browser_page(&root, &role_owned, &cfg_clone, &title)
         })
         .await
-        .map_err(|e| format!("browser build task failed: {e}"))??;
+        .map_err(|e| format!("browser build task failed: {e}"))?
+        .map_err(LaunchError::Build)?;
 
         self.inner
             .page_dirs
@@ -120,10 +159,15 @@ impl DevHost {
                     last_pong_at: None,
                     last_tick: 0,
                     watchdog_restarts: 0,
+                    native_executable: None,
+                    last_recovery: None,
                 });
+            entry.native_executable = None;
+            entry.last_recovery = None;
             entry.role = role.to_string();
             entry.browser = true;
             entry.link = None;
+            entry.last_pong_at = None;
             entry.director_route = route.clone();
             entry.page_url = Some(url.clone());
             entry.running = true;
@@ -135,7 +179,7 @@ impl DevHost {
             "role": role,
             "browser": true,
             "url": url,
-            "director_bound": route.is_some(),
+            "director_bound": route.as_ref().and_then(|r| r.bound_thread()).is_some(),
             "page_dir": page_dir.display().to_string(),
         }))
     }
@@ -146,12 +190,13 @@ impl DevHost {
         role: &str,
         role_cfg: &RoleConfig,
         route: Option<Arc<crate::delivery::DirectorRoute>>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, LaunchError> {
         let root = self.inner.project_root.clone();
         let package = role_cfg.package.clone();
         let exe_path = tokio::task::spawn_blocking(move || build_native_shell(&root, &package))
             .await
-            .map_err(|e| format!("build task failed: {e}"))??;
+            .map_err(|e| format!("build task failed: {e}"))?
+            .map_err(LaunchError::Build)?;
 
         if self
             .inner
@@ -165,7 +210,7 @@ impl DevHost {
                 .await
                 .map_err(|e| format!("dev-hot build task failed: {e}"))?;
             if !res.success {
-                return Err(format_compile_errors(&res.diagnostics));
+                return Err(LaunchError::Build(format_compile_errors(&res.diagnostics)));
             }
         }
 
@@ -173,29 +218,8 @@ impl DevHost {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("creating {}: {e}", data_dir.display()))?;
 
-        let mut cmd = Command::new(&exe_path);
-        cmd.current_dir(&self.inner.project_root)
-            .args(&role_cfg.args)
-            .env(ENV_CONTROL_URL, &self.inner.control_url)
-            .env(ENV_PROCESS_ID, id)
-            .env(ENV_DATA_DIR, &data_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if let Some(route) = &route {
-            cmd.env("MYCELIUM_DIRECTOR_TICKET", &route.ticket);
-        } else {
-            cmd.env_remove("MYCELIUM_DIRECTOR_TICKET");
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawning {}: {e}", exe_path.display()))?;
-        let pid = child.id();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let child_arc = Arc::new(tokio::sync::Mutex::new(child));
-
+        // Register the child under the same lock as spawn. Even a very fast
+        // Hello must see the new PID, rather than the previous launch.
         {
             let mut procs = self
                 .inner
@@ -208,12 +232,12 @@ impl DevHost {
                     id: id.to_string(),
                     role: role.to_string(),
                     browser: false,
-                    pid,
-                    data_dir: Some(data_dir.clone()),
+                    pid: None,
+                    data_dir: None,
                     page_url: None,
-                    running: true,
+                    running: false,
                     exit_status: None,
-                    child: Some(child_arc.clone()),
+                    child: None,
                     link: None,
                     logs: VecDeque::new(),
                     director_focus: None,
@@ -221,66 +245,44 @@ impl DevHost {
                     last_pong_at: None,
                     last_tick: 0,
                     watchdog_restarts: 0,
+                    native_executable: None,
+                    last_recovery: None,
                 });
+            if rec.running {
+                return Err(format!("process `{id}` is already running").into());
+            }
             rec.role = role.to_string();
             rec.browser = false;
             rec.director_route = route.clone();
-            rec.pid = pid;
             rec.data_dir = Some(data_dir.clone());
-            rec.running = true;
-            rec.exit_status = None;
-            rec.child = Some(child_arc.clone());
-            rec.link = None;
-            rec.last_pong_at = None;
-        }
-
-        if let Some(out) = stdout {
-            self.spawn_log_reader(id.to_string(), false, out);
-        }
-        if let Some(err) = stderr {
-            self.spawn_log_reader(id.to_string(), true, err);
+            rec.page_url = None;
+            rec.native_executable = Some(exe_path);
+            rec.last_recovery = None;
+            self.spawn_native_child(rec)?;
         }
 
         let deadline = Instant::now() + CONNECT_TIMEOUT;
-        while Instant::now() < deadline {
+        let (connected, pid) = loop {
             {
-                let mut child_guard = child_arc.lock().await;
-                if let Ok(Some(status)) = child_guard.try_wait() {
-                    let mut procs = self
-                        .inner
-                        .processes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(rec) = procs.get_mut(id) {
-                        rec.running = false;
-                        rec.exit_status = Some(status.to_string());
-                        rec.child = None;
-                    }
-                    return Err(format!(
-                        "process `{id}` exited early ({status}) before connecting to control channel"
-                    ));
-                }
-            }
-            {
-                let procs = self
+                let mut procs = self
                     .inner
                     .processes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if procs.get(id).is_some_and(|r| r.link.is_some()) {
-                    break;
+                let rec = procs.get_mut(id).ok_or("process removed during launch")?;
+                self.poll_native_exit(rec);
+                if !rec.running {
+                    return Err(format!(
+                        "process `{id}` exited before connecting to control channel ({})",
+                        rec.exit_status.as_deref().unwrap_or("stopped")
+                    )
+                    .into());
+                }
+                if rec.link.is_some() || Instant::now() >= deadline {
+                    break (rec.link.is_some(), rec.pid);
                 }
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        let connected = {
-            let procs = self
-                .inner
-                .processes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            procs.get(id).is_some_and(|r| r.link.is_some())
         };
 
         Ok(json!({
@@ -289,9 +291,66 @@ impl DevHost {
             "browser": false,
             "pid": pid,
             "connected": connected,
-            "director_bound": route.is_some(),
+            "director_bound": route.as_ref().and_then(|r| r.bound_thread()).is_some(),
             "data_dir": data_dir.display().to_string(),
         }))
+    }
+
+    /// Cold launch and watchdog recovery both start the last built binary.
+    /// The running host supplies its last good logic on the new connection,
+    /// even if the source on disk no longer compiles.
+    pub(crate) fn spawn_native_child(
+        &self,
+        rec: &mut ProcessRecord,
+    ) -> Result<crate::host::ChildHandle, String> {
+        let id = &rec.id;
+        let exe_path = rec
+            .native_executable
+            .as_ref()
+            .ok_or("missing native executable")?;
+        let data_dir = rec
+            .data_dir
+            .as_ref()
+            .ok_or("missing native data directory")?;
+        let mut cmd = Command::new(exe_path);
+        cmd.current_dir(&self.inner.project_root)
+            .args(&self.config().roles[&rec.role].args)
+            .env(ENV_CONTROL_URL, &self.inner.control_url)
+            .env(ENV_PROCESS_ID, id)
+            .env(ENV_DATA_DIR, data_dir)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(route) = &rec.director_route {
+            cmd.env("MYCELIUM_DIRECTOR_TICKET", &route.ticket);
+        } else {
+            cmd.env_remove("MYCELIUM_DIRECTOR_TICKET");
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("spawning {}: {e}", exe_path.display()))?;
+        let pid = child.id();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let child = Arc::new(tokio::sync::Mutex::new(child));
+        rec.pid = pid;
+        rec.running = true;
+        rec.exit_status = None;
+        rec.child = Some(child.clone());
+        rec.link = None;
+        // Include startup in hang detection, even before the first Hello.
+        rec.last_pong_at = Some(Instant::now());
+        rec.last_tick = 0;
+        rec.director_focus = None;
+        if let Some(out) = stdout {
+            self.spawn_log_reader(id.to_string(), false, out);
+        }
+        if let Some(err) = stderr {
+            self.spawn_log_reader(id.to_string(), true, err);
+        }
+        Ok(child)
     }
 
     fn spawn_log_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(

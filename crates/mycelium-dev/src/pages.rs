@@ -119,3 +119,71 @@ async fn serve(host: &DevHost, role: &str, file: &str) -> Response {
         Err(_) => not_found(),
     }
 }
+
+impl DevHost {
+    /// Wasm cannot swap the native dylib. Keep the last working page on a
+    /// build error and reload only once the replacement is ready to serve.
+    pub(crate) async fn rebuild_pages(self, mut updates: tokio::sync::watch::Receiver<u64>) {
+        use mycelium_protocol::HostMessage;
+        while updates.changed().await.is_ok() {
+            let roles: std::collections::BTreeSet<_> = self
+                .inner
+                .processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|p| p.running && p.browser)
+                .map(|p| p.role.clone())
+                .collect();
+            for role in roles {
+                let Some(config) = self.config().roles.get(&role).cloned() else {
+                    continue;
+                };
+                let name = role.clone();
+                let host = self.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let _guard = host
+                        .inner
+                        .web_build
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    crate::export::build_browser_page(
+                        host.project_root(),
+                        &name,
+                        &config,
+                        &host.config().title,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|x| x);
+                if updates.has_changed().unwrap_or(true)
+                    || self.inner.compiler.active_build_failure().is_some()
+                {
+                    break;
+                }
+                let mut games = self
+                    .inner
+                    .processes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for game in games
+                    .values_mut()
+                    .filter(|p| p.running && p.browser && p.role == role)
+                {
+                    if let Err(error) = &result {
+                        game.push_log(true, format!("Browser build failed: {error}"));
+                    }
+                    if let Some(link) = &game.link {
+                        let _ = link.tx.send(HostMessage::BuildDiagnostics {
+                            error_count: usize::from(result.is_err()),
+                        });
+                        if result.is_ok() {
+                            let _ = link.tx.send(HostMessage::Restart);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

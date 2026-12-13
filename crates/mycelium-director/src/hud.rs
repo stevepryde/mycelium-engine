@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use glam::Vec2;
 use mycelium_ecs::{RewindRing, World};
-use mycelium_protocol::DirectorFocusState;
+use mycelium_protocol::{AgentStatus, DirectorFocusState};
 use sgl_2d::assets::{Assets, Handle, Texture};
 use sgl_2d::canvas::draw::{DrawList, Rect};
 use sgl_2d::canvas::text::{HAlign, TextRenderer, TextStyle, VAlign};
@@ -48,6 +48,7 @@ pub struct DirectorController {
     pub flycam: DirectorFlycam,
     pub deixis: DeixisState,
     pub editor: AnnotationEditor,
+    pub agent_status: AgentStatus,
     pub rewind: RewindScrubber,
     pub tuner: TunerDrawer,
     pub show_agent_pip: bool,
@@ -79,6 +80,7 @@ impl DirectorController {
             flycam: DirectorFlycam::default(),
             deixis: DeixisState::default(),
             editor: AnnotationEditor::default(),
+            agent_status: AgentStatus::default(),
             rewind: RewindScrubber::default(),
             tuner: TunerDrawer::default(),
             show_agent_pip: false,
@@ -319,6 +321,7 @@ impl DirectorController {
             &mut self.controls,
             ToolbarState {
                 status,
+                agent: &self.agent_status,
                 flycam: &self.flycam,
                 rewind: &self.rewind,
                 paused: self.paused,
@@ -378,7 +381,8 @@ impl DirectorController {
                     &mut self.controls,
                 );
             }
-            self.editor.draw(&mut frame, ui_input, viewport, bottom);
+            self.editor
+                .draw(&mut frame, ui_input, viewport, bottom, &self.agent_status);
         }
         frame.end();
         let hover_cursor = (self.deixis.hovered.is_some()

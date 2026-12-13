@@ -3,6 +3,7 @@
 use super::text::{LINE, wrap};
 use super::{AnnotationEditor, EditorCommand, Mode};
 use glam::Vec2;
+use mycelium_protocol::AgentStatus;
 use mycelium_protocol::wire::{AnnotationKind, AnnotationStatus, DirectorAnnotation};
 use sgl_2d::canvas::draw::{Rect, SpriteInstance};
 use sgl_2d::canvas::text::{HAlign, TextStyle, VAlign};
@@ -78,6 +79,7 @@ impl AnnotationEditor {
         input: &UiInput,
         viewport: Vec2,
         bottom_y: f32,
+        agent: &AgentStatus,
     ) {
         if !self.visible() {
             return;
@@ -142,7 +144,13 @@ impl AnnotationEditor {
             self.draw_comparison(frame, &panel);
         } else if self.inbox_open {
             label(frame, title, "Annotations", 14., TEXT);
-            self.draw_list(frame, &panel);
+            let (name, color) = crate::hud_toolbar::agent_label(agent.connection);
+            self.label.clear();
+            let _ = write!(self.label, "{name}   {} waiting", agent.queued);
+            let mut connection = title;
+            connection.min.x += 104.;
+            label(frame, connection, &self.label, 12., color);
+            self.draw_list(frame, &panel, agent.active.as_deref());
         } else if self.mode == Mode::Detail {
             self.draw_detail(frame, &panel, title);
         } else if self.mode == Mode::Closed {
@@ -195,10 +203,10 @@ impl AnnotationEditor {
         }
     }
 
-    fn draw_list(&mut self, frame: &mut UiFrame<'_>, panel: &Panel) {
+    fn draw_list(&mut self, frame: &mut UiFrame<'_>, panel: &Panel, active: Option<&str>) {
         let b = panel.body;
         let area = panel.row(b.min.y + 32., b.size().y - 32.);
-        if self.annotations.is_empty() {
+        if self.annotations.is_empty() && active.is_none() {
             label(
                 frame,
                 panel.row(area.min.y, 24.),
@@ -210,14 +218,34 @@ impl AnnotationEditor {
         }
         let mut selected = None;
         let row_h = 52.;
+        let summary = if let Some(text) = active {
+            wrap(frame, text, area.size().x - 16., &mut self.detail_lines);
+            (self.detail_lines.len() + 1) as f32 * LINE + 8.
+        } else {
+            0.
+        };
         frame.scroll_area_begin(
             "annotation_list",
             area,
-            self.annotations.len() as f32 * row_h,
+            self.annotations.len() as f32 * row_h + summary,
             &mut self.list_offset,
         );
+        let top = area.min.y - self.list_offset;
+        if let Some(text) = active {
+            label(
+                frame,
+                panel.row(top, LINE),
+                "Current instruction",
+                12.,
+                ACCENT,
+            );
+            for (i, line) in self.detail_lines.iter().enumerate() {
+                let y = top + (i + 1) as f32 * LINE;
+                label(frame, panel.row(y, LINE), &text[line.clone()], 13., TEXT);
+            }
+        }
         for (i, note) in self.annotations.iter().rev().enumerate() {
-            let y = area.min.y + i as f32 * row_h - self.list_offset;
+            let y = top + summary + i as f32 * row_h;
             if y + row_h < area.min.y {
                 continue;
             }

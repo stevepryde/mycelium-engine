@@ -13,6 +13,9 @@ AI Agent(s) ──HTTP MCP──► mycelium-dev ◄──Loopback WS── stan
 ```
 
 - **DEV-1 — Immortal MCP Endpoint (`D-9`).** `myce dev` starts `mycelium-dev`, serving streamable HTTP MCP on `127.0.0.1:<mcp_port>/mcp` (from `engine.ron`, no auth, loopback-only). Multiple concurrent AI agent threads/subagents may attach simultaneously and observe/steer the same supervised processes.
+  - Reuse the checkout's supervised game on subsequent starts. Attach the invoking T3 thread while preserving game credentials. A running or waiting thread with active work or queued requests cannot be displaced. Thread and worktree identity are checked before delivery.
+  - Director and the CLI show offline, connected, busy or needs input, the active instruction and the waiting count. An unavailable agent holds authorized unsent work in order until it returns. Never replay uncertain sends automatically or infer consent from saved annotations.
+  - Keep the last working logic during failed builds. Apply successful edits to native games by hot swap and to web games by rebuilding and reloading after pending edits are saved. Recover a crashed or hung native process with its existing route and data directory. Suppress repeated failures within 30 seconds and respect deliberate stops and clean closes.
 - **DEV-2 — Outbound Control Channel.** Supervised native processes (given `MYCELIUM_CONTROL_URL` and `MYCELIUM_PROCESS_ID`) and browser tabs (`?control=ws://...&process=<id>`, strictly `Origin`-checked against the dev host's loopback web listener) connect *out* to `mycelium-dev` and exchange `Hello` / `Welcome` verifying exact `PROTOCOL_VERSION` and `ENGINE_VERSION`.
 - **DEV-3 — Edit-Before-Tool Ordering.** Every MCP tool call immediately flushes file-watcher diffs before dispatching:
   - If only `.ron`, `.wgsl`, or ready assets changed: `FilesChanged` precedes the tool request on the same ordered WebSocket so the tool call always observes the saved edit.

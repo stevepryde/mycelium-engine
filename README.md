@@ -10,6 +10,17 @@ An AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (
 - **Director Mode** pauses local play with `Tab`. Click an object to send a request or save a note or rule. Inspect the last minute of play without changing the live world. Humans and agents share `world.annotations.json` and commit it with the game. Press `F1` for controls.
 - **Multimodal Agent Superpowers:** An immortal out-of-process MCP supervisor (`mycelium-dev`) gives agents an independent offscreen `AgentView` camera (rendered in the same `sgl_3d::Renderer::render` pass without hijacking the human's view), stall-free triple-buffered GPU captures (RGB, Annotated `@id` Overlay, Depth, Normal, `SourceId` picking), `audit_region` spatial/NavMesh/lighting/GPU QA lints, `<1 ms` CoW headless `fork_world` simulations running at `100×–1,000×` real-time, closed-loop NavMesh tactical bots, deterministic `.tape.ron` regression replays, and fixed-`dt` MP4 + offline spatial PCM audio capture.
 
+## Start a game session
+
+Install the CLI from this checkout with `cargo install --path bins/myce --locked`. Create a game with `myce new <folder>`. A locally installed CLI uses its engine checkout when available. Use `--engine <path>` to select another checkout. From a game folder, run `myce dev` or just `myce`. The game's own dev shell starts a background host, opens the native window and watches for edits. In a T3 game thread, ask **Start the game** to connect Director to that thread. Use **Finish the session** to have the agent review, test and commit the work with the world's notes and rules, then shut down.
+
+- `myce dev --web` builds and opens the browser game. Add `--no-open` to print the URL without opening it.
+- `myce dev --host-only` starts just the MCP host. Use `--port <n>` on startup to override the game's port.
+- `myce status` shows the current checkout's processes, agent, instruction and queue.
+- `myce stop` shuts down this checkout's session. It leaves source files and Git alone.
+
+Running the same command again reuses the host and connected game. Outside T3 you can still save notes, rules and instructions. Start from the game thread to attach it, then explicitly retry any offline instructions.
+
 ## Start Here
 
 - **Implementing or modifying the engine:** Read [AGENTS.md](AGENTS.md) and the [Specification Index & 4-Phase Roadmap](specs/README.md).

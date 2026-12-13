@@ -1,10 +1,9 @@
 //! Explicit human instruction delivery. Neither loading a world nor writing a
 //! note via MCP schedules a turn. Only a supervised game has its launch ticket.
 
-use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mycelium_protocol::{
@@ -17,11 +16,14 @@ use tokio::process::Command;
 
 use crate::host::DevHost;
 
+mod queue;
+pub(crate) use queue::Queues;
+
 pub(crate) struct DirectorRoute {
     pub thread: String,
     pub ticket: String,
     cli: PathBuf,
-    pub(crate) browser_launch: crate::browser_annotations::BrowserLaunch,
+    pub(crate) browser_launch: Arc<crate::browser_annotations::BrowserLaunch>,
 }
 
 impl DirectorRoute {
@@ -32,6 +34,49 @@ impl DirectorRoute {
         else {
             return Ok(None);
         };
+        Self::for_session(Some(&thread)).map(Some)
+    }
+
+    // Issue credentials even for an offline session. A later T3 invocation
+    // can attach to that same game without replacing the window or its state.
+    pub(crate) fn for_session(thread: Option<&str>) -> Result<Arc<Self>, String> {
+        if let Some(thread) = thread {
+            Self::validate_thread(thread)?;
+        }
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| format!("Director launch ticket unavailable: {e}"))?;
+        Ok(Arc::new(Self {
+            thread: thread.unwrap_or_default().to_owned(),
+            ticket: format!("{:032x}", u128::from_le_bytes(nonce)),
+            cli: std::env::var_os("T3CODE_CLI_PATH")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let bin = PathBuf::from(std::env::var_os("HOME")?).join(".t3/bin/t3");
+                    bin.is_file().then_some(bin)
+                })
+                .unwrap_or_else(|| "t3".into()),
+            browser_launch: Arc::new(crate::browser_annotations::BrowserLaunch::new()?),
+        }))
+    }
+
+    pub(crate) fn bound_thread(&self) -> Option<&str> {
+        (!self.thread.is_empty()).then_some(&self.thread)
+    }
+
+    /// Reuse only the existing game's credentials. Rebinding must not mint a
+    /// second launch document or strand a native client with an obsolete ticket.
+    pub(crate) fn rebind(thread: &str, previous: &Arc<Self>) -> Result<Arc<Self>, String> {
+        Self::validate_thread(thread)?;
+        Ok(Arc::new(Self {
+            thread: thread.to_owned(),
+            cli: previous.cli.clone(),
+            ticket: previous.ticket.clone(),
+            browser_launch: previous.browser_launch.clone(),
+        }))
+    }
+
+    fn validate_thread(thread: &str) -> Result<(), String> {
         if thread.is_empty()
             || thread.starts_with('-')
             || thread.len() > 256
@@ -41,21 +86,7 @@ impl DirectorRoute {
         {
             return Err("Invalid T3 thread id".into());
         }
-        let mut nonce = [0_u8; 16];
-        getrandom::fill(&mut nonce)
-            .map_err(|e| format!("Director launch ticket unavailable: {e}"))?;
-        Ok(Some(Arc::new(Self {
-            thread,
-            ticket: format!("{:032x}", u128::from_le_bytes(nonce)),
-            cli: std::env::var_os("T3CODE_CLI_PATH")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    let bin = PathBuf::from(std::env::var_os("HOME")?).join(".t3/bin/t3");
-                    bin.is_file().then_some(bin)
-                })
-                .unwrap_or_else(|| "t3".into()),
-            browser_launch: crate::browser_annotations::BrowserLaunch::new()?,
-        })))
+        Ok(())
     }
 
     fn command(&self, root: &Path) -> Command {
@@ -69,30 +100,37 @@ impl DirectorRoute {
         command
     }
 
-    async fn query(&self, root: &Path, args: &[&str]) -> Result<Value, String> {
+    // Read-only probes can safely be retried across a T3 restart. A verified
+    // mismatch is terminal, and a failed send must never take this retry path.
+    async fn query(&self, root: &Path, args: &[&str]) -> Option<Value> {
         let out = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(4),
             self.command(root).args(args).arg("--json").output(),
         )
         .await
-        .map_err(|_| "T3 did not respond. The instruction is still queued.")?
-        .map_err(|e| format!("Cannot run T3: {e}"))?;
+        .ok()?
+        .ok()?;
         if !out.status.success() {
-            return Err("Cannot read T3 thread. The instruction is still queued.".into());
+            return None;
         }
-        serde_json::from_slice(&out.stdout).map_err(|_| "Unreadable T3 response".into())
+        serde_json::from_slice(&out.stdout).ok()
     }
 
-    async fn target(&self, root: &Path) -> Result<(Value, bool), String> {
-        let list = self.query(root, &["list"]).await?;
+    async fn target(&self, root: &Path) -> Result<Option<(Value, bool)>, String> {
+        let Some(list) = self.query(root, &["list"]).await else {
+            return Ok(None);
+        };
         let project = list
             .as_array()
             .and_then(|threads| threads.iter().find(|item| item["threadId"] == self.thread))
             .and_then(|item| item["projectId"].as_str())
             .ok_or("The selected thread does not belong to this project.")?;
-        let mut state = self
+        let Some(mut state) = self
             .query(root, &["show", &self.thread, "--messages", "0"])
-            .await?;
+            .await
+        else {
+            return Ok(None);
+        };
         let thread = state["thread"].take();
         if thread["threadId"] != self.thread
             || thread["projectId"] != project
@@ -125,7 +163,7 @@ impl DirectorRoute {
                         && (has_work(child) || is_waiting(child))
                 })
             });
-        Ok((thread, busy))
+        Ok(Some((thread, busy)))
     }
 
     async fn send(
@@ -135,7 +173,7 @@ impl DirectorRoute {
         id: &str,
         revision: u64,
         state: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<Option<()>, String> {
         let note = read_note(root, id)?;
         if note.kind != AnnotationKind::Instruction
             || note.author != "human"
@@ -177,12 +215,16 @@ impl DirectorRoute {
 
         // Never interpolate user text into argv,
         // never run a shell, and never replay an uncertain submission.
-        let mut child = self
+        let Ok(mut child) = self
             .command(root)
             .args(["send", &self.thread, "-", "--wait", "--json"])
             .stdin(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Cannot start T3 delivery: {e}"))?;
+        else {
+            // No process exists to have accepted the prompt. Retry after
+            // checking the thread, worktree and annotation revision again.
+            return Ok(None);
+        };
         let mut stdin = child.stdin.take().ok_or("T3 input unavailable")?;
         stdin
             .write_all(prompt.as_bytes())
@@ -213,7 +255,10 @@ impl DirectorRoute {
                 // A queued waiter also exits 2 if an *earlier* turn asks for input.
                 // Only the active run can own this question. Never infer it from
                 // latestRunId, which may belong to a queued turn.
-                let (current, _) = self.target(root).await?;
+                let (current, _) = self
+                    .target(root)
+                    .await?
+                    .ok_or("Cannot verify the waiting run. Check T3 before replying.")?;
                 let run = response["runId"]
                     .as_str()
                     .ok_or("T3 did not identify the waiting run.")?;
@@ -240,6 +285,7 @@ impl DirectorRoute {
                 Err("T3 failed or stopped. Check the thread before sending again.".into())
             }
         }
+        .map(Some)
     }
 }
 
@@ -380,42 +426,41 @@ impl DevHost {
     }
 
     fn dispatch(&self, process: &str, conn: u64, id: String, revision: u64, ticket: Option<&str>) {
-        let (route, tx) = {
-            let processes = self
-                .inner
-                .processes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(rec) = processes
-                .get(process)
-                .filter(|r| r.running && r.browser == ticket.is_none())
-            else {
-                return;
-            };
-            let Some(link) = rec.link.as_ref().filter(|l| l.conn_id == conn) else {
-                return;
-            };
-            let Some(route) = rec
-                .director_route
-                .as_ref()
-                .filter(|r| ticket.is_none_or(|t| r.ticket == t))
-            else {
-                let _ = link.tx.send(HostMessage::DirectorDelivery {
-                    id,
-                    error: Some("No agent connected. Instruction saved.".into()),
-                });
-                return;
-            };
-            (route.clone(), link.tx.clone())
+        // Keep the route pinned until the submission is visible to queue_idle.
+        // A session rebind takes the same process lock before changing threads.
+        let processes = self
+            .inner
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = processes
+            .get(process)
+            .filter(|r| r.running && r.browser == ticket.is_none())
+        else {
+            return;
+        };
+        let Some(link) = rec.link.as_ref().filter(|l| l.conn_id == conn) else {
+            return;
+        };
+        let Some(route) = rec
+            .director_route
+            .as_ref()
+            .filter(|r| r.bound_thread().is_some() && ticket.is_none_or(|t| r.ticket == t))
+        else {
+            let _ = link.tx.send(HostMessage::DirectorDelivery {
+                id,
+                error: Some("No agent connected. Instruction saved.".into()),
+            });
+            return;
         };
         self.inner.deliveries.enqueue(
             self.project_root(),
             Submission {
-                route,
+                route: route.clone(),
                 process: process.to_owned(),
                 id,
                 revision,
-                tx,
+                tx: link.tx.clone(),
             },
         );
     }
@@ -439,92 +484,6 @@ struct Submission {
     id: String,
     revision: u64,
     tx: tokio::sync::mpsc::UnboundedSender<HostMessage>,
-}
-
-/// All game windows bound to a thread share one worker. Keep the active item
-/// in the deque so a retry cannot duplicate a send already waiting on T3.
-#[derive(Default)]
-pub(crate) struct Queues(Mutex<HashMap<String, VecDeque<Arc<Submission>>>>);
-
-impl Queues {
-    fn enqueue(self: &Arc<Self>, root: &Path, job: Submission) {
-        let mut queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let thread = job.route.thread.clone();
-        let queue = queues.entry(thread.clone()).or_default();
-        if queue
-            .iter()
-            .any(|item| item.id == job.id && item.revision == job.revision)
-        {
-            return;
-        }
-        queue.push_back(Arc::new(job));
-        if queue.len() == 1 {
-            tokio::spawn(self.clone().drain(root.to_owned(), thread));
-        }
-    }
-
-    async fn drain(self: Arc<Self>, root: PathBuf, thread: String) {
-        loop {
-            let head = {
-                let queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                queues[&thread][0].clone()
-            };
-            let (job, outcome) = match self.next(&root, &head).await {
-                Ok(None) => {
-                    // T3 also accepts work and answers outside Director.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-                Ok(Some((job, state))) => {
-                    let outcome = job
-                        .route
-                        .send(&root, &job.process, &job.id, job.revision, &state)
-                        .await;
-                    (job, outcome)
-                }
-                Err(error) => (head, Err(error)),
-            };
-            let mut queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let queue = queues
-                .get_mut(&thread)
-                .expect("active worker owns this queue");
-            queue.retain(|item| !Arc::ptr_eq(item, &job));
-            let _ = job.tx.send(HostMessage::DirectorDelivery {
-                id: job.id.clone(),
-                error: outcome.err(),
-            });
-            if queue.is_empty() {
-                queues.remove(&thread);
-                return;
-            }
-        }
-    }
-
-    async fn next(
-        &self,
-        root: &Path,
-        head: &Arc<Submission>,
-    ) -> Result<Option<(Arc<Submission>, Value)>, String> {
-        let thread = &head.route.thread;
-        let (state, busy) = head.route.target(root).await?;
-        if is_waiting(&state) || state["pendingRequestCount"].as_u64().unwrap_or(0) > 0 {
-            // Only an answer for this run can bypass the queue. send() also
-            // checks the human reply and exact revision before writing stdin.
-            let Some(question) = Question::load(root, thread)? else {
-                return Ok(None);
-            };
-            if state["activeRunId"] != question.run || state["pendingRequestCount"] != 1 {
-                return Ok(None);
-            }
-            let queues = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            return Ok(queues[thread]
-                .iter()
-                .rev()
-                .find(|job| job.id == question.annotation)
-                .map(|job| (job.clone(), state)));
-        }
-        Ok((!busy).then(|| (head.clone(), state)))
-    }
 }
 
 #[cfg(all(test, unix))]

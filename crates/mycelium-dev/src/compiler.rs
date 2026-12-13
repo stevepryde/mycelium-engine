@@ -230,9 +230,18 @@ impl Compiler {
     /// Force a `dev-hot` build (used on initial process launch).
     pub fn build_dev_hot(&self) -> RustSyncResult {
         let _guard = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Record inputs before starting cargo. An edit during compilation
+        // (including the fix for an error) must still trigger the next build.
+        let previous = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rust_stamps
+            .clone();
+        let stamps = scan_rust_files(&self.project_root, &previous);
         let result = self.run_dev_hot_build();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.rust_stamps = scan_rust_files(&self.project_root, &st.rust_stamps);
+        st.rust_stamps = stamps;
         st.last_compile_ms = Some(result.duration_ms);
         st.last_build_ok = result.success;
         st.diagnostics = result.diagnostics.clone();
@@ -466,4 +475,68 @@ fn parse_wgsl_diagnostic(rel: &str, err: &str) -> WireDiagnostic {
         line,
         column,
     }
+}
+
+// A fix can land while cargo is still returning its diagnostics. If the
+// compiler stamps files at the end of the failed build it misses that edit.
+#[test]
+fn repair_during_build_is_picked_up_without_another_save() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("crates/game-logic-dylib/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+        [workspace]
+        members = ["crates/game-logic-dylib"]
+        resolver = "3"
+        [profile.dev-hot]
+        inherits = "dev"
+    "#,
+    )
+    .unwrap();
+    let logic = root.join("crates/game-logic-dylib");
+    fs::write(
+        logic.join("Cargo.toml"),
+        r#"
+        [package]
+        name = "game-logic-dylib"
+        version = "0.1.0"
+        edition = "2024"
+        [lib]
+        crate-type = ["cdylib"]
+    "#,
+    )
+    .unwrap();
+    fs::write(logic.join("src/lib.rs"), "invalid input").unwrap();
+    fs::write(
+        logic.join("build.rs"),
+        r#"
+        fn main() {
+            if !std::path::Path::new("repaired").exists() {
+                std::fs::write("src/lib.rs", "pub fn run() {}").unwrap();
+                std::fs::write("repaired", "").unwrap();
+                panic!("first compilation failed");
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    // Avoid an incidental Cargo.lock change hiding the missed source edit.
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"game-logic-dylib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let compiler = Compiler::new(root.into());
+    let failure = compiler.build_dev_hot();
+    assert!(!failure.success);
+    assert!(logic.join("repaired").exists(), "{:?}", failure.diagnostics);
+    let result = compiler.sync_changes();
+    assert!(
+        matches!(&result, SyncOutcome::SwapLogic { dylib_path, .. } if dylib_path.is_file()),
+        "{result:?}"
+    );
+    assert!(compiler.active_build_failure().is_none());
 }

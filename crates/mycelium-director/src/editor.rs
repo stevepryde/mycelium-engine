@@ -175,6 +175,7 @@ impl AnnotationEditor {
 
     pub fn toggle_inbox(&mut self) {
         self.inbox_open = !self.inbox_open;
+        self.list_offset = 0.;
         self.comparison = None;
         self.show_current = false;
         self.suspended = false;
@@ -335,7 +336,13 @@ mod tests {
             };
             let mut list = DrawList::new();
             let mut frame = ui.begin(&mut font, &mut list, &input);
-            editor.draw(&mut frame, &input, Vec2::new(800., 600.), 500.);
+            editor.draw(
+                &mut frame,
+                &input,
+                Vec2::new(800., 600.),
+                500.,
+                &Default::default(),
+            );
             frame.end();
         }
         editor

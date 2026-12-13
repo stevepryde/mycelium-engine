@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use mycelium_protocol::{EngineConfig, GameMessage};
+use mycelium_protocol::{AgentConnection, EngineConfig, GameMessage};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -15,6 +15,10 @@ pub(crate) fn fixture(root: &Path) -> Arc<DirectorRoute> {
 set -eu
 case "$1 $2" in
 "thread list")
+    if [ -f unavailable ]; then
+        touch probe-failed
+        exit 1
+    fi
     if [ -f child ]; then
         echo '[{"threadId":"attached","projectId":"game"},{"parentThreadId":"attached","threadId":"worker","status":"running"}]'
     else
@@ -39,6 +43,7 @@ case "$1 $2" in
     if [ -f observed ]; then exit 1; fi
     if [ -f batch ]; then
         mkdir in-flight || exit 1
+        while [ -f hold ]; do sleep 0.02; done
         sleep 0.05
         rmdir in-flight
         echo '{"threadId":"attached","status":"completed","reply":"Done"}'
@@ -77,19 +82,24 @@ async fn send_direct(
     root: &Path,
     note: &DirectorAnnotation,
 ) -> Result<(), String> {
-    let (state, _) = route.target(root).await?;
+    let (state, _) = route.target(root).await?.ok_or("T3 offline")?;
     route
         .send(root, "play", &note.id, note.revision, &state)
-        .await
+        .await?
+        .ok_or_else(|| "T3 offline".into())
 }
 
 fn instruction(root: &Path) -> DirectorAnnotation {
+    instruction_text(root, "Repaint this door. $(touch injected)")
+}
+
+fn instruction_text(root: &Path, text: &str) -> DirectorAnnotation {
     annotations::insert(
         root,
         DirectorAnnotation {
             author: "human".into(),
             kind: AnnotationKind::Instruction,
-            text: "Repaint this door. $(touch injected)".into(),
+            text: text.into(),
             status: AnnotationStatus::Queued,
             ..DirectorAnnotation::default()
         },
@@ -108,7 +118,15 @@ async fn only_launch_ticket_and_current_instruction_can_start_a_turn() {
         String::new(),
     );
     host.register_external_process("play", "standalone", false);
-    let route = fixture(root);
+    // A still-running game keeps its initial credentials after switching to
+    // another thread. A different browser tab must not claim a second proof.
+    let mut previous = fixture(root);
+    Arc::get_mut(&mut previous).unwrap().thread = "previous".into();
+    let proof =
+        mycelium_protocol::wire::BrowserProof(previous.browser_launch.issue().unwrap().into());
+    let route = DirectorRoute::rebind("attached", &previous).unwrap();
+    assert!(route.browser_launch.accepts(Some(&proof)));
+    assert!(route.browser_launch.issue().is_none());
     let (tx, mut rx) = mpsc::unbounded_channel();
     {
         let mut records = host.inner.processes.lock().unwrap();
@@ -141,10 +159,13 @@ async fn only_launch_ticket_and_current_instruction_can_start_a_turn() {
     submit(route.ticket.clone(), note.revision - 1);
     assert!(next(rx.recv().await).is_some());
     assert!(!root.join("attached.prompt").exists());
-    submit(route.ticket.clone(), note.revision);
+    submit(previous.ticket.clone(), note.revision);
     assert!(next(rx.recv().await).is_none());
     let question = read_note(root, &note.id).unwrap();
     assert_eq!(question.status, AnnotationStatus::NeedsInput);
+    let waiting = host.agent_status("play").await;
+    assert_eq!(waiting.connection, AgentConnection::NeedsInput);
+    assert_eq!(waiting.active.as_deref(), Some(question.text.as_str()));
     assert_eq!(question.replies.last().unwrap().author, "agent");
     assert!(!root.join("injected").exists());
     let first = fs::read_to_string(root.join("attached.prompt")).unwrap();
@@ -165,6 +186,8 @@ async fn only_launch_ticket_and_current_instruction_can_start_a_turn() {
     fs::write(root.join("offline"), "").unwrap();
     submit(route.ticket.clone(), answer.revision);
     assert!(next(rx.recv().await).is_some());
+    // T3 received stdin, so even a failed child may have submitted the answer.
+    assert!(host.inner.deliveries.queue_idle(&route.thread));
     fs::remove_file(root.join("offline")).unwrap();
 
     // Restarting the game rotates the ticket. The retry must still answer the
@@ -373,4 +396,67 @@ async fn answer_unblocks_the_queue_and_deleted_work_is_skipped() {
             .text,
         "Done"
     );
+}
+
+// If T3 restarts, losing a queued item or counting the active item twice
+// would both be invisible to tests that send only when the CLI is available.
+#[tokio::test]
+async fn outage_holds_explicit_submissions_then_reports_active_and_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = DevHost::new(
+        root.to_owned(),
+        EngineConfig::default(),
+        String::new(),
+        String::new(),
+    );
+    host.register_external_process("play", "standalone", false);
+    let route = fixture(root);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut processes = host.inner.processes.lock().unwrap();
+        let game = processes.get_mut("play").unwrap();
+        game.director_route = Some(route.clone());
+        game.link = Some(ControlLink {
+            conn_id: 1,
+            tx,
+            pending: Default::default(),
+        });
+    }
+    let _unscheduled = instruction_text(root, "Saved for later");
+    let first = instruction_text(root, "Move the crate");
+    let second = instruction_text(root, "Repaint the entrance");
+    fs::write(root.join("unavailable"), "").unwrap();
+    fs::write(root.join("batch"), "").unwrap();
+    fs::write(root.join("hold"), "").unwrap();
+    for note in [&first, &second] {
+        host.deliver_instruction("play", 1, note.id.clone(), note.revision, &route.ticket);
+    }
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while !root.join("probe-failed").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let offline = host.agent_status("play").await;
+        assert_eq!(offline.connection, AgentConnection::Offline);
+        assert_eq!(offline.queued, 2);
+        assert!(!host.inner.deliveries.queue_idle(&route.thread));
+        fs::remove_file(root.join("unavailable")).unwrap();
+        while !root.join("in-flight").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let busy = host.agent_status("play").await;
+        assert_eq!(busy.connection, AgentConnection::Busy);
+        assert_eq!(busy.active.as_deref(), Some(first.text.as_str()));
+        assert_eq!(busy.queued, 1);
+        fs::remove_file(root.join("hold")).unwrap();
+        for job in [&first, &second] {
+            let response = rx.recv().await;
+            assert!(matches!(response, Some(HostMessage::DirectorDelivery { id, error:None }) if id == job.id));
+        }
+        assert!(host.inner.deliveries.queue_idle(&route.thread));
+        let idle = host.agent_status("play").await;
+        assert_eq!(idle.connection, AgentConnection::Connected);
+        assert_eq!(idle.queued, 0);
+        assert!(idle.active.is_none());
+    }).await.unwrap();
 }

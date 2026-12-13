@@ -53,7 +53,7 @@ pub fn scaffold_project(opts: &ScaffoldOptions<'_>) -> Result<(), String> {
     }
 
     let engine_deps = format_engine_workspace_deps(opts.engine_path)?;
-    let root_cargo = format!(
+    let mut root_cargo = format!(
         r#"[workspace]
 members = ["crates/*", "shells/*"]
 resolver = "3"
@@ -105,6 +105,26 @@ codegen-units = 1
 strip = "symbols"
 "#
     );
+    // Cargo only honors patches in the top-level workspace. Carry the
+    // engine's SGL pins into the game, which has its own workspace root.
+    let manifest = match opts.engine_path {
+        Some(root) => std::fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| format!("reading the engine workspace: {e}"))?,
+        None => include_str!("../../../Cargo.toml").to_owned(),
+    };
+    if let Some((_, patches)) = manifest.split_once("[patch.crates-io]") {
+        root_cargo.push_str("\n[patch.crates-io]\n");
+        for line in patches
+            .lines()
+            .map(str::trim)
+            .take_while(|line| !line.starts_with('['))
+        {
+            if line.starts_with("sgl-") {
+                root_cargo.push_str(line);
+                root_cargo.push('\n');
+            }
+        }
+    }
     write_file(&dir.join("Cargo.toml"), &root_cargo)?;
 
     let cfg = EngineConfig {
@@ -135,7 +155,8 @@ strip = "symbols"
     let agents_md = format!(
         "# {title} — Agent Guide\n\n\
         This game runs on **Mycelium Engine** (100% Rust + RON + WGSL).\n\n\
-        - Start the live dev host: `myce dev`\n\
+        - **Start the game** — read `world.annotations.json`, run `myce dev` in the current T3 thread and confirm game and agent connection with `myce status`. Busy includes the current turn. Leave it running. Use `myce dev --web` for a browser or `myce dev --host-only` for MCP alone.\n\
+        - **Finish the session** — check `myce status`, resolve outstanding requests and save lasting decisions. Review, test and commit session changes including `world.annotations.json`. Leave unrelated edits alone. Run `myce stop` and confirm with `myce status`. Push only when explicitly requested.\n\
         - Validate code, RON manifests, WGSL shaders, and dependency boundaries: `myce check`\n\
         - Run unit/probe/tape tests: `myce test`\n\
         - Run visual/spatial QA audit: `myce audit [--region <slug>]`\n\
@@ -307,12 +328,8 @@ fn main() -> std::process::ExitCode {
         .join("../..")
         .canonicalize()
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let mut args = std::env::args().skip(1);
-    let port_override = match (args.next().as_deref(), args.next()) {
-        (Some("--port"), Some(port)) => port.parse::<u16>().ok(),
-        _ => None,
-    };
-    match mycelium_dev::run_dev_host(root, port_override) {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match mycelium_dev::run_dev_session(root, &args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("mycelium-dev: {err}");

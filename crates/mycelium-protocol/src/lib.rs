@@ -13,11 +13,12 @@ pub use config::{
 };
 pub use tools::{ToolDef, game_tools};
 pub use wire::{
-    AnnotationKind, AnnotationReply, AnnotationStatus, BrowserAnnotationRequest, ContentFile,
-    DirectorAnnotation, DirectorFocusState, DirtyTunerValue, ENGINE_VERSION, ENV_CONTROL_URL,
-    ENV_DATA_DIR, ENV_PROCESS_ID, GameMessage, Hello, HostMessage, LineageInfo, LogLevel,
-    PROTOCOL_VERSION, QUERY_CONTROL_URL, QUERY_PROCESS_ID, RewindClipBookmark, Severity,
-    SpatialPin, SpatialZone, ToolContent, ToolOutcome, WireDiagnostic,
+    AgentConnection, AgentStatus, AnnotationKind, AnnotationReply, AnnotationStatus,
+    BrowserAnnotationRequest, ContentFile, DirectorAnnotation, DirectorFocusState, DirtyTunerValue,
+    ENGINE_VERSION, ENV_CONTROL_URL, ENV_DATA_DIR, ENV_PROCESS_ID, GameMessage, Hello, HostMessage,
+    LineageInfo, LogLevel, PROTOCOL_VERSION, QUERY_CONTROL_URL, QUERY_PROCESS_ID,
+    RewindClipBookmark, Severity, SpatialPin, SpatialZone, ToolContent, ToolOutcome,
+    WireDiagnostic,
 };
 
 #[cfg(test)]

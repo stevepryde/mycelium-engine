@@ -58,10 +58,13 @@ impl DevHost {
                 rec.role
             ));
         }
+        if !rec.running || (rec.child.is_some() && rec.pid != pid) {
+            return Err(format!("process `{id}` does not match the current launch"));
+        }
         if rec.browser
             && let Some(route) = &rec.director_route
         {
-            if !rec.running || !route.browser_launch.accepts(proof) {
+            if !route.browser_launch.accepts(proof) {
                 return Err("This Director session belongs to a different browser launch".into());
             }
         } else if proof.is_some() {
@@ -82,6 +85,14 @@ impl DevHost {
                 generation: gen_num,
                 dylib_path: path.display().to_string(),
             });
+        }
+        if let Some(errors) = self.inner.compiler.active_build_failure() {
+            let error_count = errors
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count()
+                .max(1);
+            let _ = link.tx.send(HostMessage::BuildDiagnostics { error_count });
         }
         rec.link = Some(link);
         Ok(())
@@ -267,7 +278,12 @@ impl DevHost {
                     .processes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(rec) = procs.get_mut(id) {
+                if let Some(rec) = procs.get_mut(id)
+                    && rec
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| link.conn_id == conn_id)
+                {
                     rec.last_pong_at = Some(Instant::now());
                     rec.last_tick = tick;
                 }
