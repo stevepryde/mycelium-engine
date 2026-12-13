@@ -11,6 +11,16 @@ use mycelium_schema::{ChunkCoord, EntityFlags, EntityId, LineageId};
 use serde_json::{Value as Json, json};
 
 mod forks;
+#[cfg(not(target_arch = "wasm32"))]
+mod workers;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use workers::Workers;
+
+enum Target<'a> {
+    Live,
+    Fork { baseline: Option<&'a EngineRuntime> },
+}
+
 pub(crate) use forks::AgentFork;
 
 use crate::runtime::EngineRuntime;
@@ -47,7 +57,7 @@ impl EngineRuntime {
         &mut self,
         tool: &str,
         args: &Json,
-        source: Option<&Self>,
+        target: Target<'_>,
         #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<ToolOutcome, String> {
         match tool {
@@ -182,7 +192,10 @@ impl EngineRuntime {
             }
             "observe_view" => self.tool_observe_view(
                 args,
-                source,
+                match target {
+                    Target::Live => None,
+                    Target::Fork { baseline } => baseline,
+                },
                 #[cfg(feature = "client")]
                 live_bridge,
             ),
@@ -204,9 +217,9 @@ impl EngineRuntime {
                 #[cfg(feature = "client")]
                 live_bridge,
             ),
-            "run_probe" => self.tool_run_probe(args, source.is_some()),
+            "run_probe" => self.tool_run_probe(args, matches!(target, Target::Fork { .. })),
             "sim_batch" => self.tool_sim_batch(args),
-            "save_tape" => self.tool_save_tape(args, source.is_some()),
+            "save_tape" => self.tool_save_tape(args, matches!(target, Target::Fork { .. })),
             "replay_tape" => self.tool_replay_tape(args),
             other => Err(format!("unknown game tool `{other}`")),
         }

@@ -65,6 +65,37 @@ impl EngineRuntime {
         }
     }
 
+    #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+    fn observation_size(args: &Json) -> (u32, u32) {
+        let width = args
+            .get("width")
+            .and_then(Json::as_u64)
+            .unwrap_or(384)
+            .clamp(64, 2048) as u32;
+        let height = args
+            .get("height")
+            .and_then(Json::as_u64)
+            .unwrap_or(384)
+            .clamp(64, 2048) as u32;
+
+        (width, height)
+    }
+
+    #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+    pub(crate) fn new_observation_bridge(
+        &mut self,
+        args: &Json,
+    ) -> Result<mycelium_render::RenderBridge, String> {
+        let (width, height) = Self::observation_size(args);
+        let mut bridge = mycelium_render::RenderBridge::new_headless(
+            width,
+            height,
+            self.world_manager.chunk_size,
+        )?;
+        self.configure_render_bridge(&mut bridge);
+        Ok(bridge)
+    }
+
     /// Render the independent offscreen `AgentView` camera (`AGT-7`, `REN-11`, `CAP-2`, `CAP-3`).
     pub(crate) fn tool_observe_view(
         &mut self,
@@ -80,16 +111,7 @@ impl EngineRuntime {
             };
 
             let cs = self.world_manager.chunk_size;
-            let width = args
-                .get("width")
-                .and_then(Json::as_u64)
-                .unwrap_or(384)
-                .clamp(64, 2048) as u32;
-            let height = args
-                .get("height")
-                .and_then(Json::as_u64)
-                .unwrap_or(384)
-                .clamp(64, 2048) as u32;
+            let (width, height) = Self::observation_size(args);
 
             let pose = {
                 let target_world = &self.world;
@@ -184,7 +206,7 @@ impl EngineRuntime {
             // same IDs but entirely different geometry. Cross that boundary
             // with pixels only, never a shared scene or upload cache.
             let detached = |rt: &Self, mode, passes: &[ObserveChannel], previous| {
-                let mut snapshot = rt.fork_runtime(rt.fork_at(None)?);
+                let mut snapshot = rt.prepare_fork(&Json::Null, false)?()?;
                 let mut bridge = RenderBridge::new_headless(width, height, cs)?;
                 snapshot.configure_render_bridge(&mut bridge);
                 bridge.last_agent_rgba = previous;
@@ -221,9 +243,7 @@ impl EngineRuntime {
                 let mut bridge = if let Some(bridge) = self.headless_render.take() {
                     bridge
                 } else {
-                    let mut bridge = RenderBridge::new_headless(width, height, cs)?;
-                    self.configure_render_bridge(&mut bridge);
-                    bridge
+                    self.new_observation_bridge(args)?
                 };
                 let result = render(self, &mut bridge);
                 self.headless_render = Some(bridge);
@@ -372,14 +392,68 @@ impl EngineRuntime {
     }
 
     #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+    pub(crate) fn prepare_capture_bridge(
+        &mut self,
+        live: Option<&mut mycelium_render::RenderBridge>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let prepare = |rt: &mut Self, bridge: &mut mycelium_render::RenderBridge| {
+            #[cfg(feature = "render-3d")]
+            {
+                bridge.set_gpu_timing_enabled(true);
+                rt.sync_chunks_to_render_bridge(bridge)?;
+                if bridge.surface_physical_size().is_none() {
+                    flush_capture_chunks(bridge, rt.primary_anchor_chunk())?;
+                }
+            }
+            #[cfg(not(feature = "render-3d"))]
+            rt.sync_dirty_assets_to_bridge(bridge);
+            Ok(())
+        };
+        if let Some(bridge) = live {
+            return prepare(self, bridge);
+        }
+        let mut bridge = match self.headless_render.take() {
+            Some(bridge) => bridge,
+            None => {
+                let mut bridge = mycelium_render::RenderBridge::new_headless(
+                    width,
+                    height,
+                    self.world_manager.chunk_size,
+                )?;
+                self.configure_render_bridge(&mut bridge);
+                bridge
+            }
+        };
+        let result = prepare(self, &mut bridge);
+        self.headless_render = Some(bridge);
+        result
+    }
+
+    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+    pub(crate) fn add_clip_telemetry(
+        &mut self,
+        live: Option<&mut mycelium_render::RenderBridge>,
+        report: &mut mycelium_render::ClipCaptureReport,
+    ) {
+        #[cfg(feature = "render-3d")]
+        if let Some(bridge) = live.or(self.headless_render.as_mut()) {
+            let status = bridge.render_status();
+            report.gpu_frame_ms = status.gpu_frame_ms.map(|ms| ms as f32);
+            report.drawn_triangles = status.drawn_triangles;
+        }
+        #[cfg(not(feature = "render-3d"))]
+        let _ = (live, report);
+    }
+
+    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
     pub(crate) fn execute_clip_capture(
         &mut self,
         args: &Json,
         mut live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<mycelium_render::ClipCaptureReport, String> {
-        use mycelium_render::{
-            AssetSource, OfflineAudioMixer, RenderBridge, encode_clip_artifacts,
-        };
+        use mycelium_render::{AssetSource, OfflineAudioMixer, encode_clip_artifacts};
 
         let sequence_steps: Option<Vec<TacticalStep>> = match args.get("sequence") {
             Some(val) if !val.is_null() => Some(
@@ -434,32 +508,7 @@ impl EngineRuntime {
             build_agent_pose_from_args(cam_val, &self.director_focus, Some(&self.world), cs)
         });
 
-        if live_bridge.is_none() {
-            if self.headless_render.is_none()
-                && let Ok(mut bridge) = RenderBridge::new_headless(width, height, cs)
-            {
-                self.configure_render_bridge(&mut bridge);
-                self.headless_render = Some(bridge);
-            }
-            if let Some(mut bridge) = self.headless_render.take() {
-                #[cfg(feature = "render-3d")]
-                {
-                    bridge.set_gpu_timing_enabled(true);
-                    let _ = self.sync_chunks_to_render_bridge(&mut bridge);
-                }
-                #[cfg(not(feature = "render-3d"))]
-                self.sync_dirty_assets_to_bridge(&mut bridge);
-                self.headless_render = Some(bridge);
-            }
-        } else if let Some(bridge) = live_bridge.as_deref_mut() {
-            #[cfg(feature = "render-3d")]
-            {
-                bridge.set_gpu_timing_enabled(true);
-                let _ = self.sync_chunks_to_render_bridge(bridge);
-            }
-            #[cfg(not(feature = "render-3d"))]
-            self.sync_dirty_assets_to_bridge(bridge);
-        }
+        self.prepare_capture_bridge(live_bridge.as_deref_mut(), width, height)?;
 
         let mut audio_assets = AssetSource::with_project_root(&self.project_root);
         if let Some(ref reader) = self.bundle_reader {
@@ -637,18 +686,7 @@ impl EngineRuntime {
             &bouncer,
         )?;
 
-        #[cfg(feature = "render-3d")]
-        {
-            let active_bridge = match live_bridge {
-                Some(b) => Some(b),
-                None => self.headless_render.as_mut(),
-            };
-            if let Some(b) = active_bridge {
-                let status = b.render_status();
-                report.gpu_frame_ms = status.gpu_frame_ms.map(|ms| ms as f32);
-                report.drawn_triangles = status.drawn_triangles;
-            }
-        }
+        self.add_clip_telemetry(live_bridge, &mut report);
         Ok(report)
     }
 

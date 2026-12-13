@@ -96,15 +96,15 @@ macro_rules! export_dylib_entry {
 /// (`release`, `server`, `wasm32`, and initial `dev-hot` startup). In native `dev-hot` builds,
 /// [`LogicLoader::swap_dylib`] loads verified epoch-numbered `cdylib` generations and parks up to
 /// [`MAX_PARKED_LIBRARIES`] retired handles before unloading the oldest.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LogicLoader {
     active_vtable: &'static LogicVTable,
     expected_header: LogicModuleHeader,
     generation: u64,
     #[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]
-    active_lib: Option<libloading::Library>,
+    active_lib: Option<std::sync::Arc<libloading::Library>>,
     #[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]
-    parked_libs: VecDeque<libloading::Library>,
+    parked_libs: VecDeque<std::sync::Arc<libloading::Library>>,
 }
 
 impl LogicLoader {
@@ -119,6 +119,18 @@ impl LogicLoader {
             active_lib: None,
             #[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]
             parked_libs: VecDeque::new(),
+        }
+    }
+
+    /// Pin only the active generation for an isolated simulation. Retiring
+    /// the host's parked handle must not unload code still running there.
+    #[must_use]
+    pub fn snapshot(&self) -> Self {
+        Self {
+            generation: self.generation,
+            #[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]
+            active_lib: self.active_lib.clone(),
+            ..Self::from_static(self.active_vtable)
         }
     }
 
@@ -171,7 +183,7 @@ impl LogicLoader {
         #[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]
         {
             let (new_lib, new_vtable) = load_verified_dylib(path, &self.expected_header)?;
-            if let Some(retired) = self.active_lib.replace(new_lib) {
+            if let Some(retired) = self.active_lib.replace(std::sync::Arc::new(new_lib)) {
                 self.parked_libs.push_back(retired);
                 while self.parked_libs.len() > MAX_PARKED_LIBRARIES {
                     self.parked_libs.pop_front();

@@ -384,6 +384,19 @@ impl WorldHost for World {
         self.components.id_by_slug(slug)
     }
 
+    #[inline]
+    fn resolve_component_id(&self, slug: &str, cached: ComponentId) -> Option<ComponentId> {
+        if self
+            .components
+            .get(cached)
+            .is_some_and(|e| e.schema.slug == slug)
+        {
+            Some(cached)
+        } else {
+            self.components.id_by_slug(slug)
+        }
+    }
+
     fn read_component_raw(&self, entity: EntityId, comp: ComponentId, out: &mut [u8]) -> bool {
         let Some(slot) = self.entities.get(entity) else {
             return false;
@@ -761,6 +774,11 @@ impl WorldHost for HostWithBackends<'_> {
     #[inline]
     fn component_id_by_slug(&self, slug: &str) -> Option<ComponentId> {
         WorldHost::component_id_by_slug(self.world, slug)
+    }
+
+    #[inline]
+    fn resolve_component_id(&self, slug: &str, cached: ComponentId) -> Option<ComponentId> {
+        self.world.resolve_component_id(slug, cached)
     }
 
     #[inline]

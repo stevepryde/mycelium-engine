@@ -99,7 +99,7 @@ impl EngineRuntime {
         let rt = if is_fork {
             self
         } else {
-            scratch = self.fork_runtime(self.fork_at(None)?);
+            scratch = self.prepare_fork(&Json::Null, false)?()?;
             &mut scratch
         };
         if rt.streaming_enabled && rt.world_manager.resident_chunks().is_empty() {
@@ -253,7 +253,7 @@ impl EngineRuntime {
         let start_t = clip.start_tick.min(clip.end_tick);
         let end_t = clip.end_tick.max(clip.start_tick);
         let digest = |tick| -> Result<String, String> {
-            let (world, _, _) = self.fork_at(Some(tick))?;
+            let (world, _, _) = self.fork_at(tick)?;
             Ok(world.state_digest().to_hex())
         };
         let start_hex = digest(start_t)?;
@@ -622,8 +622,8 @@ fn run_batch_seeds_full_runtime(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(2)
             .max(1)
             .min(seeds.len());
         let next_idx = AtomicUsize::new(0);

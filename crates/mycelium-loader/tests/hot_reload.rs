@@ -316,6 +316,8 @@ pub extern "C" fn mycelium_logic_vtable() -> *const LogicVTable {
         (v1.systems[0].run)(&mut SystemCtx::new(&mut host));
         assert_eq!(host.symbols, vec!["gen1_executed"]);
 
+        let worker_logic = loader.snapshot();
+
         // Generation 2 swap retires gen1 into parked_libs and runs new function pointer
         let v2 = loader.swap_dylib(2, &gen2_path).expect("load gen2");
         assert_eq!(loader.generation(), 2);
@@ -370,5 +372,10 @@ pub extern "C" fn mycelium_logic_vtable() -> *const LogicVTable {
         assert_eq!(host.symbols.len(), 8);
 
         drop(loader);
+
+        // A worker can outlive both the retired-handle window and the host.
+        let mut worker_host = MockWorldHost::default();
+        (worker_logic.active_vtable().systems[0].run)(&mut SystemCtx::new(&mut worker_host));
+        assert_eq!(worker_host.symbols, vec!["gen1_executed"]);
     }
 }

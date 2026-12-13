@@ -96,6 +96,7 @@ pub struct RecordedAimSample {
 
 /// Dual-linkage gameplay vtable holder: zero-dependency static `&'static LogicVTable` in release/WASM (`ARCH-7`),
 /// or hot-swappable `LogicLoader` under `dev-hot` (`HOT-1`).
+#[derive(Clone)]
 pub struct LogicHolder {
     #[cfg(feature = "dev-hot")]
     loader: mycelium_loader::LogicLoader,
@@ -104,6 +105,16 @@ pub struct LogicHolder {
 }
 
 impl LogicHolder {
+    #[cfg(feature = "dev")]
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            #[cfg(feature = "dev-hot")]
+            loader: self.loader.snapshot(),
+            #[cfg(not(feature = "dev-hot"))]
+            vtable: self.vtable,
+        }
+    }
+
     #[must_use]
     pub fn from_static(vtable: &'static LogicVTable) -> Self {
         Self {
@@ -201,6 +212,8 @@ pub struct EngineRuntime {
     pub(crate) forks: BTreeMap<String, crate::tools::AgentFork>,
     #[cfg(feature = "dev")]
     pub next_fork_id: u64,
+    #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+    pub(crate) workers: Option<crate::tools::Workers>,
     #[cfg(feature = "dev")]
     pub director_focus: mycelium_protocol::DirectorFocusState,
     #[cfg(feature = "dev")]
@@ -440,6 +453,8 @@ impl EngineRuntime {
             history: crate::history::DirectorHistory::default(),
             #[cfg(feature = "dev")]
             forks: BTreeMap::new(),
+            #[cfg(all(feature = "dev", not(target_arch = "wasm32")))]
+            workers: None,
             #[cfg(feature = "dev")]
             next_fork_id: 1,
             #[cfg(feature = "dev")]
@@ -816,15 +831,17 @@ impl EngineRuntime {
         generation: u64,
         dylib_path: &Path,
     ) -> Result<MigrationReport, String> {
-        let new_vtable = self.logic.swap_dylib(generation, dylib_path)?;
+        // A rejected schedule or migration must never leave the active
+        // callbacks in one generation and a worker's library pin in another.
+        let mut logic = self.logic.clone();
+        let new_vtable = logic.swap_dylib(generation, dylib_path)?;
+        let mut world = self.world.fork();
+        world.trace_mut().clone_from(self.world.trace());
+        let report = world.apply_logic_module(new_vtable)?;
         #[cfg(feature = "dev")]
-        {
-            // The loader keeps the retired library parked during migration.
-            self.forks.clear();
-            self.history.clear();
-            self.rewind.clear();
-        }
-        let report = self.world.apply_logic_module(new_vtable)?;
+        self.invalidate_forks();
+        self.world = world;
+        self.logic = logic;
         self.world_manager
             .set_procgen_stages(new_vtable.procgen_stages.to_vec());
         if !new_vtable.procgen_stages.is_empty() {

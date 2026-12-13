@@ -209,6 +209,42 @@ impl RewindRing {
         world.step();
     }
 
+    /// Copy only the checkpoint and input interval needed to reconstruct
+    /// one tick after the source ring has moved on.
+    pub fn replay_window(&self, target_tick: u64) -> Result<Self, RewindError> {
+        let frame = self.keyframe_for(target_tick)?;
+        let start = self.inputs.partition_point(|f| f.tick <= frame.tick);
+        let end = self.inputs.partition_point(|f| f.tick <= target_tick);
+        Ok(Self {
+            keyframes: VecDeque::from([frame.clone()]),
+            inputs: self.inputs.range(start..end).cloned().collect(),
+            keyframe_interval: self.keyframe_interval,
+            max_keyframes: 1,
+        })
+    }
+
+    fn keyframe_for(&self, target_tick: u64) -> Result<&WorldSnapshot, RewindError> {
+        let earliest = self.earliest_tick().ok_or(RewindError::Empty)?;
+        let latest = self.latest_tick().unwrap_or(earliest);
+        if target_tick < earliest || target_tick > latest {
+            return Err(RewindError::TickOutOfRange {
+                target_tick,
+                earliest_tick: earliest,
+                latest_tick: latest,
+            });
+        }
+
+        let kf_pos = self.keyframes.partition_point(|k| k.tick <= target_tick);
+        if kf_pos == 0 {
+            return Err(RewindError::TickOutOfRange {
+                target_tick,
+                earliest_tick: earliest,
+                latest_tick: latest,
+            });
+        }
+        Ok(&self.keyframes[kf_pos - 1])
+    }
+
     /// Reconstruct `world` at exact `target_tick` by restoring the nearest keyframe `<= target_tick`
     /// and replaying recorded [`PlayerActionFrame`]s up to `target_tick` (`ECS-8`).
     ///
@@ -230,25 +266,7 @@ impl RewindRing {
     where
         F: FnMut(&mut World),
     {
-        let earliest = self.earliest_tick().ok_or(RewindError::Empty)?;
-        let latest = self.latest_tick().unwrap_or(earliest);
-        if target_tick < earliest || target_tick > latest {
-            return Err(RewindError::TickOutOfRange {
-                target_tick,
-                earliest_tick: earliest,
-                latest_tick: latest,
-            });
-        }
-
-        let kf_pos = self.keyframes.partition_point(|k| k.tick <= target_tick);
-        if kf_pos == 0 {
-            return Err(RewindError::TickOutOfRange {
-                target_tick,
-                earliest_tick: earliest,
-                latest_tick: latest,
-            });
-        }
-        let keyframe = &self.keyframes[kf_pos - 1];
+        let keyframe = self.keyframe_for(target_tick)?;
         world.restore_snapshot(keyframe);
 
         self.replay_inputs_with(world, target_tick, step_world)

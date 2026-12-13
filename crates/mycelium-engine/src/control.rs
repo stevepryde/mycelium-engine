@@ -377,6 +377,12 @@ impl EngineRuntime {
         for diag in self.shader_diagnostics.drain(..) {
             client.send(GameMessage::Diagnostic(diag));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_agent_replies(
+            client,
+            #[cfg(feature = "client")]
+            live_bridge.as_deref_mut(),
+        );
         if !self.forks.is_empty() {
             self.expire_forks(web_time::Instant::now());
         }
@@ -387,6 +393,10 @@ impl EngineRuntime {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.agent_status = Default::default();
                     self.forks.clear();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.workers = None;
+                    }
                     break;
                 }
             };
@@ -455,6 +465,18 @@ impl EngineRuntime {
                     }
                 },
                 HostMessage::Request { id, tool, args } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    match self.queue_agent_request(id, &tool, &args) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            client.send(GameMessage::Response {
+                                id,
+                                outcome: mycelium_protocol::ToolOutcome::error(error),
+                            });
+                            continue;
+                        }
+                    }
                     let outcome = self.handle_tool_with_bridge(
                         &tool,
                         &args,
@@ -481,6 +503,10 @@ mod tests {
     use mycelium_protocol::ContentFile;
 
     use crate::runtime::{EngineRuntime, RuntimeManifest};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "workers.rs"]
+    mod workers;
 
     export_game!(
         components: [],

@@ -60,6 +60,7 @@ uploads and report the first error in RenderStatus and the client log.
   - `clipping_samples` (`|s| > 1.0`), `silent_stretches` (`< -60 dBFS` exceeding `0.25 s`),
   - `voice_events`: timestamped log of clip starts/stops, final `(left_gain, right_gain)` spatial pan, and an automatic `spam_warning` flag when identical clips re-trigger `> 8` times within `200 ms` ("machine-gun sound bug").
 - **CAP-6 — Deterministic Fixed-`dt` Video Capture (`capture_clip`).**
+  - Native agent captures run offscreen on the worker that owns the fork, including readback, audio bounce and encoding. Headless renderers never open an audio output device and finish admitting the capture geometry before sampling it. An omitted clip target uses a disposable live snapshot. Explicit live stepping still requires the simulation thread.
   - Steps a live or forked world across `ticks` at exact `1 / tick_hz` virtual steps, capturing offscreen `AgentView` frames via the staging ring at `fps` (`30` or `60`) regardless of whether wall-clock rendering runs 5× faster or 3× slower than real time.
   - Pipes raw `Rgba8` frames + offline `48 kHz` PCM audio to hardware-accelerated H.264/AAC `.mp4` (macOS `VideoToolbox` / `ffmpeg` subprocess pipe; WebCodecs / WebM in browser) into `.mycelium/captures/<id>.mp4`, accompanied by a `4×N` timestamped keyframe filmstrip `.png` and synchronized tick/FPS/GPU-pass/audio telemetry JSON.
 

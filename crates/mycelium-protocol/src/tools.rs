@@ -175,7 +175,7 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "capture_clip",
-            "Step a live or forked world at fixed virtual dt and record an offscreen MP4/WebM video + keyframe contact sheet PNG + offline spatial PCM AudioTelemetry.",
+            "Record offscreen video, contact sheet and audio telemetry at fixed dt. Native requests run on a background snapshot by default. Target a fork to advance it, or explicitly target live to step the game on its main thread.",
             json!({
                 "target": { "type": "string" },
                 "camera": { "type": "object" },

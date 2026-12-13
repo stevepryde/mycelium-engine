@@ -393,12 +393,5 @@ fn shortest_angle_diff(from: f32, to: f32) -> f32 {
 
 #[inline]
 pub(crate) fn resolve_component_id<C: Component>(world: &World) -> Option<ComponentId> {
-    let cached = C::cached_id();
-    if cached != ComponentId::UNBOUND {
-        Some(cached)
-    } else {
-        let found = world.components().id_by_slug(C::SCHEMA.slug)?;
-        C::bind_id(found);
-        Some(found)
-    }
+    world.resolve_component_id(C::SCHEMA.slug, C::cached_id())
 }

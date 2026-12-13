@@ -436,6 +436,11 @@ pub trait WorldHost {
     fn is_alive(&self, entity: EntityId) -> bool;
     fn entity_flags(&self, entity: EntityId) -> Option<EntityFlags>;
     fn component_id_by_slug(&self, slug: &str) -> Option<ComponentId>;
+    /// A fresh world and a migrated world may use the same code with
+    /// different slot assignments. A cached ID is only a lookup hint.
+    fn resolve_component_id(&self, slug: &str, _cached: ComponentId) -> Option<ComponentId> {
+        self.component_id_by_slug(slug)
+    }
     fn read_component_raw(&self, entity: EntityId, comp: ComponentId, out: &mut [u8]) -> bool;
 
     // Zero-steady-state-allocation page iteration (`ECS-6`, `ARCH-4`)
@@ -663,17 +668,11 @@ impl<'w> SystemCtx<'w> {
         self.host.is_alive(entity)
     }
 
-    /// Resolve a component's bound `ComponentId` (falling back to slug lookup if uninitialized).
+    /// Resolve a component in the current world, using its module cache as a hint.
     #[inline]
     pub fn resolve_id<C: Component>(&self) -> Option<ComponentId> {
-        let cached = C::cached_id();
-        if cached != ComponentId::UNBOUND {
-            Some(cached)
-        } else {
-            let found = self.host.component_id_by_slug(C::SCHEMA.slug)?;
-            C::bind_id(found);
-            Some(found)
-        }
+        self.host
+            .resolve_component_id(C::SCHEMA.slug, C::cached_id())
     }
 
     /// Read a copy of component `C` on `entity`.

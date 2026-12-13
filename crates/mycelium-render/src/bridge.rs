@@ -261,7 +261,11 @@ impl RenderBridge {
             &assets_2d,
             white_tex_2d,
         );
-        let audio = AudioBridge::new_live().unwrap_or_else(|_| AudioBridge::new_headless());
+        let audio = if surface_state.is_some() {
+            AudioBridge::new_live().unwrap_or_else(|_| AudioBridge::new_headless())
+        } else {
+            AudioBridge::new_headless()
+        };
         let assets = AssetSource::new();
 
         #[cfg(feature = "render-3d")]

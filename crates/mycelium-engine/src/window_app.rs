@@ -371,9 +371,11 @@ impl ClientWindowApp {
 
     fn handle_key_code(
         &mut self,
-        #[cfg_attr(not(feature = "dev"), allow(unused_variables))] bridge: Option<
-            &mut mycelium_render::RenderBridge,
-        >,
+        #[cfg_attr(
+            not(all(feature = "dev", feature = "render-3d")),
+            allow(unused_variables)
+        )]
+        bridge: Option<&mut mycelium_render::RenderBridge>,
         code: KeyCode,
         pressed: bool,
         #[cfg_attr(not(feature = "dev"), allow(unused_variables))] text: Option<&str>,

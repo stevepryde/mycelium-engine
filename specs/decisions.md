@@ -65,3 +65,5 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
 - **D-29** SGL3D removed baked diffuse lighting. Use live scene lights and runtime GI. Omit the baked-light flags and lightmap vertex data. Reflection probes remain independent. Rebuild the host and game logic together after the component schema change.
 
 - **D-30** Preserve rectangular light dimensions and per-instance GI emission from the game. Keep live reflection capture bounded to one refresh step per frame. Games request recapture when partitions move or room lights switch. The renderer refreshes all active probes when shared lighting changes and waits for SGL to finish filtering the sky. Rebuild the host and game logic together for the new component schemas.
+
+- **D-31** Use bounded native workers for agent experiments. Transfer isolated state at a tick boundary, keep offscreen rendering and media encoding with the experiment, and retain the matching game module until its work exits. A reload or disconnect invalidates the session's forks without joining workers on the window thread. This keeps long simulations and GPU readbacks out of the frame loop.

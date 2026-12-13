@@ -28,7 +28,8 @@ impl EngineRuntime {
         let bounds = self.parse_audit_bounds(args, cs)?;
 
         #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
-        let (visual_health, render_status) = self.sample_audit_visual_health(&bounds, live_bridge);
+        let (visual_health, render_status) =
+            self.sample_audit_visual_health(&bounds, live_bridge)?;
 
         #[cfg(not(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32"))))]
         let (visual_health, render_status): (
@@ -174,7 +175,7 @@ impl EngineRuntime {
         &mut self,
         bounds: &AuditBounds,
         live_bridge: Option<&mut mycelium_render::RenderBridge>,
-    ) -> (Option<mycelium_world::VisualHealthInput>, Option<Json>) {
+    ) -> Result<(Option<mycelium_world::VisualHealthInput>, Option<Json>), String> {
         use mycelium_render::{AgentCameraPose, ObserveChannel, ObservePreset, RenderBridge};
 
         let cs = self.world_manager.chunk_size;
@@ -224,43 +225,19 @@ impl EngineRuntime {
                 (vh, status)
             };
 
-        if let Some(bridge) = live_bridge {
-            bridge.set_gpu_timing_enabled(true);
-            let _ = self.sync_chunks_to_render_bridge(bridge);
-            let world_ref = &self.world;
-            let active_cam = find_active_camera_pose_in_bounds(world_ref, bounds, cs);
-            let primary_pose = if matches!(bounds, AuditBounds::ChunkBox { .. }) {
-                active_cam.unwrap_or(exterior_pose)
-            } else {
-                exterior_pose
+        if live_bridge.is_none() && self.headless_render.is_none() {
+            let Ok(mut bridge) = RenderBridge::new_headless(w, h, cs) else {
+                // Spatial QA remains available on a GPU-less host.
+                return Ok((None, None));
             };
-            let (mut vh, mut status) = sample_with_bridge(bridge, world_ref, primary_pose);
-            if vh.as_ref().is_some_and(|v| v.dark_pixel_ratio > 0.98) {
-                let fallback = active_cam.unwrap_or(interior_pose);
-                let (vh2, st2) = sample_with_bridge(bridge, world_ref, fallback);
-                if vh2
-                    .as_ref()
-                    .is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0)
-                {
-                    vh = vh2;
-                    status = st2;
-                }
-            }
-            let status_json = serde_json::to_value(&status).ok();
-            return (vh, status_json);
-        }
-
-        if self.headless_render.is_none()
-            && let Ok(mut bridge) = RenderBridge::new_headless(w, h, cs)
-        {
             self.configure_render_bridge(&mut bridge);
             self.headless_render = Some(bridge);
         }
-        let Some(mut bridge) = self.headless_render.take() else {
-            return (None, None);
-        };
-        bridge.set_gpu_timing_enabled(true);
-        let _ = self.sync_chunks_to_render_bridge(&mut bridge);
+        let mut live_bridge = live_bridge;
+        self.prepare_capture_bridge(live_bridge.as_deref_mut(), w, h)?;
+        let bridge = live_bridge
+            .or(self.headless_render.as_mut())
+            .expect("prepared capture bridge");
         let world_ref = &self.world;
         let active_cam = find_active_camera_pose_in_bounds(world_ref, bounds, cs);
         let primary_pose = if matches!(bounds, AuditBounds::ChunkBox { .. }) {
@@ -268,10 +245,10 @@ impl EngineRuntime {
         } else {
             exterior_pose
         };
-        let (mut vh, mut status) = sample_with_bridge(&mut bridge, world_ref, primary_pose);
+        let (mut vh, mut status) = sample_with_bridge(bridge, world_ref, primary_pose);
         if vh.as_ref().is_some_and(|v| v.dark_pixel_ratio > 0.98) {
             let fallback = active_cam.unwrap_or(interior_pose);
-            let (vh2, st2) = sample_with_bridge(&mut bridge, world_ref, fallback);
+            let (vh2, st2) = sample_with_bridge(bridge, world_ref, fallback);
             if vh2
                 .as_ref()
                 .is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0)
@@ -281,8 +258,7 @@ impl EngineRuntime {
             }
         }
         let status_json = serde_json::to_value(&status).ok();
-        self.headless_render = Some(bridge);
-        (vh, status_json)
+        Ok((vh, status_json))
     }
 
     /// Execute a zero-compile 60 Hz closed-loop tactical action sequence (`AGT-10`).
@@ -311,12 +287,9 @@ impl EngineRuntime {
 
         let default_actor = find_default_mover_actor(&self.world);
 
-        let prev_locked = self.agent_input_locked;
-        self.agent_input_locked = true;
-
         #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
         let mut clip_recorder = if want_clip {
-            use mycelium_render::{AssetSource, OfflineAudioMixer, RenderBridge};
+            use mycelium_render::{AssetSource, OfflineAudioMixer};
 
             let width = args
                 .get("width")
@@ -332,32 +305,7 @@ impl EngineRuntime {
             let tick_hz = self.world.tick_hz().max(1);
             let frame_stride = (tick_hz / fps.max(1)).max(1) as u64;
 
-            if live_bridge.is_none() {
-                if self.headless_render.is_none()
-                    && let Ok(mut bridge) = RenderBridge::new_headless(width, height, cs)
-                {
-                    self.configure_render_bridge(&mut bridge);
-                    self.headless_render = Some(bridge);
-                }
-                if let Some(mut bridge) = self.headless_render.take() {
-                    #[cfg(feature = "render-3d")]
-                    {
-                        bridge.set_gpu_timing_enabled(true);
-                        let _ = self.sync_chunks_to_render_bridge(&mut bridge);
-                    }
-                    #[cfg(not(feature = "render-3d"))]
-                    self.sync_dirty_assets_to_bridge(&mut bridge);
-                    self.headless_render = Some(bridge);
-                }
-            } else if let Some(bridge) = live_bridge.as_deref_mut() {
-                #[cfg(feature = "render-3d")]
-                {
-                    bridge.set_gpu_timing_enabled(true);
-                    let _ = self.sync_chunks_to_render_bridge(bridge);
-                }
-                #[cfg(not(feature = "render-3d"))]
-                self.sync_dirty_assets_to_bridge(bridge);
-            }
+            self.prepare_capture_bridge(live_bridge.as_deref_mut(), width, height)?;
 
             let mut audio_assets = AssetSource::with_project_root(&self.project_root);
             if let Some(ref reader) = self.bundle_reader {
@@ -384,6 +332,8 @@ impl EngineRuntime {
         #[cfg(all(feature = "client", target_arch = "wasm32"))]
         let _ = &mut live_bridge;
 
+        let prev_locked = self.agent_input_locked;
+        self.agent_input_locked = true;
         let mut total_ticks = 0u64;
         let mut steps_completed = 0usize;
         let mut failure_json: Option<Json> = None;
@@ -607,18 +557,7 @@ impl EngineRuntime {
                 &frames,
                 &bouncer,
             )?;
-            #[cfg(feature = "render-3d")]
-            {
-                let active_bridge = match live_bridge {
-                    Some(b) => Some(b),
-                    None => self.headless_render.as_mut(),
-                };
-                if let Some(b) = active_bridge {
-                    let status = b.render_status();
-                    clip_report.gpu_frame_ms = status.gpu_frame_ms.map(|ms| ms as f32);
-                    clip_report.drawn_triangles = status.drawn_triangles;
-                }
-            }
+            self.add_clip_telemetry(live_bridge, &mut clip_report);
             if let (Some(obj), Ok(val)) =
                 (response.as_object_mut(), serde_json::to_value(&clip_report))
             {

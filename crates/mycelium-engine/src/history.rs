@@ -126,6 +126,31 @@ fn replay(
     Ok(())
 }
 
+pub(crate) struct AgentSnapshot {
+    world: World,
+    manager: WorldManager,
+    sim: SimRunner,
+    replay: Option<(RewindRing, u64)>,
+}
+
+impl AgentSnapshot {
+    pub(crate) fn materialise(mut self) -> Result<(World, WorldManager, SimRunner), String> {
+        if let Some((ring, tick)) = self.replay {
+            replay(
+                &ring,
+                tick,
+                &mut self.world,
+                &mut self.manager,
+                &mut self.sim,
+                false,
+            )?;
+        } else {
+            sync(&mut self.manager, &self.world);
+        }
+        Ok((self.world, self.manager, self.sim))
+    }
+}
+
 impl EngineRuntime {
     pub(crate) fn reset_history(&mut self) {
         self.history.clear();
@@ -183,43 +208,42 @@ impl EngineRuntime {
         }
     }
 
-    /// Independently simulate an agent fork or a historical preview, never the live state.
-    pub(crate) fn fork_at(
-        &self,
-        tick: Option<u64>,
-    ) -> Result<(World, WorldManager, SimRunner), String> {
-        let mut world = self.world.fork();
-        let Some(tick) = tick else {
-            let mut manager = self.world_manager.fork();
-            sync(&mut manager, &world);
-            return Ok((world, manager, self.sim.clone()));
-        };
-        let (manager, nav_cache) = self.history.frames.range(..=tick).next_back().map_or(
-            (&self.world_manager, &self.sim.nav_cache),
-            |(_, (wm, nav))| (wm, nav),
-        );
-        let mut manager = manager.fork();
-        let mut sim = SimRunner::new(world.tick_hz() as f32);
-        sim.nav_cache.clone_from(nav_cache);
-        replay(
-            &self.rewind,
-            tick,
-            &mut world,
-            &mut manager,
-            &mut sim,
-            false,
-        )?;
-        Ok((world, manager, sim))
+    pub(crate) fn fork_at(&self, tick: u64) -> Result<(World, WorldManager, SimRunner), String> {
+        self.snapshot_for_agent(false, Some(tick))?.materialise()
     }
 
-    pub(crate) fn fork_view(&self) -> (World, WorldManager, SimRunner) {
-        let (world, manager, sim) = self.history.preview.as_ref().map_or(
-            (&self.world, &self.world_manager, &self.sim),
-            Preview::parts,
-        );
-        let mut manager = manager.fork();
-        sync(&mut manager, world);
-        (world.fork(), manager, sim.clone())
+    /// Take only owned state on the game thread. Spatial rebuilds and any
+    /// input replay run wherever the detached world is materialised.
+    pub(crate) fn snapshot_for_agent(
+        &self,
+        director: bool,
+        tick: Option<u64>,
+    ) -> Result<AgentSnapshot, String> {
+        let (world, manager, sim) = if director && let Some(preview) = &self.history.preview {
+            preview.parts()
+        } else {
+            (&self.world, &self.world_manager, &self.sim)
+        };
+        let (manager, sim, replay) = if let Some(tick) = tick {
+            let ring = self.rewind.replay_window(tick).map_err(|e| e.to_string())?;
+            let (manager, nav) = self
+                .history
+                .frames
+                .range(..=tick)
+                .next_back()
+                .map_or((manager, &sim.nav_cache), |(_, (wm, nav))| (wm, nav));
+            let mut runner = SimRunner::new(world.tick_hz() as f32);
+            runner.nav_cache.clone_from(nav);
+            (manager, runner, Some((ring, tick)))
+        } else {
+            (manager, sim.clone(), None)
+        };
+        Ok(AgentSnapshot {
+            world: world.fork(),
+            manager: manager.history_snapshot(),
+            sim,
+            replay,
+        })
     }
 
     pub(crate) fn viewed_runtime(&self) -> &Self {
@@ -265,7 +289,7 @@ impl EngineRuntime {
                 return result;
             }
         }
-        let (world, manager, sim) = self.fork_at(Some(tick))?;
+        let (world, manager, sim) = self.fork_at(tick)?;
         self.history.close();
         self.history.preview = Some(Preview::Recording(Box::new(Recording {
             world,

@@ -93,6 +93,31 @@ static TEST_VTABLE: LogicVTable = LogicVTable {
     probes: &[],
 };
 
+#[test]
+fn fresh_world_registration_cannot_redirect_a_migrated_world_query() {
+    static REORDERED: LogicVTable = LogicVTable {
+        components: &[
+            ComponentBinding::of::<GiantPayload>(),
+            ComponentBinding::of::<PosMarker>(),
+        ],
+        ..TEST_VTABLE
+    };
+    let mut live = World::new(7, 60, SimRole::Standalone);
+    live.apply_logic_module(&TEST_VTABLE).unwrap();
+    let actor = live
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, None, LineageId::DYNAMIC)
+        .unwrap();
+    live.insert_component(actor, PosMarker::default()).unwrap();
+    live.apply_logic_module(&REORDERED).unwrap();
+    let mut uninterrupted = live.fork();
+    uninterrupted.step();
+    let mut fresh = World::new(8, 60, SimRole::Standalone);
+    fresh.apply_logic_module(&REORDERED).unwrap();
+
+    live.step();
+    assert_eq!(live.state_digest(), uninterrupted.state_digest());
+}
+
 fn assert_send_sync<T: Send + Sync>() {}
 
 #[test]
