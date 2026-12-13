@@ -68,6 +68,7 @@ pub struct World {
     pub(crate) tuners: TunerRegistry,
     pub(crate) intents: IntentRegistry,
     pub(crate) inputs: PlayerInputState,
+    pub(crate) scene_load_requested: bool,
     pub(crate) commands: CommandBuffer,
     pub(crate) host_systems: Vec<SystemDescriptor>,
     pub(crate) logic_vtable: Option<&'static LogicVTable>,
@@ -125,6 +126,7 @@ impl World {
             tuners: TunerRegistry::default(),
             intents: IntentRegistry::default(),
             inputs: PlayerInputState::default(),
+            scene_load_requested: false,
             commands: CommandBuffer::default(),
             host_systems: Vec::new(),
             logic_vtable: None,
@@ -371,6 +373,7 @@ impl World {
         nav: &dyn NavQueryBackend,
     ) {
         self.tick += 1;
+        self.scene_load_requested = false;
         self.events.begin_step();
         self.intents.begin_step();
 
@@ -419,6 +422,7 @@ impl World {
     ) -> StepOutcome {
         let pre_tick = self.snapshot();
         self.tick += 1;
+        self.scene_load_requested = false;
         self.events.begin_step();
         self.intents.begin_step();
 
@@ -495,6 +499,7 @@ impl World {
 
     /// Restore world state from a [`WorldSnapshot`] in `O(pages)`.
     pub fn restore_snapshot(&mut self, snap: &WorldSnapshot) {
+        self.scene_load_requested = false;
         self.tick = snap.tick;
         self.rng = snap.rng;
         self.entities = snap.entities.clone();
@@ -540,6 +545,7 @@ impl World {
             tuners: self.tuners.clone(),
             intents: self.intents.clone(),
             inputs: self.inputs.clone(),
+            scene_load_requested: false,
             commands: CommandBuffer::default(),
             host_systems: self.host_systems.clone(),
             logic_vtable: self.logic_vtable,
@@ -628,6 +634,11 @@ impl World {
 
     pub fn seed_player_aim_baseline(&mut self, player: u32, yaw: f32, pitch: f32) {
         self.inputs.seed_aim_baseline(player, yaw, pitch);
+    }
+
+    #[must_use]
+    pub fn scene_load_requested(&self) -> bool {
+        self.scene_load_requested
     }
 
     #[must_use]

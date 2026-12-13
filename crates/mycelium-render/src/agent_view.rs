@@ -544,7 +544,89 @@ impl RenderBridge {
 pub(crate) enum FrameTarget {
     Offscreen,
     Surface,
-    Startup { streaming: bool, timed_out: bool },
+    Loading { streaming: bool, timed_out: bool },
+}
+
+fn draw_loading_screen(
+    bridge: &mut RenderBridge,
+    world: &World,
+    width: u32,
+    height: u32,
+    device_scale: f32,
+    primary_output_view: &wgpu::TextureView,
+) {
+    let mut encoder =
+        bridge
+            .device
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mycelium loading gate"),
+            });
+    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("mycelium loading gate clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: primary_output_view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.0392,
+                    g: 0.0510,
+                    b: 0.0784,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    drop(_pass);
+    if world.scene_load_requested() {
+        bridge.hud_2d.extract_game_hud(
+            world,
+            &mut bridge.assets,
+            &mut bridge.assets_2d,
+            bridge.white_tex_2d,
+            &bridge.device.device,
+            &bridge.device.queue,
+            device_scale,
+            &mut bridge.draw_list_2d,
+        );
+        bridge.hud_2d.encode_primary_overlay(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut encoder,
+            primary_output_view,
+            bridge.primary_view.output_encodes_srgb(),
+            (width, height),
+            device_scale,
+            &mut bridge.draw_list_2d,
+        );
+    } else {
+        let progress = bridge.precompiler.progress();
+        let completed = progress.completed_jobs();
+        let total = progress.total_jobs_seen;
+        let last_label = progress.last_label.as_deref();
+        bridge.hud_2d.encode_loading_overlay(
+            &bridge.device.device,
+            &bridge.device.queue,
+            &mut bridge.assets_2d,
+            bridge.white_tex_2d,
+            &mut encoder,
+            primary_output_view,
+            bridge.primary_view.output_encodes_srgb(),
+            (width, height),
+            device_scale,
+            completed,
+            total,
+            last_label,
+            &mut bridge.draw_list_2d,
+        );
+    }
+    bridge.device.queue.submit(Some(encoder.finish()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,6 +640,18 @@ pub(crate) fn render_3d_multiview_pass(
     primary_output_view: &wgpu::TextureView,
     target: FrameTarget,
 ) -> Result<Option<u64>, String> {
+    // Display the game HUD before synchronous model extraction or chunk uploads.
+    if matches!(target, FrameTarget::Surface) && world.scene_load_requested() {
+        draw_loading_screen(
+            bridge,
+            world,
+            width,
+            height,
+            device_scale,
+            primary_output_view,
+        );
+        return Ok(None);
+    }
     let copy_offscreen_primary = matches!(target, FrameTarget::Offscreen);
     let interactive = !copy_offscreen_primary;
     let primary_input =
@@ -581,7 +675,7 @@ pub(crate) fn render_3d_multiview_pass(
         // Extraction can start model loads and drain chunk uploads. Decide
         // after preparation so a late arrival gets its own planning pass.
         let waiting = match target {
-            FrameTarget::Startup {
+            FrameTarget::Loading {
                 streaming,
                 timed_out,
             } => {
@@ -600,55 +694,14 @@ pub(crate) fn render_3d_multiview_pass(
                     .precompiler
                     .request(crate::PrecompileMode::LoadingGate);
             }
-            let mut encoder =
-                bridge
-                    .device
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mycelium loading gate"),
-                    });
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mycelium loading gate clear"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: primary_output_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0392,
-                            g: 0.0510,
-                            b: 0.0784,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            drop(_pass);
-            let progress = bridge.precompiler.progress();
-            let completed = progress.completed_jobs();
-            let total = progress.total_jobs_seen;
-            let last_label = progress.last_label.as_deref();
-            bridge.hud_2d.encode_loading_overlay(
-                &bridge.device.device,
-                &bridge.device.queue,
-                &mut bridge.assets_2d,
-                bridge.white_tex_2d,
-                &mut encoder,
-                primary_output_view,
-                bridge.primary_view.output_encodes_srgb(),
-                (width, height),
+            draw_loading_screen(
+                bridge,
+                world,
+                width,
+                height,
                 device_scale,
-                completed,
-                total,
-                last_label,
-                &mut bridge.draw_list_2d,
+                primary_output_view,
             );
-            bridge.device.queue.submit(Some(encoder.finish()));
             return Ok(None);
         }
     }

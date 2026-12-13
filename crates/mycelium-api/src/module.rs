@@ -512,6 +512,7 @@ pub trait WorldHost {
     fn set_pointer_capture_requested(&mut self, requested: bool) {
         let _ = requested;
     }
+    fn request_scene_load(&mut self) {}
     /// Logical presentation viewport `(width, height)` in UI points (excluded from simulation
     /// digests so clients at different resolutions stay bit-identical).
     fn viewport_size(&self) -> glam::Vec2 {
@@ -983,6 +984,14 @@ impl<'w> SystemCtx<'w> {
     #[inline]
     pub fn set_pointer_capture_requested(&mut self, requested: bool) {
         self.host.set_pointer_capture_requested(requested);
+    }
+
+    /// Present this tick's loading HUD while the new scene streams and warms up.
+    /// Set the destination camera now. Start gameplay and audio on the next tick.
+    /// Only the interactive 3D window waits, so headless ticks remain deterministic.
+    #[inline]
+    pub fn request_scene_load(&mut self) {
+        self.host.request_scene_load();
     }
 
     /// Logical presentation viewport `(width, height)` in UI points (`Presentation` HUD layout).

@@ -1050,10 +1050,10 @@ impl RenderBridge {
         )
     }
 
-    /// Keep presenting the loading overlay until startup streaming and
+    /// Keep presenting the loading overlay until scene streaming and
     /// compilation have both caught up with the extracted scene.
     #[cfg(feature = "render-3d")]
-    pub fn render_startup_frame(
+    pub fn render_loading_frame(
         &mut self,
         world: &World,
         streaming: bool,
@@ -1063,7 +1063,7 @@ impl RenderBridge {
         self.render_surface(
             world,
             1.0,
-            FrameTarget::Startup {
+            FrameTarget::Loading {
                 streaming,
                 timed_out,
             },

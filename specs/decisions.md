@@ -69,3 +69,5 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
 - **D-31** Use bounded native workers for agent experiments. Transfer isolated state at a tick boundary, keep offscreen rendering and media encoding with the experiment, and retain the matching game module until its work exits. A reload or disconnect invalidates the session's forks without joining workers on the window thread. This keeps long simulations and GPU readbacks out of the frame loop.
 
 - **D-32** Keep full-screen scene effects local to presentation. The game selects a WGSL asset and a four-float parameter block. The renderer resolves it against the current shader registry each frame so hot reload, the startup loading gate and game-view captures share the same SGL effect. Rebuild the game and host together for the new built-in component.
+
+- **D-33** Let games request the existing window loading gate for scene changes. The game draws its loading HUD and schedules entry actions on the following tick. The host waits between ticks, keeping render timing out of snapshots, replays and headless simulation. Rebuild host and game together for the new WorldHost method.

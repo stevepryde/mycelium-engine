@@ -690,6 +690,10 @@ impl WorldHost for World {
         self.set_player_aim(player, yaw, pitch);
     }
 
+    fn request_scene_load(&mut self) {
+        self.scene_load_requested = true;
+    }
+
     fn pointer_capture_requested(&self) -> bool {
         World::pointer_capture_requested(self)
     }
@@ -916,6 +920,11 @@ impl WorldHost for HostWithBackends<'_> {
     #[inline]
     fn set_bot_aim(&mut self, player: u32, yaw: f32, pitch: f32) {
         WorldHost::set_bot_aim(self.world, player, yaw, pitch);
+    }
+
+    #[inline]
+    fn request_scene_load(&mut self) {
+        WorldHost::request_scene_load(self.world);
     }
 
     #[inline]
