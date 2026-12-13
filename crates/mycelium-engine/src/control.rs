@@ -38,6 +38,8 @@ pub struct ControlClient {
     #[cfg(target_arch = "wasm32")]
     _ws: web_sys::WebSocket,
     #[cfg(target_arch = "wasm32")]
+    pub(crate) annotation_replies: std::cell::RefCell<VecDeque<HostMessage>>,
+    #[cfg(target_arch = "wasm32")]
     _on_open: wasm_bindgen::prelude::Closure<dyn FnMut()>,
     #[cfg(target_arch = "wasm32")]
     _on_message: wasm_bindgen::prelude::Closure<dyn FnMut(web_sys::MessageEvent)>,
@@ -173,14 +175,18 @@ impl ControlClient {
         }) as Box<dyn FnMut(web_sys::MessageEvent)>);
         ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
-        let hello = GameMessage::Hello(Hello {
+        let hello = Hello {
             protocol_version: PROTOCOL_VERSION,
             engine_version: ENGINE_VERSION.to_string(),
             process_id,
             role: role.to_string(),
             pid: None,
             title: title.to_string(),
-        });
+        };
+        let hello = match browser_proof(&win) {
+            Some(proof) => GameMessage::BrowserHello { hello, proof },
+            None => GameMessage::Hello(hello),
+        };
         let ws_open = ws.clone();
         let mut hello_opt = Some(hello);
         let on_open = Closure::wrap(Box::new(move || {
@@ -202,9 +208,30 @@ impl ControlClient {
             deferred: Mutex::new(VecDeque::new()),
             tx: out_tx,
             _ws: ws,
+            annotation_replies: std::cell::RefCell::default(),
             _on_open: on_open,
             _on_message: on_message,
         }))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn browser_connected(&self) -> bool {
+        self._ws.ready_state() == web_sys::WebSocket::OPEN
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn request_annotations(
+        &self,
+        request: mycelium_protocol::wire::BrowserAnnotationRequest,
+    ) -> Result<(), String> {
+        if !self.browser_connected() {
+            return Err("Disconnected from the dev host".into());
+        }
+        let message = serde_json::to_string(&GameMessage::BrowserAnnotations { request })
+            .map_err(|e| e.to_string())?;
+        self._ws
+            .send_with_str(&message)
+            .map_err(|_| "Cannot reach the dev host".into())
     }
 
     /// Send an outbound [`GameMessage`] to `mycelium-dev`.
@@ -232,16 +259,46 @@ impl ControlClient {
 
     /// Drain all currently queued [`HostMessage`]s without blocking.
     pub fn try_recv(&self) -> Option<HostMessage> {
+        self.try_recv_control().ok()
+    }
+
+    fn try_recv_control(&self) -> Result<HostMessage, mpsc::TryRecvError> {
         if let Some(msg) = self
             .deferred
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
         {
-            return Some(msg);
+            return Ok(msg);
         }
-        self.rx.try_recv().ok()
+        #[cfg(target_arch = "wasm32")]
+        if self._ws.ready_state() == web_sys::WebSocket::CLOSED {
+            return Err(mpsc::TryRecvError::Disconnected);
+        }
+        self.rx.try_recv()
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_proof(window: &web_sys::Window) -> Option<mycelium_protocol::wire::BrowserProof> {
+    // Key by the entire launch URL, including the control endpoint. A URL
+    // pointing at another socket must never receive this launch's credential.
+    let key = format!("mycelium-launch:{}", window.location().href().ok()?);
+    let storage = window.session_storage().ok().flatten();
+    let proof = if let Some(meta) = window
+        .document()?
+        .get_element_by_id("mycelium-browser-launch")
+    {
+        meta.remove();
+        let value = meta.get_attribute("content")?;
+        if let Some(storage) = storage {
+            let _ = storage.set_item(&key, &value);
+        }
+        value
+    } else {
+        storage?.get_item(&key).ok()??
+    };
+    Some(mycelium_protocol::wire::BrowserProof(proof))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -320,8 +377,28 @@ impl EngineRuntime {
         for diag in self.shader_diagnostics.drain(..) {
             client.send(GameMessage::Diagnostic(diag));
         }
-        while let Some(msg) = client.try_recv() {
+        if !self.forks.is_empty() {
+            self.expire_forks(web_time::Instant::now());
+        }
+        loop {
+            let msg = match client.try_recv_control() {
+                Ok(msg) => msg,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.forks.clear();
+                    break;
+                }
+            };
             match msg {
+                HostMessage::BrowserAnnotations { .. } => {
+                    #[cfg(target_arch = "wasm32")]
+                    client.annotation_replies.borrow_mut().push_back(msg);
+                }
+                HostMessage::DirectorDelivery { id, error } => {
+                    if let Some(error) = error {
+                        self.delivery_errors.push_back(format!("{id}: {error}"));
+                    }
+                }
                 HostMessage::Welcome => {}
                 HostMessage::Content { files } => {
                     for diag in self.apply_dev_content_files(files) {
@@ -411,6 +488,47 @@ mod tests {
         procgen: [],
         probes: [],
     );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disconnect_and_inactivity_discard_forks_while_paused() {
+        use mycelium_protocol::ToolOutcome;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt =
+            EngineRuntime::new(logic_vtable(), SimRole::Standalone, dir.path().into()).unwrap();
+        rt.paused = true;
+        let (send, rx) = std::sync::mpsc::channel();
+        let client = super::ControlClient {
+            rx,
+            tx: std::sync::mpsc::channel().0,
+            deferred: Default::default(),
+        };
+        let target = json!({"target": "pending"});
+        let start = |rt: &mut EngineRuntime| {
+            let _ = rt.handle_tool("fork_world", &json!({"name": "pending"}));
+            assert!(matches!(
+                rt.handle_tool("step_sim", &target),
+                ToolOutcome::Ok { .. }
+            ));
+        };
+        start(&mut rt);
+        rt.expire_forks(web_time::Instant::now() + std::time::Duration::from_secs(360));
+        assert!(matches!(
+            rt.handle_tool("step_sim", &target),
+            ToolOutcome::Error { .. }
+        ));
+
+        start(&mut rt);
+        drop(send);
+        rt.poll_control(&client);
+        assert!(matches!(
+            rt.handle_tool("step_sim", &target),
+            ToolOutcome::Error { .. }
+        ));
+        assert_eq!(rt.world.tick(), 0);
+    }
 
     #[test]
     fn dev_content_message_updates_virtual_files_and_reloads_ron_without_disk() {

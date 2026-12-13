@@ -32,7 +32,7 @@ pub fn game_tools() -> Vec<ToolDef> {
     vec![
         tool(
             "get_director_focus",
-            "Read the human's live Director/God-Mode context: active mode, camera chunk/pose, current tick, active @pin anchors (with EntityId, surface normal, Lineage source file/procgen stage, walkability, and thumbnail), @zone volumes, @clip rewind bookmarks, and uncommitted #[tune] values.",
+            "Read the human's live Director/God-Mode context: active mode, camera chunk/pose, current tick, active @pin anchors (with EntityId, surface normal, Lineage source file/procgen stage, walkability, and thumbnail), @zone volumes, @clip rewind bookmarks, persistent world annotations (including notes, rules and instructions), and uncommitted #[tune] values. Consult the relevant rules before changing an object.",
             json!({}),
             &[],
         ),
@@ -152,6 +152,7 @@ pub fn game_tools() -> Vec<ToolDef> {
             "pick_pixel",
             "Resolve exact (EntityId, WorldPos, normal, material, Lineage) at pixel (x, y) of AgentView or DirectorView.",
             json!({
+                "target": { "type": "string" },
                 "x": { "type": "integer", "minimum": 0 },
                 "y": { "type": "integer", "minimum": 0 },
                 "width": { "type": "integer", "default": 384 },
@@ -190,12 +191,18 @@ pub fn game_tools() -> Vec<ToolDef> {
         ),
         tool(
             "fork_world",
-            "Clone the live world (or a rewind tick / @clip / fresh seed) via <1 ms 64 KiB CoW pages into an isolated headless background fork.",
+            "Create an isolated temporary fork. Pass its fork_id as target to every test operation. Always call dispose_fork when finished. No merge or writeback. Forks expire after 5 idle minutes, disconnect, hot swap or a tool error.",
             json!({
-                "from": { "type": "string", "default": "live", "description": "`live`, `rewind:<ticks_ago>`, `clip:<name>`, or `fresh_seed:<u64>`." },
+                "from": { "type": "string", "default": "live", "description": "`live`, `director` (current inspected view), `tick:<tick>`, `rewind:<ticks_ago>`, `clip:<name>`, or `fresh_seed:<u64>`." },
                 "name": { "type": "string" }
             }),
             &[],
+        ),
+        tool(
+            "dispose_fork",
+            "Destroy a temporary fork and discard all simulated changes. Never affects the live world.",
+            json!({ "target": { "type": "string", "description": "The fork_id returned by fork_world." } }),
+            &["target"],
         ),
         tool(
             "step_sim",

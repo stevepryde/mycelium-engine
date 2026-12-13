@@ -4,6 +4,8 @@
 pub mod browser;
 #[cfg(feature = "dev")]
 pub mod control;
+#[cfg(feature = "dev")]
+mod history;
 pub mod net_bundle;
 pub mod runtime;
 #[cfg(feature = "dev")]

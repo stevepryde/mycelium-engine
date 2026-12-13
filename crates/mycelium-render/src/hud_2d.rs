@@ -266,6 +266,7 @@ pub struct Hud2dCompositor {
     offscreen_rgba8_pass: Option<SpritePass>,
     uploaded_handles: Vec<Handle<Texture>>,
     uploaded_set: FxHashSet<Handle<Texture>>,
+    pub(crate) show_game_hud: bool,
     /// Dedicated font set for primary Game HUD (max one `end_frame` per `queue.submit`).
     primary_fonts: FontRendererSet,
     /// Isolated font set for `AgentView` `include_hud` at 1.0x scale (lazily initialized).
@@ -315,6 +316,7 @@ impl Hud2dCompositor {
             offscreen_rgba8_pass: None,
             uploaded_handles,
             uploaded_set,
+            show_game_hud: true,
             primary_fonts,
             agent_fonts: None,
             director_text,
@@ -467,6 +469,12 @@ impl Hud2dCompositor {
         draw_list: &mut DrawList,
     ) {
         draw_list.clear();
+        // This switch only affects the primary screen layer. Keep world-space
+        // sprites in 2D games, Director chrome and opted-in AgentView HUDs.
+        let include_screen = use_agent_fonts || self.show_game_hud;
+        if !include_screen && !include_world_2d {
+            return;
+        }
         let ui_scale = device_scale.max(0.25);
 
         if self.comp_ids.transform_2d.is_none() {
@@ -499,7 +507,10 @@ impl Hud2dCompositor {
                     }
                     let sp =
                         Sprite2d::read_component_bytes(&cols[0][row * sp_sz..(row + 1) * sp_sz]);
-                    if !sp.visible || (!sp.screen_space && !include_world_2d) {
+                    if !sp.visible
+                        || (sp.screen_space && !include_screen)
+                        || (!sp.screen_space && !include_world_2d)
+                    {
                         continue;
                     }
                     let tr =
@@ -558,6 +569,7 @@ impl Hud2dCompositor {
                     let t2d =
                         Text2d::read_component_bytes(&cols[0][row * txt_sz..(row + 1) * txt_sz]);
                     if !t2d.visible
+                        || (t2d.screen_space && !include_screen)
                         || (!t2d.screen_space && !include_world_2d)
                         || t2d.text == SymbolId::EMPTY
                         || !t2d.font_size.is_finite()

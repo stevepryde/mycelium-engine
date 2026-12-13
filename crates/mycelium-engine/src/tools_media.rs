@@ -5,15 +5,17 @@
 use glam::Vec3;
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 use mycelium_api::SystemCtx;
-use mycelium_api::WorldPos3d;
 #[cfg(feature = "render-3d")]
-use mycelium_api::WorldTransform3d;
-#[cfg(any(feature = "render-3d", all(feature = "client", not(target_arch = "wasm32"))))]
+use mycelium_api::{WorldPos3d, WorldTransform3d};
+#[cfg(any(
+    feature = "render-3d",
+    all(feature = "client", not(target_arch = "wasm32"))
+))]
 use mycelium_ecs::World;
-#[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
-use mycelium_protocol::ToolContent;
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 use mycelium_protocol::TacticalStep;
+#[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
+use mycelium_protocol::ToolContent;
 use mycelium_protocol::ToolOutcome;
 #[cfg(feature = "render-3d")]
 use mycelium_schema::{ChunkCoord, EntityId};
@@ -25,92 +27,41 @@ use crate::runtime::EngineRuntime;
 #[cfg(feature = "render-3d")]
 use crate::tools::{parse_json_chunk, parse_json_vec3};
 
-impl EngineRuntime {
-    /// Auto-capture a `384×384` thumbnail PNG centered on `target_pos` for a newly placed `@pin` (`DIR-4`).
-    pub fn capture_pin_thumbnail(
-        &mut self,
-        #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
-        rel_path: &str,
-        target_pos: WorldPos3d,
-    ) -> Option<String> {
-        #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
-        {
-            use mycelium_render::{AgentCameraPose, ObserveChannel, ObservePreset, RenderBridge};
-
-            let cs = self.world_manager.chunk_size;
-            let cam_pos = WorldPos3d::new(
-                self.director_focus.camera_chunk,
-                self.director_focus.camera_local,
-            );
-            let to_cam = target_pos.delta_to(cam_pos, cs);
-            let offset = if to_cam.length_squared() > 0.25 {
-                to_cam.normalize() * to_cam.length().clamp(2.5, 10.0)
-            } else {
-                Vec3::new(3.0, 2.5, 4.0)
-            };
-            let pose = AgentCameraPose {
-                eye: target_pos.add_offset(offset, cs),
-                look_at: target_pos,
-                up: Vec3::Y,
-                fov_y_degrees: 55.0,
-                ..AgentCameraPose::default()
-            };
-
-            let output = if let Some(bridge) = live_bridge {
-                let _ = self.sync_chunks_to_render_bridge(bridge);
-                self.world_manager.physics.sync_from_world(&self.world);
-                let saved_rgba = bridge.last_agent_rgba.take();
-                let res = bridge.observe_view(
-                    &self.world,
-                    Some(&self.world_manager),
-                    &pose,
-                    ObservePreset::Single,
-                    384,
-                    384,
-                    &[ObserveChannel::Rgb],
-                    &[],
-                );
-                bridge.last_agent_rgba = saved_rgba;
-                res.ok()?
-            } else {
-                if self.headless_render.is_none() {
-                    let mut bridge = RenderBridge::new_headless(384, 384, cs).ok()?;
-                    self.configure_render_bridge(&mut bridge);
-                    self.headless_render = Some(bridge);
-                }
-                let mut bridge = self.headless_render.take()?;
-                let _ = self.sync_chunks_to_render_bridge(&mut bridge);
-                self.world_manager.physics.sync_from_world(&self.world);
-                let saved_rgba = bridge.last_agent_rgba.take();
-                let res = bridge.observe_view(
-                    &self.world,
-                    Some(&self.world_manager),
-                    &pose,
-                    ObservePreset::Single,
-                    384,
-                    384,
-                    &[ObserveChannel::Rgb],
-                    &[],
-                );
-                bridge.last_agent_rgba = saved_rgba;
-                self.headless_render = Some(bridge);
-                res.ok()?
-            };
-
-            let png_bytes = output.channels.get("rgb")?;
-            let out_path = crate::tools_sim::resolve_project_path(&self.project_root, rel_path);
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).ok()?;
-            }
-            std::fs::write(&out_path, png_bytes).ok()?;
-            Some(out_path.display().to_string())
+#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+fn flush_capture_chunks(
+    bridge: &mut mycelium_render::RenderBridge,
+    camera_chunk: ChunkCoord,
+) -> Result<(), String> {
+    bridge.chunks.flush_workers_blocking();
+    while bridge.chunks.pending_count() > 0 {
+        let pending = bridge.chunks.pending_count();
+        let stats = bridge.chunks.flush(
+            &mut bridge.scene,
+            &bridge.device.device,
+            &bridge.device.queue,
+            camera_chunk,
+            bridge.origin.render_origin_chunk,
+            bridge.origin.chunk_size,
+            bridge.chunk_budget,
+        )?;
+        if stats.remaining_pending >= pending {
+            return Err("Chunk upload budget cannot admit the capture scene".into());
         }
-        #[cfg(not(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32"))))]
-        {
-            #[cfg(feature = "client")]
-            let _ = live_bridge;
-            let _ = (rel_path, target_pos);
-            None
+    }
+    Ok(())
+}
+
+impl EngineRuntime {
+    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+    pub(crate) fn capture_directory(&self, args: &Json) -> std::path::PathBuf {
+        let root = self.project_root.join(".mycelium/captures");
+        match args.get("target").and_then(Json::as_str) {
+            None | Some("live") => root,
+            // A fork can share tick and clip numbers with the live world. Its
+            // user-provided name must never be interpreted as a filesystem path.
+            Some(id) => root
+                .join("forks")
+                .join(blake3::hash(id.as_bytes()).to_hex().as_str()),
         }
     }
 
@@ -118,6 +69,7 @@ impl EngineRuntime {
     pub(crate) fn tool_observe_view(
         &mut self,
         args: &Json,
+        source: Option<&Self>,
         #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<ToolOutcome, String> {
         #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
@@ -126,12 +78,6 @@ impl EngineRuntime {
             use mycelium_render::{
                 ObserveChannel, ObservePinMarker, ObservePreset, ObserveZoneMarker, RenderBridge,
             };
-
-            let target = args.get("target").and_then(Json::as_str);
-            let is_live = target.is_none() || target == Some("live");
-            if !is_live && !self.forks.contains_key(target.expect("checked")) {
-                return Err(format!("unknown fork `{}`", target.expect("checked")));
-            }
 
             let cs = self.world_manager.chunk_size;
             let width = args
@@ -146,7 +92,7 @@ impl EngineRuntime {
                 .clamp(64, 2048) as u32;
 
             let pose = {
-                let target_world = self.resolve_world(target)?;
+                let target_world = &self.world;
                 build_agent_pose_from_args(args, &self.director_focus, Some(target_world), cs)
             };
             self.last_agent_pose = Some(pose);
@@ -212,102 +158,81 @@ impl EngineRuntime {
                 })
                 .collect();
 
-            let (output, observed_tick) = if let Some(bridge) = live_bridge {
-                let sync_res = self.sync_chunks_to_render_bridge(bridge);
-                if !is_live && preset == ObservePreset::BeforeAfter {
-                    self.world_manager.physics.sync_from_world(&self.world);
-                    let _ = bridge.observe_view_with_hud_and_zones(
-                        &self.world,
-                        Some(&self.world_manager),
-                        &pose,
-                        ObservePreset::Single,
-                        width,
-                        height,
-                        &[ObserveChannel::Rgb],
-                        &pins,
-                        include_hud,
-                        &zones,
-                    );
-                }
-                let target_world = if is_live {
-                    &self.world
-                } else {
-                    self.forks.get(target.expect("checked")).expect("checked")
-                };
-                let tick = target_world.tick();
-                self.world_manager.physics.sync_from_world(target_world);
-                let obs_res = sync_res.and_then(|()| {
+            let observe =
+                |rt: &mut Self, bridge: &mut RenderBridge, mode, passes: &[ObserveChannel]| {
+                    rt.world_manager.physics.sync_from_world(&rt.world);
+                    rt.sync_chunks_to_render_bridge(bridge)?;
+                    // An offline capture may be the only frame rendered for a
+                    // source. Admit the full scene before sampling any pixels.
+                    flush_capture_chunks(bridge, pose.eye.chunk)?;
                     bridge.observe_view_with_hud_and_zones(
-                        target_world,
-                        Some(&self.world_manager),
+                        &rt.world,
+                        Some(&rt.world_manager),
                         &pose,
-                        preset,
+                        mode,
                         width,
                         height,
-                        &channels,
+                        passes,
                         &pins,
                         include_hud,
                         &zones,
                     )
-                });
-                if !is_live {
-                    self.world_manager.physics.sync_from_world(&self.world);
+                };
+
+            // Chunk generations and entity IDs are local to a simulation. The
+            // fork, its live baseline and a Director preview can all have the
+            // same IDs but entirely different geometry. Cross that boundary
+            // with pixels only, never a shared scene or upload cache.
+            let detached = |rt: &Self, mode, passes: &[ObserveChannel], previous| {
+                let mut snapshot = rt.fork_runtime(rt.fork_at(None)?);
+                let mut bridge = RenderBridge::new_headless(width, height, cs)?;
+                snapshot.configure_render_bridge(&mut bridge);
+                bridge.last_agent_rgba = previous;
+                let output = observe(&mut snapshot, &mut bridge, mode, passes)?;
+                Ok::<_, String>((output, bridge.last_agent_rgba.take()))
+            };
+            let render = |rt: &mut Self, bridge: &mut RenderBridge| {
+                if rt.is_inspecting_history() {
+                    // The window is still drawing the historical frame. Live
+                    // observations must not replace its camera, meshes or poses.
+                    let previous = if preset == ObservePreset::BeforeAfter {
+                        bridge.last_agent_rgba.clone()
+                    } else {
+                        None
+                    };
+                    let (output, rgba) = detached(rt, preset, &channels, previous)?;
+                    if rgba.is_some() {
+                        bridge.last_agent_rgba = rgba;
+                    }
+                    return Ok(output);
                 }
-                (obs_res?, tick)
+                if let Some(before) = source
+                    && preset == ObservePreset::BeforeAfter
+                {
+                    let (baseline, _) = detached(before, ObservePreset::Single, &channels, None)?;
+                    return observe(rt, bridge, ObservePreset::Single, &channels)?
+                        .compare_to(&baseline);
+                }
+                observe(rt, bridge, preset, &channels)
+            };
+            let output = if let Some(bridge) = live_bridge {
+                render(self, bridge)?
             } else {
-                if self.headless_render.is_none() {
+                let mut bridge = if let Some(bridge) = self.headless_render.take() {
+                    bridge
+                } else {
                     let mut bridge = RenderBridge::new_headless(width, height, cs)?;
                     self.configure_render_bridge(&mut bridge);
-                    self.headless_render = Some(bridge);
-                }
-                let mut bridge = self.headless_render.take().expect("initialized");
-                let sync_res = self.sync_chunks_to_render_bridge(&mut bridge);
-                if !is_live && preset == ObservePreset::BeforeAfter {
-                    self.world_manager.physics.sync_from_world(&self.world);
-                    let _ = bridge.observe_view_with_hud_and_zones(
-                        &self.world,
-                        Some(&self.world_manager),
-                        &pose,
-                        ObservePreset::Single,
-                        width,
-                        height,
-                        &[ObserveChannel::Rgb],
-                        &pins,
-                        include_hud,
-                        &zones,
-                    );
-                }
-                let target_world = if is_live {
-                    &self.world
-                } else {
-                    self.forks.get(target.expect("checked")).expect("checked")
+                    bridge
                 };
-                let tick = target_world.tick();
-                self.world_manager.physics.sync_from_world(target_world);
-                let obs_res = sync_res.and_then(|()| {
-                    bridge.observe_view_with_hud_and_zones(
-                        target_world,
-                        Some(&self.world_manager),
-                        &pose,
-                        preset,
-                        width,
-                        height,
-                        &channels,
-                        &pins,
-                        include_hud,
-                        &zones,
-                    )
-                });
-                if !is_live {
-                    self.world_manager.physics.sync_from_world(&self.world);
-                }
+                let result = render(self, &mut bridge);
                 self.headless_render = Some(bridge);
-                (obs_res?, tick)
+                result?
             };
-
+            let observed_tick = self.world.tick();
             self.agent_view_updated = true;
 
-            let out_dir = self.project_root.join(".mycelium/captures");
+            let out_dir = self.capture_directory(args);
             std::fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("creating {}: {e}", out_dir.display()))?;
             let mut saved_paths = serde_json::Map::new();
@@ -343,7 +268,7 @@ impl EngineRuntime {
         {
             #[cfg(feature = "client")]
             let _ = live_bridge;
-            let _ = args;
+            let _ = (args, source);
             Err("observe_view requires native `client` + `render-3d` features".into())
         }
     }
@@ -354,8 +279,6 @@ impl EngineRuntime {
         {
             use mycelium_render::{AgentCameraPose, pick_pixel_with_world};
 
-            let target = args.get("target").and_then(Json::as_str);
-            let is_live = target.is_none() || target == Some("live");
             let x = args
                 .get("x")
                 .and_then(Json::as_u64)
@@ -370,7 +293,7 @@ impl EngineRuntime {
 
             let cs = self.world_manager.chunk_size;
             let pose = {
-                let world_ref = self.resolve_world(target)?;
+                let world_ref = &self.world;
                 if view == "director" {
                     let eye = WorldPos3d::new(
                         self.director_focus.camera_chunk,
@@ -398,20 +321,14 @@ impl EngineRuntime {
                 }
             };
 
-            let picked = {
-                let world_ref = if is_live {
-                    &self.world
-                } else {
-                    self.forks
-                        .get(target.expect("checked"))
-                        .ok_or_else(|| format!("unknown fork `{}`", target.expect("checked")))?
-                };
-                self.world_manager.physics.sync_from_world(world_ref);
-                pick_pixel_with_world(x, y, width, height, &pose, &self.world_manager, world_ref)
-            };
-            if !is_live {
+            let director = view == "director" && self.is_inspecting_history();
+            let (world, manager) = if director {
+                self.viewed_parts()
+            } else {
                 self.world_manager.physics.sync_from_world(&self.world);
-            }
+                (&self.world, &self.world_manager)
+            };
+            let picked = pick_pixel_with_world(x, y, width, height, &pose, manager, world);
 
             let picked_json = picked.map(|hit| {
                 json!({
@@ -420,7 +337,7 @@ impl EngineRuntime {
                     "local_pos": [hit.world_pos.local.x, hit.world_pos.local.y, hit.world_pos.local.z],
                     "normal": [hit.normal.x, hit.normal.y, hit.normal.z],
                     "material": hit.material,
-                    "lineage": self.resolve_lineage_info(hit.lineage),
+                    "lineage": if director { self.resolve_viewed_lineage_info(hit.lineage) } else { self.resolve_lineage_info(hit.lineage) },
                 })
             });
             Ok(ToolOutcome::json(&json!({ "picked": picked_json })))
@@ -460,12 +377,10 @@ impl EngineRuntime {
         args: &Json,
         mut live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<mycelium_render::ClipCaptureReport, String> {
-        use mycelium_ecs::StepOutcome;
         use mycelium_render::{
             AssetSource, OfflineAudioMixer, RenderBridge, encode_clip_artifacts,
         };
 
-        let target = args.get("target").and_then(Json::as_str);
         let sequence_steps: Option<Vec<TacticalStep>> = match args.get("sequence") {
             Some(val) if !val.is_null() => Some(
                 serde_json::from_value(val.clone())
@@ -513,21 +428,11 @@ impl EngineRuntime {
         let tick_hz = self.world.tick_hz().max(1);
         let frame_stride = (tick_hz / fps.max(1)).max(1) as u64;
         let cs = self.world_manager.chunk_size;
-        let is_live = target.is_none() || target == Some("live");
 
         #[cfg(feature = "render-3d")]
-        let camera_pose = args
-            .get("camera")
-            .filter(|v| !v.is_null())
-            .and_then(|cam_val| {
-                let w = self.resolve_world(target).ok()?;
-                Some(build_agent_pose_from_args(
-                    cam_val,
-                    &self.director_focus,
-                    Some(w),
-                    cs,
-                ))
-            });
+        let camera_pose = args.get("camera").filter(|v| !v.is_null()).map(|cam_val| {
+            build_agent_pose_from_args(cam_val, &self.director_focus, Some(&self.world), cs)
+        });
 
         if live_bridge.is_none() {
             if self.headless_render.is_none()
@@ -564,7 +469,7 @@ impl EngineRuntime {
         let mut bouncer = OfflineAudioMixer::new();
         let mut rgba_frames = Vec::new();
         {
-            let w_ref = self.resolve_world(target)?;
+            let w_ref = &self.world;
             bouncer.sync_cursor_to_world(w_ref);
         }
 
@@ -574,7 +479,7 @@ impl EngineRuntime {
         if let Some(ref steps) = sequence_steps {
             let pins = self.director_focus.pins.clone();
             let default_actor = {
-                let w = self.resolve_world(target)?;
+                let w = &self.world;
                 crate::tools_qa::find_default_mover_actor(w)
             };
 
@@ -584,7 +489,7 @@ impl EngineRuntime {
                 }
                 match step {
                     TacticalStep::Assert { predicate } => {
-                        let w = self.resolve_world(target)?;
+                        let w = &self.world;
                         if !crate::watchpoint::evaluate_predicate_once(w, predicate) {
                             break 'seq_loop;
                         }
@@ -597,9 +502,7 @@ impl EngineRuntime {
                             .max(1)
                             .min(duration_ticks.saturating_sub(ticks_captured));
                         for _ in 0..budget {
-                            let step_ok = self.step_target_for_clip(
-                                target,
-                                is_live,
+                            self.step_target_for_clip(
                                 probe_fn,
                                 include_audio,
                                 tick_hz,
@@ -616,10 +519,7 @@ impl EngineRuntime {
                                 &mut rgba_frames,
                             )?;
                             ticks_captured += 1;
-                            if !step_ok {
-                                break 'seq_loop;
-                            }
-                            let w = self.resolve_world(target)?;
+                            let w = &self.world;
                             if crate::watchpoint::evaluate_predicate_once(w, predicate) {
                                 break;
                             }
@@ -636,7 +536,7 @@ impl EngineRuntime {
                             Some(b) => Some(b),
                             None => self.headless_render.as_mut(),
                         };
-                        let report = if is_live {
+                        let report = {
                             self.world_manager.physics.sync_from_world(&self.world);
                             self.world_manager.nav.sync_dynamic_blockers(&self.world);
                             self.sim.run_tactical_commands(
@@ -671,50 +571,8 @@ impl EngineRuntime {
                                         .then(|| "__clip_duration_reached".to_string())
                                 },
                             )
-                        } else {
-                            let fork_id = target.expect("checked not live");
-                            let fk = self
-                                .forks
-                                .get_mut(fork_id)
-                                .ok_or_else(|| format!("unknown fork `{fork_id}`"))?;
-                            self.world_manager.physics.sync_from_world(fk);
-                            self.world_manager.nav.sync_dynamic_blockers(fk);
-                            let rep = self.sim.run_tactical_commands(
-                                fk,
-                                &self.world_manager,
-                                &self.world_manager,
-                                &[cmd],
-                                true,
-                                |w| {
-                                    if include_audio {
-                                        bouncer.mix_world_tick(
-                                            w.tick(),
-                                            tick_hz,
-                                            w,
-                                            cs,
-                                            Some(&mut audio_assets),
-                                        );
-                                    }
-                                    if ticks_captured.is_multiple_of(frame_stride) {
-                                        let frame = capture_frame_or_fallback(
-                                            active_bridge.as_deref_mut(),
-                                            w,
-                                            width,
-                                            height,
-                                            #[cfg(feature = "render-3d")]
-                                            camera_pose.as_ref(),
-                                        );
-                                        rgba_frames.push(frame);
-                                    }
-                                    ticks_captured += 1;
-                                    (ticks_captured >= duration_ticks)
-                                        .then(|| "__clip_duration_reached".to_string())
-                                },
-                            );
-                            self.world_manager.physics.sync_from_world(&self.world);
-                            self.world_manager.nav.sync_dynamic_blockers(&self.world);
-                            rep
                         };
+                        self.checkpoint_director_edit();
                         if !report.completed {
                             break 'seq_loop;
                         }
@@ -730,9 +588,7 @@ impl EngineRuntime {
             duration_ticks
         };
         while ticks_captured < target_total {
-            let ok = self.step_target_for_clip(
-                target,
-                is_live,
+            self.step_target_for_clip(
                 probe_fn,
                 include_audio,
                 tick_hz,
@@ -749,9 +605,6 @@ impl EngineRuntime {
                 &mut rgba_frames,
             )?;
             ticks_captured += 1;
-            if !ok && matches!(self.step_once_check_only(), Some(StepOutcome::Panicked { .. })) {
-                break;
-            }
         }
 
         if rgba_frames.is_empty() {
@@ -759,36 +612,20 @@ impl EngineRuntime {
                 Some(b) => Some(b),
                 None => self.headless_render.as_mut(),
             };
-            let frame = if is_live {
-                capture_frame_or_fallback(
-                    active_bridge,
-                    &self.world,
-                    width,
-                    height,
-                    #[cfg(feature = "render-3d")]
-                    camera_pose.as_ref(),
-                )
-            } else {
-                let fork_id = target.expect("checked not live");
-                let fk = self
-                    .forks
-                    .get(fork_id)
-                    .ok_or_else(|| format!("unknown fork `{fork_id}`"))?;
-                capture_frame_or_fallback(
-                    active_bridge,
-                    fk,
-                    width,
-                    height,
-                    #[cfg(feature = "render-3d")]
-                    camera_pose.as_ref(),
-                )
-            };
+            let frame = capture_frame_or_fallback(
+                active_bridge,
+                &self.world,
+                width,
+                height,
+                #[cfg(feature = "render-3d")]
+                camera_pose.as_ref(),
+            );
             rgba_frames.push(frame);
         }
 
         let clip_id = format!("clip_{}", self.clip_counter);
         self.clip_counter += 1;
-        let out_dir = self.project_root.join(".mycelium/captures");
+        let out_dir = self.capture_directory(args);
         let mut report = encode_clip_artifacts(
             &out_dir,
             &clip_id,
@@ -816,16 +653,9 @@ impl EngineRuntime {
     }
 
     #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-    const fn step_once_check_only(&self) -> Option<mycelium_ecs::StepOutcome> {
-        None
-    }
-
-    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     fn step_target_for_clip(
         &mut self,
-        target: Option<&str>,
-        is_live: bool,
         probe_fn: Option<fn(&mut SystemCtx<'_>, u64) -> Option<mycelium_api::ProbeOutcome>>,
         include_audio: bool,
         tick_hz: u32,
@@ -839,81 +669,47 @@ impl EngineRuntime {
         bouncer: &mut mycelium_render::OfflineAudioMixer,
         audio_assets: &mut mycelium_render::AssetSource,
         rgba_frames: &mut Vec<Vec<u8>>,
-    ) -> Result<bool, String> {
-        if is_live {
-            let outcome = self.step_once();
-            if let Some(bot) = probe_fn {
-                let t = self.world.tick();
-                let mut ctx = SystemCtx::new(&mut self.world);
-                let _ = bot(&mut ctx, t);
-            }
-            if include_audio {
-                bouncer.mix_world_tick(
-                    self.world.tick(),
-                    tick_hz,
-                    &self.world,
-                    cs,
-                    Some(audio_assets),
-                );
-            }
-            if step_i.is_multiple_of(frame_stride) {
-                let active_bridge = match live_bridge {
-                    Some(b) => Some(b),
-                    None => self.headless_render.as_mut(),
-                };
-                let frame = capture_frame_or_fallback(
-                    active_bridge,
-                    &self.world,
-                    width,
-                    height,
-                    #[cfg(feature = "render-3d")]
-                    camera_pose,
-                );
-                rgba_frames.push(frame);
-            }
-            Ok(matches!(outcome, mycelium_ecs::StepOutcome::Ok { .. }))
-        } else {
-            let fork_id = target.expect("checked not live");
-            let outcome = {
-                let fk = self
-                    .forks
-                    .get_mut(fork_id)
-                    .ok_or_else(|| format!("unknown fork `{fork_id}`"))?;
-                self.world_manager.physics.sync_from_world(fk);
-                self.world_manager.nav.sync_dynamic_blockers(fk);
-                let out = self
-                    .sim
-                    .step_tick(fk, &self.world_manager, &self.world_manager, true);
-                if let Some(bot) = probe_fn {
-                    let t = fk.tick();
-                    let mut ctx = SystemCtx::new(fk);
-                    let _ = bot(&mut ctx, t);
-                }
-                if include_audio {
-                    bouncer.mix_world_tick(fk.tick(), tick_hz, fk, cs, Some(audio_assets));
-                }
-                out
-            };
-            if step_i.is_multiple_of(frame_stride) {
-                let fk = self.forks.get(fork_id).expect("checked");
-                let active_bridge = match live_bridge {
-                    Some(b) => Some(b),
-                    None => self.headless_render.as_mut(),
-                };
-                let frame = capture_frame_or_fallback(
-                    active_bridge,
-                    fk,
-                    width,
-                    height,
-                    #[cfg(feature = "render-3d")]
-                    camera_pose,
-                );
-                rgba_frames.push(frame);
-            }
-            self.world_manager.physics.sync_from_world(&self.world);
-            self.world_manager.nav.sync_dynamic_blockers(&self.world);
-            Ok(matches!(outcome, mycelium_ecs::StepOutcome::Ok { .. }))
+    ) -> Result<(), String> {
+        if let mycelium_ecs::StepOutcome::Panicked {
+            system_slug,
+            message,
+        } = self.step_once()
+        {
+            return Err(format!(
+                "clip capture stopped in `{system_slug}`: {message}"
+            ));
         }
+        if let Some(bot) = probe_fn {
+            let t = self.world.tick();
+            let mut ctx = SystemCtx::new(&mut self.world);
+            let _ = bot(&mut ctx, t);
+            self.checkpoint_director_edit();
+        }
+        if include_audio {
+            bouncer.mix_world_tick(
+                self.world.tick(),
+                tick_hz,
+                &self.world,
+                cs,
+                Some(audio_assets),
+            );
+        }
+        if step_i.is_multiple_of(frame_stride) {
+            let active_bridge = match live_bridge {
+                Some(b) => Some(b),
+                None => self.headless_render.as_mut(),
+            };
+            let frame = capture_frame_or_fallback(
+                active_bridge,
+                &self.world,
+                width,
+                height,
+                #[cfg(feature = "render-3d")]
+                camera_pose,
+            );
+            rgba_frames.push(frame);
+        }
+        Ok(())
     }
 }
 

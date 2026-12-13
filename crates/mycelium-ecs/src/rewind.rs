@@ -97,7 +97,7 @@ impl RewindRing {
     #[must_use]
     pub fn with_config(keyframe_interval: u64, max_keyframes: usize) -> Self {
         Self {
-            keyframes: VecDeque::with_capacity(max_keyframes.max(1)),
+            keyframes: VecDeque::new(),
             inputs: VecDeque::new(),
             keyframe_interval: keyframe_interval.max(1),
             max_keyframes: max_keyframes.max(1),
@@ -169,6 +169,15 @@ impl RewindRing {
         while self.keyframes.len() > self.max_keyframes {
             self.keyframes.pop_front();
         }
+        self.trim_before(0);
+    }
+
+    /// Keep the last keyframe at or before the cutoff, and all inputs after it.
+    /// This lets a time-limited recording also capture out-of-band streaming changes.
+    pub fn trim_before(&mut self, cutoff: u64) {
+        while self.keyframes.get(1).is_some_and(|k| k.tick <= cutoff) {
+            self.keyframes.pop_front();
+        }
         if let Some(oldest) = self.keyframes.front() {
             let cutoff = oldest.tick;
             while self.inputs.front().is_some_and(|f| f.tick <= cutoff) {
@@ -216,7 +225,7 @@ impl RewindRing {
         &self,
         world: &mut World,
         target_tick: u64,
-        mut step_world: F,
+        step_world: F,
     ) -> Result<(), RewindError>
     where
         F: FnMut(&mut World),
@@ -242,11 +251,24 @@ impl RewindRing {
         let keyframe = &self.keyframes[kf_pos - 1];
         world.restore_snapshot(keyframe);
 
-        if target_tick == keyframe.tick {
+        self.replay_inputs_with(world, target_tick, step_world)
+    }
+
+    /// Continue playback on an already reconstructed world within the same keyframe interval.
+    /// The caller must start at a matching recorded state.
+    pub fn replay_inputs_with<F>(
+        &self,
+        world: &mut World,
+        target_tick: u64,
+        mut step_world: F,
+    ) -> Result<(), RewindError>
+    where
+        F: FnMut(&mut World),
+    {
+        if target_tick == world.tick() {
             return Ok(());
         }
-
-        let start_tick = keyframe.tick + 1;
+        let start_tick = world.tick() + 1;
         let base_idx = self.inputs.partition_point(|f| f.tick < start_tick);
         for (offset, t) in (start_tick..=target_tick).enumerate() {
             let Some(frame) = self.inputs.get(base_idx + offset) else {

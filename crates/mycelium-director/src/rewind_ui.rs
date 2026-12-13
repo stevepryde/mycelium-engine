@@ -1,18 +1,30 @@
-//! 60-second continuous CoW rewind scrubber and `@clip` bookmarking (`DIR-5`).
+//! Read-only timeline cursor and clip bookmarks (`DIR-5`).
+
+use std::collections::VecDeque;
 
 use mycelium_ecs::{RewindRing, World};
 use mycelium_protocol::RewindClipBookmark;
 
-/// 60-second CoW rewind scrubber state and clip bookmark manager (`DIR-5`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The timeline owns a cursor into recorded history. It never owns, restores,
+/// or steps the game. Only the preview renderer reconstructs the selected tick.
+#[derive(Clone, Debug)]
 pub struct RewindScrubber {
     pub earliest_tick: u64,
     pub latest_tick: u64,
+    /// `None` displays the actual present. Historical ticks are strictly earlier.
     pub scrubbed_tick: Option<u64>,
-    pub mark_in: Option<u64>,
-    pub mark_out: Option<u64>,
+    pub playing: bool,
     pub clips: Vec<RewindClipBookmark>,
+    pub(crate) rate: f64,
+    pub(crate) selecting: bool,
+    pub(crate) selection: Option<(u64, u64)>,
+    pub(crate) events: VecDeque<u64>,
+    pub(crate) label: String,
+    trace_cursor: u64,
+    fraction: f64,
+    clip_end: Option<u64>,
     next_clip_index: u64,
+    annotate: Option<RewindClipBookmark>,
 }
 
 impl Default for RewindScrubber {
@@ -21,153 +33,196 @@ impl Default for RewindScrubber {
             earliest_tick: 0,
             latest_tick: 0,
             scrubbed_tick: None,
-            mark_in: None,
-            mark_out: None,
+            playing: false,
             clips: Vec::new(),
+            rate: 1.0,
+            selecting: false,
+            selection: None,
+            events: VecDeque::new(),
+            label: String::new(),
+            trace_cursor: 0,
+            fraction: 0.0,
+            clip_end: None,
             next_clip_index: 1,
+            annotate: None,
         }
     }
 }
 
 impl RewindScrubber {
-    /// Refresh `[earliest_tick, latest_tick]` from `ring` without disturbing `scrubbed_tick`.
+    /// Retire expired bookmarks as the ring advances or is invalidated by reload.
     pub fn sync_range(&mut self, ring: &RewindRing) {
         self.earliest_tick = ring.earliest_tick().unwrap_or(0);
         self.latest_tick = ring.latest_tick().unwrap_or(self.earliest_tick);
-    }
-
-    /// True when the scrubber is inspecting a historical tick (`scrubbed_tick < latest_tick` or set).
-    #[must_use]
-    pub const fn is_rewound(&self) -> bool {
-        match self.scrubbed_tick {
-            Some(t) => t < self.latest_tick || self.latest_tick == 0,
-            None => false,
-        }
-    }
-
-    /// Reconstruct `world` at exact historical `tick` from `ring` (`DIR-5`, `ECS-8`).
-    pub fn scrub_to(
-        &mut self,
-        tick: u64,
-        world: &mut World,
-        ring: &RewindRing,
-    ) -> Result<(), String> {
-        self.scrub_to_with(tick, world, ring, World::step)
-    }
-
-    /// Reconstruct `world` at exact historical `tick` from `ring` using `step_world` for each
-    /// replayed tick (e.g., with live physics and navmesh backends).
-    pub fn scrub_to_with<F>(
-        &mut self,
-        tick: u64,
-        world: &mut World,
-        ring: &RewindRing,
-        step_world: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(&mut World),
-    {
-        self.sync_range(ring);
-        ring.reconstruct_tick_with(world, tick, step_world)
-            .map_err(|e| e.to_string())?;
-        self.scrubbed_tick = Some(tick);
-        Ok(())
-    }
-
-    /// Restore `world` to the latest recorded tick in `ring` and exit rewound inspection.
-    pub fn resume_live(&mut self, world: &mut World, ring: &RewindRing) -> Result<(), String> {
-        self.resume_live_with(world, ring, World::step)
-    }
-
-    /// Restore `world` to the latest recorded tick in `ring` using `step_world` for each replayed
-    /// tick and exit rewound inspection.
-    pub fn resume_live_with<F>(
-        &mut self,
-        world: &mut World,
-        ring: &RewindRing,
-        step_world: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(&mut World),
-    {
-        self.sync_range(ring);
-        if self.scrubbed_tick.is_some()
-            && let Some(latest) = ring.latest_tick()
+        let ticks = self.earliest_tick..=self.latest_tick;
+        self.clips
+            .retain(|c| ticks.contains(&c.start_tick) && ticks.contains(&c.end_tick));
+        if self
+            .selection
+            .is_some_and(|(a, b)| !ticks.contains(&a) || !ticks.contains(&b))
         {
-            ring.reconstruct_tick_with(world, latest, step_world)
-                .map_err(|e| e.to_string())?;
+            self.selection = None;
+            self.selecting = false;
         }
-        self.scrubbed_tick = None;
-        Ok(())
+        if self
+            .scrubbed_tick
+            .is_some_and(|t| t < self.earliest_tick || t >= self.latest_tick)
+        {
+            self.latest();
+        }
+        while self.events.front().is_some_and(|t| *t < self.earliest_tick) {
+            self.events.pop_front();
+        }
+        while self.events.back().is_some_and(|t| *t > self.latest_tick) {
+            self.events.pop_back();
+        }
     }
 
-    /// Set the active clip selection start tick (`mark_in`).
-    pub fn set_mark_in(&mut self, tick: u64) {
-        self.mark_in = Some(tick);
+    /// Accumulate at most one marker per tick, even when individual trace
+    /// entries turn over much faster than the replay buffer.
+    pub fn sync_events(&mut self, world: &World) {
+        let trace = world.trace();
+        if trace.total_written() < self.trace_cursor {
+            self.trace_cursor = 0;
+            self.events.clear();
+        }
+        for tick in trace.event_ticks_since(self.trace_cursor) {
+            if (self.earliest_tick..=self.latest_tick).contains(&tick)
+                && self.events.back() != Some(&tick)
+            {
+                self.events.push_back(tick);
+            }
+        }
+        self.trace_cursor = trace.total_written();
     }
 
-    /// Set the active clip selection end tick (`mark_out`).
-    pub fn set_mark_out(&mut self, tick: u64) {
-        self.mark_out = Some(tick);
+    #[must_use]
+    pub fn is_rewound(&self) -> bool {
+        self.scrubbed_tick.is_some()
     }
 
-    /// Bookmark `[start_tick, end_tick]` (ordered) as `@clip_1`, `@clip_2`, ... or `custom_name` (`DIR-5`).
+    #[must_use]
+    pub fn shown_tick(&self) -> u64 {
+        self.scrubbed_tick.unwrap_or(self.latest_tick)
+    }
+
+    /// Select a recorded tick, with no change to the recording or live state.
+    pub fn seek(&mut self, tick: u64) {
+        self.playing = false;
+        self.clip_end = None;
+        self.fraction = 0.0;
+        let tick = tick.max(self.earliest_tick);
+        self.scrubbed_tick = (tick < self.latest_tick).then_some(tick);
+    }
+
+    /// Return to the live view without playing the simulation.
+    pub fn latest(&mut self) {
+        self.seek(self.latest_tick);
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    pub fn step(&mut self, forward: bool, by_second: bool, tick_hz: u32) {
+        let ticks = if by_second { u64::from(tick_hz) } else { 1 };
+        self.seek(if forward {
+            self.shown_tick().saturating_add(ticks)
+        } else {
+            self.shown_tick().saturating_sub(ticks)
+        });
+    }
+
+    /// Space controls recorded playback while inspecting history. At the
+    /// present it controls the live simulation, which has never moved back.
+    pub fn toggle_play(&mut self, paused: &mut bool) {
+        if self.is_rewound() {
+            *paused = true;
+            self.playing = !self.playing;
+        } else {
+            *paused = !*paused;
+        }
+    }
+
+    /// Play just a bookmarked range from the current recording.
+    pub fn play_clip(&mut self, clip: &RewindClipBookmark) {
+        self.seek(clip.start_tick);
+        self.clip_end = Some(clip.end_tick);
+        self.playing = true;
+    }
+
+    /// Accumulate fractional ticks at slow playback speeds. Reaching the end
+    /// stops playback without forwarding any leftover time to the game.
+    pub fn advance(&mut self, dt_seconds: f32, tick_hz: u32) {
+        if !self.playing {
+            return;
+        }
+        self.fraction += f64::from(dt_seconds.max(0.0)) * f64::from(tick_hz) * self.rate;
+        let next = self.shown_tick().saturating_add(self.fraction as u64);
+        let end = self
+            .clip_end
+            .unwrap_or(self.latest_tick)
+            .min(self.latest_tick);
+        if next >= end {
+            self.seek(end);
+        } else {
+            self.fraction = self.fraction.fract();
+            self.scrubbed_tick = Some(next);
+        }
+    }
+
+    pub(crate) fn selected_range(&self) -> Option<(u64, u64)> {
+        let (a, b) = self.selection?;
+        (a != b).then_some((a.min(b), a.max(b)))
+    }
+
+    #[must_use]
+    pub fn active_clip(&self) -> Option<&RewindClipBookmark> {
+        let (start, end) = self.selected_range()?;
+        self.clips
+            .iter()
+            .find(|c| (c.start_tick, c.end_tick) == (start, end))
+    }
+
+    /// Bookmark a recorded interval as `@clip_1`, `@clip_2`, etc.
     pub fn bookmark_clip(
         &mut self,
         start_tick: u64,
         end_tick: u64,
         custom_name: Option<&str>,
     ) -> RewindClipBookmark {
-        let (start, end) = (start_tick.min(end_tick), start_tick.max(end_tick));
-        let name = match custom_name.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(custom) => {
-                let stripped = custom.trim_start_matches('@');
-                if stripped.is_empty() {
-                    let idx = self.next_clip_index;
-                    self.next_clip_index += 1;
-                    format!("@clip_{idx}")
-                } else {
-                    format!("@{stripped}")
-                }
-            }
-            None => {
+        let name = custom_name
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("@{s}"))
+            .unwrap_or_else(|| {
                 let idx = self.next_clip_index;
                 self.next_clip_index += 1;
                 format!("@clip_{idx}")
-            }
-        };
+            });
         let clip = RewindClipBookmark {
             name,
-            start_tick: start,
-            end_tick: end,
+            start_tick: start_tick.min(end_tick),
+            end_tick: start_tick.max(end_tick),
         };
         self.clips.push(clip.clone());
         clip
     }
 
-    /// Bookmark the active `[mark_in, mark_out]` selection, falling back to `[scrubbed_tick, latest_tick]`.
-    pub fn bookmark_marked_clip(
-        &mut self,
-        custom_name: Option<&str>,
-    ) -> Option<RewindClipBookmark> {
-        let start = self.mark_in.or(self.scrubbed_tick)?;
-        let end = self.mark_out.unwrap_or(self.latest_tick.max(start));
-        Some(self.bookmark_clip(start, end, custom_name))
+    pub(crate) fn save_selection(&mut self, annotate: bool) {
+        let Some((start, end)) = self.selected_range() else {
+            return;
+        };
+        let clip = self
+            .active_clip()
+            .cloned()
+            .unwrap_or_else(|| self.bookmark_clip(start, end, None));
+        if annotate {
+            self.annotate = Some(clip);
+        }
+        self.selecting = false;
     }
 
-    /// Remove a clip bookmark by name.
-    pub fn remove_clip(&mut self, name: &str) -> bool {
-        let trimmed = name.trim().trim_start_matches('@');
-        let norm = format!("@{trimmed}");
-        let before = self.clips.len();
-        self.clips.retain(|c| c.name != name && c.name != norm);
-        self.clips.len() != before
-    }
-
-    /// Clear all clip bookmarks and active in/out marks.
-    pub fn clear_clips(&mut self) {
-        self.clips.clear();
-        self.mark_in = None;
-        self.mark_out = None;
+    /// The composer consumes this request once, independently of the cursor.
+    pub fn take_annotate_clip(&mut self) -> Option<RewindClipBookmark> {
+        self.annotate.take()
     }
 }

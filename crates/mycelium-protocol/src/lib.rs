@@ -1,17 +1,20 @@
 //! Shared control-channel protocol, `engine.ron` manifest, `.tape.ron` replay format,
 //! and MCP tool definitions (`mycelium-protocol`).
 
+pub mod annotations;
 pub mod config;
 pub mod tools;
 pub mod wire;
 
+pub use annotations::{annotation_path, load as load_annotations};
 pub use config::{
     CompareOp, DigestCheckpoint, EngineConfig, ReplayTape, RoleConfig, TacticalStep, TargetRef,
     TickAimSample, TickInputEdge, WatchpointPredicate,
 };
 pub use tools::{ToolDef, game_tools};
 pub use wire::{
-    ContentFile, DirectorFocusState, DirtyTunerValue, ENGINE_VERSION, ENV_CONTROL_URL,
+    AnnotationKind, AnnotationReply, AnnotationStatus, BrowserAnnotationRequest, ContentFile,
+    DirectorAnnotation, DirectorFocusState, DirtyTunerValue, ENGINE_VERSION, ENV_CONTROL_URL,
     ENV_DATA_DIR, ENV_PROCESS_ID, GameMessage, Hello, HostMessage, LineageInfo, LogLevel,
     PROTOCOL_VERSION, QUERY_CONTROL_URL, QUERY_PROCESS_ID, RewindClipBookmark, Severity,
     SpatialPin, SpatialZone, ToolContent, ToolOutcome, WireDiagnostic,
@@ -73,6 +76,7 @@ mod tests {
                 yaw: 0.5,
                 pitch: -0.25,
             }],
+            presentation: Vec::new(),
             checkpoints: vec![DigestCheckpoint {
                 tick: 120,
                 blake3_hex: "0123456789abcdef".repeat(4),

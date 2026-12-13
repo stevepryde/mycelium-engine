@@ -5,10 +5,13 @@ use mycelium_api::{
     Component, Mover3d, NavQueryBackend, SpatialQueryBackend, WorldHost, WorldPos3d,
     WorldTransform3d,
 };
-use mycelium_ecs::{EntityQueryFilter, TraceFilter, TraceKind, World};
+use mycelium_ecs::{EntityQueryFilter, TraceFilter, TraceKind};
 use mycelium_protocol::ToolOutcome;
 use mycelium_schema::{ChunkCoord, EntityFlags, EntityId, LineageId};
 use serde_json::{Value as Json, json};
+
+mod forks;
+pub(crate) use forks::AgentFork;
 
 use crate::runtime::EngineRuntime;
 pub use crate::tools_sim::{replay_tape_in_project, replay_tape_with_vtable};
@@ -31,26 +34,30 @@ impl EngineRuntime {
         args: &Json,
         #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> ToolOutcome {
-        match self.dispatch_tool(
+        self.route_tool(
             tool,
             args,
             #[cfg(feature = "client")]
             live_bridge,
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => ToolOutcome::error(err),
-        }
+        )
+        .unwrap_or_else(ToolOutcome::error)
     }
 
     fn dispatch_tool(
         &mut self,
         tool: &str,
         args: &Json,
+        source: Option<&Self>,
         #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<ToolOutcome, String> {
         match tool {
             "get_director_focus" => {
-                self.director_focus.tick = self.world.tick();
+                self.director_focus.tick = self.viewed_world().tick();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.director_focus.annotations =
+                        mycelium_protocol::load_annotations(&self.project_root)?;
+                }
                 self.director_focus.paused = self.paused;
                 Ok(ToolOutcome::json(
                     &serde_json::to_value(&self.director_focus).map_err(|e| e.to_string())?,
@@ -145,14 +152,37 @@ impl EngineRuntime {
                     "presented_tuners": fields,
                 })))
             }
-            "commit_tuners" => self.tool_commit_tuners(),
-            "query_entities" => self.tool_query_entities(args),
-            "inspect_entity" => self.tool_inspect_entity(args),
+            "commit_tuners" => {
+                let result = self.tool_commit_tuners();
+                self.checkpoint_director_edit();
+                result
+            }
+            "query_entities" | "inspect_entity" => {
+                self.world_manager
+                    .hierarchy
+                    .update(&self.world, self.world_manager.chunk_size);
+                if tool == "query_entities" {
+                    self.tool_query_entities(args)
+                } else {
+                    self.tool_inspect_entity(args)
+                }
+            }
             "read_trace" => self.tool_read_trace(args),
             "spatial_query" => self.tool_spatial_query(args),
-            "patch_world" => self.tool_patch_world(args),
+            "patch_world" => {
+                let result = self.tool_patch_world(args);
+                // Spawning an entity can succeed before a component patch fails.
+                if matches!(
+                    args["op"].as_str(),
+                    Some("spawn" | "despawn" | "set_component" | "teleport" | "set_tuner")
+                ) {
+                    self.checkpoint_director_edit();
+                }
+                result
+            }
             "observe_view" => self.tool_observe_view(
                 args,
+                source,
                 #[cfg(feature = "client")]
                 live_bridge,
             ),
@@ -174,31 +204,11 @@ impl EngineRuntime {
                 #[cfg(feature = "client")]
                 live_bridge,
             ),
-            "run_probe" => self.tool_run_probe(args),
+            "run_probe" => self.tool_run_probe(args, source.is_some()),
             "sim_batch" => self.tool_sim_batch(args),
-            "save_tape" => self.tool_save_tape(args),
+            "save_tape" => self.tool_save_tape(args, source.is_some()),
             "replay_tape" => self.tool_replay_tape(args),
             other => Err(format!("unknown game tool `{other}`")),
-        }
-    }
-
-    pub(crate) fn resolve_world(&self, target: Option<&str>) -> Result<&World, String> {
-        match target {
-            None | Some("live") => Ok(&self.world),
-            Some(fork_id) => self
-                .forks
-                .get(fork_id)
-                .ok_or_else(|| format!("unknown fork `{fork_id}`")),
-        }
-    }
-
-    pub(crate) fn resolve_world_mut(&mut self, target: Option<&str>) -> Result<&mut World, String> {
-        match target {
-            None | Some("live") => Ok(&mut self.world),
-            Some(fork_id) => self
-                .forks
-                .get_mut(fork_id)
-                .ok_or_else(|| format!("unknown fork `{fork_id}`")),
         }
     }
 
@@ -269,19 +279,16 @@ impl EngineRuntime {
             }
         }
         let mut found = None;
-        self.world
-            .for_each_read_pages(&[cid], &[], &mut |ids, _| {
-                if found.is_none() && !ids.is_empty() {
-                    found = Some(ids[0]);
-                }
-            });
+        self.world.for_each_read_pages(&[cid], &[], &mut |ids, _| {
+            if found.is_none() && !ids.is_empty() {
+                found = Some(ids[0]);
+            }
+        });
         found
     }
 
     fn tool_query_entities(&self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
-        let is_live = target.is_none() || target == Some("live");
-        let world = self.resolve_world(target)?;
+        let world = &self.world;
         let cs = self.world_manager.chunk_size;
 
         let numeric_lineage = args
@@ -296,40 +303,40 @@ impl EngineRuntime {
             .and_then(Json::as_u64)
             .map_or(100, |v| v as usize);
 
-        let near_filter: Option<(WorldPos3d, f32)> =
-            if let Some(near_obj) = args.get("near").and_then(Json::as_object) {
-                let radius = near_obj
-                    .get("radius")
-                    .and_then(Json::as_f64)
-                    .unwrap_or(5.0)
-                    .max(0.0) as f32;
-                let center = if let Some(pin_name) = near_obj.get("pin").and_then(Json::as_str) {
-                    let pin = self
-                        .director_focus
-                        .pins
-                        .iter()
-                        .find(|p| {
-                            p.name == pin_name
-                                || p.name.trim_start_matches('@')
-                                    == pin_name.trim_start_matches('@')
-                        })
-                        .ok_or_else(|| format!("unknown @pin `{pin_name}` in `near`"))?;
-                    WorldPos3d::new(pin.chunk, pin.local_pos)
-                } else if near_obj.contains_key("local") || near_obj.contains_key("chunk") {
-                    let chunk = parse_json_chunk(near_obj.get("chunk")).unwrap_or(ChunkCoord::ZERO);
-                    let local = parse_json_vec3(near_obj.get("local")).unwrap_or(Vec3::ZERO);
-                    WorldPos3d::from_chunk_and_local_normalized(chunk, local, cs)
-                } else if let Some(pos) = parse_json_vec3(near_obj.get("pos")) {
-                    WorldPos3d::from_chunk_and_local_normalized(ChunkCoord::ZERO, pos, cs)
-                } else {
-                    return Err(
-                        "query_entities `near` requires `pin`, `chunk`/`local`, or `pos`".into(),
-                    );
-                };
-                Some((center, radius))
+        let near_filter: Option<(WorldPos3d, f32)> = if let Some(near_obj) =
+            args.get("near").and_then(Json::as_object)
+        {
+            let radius = near_obj
+                .get("radius")
+                .and_then(Json::as_f64)
+                .unwrap_or(5.0)
+                .max(0.0) as f32;
+            let center = if let Some(pin_name) = near_obj.get("pin").and_then(Json::as_str) {
+                let pin = self
+                    .director_focus
+                    .pins
+                    .iter()
+                    .find(|p| {
+                        p.name == pin_name
+                            || p.name.trim_start_matches('@') == pin_name.trim_start_matches('@')
+                    })
+                    .ok_or_else(|| format!("unknown @pin `{pin_name}` in `near`"))?;
+                WorldPos3d::new(pin.chunk, pin.local_pos)
+            } else if near_obj.contains_key("local") || near_obj.contains_key("chunk") {
+                let chunk = parse_json_chunk(near_obj.get("chunk")).unwrap_or(ChunkCoord::ZERO);
+                let local = parse_json_vec3(near_obj.get("local")).unwrap_or(Vec3::ZERO);
+                WorldPos3d::from_chunk_and_local_normalized(chunk, local, cs)
+            } else if let Some(pos) = parse_json_vec3(near_obj.get("pos")) {
+                WorldPos3d::from_chunk_and_local_normalized(ChunkCoord::ZERO, pos, cs)
             } else {
-                None
+                return Err(
+                    "query_entities `near` requires `pin`, `chunk`/`local`, or `pos`".into(),
+                );
             };
+            Some((center, radius))
+        } else {
+            None
+        };
 
         let base_filter = EntityQueryFilter {
             required_components: json_string_vec(args.get("components")),
@@ -363,14 +370,12 @@ impl EngineRuntime {
                 let Some(eid) = EntityId::from_raw(r.entity) else {
                     return false;
                 };
-                let ent_pos = if is_live
-                    && let Some(cached) = self.world_manager.hierarchy.get(eid)
-                {
+                let ent_pos = if let Some(cached) = self.world_manager.hierarchy.get(eid) {
                     Some(cached.position)
                 } else {
-                    world
-                        .get_component::<WorldTransform3d>(eid)
-                        .map(|wt| WorldPos3d::from_chunk_and_local_normalized(wt.chunk, wt.local_position, cs))
+                    world.get_component::<WorldTransform3d>(eid).map(|wt| {
+                        WorldPos3d::from_chunk_and_local_normalized(wt.chunk, wt.local_position, cs)
+                    })
                 };
                 ent_pos.is_some_and(|p| center.delta_to(p, cs).length() <= radius)
             });
@@ -388,8 +393,6 @@ impl EngineRuntime {
     }
 
     fn tool_inspect_entity(&self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
-        let is_live = target.is_none() || target == Some("live");
         let raw_id = if let Some(id) = args.get("entity").and_then(Json::as_u64) {
             id
         } else if let Some(pin_name) = args.get("pin").and_then(Json::as_str) {
@@ -409,15 +412,13 @@ impl EngineRuntime {
         };
         let eid = EntityId::from_raw(raw_id)
             .ok_or_else(|| format!("invalid EntityId {raw_id} (generation 0)"))?;
-        let world = self.resolve_world(target)?;
+        let world = &self.world;
         let mut inspected = world
             .inspect_entity_json(eid)
             .ok_or_else(|| format!("entity {raw_id} is not alive"))?;
         let cs = self.world_manager.chunk_size;
 
-        let world_pose = if is_live
-            && let Some(cached) = self.world_manager.hierarchy.get(eid)
-        {
+        let world_pose = if let Some(cached) = self.world_manager.hierarchy.get(eid) {
             let global = mycelium_director::compute_global_pos(cached.position, cs);
             json!({
                 "chunk": [cached.position.chunk.x, cached.position.chunk.y, cached.position.chunk.z],
@@ -448,7 +449,7 @@ impl EngineRuntime {
             });
 
         let world_aabb = self
-            .compute_entity_world_aabb(world, eid, is_live)
+            .compute_entity_world_aabb(world, eid, true)
             .map_or(Json::Null, |(min, max)| json!({ "min": min, "max": max }));
 
         let recent_trace = world.trace().query(
@@ -469,6 +470,9 @@ impl EngineRuntime {
             if let Ok(val) = serde_json::to_value(lin_info) {
                 obj.insert("lineage_info".into(), val);
             }
+            if let Some(path) = Self::mesh_path(world, eid) {
+                obj.insert("asset_path".into(), json!(path));
+            }
             obj.insert("world_pose".into(), world_pose);
             obj.insert("velocity".into(), velocity);
             obj.insert("world_aabb".into(), world_aabb);
@@ -480,22 +484,9 @@ impl EngineRuntime {
     }
 
     fn tool_spatial_query(&mut self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
-        let is_live = target.is_none() || target == Some("live");
-
-        {
-            let target_world = match target {
-                None | Some("live") => &self.world,
-                Some(fork_id) => self
-                    .forks
-                    .get(fork_id)
-                    .ok_or_else(|| format!("unknown fork `{fork_id}`"))?,
-            };
-            self.world_manager.physics.sync_from_world(target_world);
-            self.world_manager.nav.sync_dynamic_blockers(target_world);
-        }
-
-        let res = if let Some(queries) = args.get("queries").and_then(Json::as_array) {
+        self.world_manager.physics.sync_from_world(&self.world);
+        self.world_manager.nav.sync_dynamic_blockers(&self.world);
+        if let Some(queries) = args.get("queries").and_then(Json::as_array) {
             let mut results = Vec::with_capacity(queries.len());
             for item in queries {
                 let q_kind = item
@@ -516,13 +507,7 @@ impl EngineRuntime {
                 .ok_or_else(|| "spatial_query requires `params` object".to_string())?;
             let out = self.execute_single_spatial_query(kind, params)?;
             Ok(ToolOutcome::json(&out))
-        };
-
-        if !is_live {
-            self.world_manager.physics.sync_from_world(&self.world);
-            self.world_manager.nav.sync_dynamic_blockers(&self.world);
         }
-        res
     }
 
     fn execute_single_spatial_query(&self, kind: &str, params: &Json) -> Result<Json, String> {
@@ -792,8 +777,7 @@ impl EngineRuntime {
     }
 
     fn tool_read_trace(&self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
-        let world = self.resolve_world(target)?;
+        let world = &self.world;
         let entity = match args.get("entity").and_then(Json::as_u64) {
             Some(raw) => Some(
                 EntityId::from_raw(raw)
@@ -832,7 +816,6 @@ impl EngineRuntime {
     }
 
     fn tool_patch_world(&mut self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
         let op = args
             .get("op")
             .and_then(Json::as_str)
@@ -879,40 +862,22 @@ impl EngineRuntime {
                         let c = parse_json_chunk(args.get("chunk")).unwrap_or(ChunkCoord::ZERO);
                         WorldPos3d::from_chunk_and_local_normalized(c, p, cs)
                     });
-                    let is_live = target.is_none() || target == Some("live");
-                    let root_eid = if is_live {
-                        self.world_manager
-                            .prefabs
-                            .spawn_prefab_at(
-                                prefab_slug,
-                                &mut self.world,
-                                &mut self.world_manager.lineage,
-                                root_pos,
-                                None,
-                            )
-                            .map_err(|e| e.to_string())?
-                    } else {
-                        let fork_id = target.expect("checked not live");
-                        let mut fork_prefabs = self.world_manager.prefabs.clone();
-                        let fork_world = self
-                            .forks
-                            .get_mut(fork_id)
-                            .ok_or_else(|| format!("unknown fork `{fork_id}`"))?;
-                        fork_prefabs
-                            .spawn_prefab_at(
-                                prefab_slug,
-                                fork_world,
-                                &mut self.world_manager.lineage,
-                                root_pos,
-                                None,
-                            )
-                            .map_err(|e| e.to_string())?
-                    };
+                    let root_eid = self
+                        .world_manager
+                        .prefabs
+                        .spawn_prefab_at(
+                            prefab_slug,
+                            &mut self.world,
+                            &mut self.world_manager.lineage,
+                            root_pos,
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
                     if let (Some(comp), Some(fields)) = (
                         args.get("component").and_then(Json::as_str),
                         args.get("fields"),
                     ) {
-                        let world = self.resolve_world_mut(target)?;
+                        let world = &mut self.world;
                         world.patch_component_json(root_eid, comp, fields)?;
                     }
                     return Ok(ToolOutcome::json(&json!({
@@ -921,7 +886,7 @@ impl EngineRuntime {
                     })));
                 }
                 let name = args.get("name").and_then(Json::as_str);
-                let world = self.resolve_world_mut(target)?;
+                let world = &mut self.world;
                 let eid = world.spawn_immediate(
                     None,
                     EntityFlags::DEFAULT_ACTOR,
@@ -943,7 +908,7 @@ impl EngineRuntime {
                     .ok_or_else(|| "despawn requires `entity`".to_string())?;
                 let eid =
                     EntityId::from_raw(raw).ok_or_else(|| format!("invalid EntityId {raw}"))?;
-                let world = self.resolve_world_mut(target)?;
+                let world = &mut self.world;
                 let removed = world.despawn_immediate(eid);
                 Ok(ToolOutcome::json(
                     &json!({ "despawned": removed, "entity": raw }),
@@ -963,7 +928,7 @@ impl EngineRuntime {
                 let fields = args
                     .get("fields")
                     .ok_or_else(|| format!("{op} requires `fields` object"))?;
-                let world = self.resolve_world_mut(target)?;
+                let world = &mut self.world;
                 world.patch_component_json(eid, comp, fields)?;
                 Ok(ToolOutcome::json(&json!({
                     "patched": true,
@@ -980,7 +945,7 @@ impl EngineRuntime {
                 let fields = args
                     .get("fields")
                     .ok_or_else(|| "set_tuner requires `fields` object".to_string())?;
-                let world = self.resolve_world_mut(target)?;
+                let world = &mut self.world;
                 let value = world.patch_tuner_json(slug, fields)?;
                 Ok(ToolOutcome::json(&json!({
                     "patched": true,
@@ -1105,8 +1070,7 @@ fn replace_top_level_ron_field(src: &str, field: &str, formatted_val: &str) -> O
     while let Some(rel_idx) = src[search_from..].find(&needle) {
         let idx = search_from + rel_idx;
         let prev_ok = idx == 0
-            || !src.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                && src.as_bytes()[idx - 1] != b'_';
+            || !src.as_bytes()[idx - 1].is_ascii_alphanumeric() && src.as_bytes()[idx - 1] != b'_';
         if prev_ok {
             let mut val_start = idx + needle.len();
             let bytes = src.as_bytes();

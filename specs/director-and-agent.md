@@ -24,37 +24,32 @@ AI Agent(s) ──HTTP MCP──► mycelium-dev ◄──Loopback WS── stan
 Compiled only when `feature = "dev"` is enabled (`D-11`). Drawn on the `sgl-2d` screen channel using `UiTheme::tools_dark()` and `sgl_2d::Overlay`, and **never included in `AgentView` captures or clean `PlayerView` gameplay screenshots**.
 
 - **DIR-1 — Non-Intrusive Co-Play & Status Bar.** During normal play, zero chrome covers the screen except a subtle single-line bottom status pill shown *only* when simulation is paused, rewound, input-locked by an agent test, or holding a failed compile/reload count.
-- **DIR-2 — God Mode Toggle (`Tab`).** Pressing `Tab` toggles **Director Mode**:
-  - Detaches `DirectorView` free-cam from the player avatar (WASD + QE vertical + mouse look, mouse-wheel logarithmic speed from `0.5 m/s` to `500 m/s`, `Shift` 4× boost, double-click surface to glide-focus, `Ctrl+Click` to teleport player avatar to cursor).
-  - Hold the right mouse button and move the pointer to turn the flycam. Pointer travel maps through the viewport projection from its center, so the turn matches the drag distance at the current field of view. Pressing or releasing the button keeps the current heading.
-  - Simulation can either keep running while flying or toggle pause via `Space`.
-- **DIR-3 — Hybrid Picking & `sgl-3d` Outlines.** Under the Director cursor, the engine resolves the hovered target using GPU `SourceId` + linear depth (`REN-12`, exact on skinned/shader-deformed meshes) combined with `SpatialQuery::pick_ray` (`PHYS-5`, catching invisible triggers, colliders, lights, and audio emitters), highlighting the hovered and selected targets via `sgl_3d::Outline` (`SelectionId`, including translucent occluded silhouette lines).
-- **DIR-4 — Spatial Deixis: Pins (`@1`, `@<name>`) & Volumes (`@zone_1`) (`D-12`).**
-  - **Left-Click** places a numbered 3D **Pin** (`@1`, `@2`, ..., renamable inline via `sgl_2d::ui::line_edit`, cleared with `Right-Click` or `Clear Pins`).
-  - The cursor previews one target with a hover ring and a silhouette outline when it has a rendered mesh. A world click pins the preview under the pointer at press time, keeping that target through small pointer motions until release. All pinned meshes keep their outlines until their last pin is removed. Pin labels and their delete buttons consume clicks before world picking.
-  - **Click-Drag** on terrain/surfaces paints an axis-aligned or camera-aligned 3D **Volume** (`@zone_1`: box or cylinder with draggable height/radius handles).
-  - Every `@pin` and `@zone` immediately syncs to `mycelium-dev`'s `DirectorFocus` state with:
-    - Exact `(ChunkCoord, LocalPos)`, global `DVec3`, surface normal, and surface material,
-    - Hit `EntityId`, component values, world AABB, and full source `Lineage` (`WORLD-5`: exact `.prefab.ron` key path, `.region.ron` stamp key, or `ProcGenStage` rule + seed),
-    - NavMesh walkability/island status at that point,
-    - Auto-captured `384×384` context thumbnail centered on the pin.
-- **DIR-5 — 60-Second Continuous Rewind Scrubber.** A bottom timeline slider scrubs across the ECS's 60-second CoW rewind ring (`ECS-8`, `3,600` ticks). The human can scrub backward to inspect a transient glitch, drop `@1` on the offending entity at tick `T - 240`, bookmark that window as `@clip_1` (`[t_start, t_end]`), and tell the agent *"fix what happened to `@1` in `@clip_1`"*.
+- **DIR-2 — Entry and camera.** Tab pauses local simulation, releases gameplay input, and detaches the camera. Exiting restores the previous pause state at the live tick. A multiplayer client cannot pause a remote server. Hold the right mouse button for captured mouse look at gameplay sensitivity. Fly with WASD and Q/E, use Shift to boost and the wheel to adjust speed. F focuses a target, F1 shows help, H hides controls and Esc dismisses the current interaction. The game HUD is hidden by default.
+- **DIR-3 — Selection.** Preview one hit with a ring and an outline where available. A click selects that preview and opens a focused text box. Small motion retains the pressed target. Dragging in Select, camera movement, clicking controls, or cancelling a draft never drops a pin. Shift-click adds targets. Choose Area to draw a volume. Teleport is an explicit live action.
+- **DIR-4 — World annotations (`D-10`, `D-12`).**
+  - Enter submits a human instruction, Shift-Enter inserts a line break. Save note (Cmd/Ctrl-S) and Save rule (Cmd/Ctrl-Shift-S) store reference material without dispatching work. Saved targets receive pins or a zone, with coordinates, source lineage, tick, component and camera context where available. Use source and position to resolve targets across sessions. A numeric entity ID alone is temporary.
+  - The project owns `world.annotations.json`. Read it before changing the world. Review and commit changes alongside related code at session end. Agent-authored notes and rules appear in Director. The host and native editor use atomic, revision-checked edits. Local captures and tapes in `.mycelium/` stay out of Git. Exports omit the development records and captures.
+  - Annotations opens saved items, conversation and status, including queued instructions. Review the saved view and comparison, reply, retry or copy context for manual handoff. The supervisor can forward explicit human submissions to the matching T3 thread for this checkout. Opening a project, loading a file and adding a note never initiate a turn. Browser submissions require the supervised tab's launch proof in addition to the loopback origin check.
+- **DIR-5 — Read-only history.** Drag the timeline to inspect recorded ticks from the last minute. Arrow keys step one tick or one second with Shift. Space plays or pauses the recording while inspecting history. At the live edge it controls the local simulation. Select clip marks a range for annotation and playback. The timeline shows events and annotations.
+  - Reconstruct history and saved tapes in a separate world with its own simulation and spatial state. Latest and exit discard the preview. Playback stops at the end. No action resumes the game from a past tick. Tuning and teleport are unavailable in history. Use a disposable fork to experiment at the viewed tick.
 - **DIR-6 — `#[tune]` Live Scrub Drawer with Commit-to-Source (`D-10`).**
-  - Pressing `F2` (or selecting a pinned entity / `Environment3d` / `#[derive(Tune)]` resource, or receiving an agent `present_tuners` prompt) opens a compact `sgl_2d::ui` drawer of `number_field`, checkbox, and color controls.
+  - Pressing `F2` or receiving an agent `present_tuners` prompt opens a compact `sgl_2d::ui` drawer of `number_field`, checkbox, and color controls.
   - Drag-scrubbing updates live memory immediately at 60 FPS (`ephemeral: true`, highlighted with an amber dot).
   - Clicking **Commit to Source** (or asking the agent to commit) rewrites the owning `.ron` field or Rust `const` / `Default` literal span on disk and clears the ephemeral dirty flag; **Revert** restores the disk value.
 - **DIR-7 — Optional `AgentView` Picture-in-Picture.** When an agent actively moves `AgentView`, a toggleable `240×135` corner inset lets the human watch where the agent is looking without losing control of `PlayerView` / `DirectorView`.
 
 ## MCP Capabilities & Agent Tool Suite
 
-Tools take an optional `target` (`"live"` / process ID, or a `fork_id` from `fork_world`), defaulting to the active authoritative process. There are no file-editing tools in MCP (`D-10`: coding agents edit the repository directly).
+Tools take an optional `target` (`"live"` / process ID, or a `fork_id` from `fork_world`), defaulting to the active authoritative process. Code changes are made in the repository. The annotation tools manage the shared project file even with the game closed.
 
 ### 1. Lifecycle & Compilation (`mycelium-dev`)
-- **AGT-1 — Process & export lifecycle:** `list_processes`, `start_process(role, name?)`, `stop_process`, `restart_process`, `read_logs(process?, tail?, errors_only?)`, and `export_game(target: "native" | "macos-app" | "web" | "server")`.
+- **AGT-1 — Process & export lifecycle:** `list_processes`, `start_process(role, name?, director_thread?)`, `stop_process`, `restart_process`, `read_logs(process?, tail?, errors_only?)`, and `export_game(target: "native" | "macos-app" | "web" | "server")`.
 - **AGT-2 — `build_status`:** Latest `dev-hot` `game-logic` build generation, compile duration, `.ron`/`.wgsl`/asset reload summary, active `rustc` or content errors (`file:line:col` + compiler hints), and recent runtime panics/diagnostics.
 
 ### 2. Human-Agent Shared Context & Schema Introspection
 - **AGT-3 — `get_director_focus`:** Returns the human's current mode (`Play` vs `Director`), camera eye/forward/frustum/chunk, play/pause/rewind tick, every active `@pin`, `@zone`, and `@clip` bookmark (with resolved `EntityId`, components, `Lineage`, coordinates, and thumbnail path), and any uncommitted `#[tune]` values.
+  - `list_annotations` filters records by ID, kind, status, pin, entity, lineage or proximity. `add_annotation` saves a note or rule on an existing record, entity, position, pin, zone, clip or the whole world. `update_annotation` posts replies, sets progress or revises agent-authored text. `delete_annotation` removes agent-authored reference material. Text edits and deletion require the current revision. The human accepts results.
+  - Start the host in the game's T3 thread or specify `director_thread` at process launch. An unbound process retains instructions for manual handoff or retry. Only the matching pending instruction can answer a T3 question.
 - **AGT-4 — `describe_schemas` & `present_tuners`:** `describe_schemas(filter?)` lists registered `Component`, `Event`, `Tune` resource, `ProcGenStage`, `Prefab`, `Region`, and tactical action schemas with fields, types, defaults, and flags; `present_tuners(fields[])` opens specific `#[tune]` sliders in the human's Director HUD, and `commit_tuners()` writes current live values to disk.
 
 ### 3. World Inspection, Causal Trace, & Spatial Queries
@@ -80,7 +75,8 @@ Tools take an optional `target` (`"live"` / process ID, or a `fork_id` from `for
 
 ### 5. Forked Hyper-Time Simulation, Autonomous Play, & Replay Tapes (`D-23`)
 - **AGT-9 — `fork_world` & `step_sim`:**
-  - `fork_world(from: "live" | "rewind:<ticks_ago>" | "clip:<@clip>" | "fresh_seed:<u64>", name?) -> fork_id`: Creates an isolated `<1 ms` CoW headless `SimWorld` in `mycelium-dev` (or child worker) without pausing the human's window (`ECS-8`).
+  - `fork_world(from: "live" | "director" | "tick:<n>" | "rewind:<ticks_ago>" | "clip:<@clip>" | "fresh_seed:<u64>", name?)` creates a temporary isolated simulation. The Director source uses the inspected world. Ordinary live tools still address the live world.
+  - Call `dispose_fork` when the experiment ends. Forks have no merge or write-back operation. They also expire after five idle minutes and are released on disconnect, invalidation or failed use.
   - `step_sim(target, ticks, watchpoints?)`: Advances `ticks` (`1..=100_000`; runs at `100×–1,000×` real-time on headless forks, or frame-paced in the live window), halting early with exact tick and trace if any typed `watchpoint` predicate (`{ entity | component, field, op: "<" | "==" | "changed" | ..., value }`) or panic fires.
 - **AGT-10 — `run_sequence(target, steps[], watchpoints?, capture_clip?)`:** Zero-compile 60 Hz closed-loop tactical controller executing sequences of:
   - `MoveTo { target: WorldPos | "@pin" | EntityId, arrival_radius, sprint?, timeout_ticks }` (NavMesh + `Mover` driven),
@@ -91,6 +87,6 @@ Tools take an optional `target` (`"live"` / process ID, or a `fork_id` from `for
 ## Acceptance
 
 - While a human flies around chunk `(0, 0, 0)` at 60 FPS, an agent calls `fork_world`, runs `10,000` ticks of a combat probe in `<200 ms`, moves `AgentView` to chunk `(2, 0, -3)` to take an `annotated` capture and run `audit_region`, and edits a `.rs` system — all without moving the human's camera, dropping the MCP session, or blocking keyboard input (`DEV-1`, `DIR-1`, `REN-11`, `ECS-8`).
-- Clicking a procedurally scattered tree in Director Mode drops `@1`; `get_director_focus` returns the exact `ChunkCoord`, world position, and `Lineage::ProcGen` stage/rule that placed it (`DIR-4`, `WORLD-5`).
+- Clicking a procedurally scattered tree and cancelling leaves no pin. Saving a rule creates `@1`. After restart, `get_director_focus` returns the exact `ChunkCoord`, world position, and `Lineage::ProcGen` stage/rule that placed it (`DIR-4`, `WORLD-5`).
 - Placing a crate `0.25 m` above the floor causes `audit_region` to report a `FloatingProp` lint naming that crate's `EntityId`, `0.25 m` gap, and `.prefab.ron` / `.region.ron` source (`AGT-8`).
 - Saving a 5-second rewind bookmark `@clip_1` to `tapes/repro.tape.ron`, editing `game-logic`, and calling `replay_tape` deterministically replays the exact player inputs against the new code (`DIR-5`, `AGT-12`).

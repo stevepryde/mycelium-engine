@@ -192,7 +192,11 @@ pub struct EngineRuntime {
     #[cfg(feature = "dev")]
     pub pending_virtual_assets: Vec<(String, Option<Arc<[u8]>>)>,
     #[cfg(feature = "dev")]
-    pub forks: BTreeMap<String, World>,
+    pub delivery_errors: std::collections::VecDeque<String>,
+    #[cfg(feature = "dev")]
+    pub(crate) history: crate::history::DirectorHistory,
+    #[cfg(feature = "dev")]
+    pub(crate) forks: BTreeMap<String, crate::tools::AgentFork>,
     #[cfg(feature = "dev")]
     pub next_fork_id: u64,
     #[cfg(feature = "dev")]
@@ -311,9 +315,6 @@ impl EngineRuntime {
         world_manager.set_radii(manifest.sim_radius, manifest.render_radius, 1);
         world_manager.set_procgen_stages(vtable.procgen_stages.to_vec());
 
-        let bundle_arc: Option<Arc<[u8]>> = bundle_reader
-            .as_ref()
-            .map(mycelium_schema::BundleReader::raw_bytes_arc);
         let (has_world_content, base_content_hash) =
             crate::net_bundle::load_world_content_and_hash_with_virtual(
                 &project_root,
@@ -349,7 +350,46 @@ impl EngineRuntime {
         };
         let sim = SimRunner::with_clock(clock);
 
-        let mut rewind = RewindRing::new();
+        Ok(Self::from_prepared_world(
+            vtable,
+            project_root,
+            manifest,
+            bundle_reader,
+            initial_virtual_files,
+            content_manifest_hash,
+            streaming_enabled,
+            world,
+            world_manager,
+            sim,
+        ))
+    }
+
+    /// Build an independent runtime around already-prepared simulation state.
+    /// Forks use this path to avoid reloading a project's content over the snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared_world(
+        vtable: &'static LogicVTable,
+        project_root: PathBuf,
+        manifest: RuntimeManifest,
+        bundle_reader: Option<mycelium_schema::BundleReader>,
+        initial_virtual_files: BTreeMap<String, Arc<[u8]>>,
+        content_manifest_hash: [u8; 32],
+        streaming_enabled: bool,
+        world: World,
+        world_manager: WorldManager,
+        sim: SimRunner,
+    ) -> Self {
+        let bundle_arc: Option<Arc<[u8]>> = bundle_reader
+            .as_ref()
+            .map(mycelium_schema::BundleReader::raw_bytes_arc);
+        // A streaming transition can require a snapshot every tick. Keep a full
+        // minute even then, including the starting checkpoint.
+        let mut rewind = RewindRing::with_config(
+            u64::from(world.tick_hz()),
+            (world.tick_hz() as usize)
+                .saturating_mul(mycelium_ecs::DEFAULT_MAX_KEYFRAMES)
+                .saturating_add(1),
+        );
         if cfg!(feature = "dev") {
             rewind.record_keyframe(world.snapshot());
         }
@@ -357,7 +397,7 @@ impl EngineRuntime {
         #[cfg(not(feature = "dev"))]
         let _ = initial_virtual_files;
 
-        Ok(Self {
+        Self {
             manifest,
             project_root,
             world,
@@ -391,6 +431,10 @@ impl EngineRuntime {
             #[cfg(feature = "dev")]
             pending_virtual_assets: Vec::new(),
             #[cfg(feature = "dev")]
+            delivery_errors: std::collections::VecDeque::new(),
+            #[cfg(feature = "dev")]
+            history: crate::history::DirectorHistory::default(),
+            #[cfg(feature = "dev")]
             forks: BTreeMap::new(),
             #[cfg(feature = "dev")]
             next_fork_id: 1,
@@ -420,7 +464,7 @@ impl EngineRuntime {
             last_agent_pose: None,
             #[cfg(all(feature = "dev", feature = "client", not(target_arch = "wasm32")))]
             headless_render: None,
-        })
+        }
     }
 
     /// Active local player ID (assigned multiplayer `NetClient::player_id`, first world player, or `0`).
@@ -578,29 +622,6 @@ impl EngineRuntime {
             .unwrap_or(ChunkCoord::ZERO)
     }
 
-    /// Reconstruct `self.world` to `target_tick` from `self.rewind`, stepping every replayed tick
-    /// against the live physics, navmesh, and hierarchy backends (never empty backends).
-    #[cfg(feature = "dev")]
-    pub fn reconstruct_live_tick(&mut self, target_tick: u64) -> Result<(), String> {
-        let cs = self.world_manager.chunk_size;
-        let world = &mut self.world;
-        let sim = &mut self.sim;
-        let wm = &mut self.world_manager;
-        self.rewind
-            .reconstruct_tick_with(world, target_tick, |w| {
-                wm.physics.sync_from_world(w);
-                wm.nav.sync_dynamic_blockers(w);
-                wm.hierarchy.update(w, cs);
-                let _ = sim.step_tick(w, wm, wm, false);
-            })
-            .map_err(|e| e.to_string())?;
-        wm.physics.sync_from_world(world);
-        wm.nav.sync_dynamic_blockers(world);
-        wm.hierarchy.update(world, cs);
-        self.director_focus.tick = world.tick();
-        Ok(())
-    }
-
     /// Deterministically stream and flush all unloaded chunks around active anchors in sorted order.
     pub fn flush_deterministic_streaming_anchors(&mut self) {
         if !self.streaming_enabled {
@@ -750,35 +771,38 @@ impl EngineRuntime {
             };
         }
 
-        if cfg!(feature = "dev") {
-            let cur_tick = self.world.tick();
-            if cur_tick.is_multiple_of(self.rewind.keyframe_interval()) {
-                self.rewind.record_keyframe(self.world.snapshot());
-            }
-            let next_frame = self.world.capture_action_frame(cur_tick + 1);
-            let outcome = self.sim.step_tick(
-                &mut self.world,
-                &self.world_manager,
-                &self.world_manager,
-                true,
-            );
-            if matches!(outcome, StepOutcome::Ok { .. }) {
-                self.rewind.record_input(next_frame);
-            }
-            #[cfg(feature = "dev")]
+        #[cfg(feature = "dev")]
+        let inputs = (!self.history.skip_recording).then(|| {
+            self.record_director_keyframe();
+            self.world.capture_action_frame(self.world.tick() + 1)
+        });
+        let outcome = self.sim.step_tick(
+            &mut self.world,
+            &self.world_manager,
+            &self.world_manager,
+            cfg!(feature = "dev"),
+        );
+        #[cfg(feature = "dev")]
+        {
+            if let Some(frame) = inputs
+                && matches!(outcome, StepOutcome::Ok { .. })
             {
-                self.director_focus.tick = self.world.tick();
-                self.director_focus.paused = self.paused;
+                if self
+                    .history
+                    .presentation
+                    .last()
+                    .is_none_or(|(_, p)| *p != frame.presentation)
+                {
+                    self.history
+                        .presentation
+                        .push((frame.tick, frame.presentation));
+                }
+                self.rewind.record_input(frame);
             }
-            outcome
-        } else {
-            self.sim.step_tick(
-                &mut self.world,
-                &self.world_manager,
-                &self.world_manager,
-                false,
-            )
+            self.director_focus.tick = self.world.tick();
+            self.director_focus.paused = self.paused;
         }
+        outcome
     }
 
     /// Hot-swap a newly compiled `game-logic` `cdylib` generation, run 3-way schema migration,
@@ -789,6 +813,13 @@ impl EngineRuntime {
         dylib_path: &Path,
     ) -> Result<MigrationReport, String> {
         let new_vtable = self.logic.swap_dylib(generation, dylib_path)?;
+        #[cfg(feature = "dev")]
+        {
+            // The loader keeps the retired library parked during migration.
+            self.forks.clear();
+            self.history.clear();
+            self.rewind.clear();
+        }
         let report = self.world.apply_logic_module(new_vtable)?;
         self.world_manager
             .set_procgen_stages(new_vtable.procgen_stages.to_vec());
@@ -798,10 +829,8 @@ impl EngineRuntime {
                 self.world_manager.queue_chunk(chunk);
             }
         }
-        if cfg!(feature = "dev") {
-            self.rewind.clear();
-            self.rewind.record_keyframe(self.world.snapshot());
-        }
+        #[cfg(feature = "dev")]
+        self.reset_history();
         Ok(report)
     }
 
@@ -897,6 +926,16 @@ impl EngineRuntime {
                 self.dirty_assets.push(rel.clone());
             }
         }
+        #[cfg(feature = "dev")]
+        if paths.iter().any(|p| {
+            p.ends_with(".prefab.ron")
+                || p.ends_with(".region.ron")
+                || p.starts_with("world/tuning/")
+                || p.ends_with("engine.ron")
+        }) {
+            // Changed gameplay data cannot be deterministically replayed over older snapshots.
+            self.reset_history();
+        }
         errors
     }
 
@@ -981,13 +1020,14 @@ impl EngineRuntime {
                 };
                 if let Err(diag) = res {
                     #[cfg(feature = "dev")]
-                    self.shader_diagnostics.push(mycelium_protocol::WireDiagnostic {
-                        severity: mycelium_protocol::Severity::Error,
-                        message: diag.to_string(),
-                        file: Some(rel),
-                        line: diag.line,
-                        column: diag.column,
-                    });
+                    self.shader_diagnostics
+                        .push(mycelium_protocol::WireDiagnostic {
+                            severity: mycelium_protocol::Severity::Error,
+                            message: diag.to_string(),
+                            file: Some(rel),
+                            line: diag.line,
+                            column: diag.column,
+                        });
                     #[cfg(not(feature = "dev"))]
                     let _ = diag;
                 }
@@ -1022,6 +1062,12 @@ impl EngineRuntime {
         bridge: &mut mycelium_render::RenderBridge,
     ) -> Result<(), String> {
         self.sync_dirty_assets_to_bridge(bridge);
+        #[cfg(feature = "dev")]
+        {
+            bridge.set_history_tick(self.history_tick(), self.world.tick(), self.world.tick_hz());
+            bridge.sync_assets_and_dirty(self.viewed_world());
+        }
+        #[cfg(not(feature = "dev"))]
         bridge.sync_assets_and_dirty(&self.world);
         bridge.sync_procedural_models(
             self.logic.generation(),
@@ -1063,13 +1109,14 @@ impl EngineRuntime {
                         }
                         Err(diag) => {
                             #[cfg(feature = "dev")]
-                            self.shader_diagnostics.push(mycelium_protocol::WireDiagnostic {
-                                severity: mycelium_protocol::Severity::Error,
-                                message: diag.to_string(),
-                                file: Some(rel),
-                                line: diag.line,
-                                column: diag.column,
-                            });
+                            self.shader_diagnostics
+                                .push(mycelium_protocol::WireDiagnostic {
+                                    severity: mycelium_protocol::Severity::Error,
+                                    message: diag.to_string(),
+                                    file: Some(rel),
+                                    line: diag.line,
+                                    column: diag.column,
+                                });
                             #[cfg(not(feature = "dev"))]
                             let _ = diag;
                         }
@@ -1079,12 +1126,19 @@ impl EngineRuntime {
             self.dirty_shaders = dirty;
         }
 
-        self.world_manager
-            .collect_resident_chunks_into(&mut self.resident_chunks_scratch);
+        #[cfg(feature = "dev")]
+        let reload = std::mem::take(&mut self.history.invalidate_chunks);
+        #[cfg(not(feature = "dev"))]
+        let reload = false;
+        #[cfg(feature = "dev")]
+        let manager = self.history.manager().unwrap_or(&self.world_manager);
+        #[cfg(not(feature = "dev"))]
+        let manager = &self.world_manager;
+        manager.collect_resident_chunks_into(&mut self.resident_chunks_scratch);
         let mut failure = None;
         self.stale_chunks_scratch.clear();
         for &chunk in self.synced_chunk_visuals.keys() {
-            if self.world_manager.chunk_state(chunk) != mycelium_world::ChunkState::Resident {
+            if manager.chunk_state(chunk) != mycelium_world::ChunkState::Resident {
                 self.stale_chunks_scratch.push(chunk);
             }
         }
@@ -1104,7 +1158,7 @@ impl EngineRuntime {
         let ray_data = bridge.scene.ray_data();
         'chunks: for idx in 0..self.resident_chunks_scratch.len() {
             let chunk = self.resident_chunks_scratch[idx];
-            let Some(meshes) = self.world_manager.chunk_visuals(chunk) else {
+            let Some(meshes) = manager.chunk_visuals(chunk) else {
                 continue;
             };
             let Some(first) = meshes.first() else {
@@ -1115,7 +1169,7 @@ impl EngineRuntime {
                 }
                 continue;
             };
-            if self.synced_chunk_visuals.get(&chunk).copied() == Some(first.generation) {
+            if !reload && self.synced_chunk_visuals.get(&chunk).copied() == Some(first.generation) {
                 continue;
             }
             let mut submeshes = Vec::with_capacity(meshes.len());
@@ -1151,7 +1205,18 @@ impl EngineRuntime {
     #[cfg(feature = "dev")]
     #[must_use]
     pub fn resolve_lineage_info(&self, id: LineageId) -> mycelium_protocol::LineageInfo {
-        match self.world_manager.lineage.origin(id) {
+        Self::lineage_in(&self.world_manager, id)
+    }
+
+    #[cfg(feature = "dev")]
+    #[must_use]
+    pub fn resolve_viewed_lineage_info(&self, id: LineageId) -> mycelium_protocol::LineageInfo {
+        Self::lineage_in(self.viewed_manager(), id)
+    }
+
+    #[cfg(feature = "dev")]
+    fn lineage_in(manager: &WorldManager, id: LineageId) -> mycelium_protocol::LineageInfo {
+        match manager.lineage.origin(id) {
             None | Some(OriginKind::Dynamic) => mycelium_protocol::LineageInfo::Dynamic,
             Some(OriginKind::Prefab {
                 file,
@@ -1191,6 +1256,15 @@ impl EngineRuntime {
         }
     }
 
+    #[cfg(feature = "dev")]
+    pub(crate) fn mesh_path(world: &World, eid: mycelium_schema::EntityId) -> Option<&str> {
+        let mesh = world.get_component::<mycelium_api::Mesh3d>(eid)?;
+        world
+            .arena()
+            .resolve_asset_path(mesh.asset)
+            .filter(|s| !s.is_empty())
+    }
+
     /// Compute the global-metre world AABB `(min, max)` of `eid` from `Collider3d` or `WorldTransform3d` scale (`DIR-4`, `AGT-5`).
     #[cfg(feature = "dev")]
     #[must_use]
@@ -1200,21 +1274,30 @@ impl EngineRuntime {
         eid: mycelium_schema::EntityId,
         use_hierarchy: bool,
     ) -> Option<([f32; 3], [f32; 3])> {
-        let cs = self.world_manager.chunk_size;
-        let (chunk, local_pos, rotation, scale) = if use_hierarchy
-            && let Some(cached) = self.world_manager.hierarchy.get(eid)
-        {
-            (
-                cached.position.chunk,
-                cached.position.local,
-                cached.rotation,
-                cached.scale,
-            )
-        } else {
-            let mut wt = world.get_component::<WorldTransform3d>(eid)?;
-            wt.normalize(cs);
-            (wt.chunk, wt.local_position, wt.rotation, wt.scale)
-        };
+        Self::entity_aabb_in(&self.world_manager, world, eid, use_hierarchy)
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn entity_aabb_in(
+        manager: &WorldManager,
+        world: &World,
+        eid: mycelium_schema::EntityId,
+        use_hierarchy: bool,
+    ) -> Option<([f32; 3], [f32; 3])> {
+        let cs = manager.chunk_size;
+        let (chunk, local_pos, rotation, scale) =
+            if use_hierarchy && let Some(cached) = manager.hierarchy.get(eid) {
+                (
+                    cached.position.chunk,
+                    cached.position.local,
+                    cached.rotation,
+                    cached.scale,
+                )
+            } else {
+                let mut wt = world.get_component::<WorldTransform3d>(eid)?;
+                wt.normalize(cs);
+                (wt.chunk, wt.local_position, wt.rotation, wt.scale)
+            };
         let chunk_origin = glam::Vec3::new(
             (chunk.x as f32) * cs,
             (chunk.y as f32) * cs,
@@ -1247,9 +1330,14 @@ impl EngineRuntime {
     /// Resolve the deterministic connected NavMesh island index (`0..island_count`) at `pos`, if walkable (`DIR-4`).
     #[cfg(feature = "dev")]
     #[must_use]
-    pub fn nav_island_at(&self, mut pos: mycelium_api::WorldPos3d) -> Option<u32> {
-        pos.normalize(self.world_manager.chunk_size);
-        let tile = self.world_manager.nav.tiles.get(&(0, pos.chunk))?;
+    pub fn nav_island_at(&self, pos: mycelium_api::WorldPos3d) -> Option<u32> {
+        Self::island_in(&self.world_manager, pos)
+    }
+
+    #[cfg(feature = "dev")]
+    fn island_in(manager: &WorldManager, mut pos: mycelium_api::WorldPos3d) -> Option<u32> {
+        pos.normalize(manager.chunk_size);
+        let tile = manager.nav.tiles.get(&(0, pos.chunk))?;
         let cell_idx =
             tile.find_nearest_cell(pos.local, mycelium_director::PIN_NAV_SEARCH_RADIUS)?;
         let target_comp = tile.cells[cell_idx as usize].component_id;
@@ -1258,7 +1346,7 @@ impl EngineRuntime {
         }
 
         let mut nodes: Vec<(ChunkCoord, u32)> = Vec::new();
-        for (&(pid, chunk), t) in &self.world_manager.nav.tiles {
+        for (&(pid, chunk), t) in &manager.nav.tiles {
             if pid != 0 {
                 continue;
             }
@@ -1270,10 +1358,12 @@ impl EngineRuntime {
         }
         nodes.sort_by_key(|&(c, comp)| (c.x, c.y, c.z, comp));
         nodes.dedup();
-        let target_idx = nodes.binary_search_by_key(
-            &(pos.chunk.x, pos.chunk.y, pos.chunk.z, target_comp),
-            |&(c, comp)| (c.x, c.y, c.z, comp),
-        ).ok()?;
+        let target_idx = nodes
+            .binary_search_by_key(
+                &(pos.chunk.x, pos.chunk.y, pos.chunk.z, target_comp),
+                |&(c, comp)| (c.x, c.y, c.z, comp),
+            )
+            .ok()?;
 
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
         fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -1284,14 +1374,13 @@ impl EngineRuntime {
             x
         }
 
-        for (&(pid, chunk), t) in &self.world_manager.nav.tiles {
+        for (&(pid, chunk), t) in &manager.nav.tiles {
             if pid != 0 {
                 continue;
             }
             for portal in &t.portals {
                 let comp_a = t.cells[portal.rep_cell as usize].component_id;
-                let Some(n_tile) = self.world_manager.nav.tiles.get(&(0, portal.neighbor_chunk))
-                else {
+                let Some(n_tile) = manager.nav.tiles.get(&(0, portal.neighbor_chunk)) else {
                     continue;
                 };
                 for &np_id in &portal.neighbor_portals {
@@ -1326,13 +1415,13 @@ impl EngineRuntime {
             }
         }
 
-        for link in &self.world_manager.nav.links {
+        for link in &manager.nav.links {
             if link.profile_id != 0 || (!link.active && !link.traversable_in_audit) {
                 continue;
             }
             let (Some(s_tile), Some(e_tile)) = (
-                self.world_manager.nav.tiles.get(&(0, link.start_chunk)),
-                self.world_manager.nav.tiles.get(&(0, link.end_chunk)),
+                manager.nav.tiles.get(&(0, link.start_chunk)),
+                manager.nav.tiles.get(&(0, link.end_chunk)),
             ) else {
                 continue;
             };
@@ -1386,13 +1475,14 @@ impl EngineRuntime {
     pub fn enrich_spatial_pin(&self, pin: &mut mycelium_protocol::SpatialPin, chunk_size: f32) {
         let pos = mycelium_api::WorldPos3d::new(pin.chunk, pin.local_pos);
         pin.global_pos = Some(mycelium_director::compute_global_pos(pos, chunk_size));
-        pin.nav_island = self.nav_island_at(pos);
+        let (world, manager) = self.viewed_parts();
+        pin.nav_island = Self::island_in(manager, pos);
         if let Some(raw_eid) = pin.entity
             && let Some(eid) = mycelium_schema::EntityId::from_raw(raw_eid)
         {
-            pin.world_aabb = self.compute_entity_world_aabb(&self.world, eid, true);
-            pin.components = self
-                .world
+            pin.asset_path = Self::mesh_path(world, eid).map(str::to_owned);
+            pin.world_aabb = Self::entity_aabb_in(manager, world, eid, true);
+            pin.components = world
                 .inspect_entity_json(eid)
                 .and_then(|mut v| v.get_mut("components").map(serde_json::Value::take));
         }

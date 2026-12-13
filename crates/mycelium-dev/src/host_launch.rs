@@ -21,6 +21,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl DevHost {
     pub async fn start_process(&self, role: &str, name: Option<&str>) -> Result<Value, String> {
+        self.start_process_with_thread(role, name, None).await
+    }
+
+    pub async fn start_process_with_thread(
+        &self,
+        role: &str,
+        name: Option<&str>,
+        director_thread: Option<&str>,
+    ) -> Result<Value, String> {
         let role_cfg = self.inner.config.roles.get(role).cloned().ok_or_else(|| {
             let known: Vec<&str> = self.inner.config.roles.keys().map(String::as_str).collect();
             format!("unknown role `{role}`; defined roles: {}", known.join(", "))
@@ -47,10 +56,12 @@ impl DevHost {
             }
         }
 
+        let route = crate::delivery::DirectorRoute::for_launch(director_thread)?;
         if role_cfg.browser {
-            self.start_browser_process(&id, role, &role_cfg).await
+            self.start_browser_process(&id, role, &role_cfg, route)
+                .await
         } else {
-            self.start_native_process(&id, role, &role_cfg).await
+            self.start_native_process(&id, role, &role_cfg, route).await
         }
     }
 
@@ -59,6 +70,7 @@ impl DevHost {
         id: &str,
         role: &str,
         role_cfg: &RoleConfig,
+        route: Option<Arc<crate::delivery::DirectorRoute>>,
     ) -> Result<Value, String> {
         let root = self.inner.project_root.clone();
         let role_owned = role.to_string();
@@ -104,12 +116,15 @@ impl DevHost {
                     link: None,
                     logs: VecDeque::new(),
                     director_focus: None,
+                    director_route: None,
                     last_pong_at: None,
                     last_tick: 0,
                     watchdog_restarts: 0,
                 });
             entry.role = role.to_string();
             entry.browser = true;
+            entry.link = None;
+            entry.director_route = route.clone();
             entry.page_url = Some(url.clone());
             entry.running = true;
             entry.exit_status = None;
@@ -120,6 +135,7 @@ impl DevHost {
             "role": role,
             "browser": true,
             "url": url,
+            "director_bound": route.is_some(),
             "page_dir": page_dir.display().to_string(),
         }))
     }
@@ -129,6 +145,7 @@ impl DevHost {
         id: &str,
         role: &str,
         role_cfg: &RoleConfig,
+        route: Option<Arc<crate::delivery::DirectorRoute>>,
     ) -> Result<Value, String> {
         let root = self.inner.project_root.clone();
         let package = role_cfg.package.clone();
@@ -166,6 +183,11 @@ impl DevHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(route) = &route {
+            cmd.env("MYCELIUM_DIRECTOR_TICKET", &route.ticket);
+        } else {
+            cmd.env_remove("MYCELIUM_DIRECTOR_TICKET");
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawning {}: {e}", exe_path.display()))?;
@@ -195,12 +217,14 @@ impl DevHost {
                     link: None,
                     logs: VecDeque::new(),
                     director_focus: None,
+                    director_route: None,
                     last_pong_at: None,
                     last_tick: 0,
                     watchdog_restarts: 0,
                 });
             rec.role = role.to_string();
             rec.browser = false;
+            rec.director_route = route.clone();
             rec.pid = pid;
             rec.data_dir = Some(data_dir.clone());
             rec.running = true;
@@ -265,6 +289,7 @@ impl DevHost {
             "browser": false,
             "pid": pid,
             "connected": connected,
+            "director_bound": route.is_some(),
             "data_dir": data_dir.display().to_string(),
         }))
     }

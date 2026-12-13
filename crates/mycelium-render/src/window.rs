@@ -62,6 +62,11 @@ pub trait FrameCallback {
         false
     }
 
+    /// Logical position to return to after an accepted right-button Director look gesture.
+    fn director_look_origin(&self) -> Option<glam::Vec2> {
+        None
+    }
+
     /// Advance simulation and issue rendering; return `false` to exit cleanly.
     fn on_frame(&mut self, bridge: &mut RenderBridge, dt_seconds: f32) -> bool;
 }
@@ -70,6 +75,7 @@ pub trait FrameCallback {
 pub trait CursorGrabTarget {
     fn set_cursor_grab(&self, mode: CursorGrabMode) -> Result<(), String>;
     fn set_cursor_visible(&self, visible: bool);
+    fn restore_cursor(&self, _logical: glam::Vec2) {}
 }
 
 impl CursorGrabTarget for Window {
@@ -80,15 +86,22 @@ impl CursorGrabTarget for Window {
     fn set_cursor_visible(&self, visible: bool) {
         Window::set_cursor_visible(self, visible);
     }
+
+    // Browsers restore the original pointer position automatically on unlock.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_cursor(&self, logical: glam::Vec2) {
+        let _ = self.set_cursor_position(winit::dpi::LogicalPosition::new(logical.x, logical.y));
+    }
 }
 
 /// Pure OS/Web pointer-lock state machine handling `Locked -> Confined` fallback, focus loss,
 /// `Escape` unlock, Director `Tab` override, click re-acquire consumption, and warp-spike suppression (`REN-13`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerLockController {
     focused: bool,
     gameplay_wants_capture: bool,
     director_active: bool,
+    look_origin: Option<glam::Vec2>,
     awaiting_click_reacquire: bool,
     pending_web_lock: bool,
     grabbed_mode: CursorGrabMode,
@@ -108,6 +121,7 @@ impl PointerLockController {
             focused: true,
             gameplay_wants_capture: false,
             director_active: false,
+            look_origin: None,
             awaiting_click_reacquire: false,
             pending_web_lock: false,
             grabbed_mode: CursorGrabMode::None,
@@ -147,12 +161,53 @@ impl PointerLockController {
         gameplay_wants_capture: bool,
         director_active: bool,
     ) {
-        if self.gameplay_wants_capture != gameplay_wants_capture {
+        self.sync_look(target, gameplay_wants_capture, director_active, None);
+    }
+
+    fn sync_callback(&mut self, target: &impl CursorGrabTarget, callback: &impl FrameCallback) {
+        self.sync_look(
+            target,
+            callback.wants_pointer_capture(),
+            callback.is_director_active(),
+            callback.director_look_origin(),
+        );
+    }
+
+    // The callback owns hit testing. A right-button press over a panel must never
+    // turn into a camera gesture just because the pointer later leaves the panel.
+    fn sync_look(
+        &mut self,
+        target: &impl CursorGrabTarget,
+        gameplay_wants_capture: bool,
+        director_active: bool,
+        origin: Option<glam::Vec2>,
+    ) {
+        let origin = origin.filter(|_| director_active && self.focused);
+        let start = self.look_origin.is_none() && origin.is_some();
+        if self.look_origin.is_some() != origin.is_some()
+            || self.gameplay_wants_capture != gameplay_wants_capture
+        {
             self.awaiting_click_reacquire = false;
         }
         self.gameplay_wants_capture = gameplay_wants_capture;
         self.director_active = director_active;
-        self.apply_desired_state(target);
+        let previous = self.look_origin;
+        self.look_origin = origin;
+        self.apply_desired_state_inner(target, start);
+        if let Some(position) = previous
+            && origin.is_none()
+            && !self.is_grabbed()
+        {
+            target.restore_cursor(position);
+        }
+    }
+
+    fn wants_lock(&self) -> bool {
+        if self.director_active {
+            self.look_origin.is_some()
+        } else {
+            self.gameplay_wants_capture
+        }
     }
 
     /// Handle `WindowEvent::Focused(focused)`.
@@ -165,6 +220,9 @@ impl PointerLockController {
             }
         }
         self.apply_desired_state(target);
+        if !focused && let Some(position) = self.look_origin.take() {
+            target.restore_cursor(position);
+        }
     }
 
     /// Handle a non-repeat `KeyCode::Escape` press: releases active capture and waits for click re-acquire.
@@ -184,7 +242,7 @@ impl PointerLockController {
     ) {
         self.pending_web_lock = false;
         if locked_to_canvas {
-            if !self.focused || !self.gameplay_wants_capture || self.director_active {
+            if !self.focused || !self.wants_lock() || self.awaiting_click_reacquire {
                 let _ = target.set_cursor_grab(CursorGrabMode::None);
                 target.set_cursor_visible(true);
                 self.grabbed_mode = CursorGrabMode::None;
@@ -199,7 +257,7 @@ impl PointerLockController {
             self.grabbed_mode = CursorGrabMode::None;
             self.suppress_next_motion_spike = false;
             target.set_cursor_visible(true);
-            if self.gameplay_wants_capture && !self.director_active {
+            if self.wants_lock() {
                 self.awaiting_click_reacquire = true;
             }
         }
@@ -212,7 +270,7 @@ impl PointerLockController {
         self.grabbed_mode = CursorGrabMode::None;
         self.suppress_next_motion_spike = false;
         target.set_cursor_visible(true);
-        if self.gameplay_wants_capture && !self.director_active {
+        if self.wants_lock() {
             self.awaiting_click_reacquire = true;
         }
     }
@@ -220,12 +278,14 @@ impl PointerLockController {
     /// Asynchronous browser left-click pointer-lock request: enters `pending_web_lock` until
     /// `on_web_pointer_lock_change` or `on_web_pointer_lock_error` settles (`REN-13`).
     pub fn on_web_left_click_pressed(&mut self, target: &impl CursorGrabTarget) -> bool {
-        if self.focused
-            && self.gameplay_wants_capture
-            && !self.director_active
-            && !self.is_grabbed()
-            && !self.pending_web_lock
-        {
+        if self.focused && self.gameplay_wants_capture && !self.director_active {
+            return self.request_web_lock(target);
+        }
+        false
+    }
+
+    fn request_web_lock(&mut self, target: &impl CursorGrabTarget) -> bool {
+        if !self.is_grabbed() && !self.pending_web_lock {
             if target.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                 self.pending_web_lock = true;
                 self.awaiting_click_reacquire = false;
@@ -282,29 +342,25 @@ impl PointerLockController {
         target: &impl CursorGrabTarget,
         from_user_gesture: bool,
     ) {
-        let should_grab = self.focused
-            && self.gameplay_wants_capture
-            && !self.director_active
-            && !self.awaiting_click_reacquire;
+        let should_grab = self.focused && self.wants_lock() && !self.awaiting_click_reacquire;
 
         if !self.is_grabbed() && should_grab {
             // On wasm32, winit's `set_cursor_grab(Locked)` calls `requestPointerLock()` and
             // returns `Ok(())` unconditionally even outside a user gesture; defer non-gesture
             // acquisition to a click so the browser never rejects silently.
             #[cfg(target_arch = "wasm32")]
-            if !from_user_gesture {
-                if self.pending_web_lock {
-                    return;
-                }
+            if from_user_gesture {
+                self.request_web_lock(target);
+            } else if !self.pending_web_lock {
                 self.grabbed_mode = CursorGrabMode::None;
                 target.set_cursor_visible(true);
                 self.awaiting_click_reacquire = true;
                 self.suppress_next_motion_spike = false;
-                return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             let _ = from_user_gesture;
 
+            #[cfg(not(target_arch = "wasm32"))]
             if target.set_cursor_grab(CursorGrabMode::Locked).is_ok() {
                 self.grabbed_mode = CursorGrabMode::Locked;
                 target.set_cursor_visible(false);
@@ -625,11 +681,8 @@ impl<C: FrameCallback> WindowRunner<C> {
                 }
                 self.callback.on_init(&mut bridge);
                 if let Some(window) = &self.window {
-                    self.pointer_lock.sync(
-                        window.as_ref(),
-                        self.callback.wants_pointer_capture(),
-                        self.callback.is_director_active(),
-                    );
+                    self.pointer_lock
+                        .sync_callback(window.as_ref(), &self.callback);
                 }
                 self.bridge = Some(bridge);
                 self.last_frame = Instant::now();
@@ -718,11 +771,8 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
             ) {
                 Ok(mut bridge) => {
                     self.callback.on_init(&mut bridge);
-                    self.pointer_lock.sync(
-                        window.as_ref(),
-                        self.callback.wants_pointer_capture(),
-                        self.callback.is_director_active(),
-                    );
+                    self.pointer_lock
+                        .sync_callback(window.as_ref(), &self.callback);
                     self.bridge = Some(bridge);
                     self.window = Some(window);
                     self.last_frame = Instant::now();
@@ -770,6 +820,12 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
         }
         if let Some(window) = &self.window {
             match &event {
+                WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }
+                    if self.pointer_lock.look_origin.is_some()
+                        && self.pointer_lock.is_grabbed() =>
+                {
+                    return;
+                }
                 WindowEvent::Focused(focused) => {
                     self.pointer_lock
                         .on_focus_changed(window.as_ref(), *focused);
@@ -783,13 +839,15 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
-                    button: MouseButton::Left,
+                    button: button @ (MouseButton::Left | MouseButton::Right),
                     ..
                 } => {
                     focus_web_canvas(window.as_ref());
                     #[cfg(target_arch = "wasm32")]
                     self.pointer_lock.on_focus_changed(window.as_ref(), true);
-                    if self.pointer_lock.on_left_click_pressed(window.as_ref()) {
+                    if *button == MouseButton::Left
+                        && self.pointer_lock.on_left_click_pressed(window.as_ref())
+                    {
                         return;
                     }
                 }
@@ -800,11 +858,8 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
         self.callback.on_window_event(self.bridge.as_mut(), &event);
 
         if let Some(window) = &self.window {
-            self.pointer_lock.sync(
-                window.as_ref(),
-                self.callback.wants_pointer_capture(),
-                self.callback.is_director_active(),
-            );
+            self.pointer_lock
+                .sync_callback(window.as_ref(), &self.callback);
         }
 
         match event {
@@ -847,18 +902,17 @@ impl<C: FrameCallback> ApplicationHandler for WindowRunner<C> {
                 let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.25);
                 self.last_frame = now;
                 if let Some(bridge) = &mut self.bridge {
-                    bridge.elapsed_seconds += f64::from(dt);
+                    if !bridge.presentation_paused {
+                        bridge.elapsed_seconds += f64::from(dt);
+                    }
                     bridge.frame_time_ms = (dt * 1000.0).max(0.01);
                     if !self.callback.on_frame(bridge, dt) {
                         event_loop.exit();
                         return;
                     }
                     if let Some(window) = &self.window {
-                        self.pointer_lock.sync(
-                            window.as_ref(),
-                            self.callback.wants_pointer_capture(),
-                            self.callback.is_director_active(),
-                        );
+                        self.pointer_lock
+                            .sync_callback(window.as_ref(), &self.callback);
                     }
                 }
             }
@@ -984,6 +1038,7 @@ mod tests {
         allow_locked: Cell<bool>,
         allow_confined: Cell<bool>,
         visible: Cell<bool>,
+        restored: Cell<Option<glam::Vec2>>,
         mode: Cell<CursorGrabMode>,
         grab_calls: RefCell<Vec<CursorGrabMode>>,
     }
@@ -994,6 +1049,7 @@ mod tests {
                 allow_locked: Cell::new(allow_locked),
                 allow_confined: Cell::new(allow_confined),
                 visible: Cell::new(true),
+                restored: Cell::new(None),
                 mode: Cell::new(CursorGrabMode::None),
                 grab_calls: RefCell::new(Vec::new()),
             }
@@ -1020,6 +1076,33 @@ mod tests {
         fn set_cursor_visible(&self, visible: bool) {
             self.visible.set(visible);
         }
+
+        fn restore_cursor(&self, logical: glam::Vec2) {
+            assert_eq!(self.mode.get(), CursorGrabMode::None);
+            self.restored.set(Some(logical));
+        }
+    }
+
+    #[test]
+    fn paused_director_only_grabs_during_look_and_restores_pointer_on_release_and_blur() {
+        let target = MockTarget::new(true, true);
+        let mut ctrl = PointerLockController::new();
+        ctrl.sync(&target, true, false);
+        ctrl.sync(&target, false, true);
+        assert!(!ctrl.on_left_click_pressed(&target));
+        let cursor = glam::Vec2::new(137.5, 286.0);
+        ctrl.sync_look(&target, false, true, Some(cursor));
+        assert!(!target.visible.get());
+        assert!(ctrl.is_grabbed());
+        ctrl.sync_look(&target, false, true, None);
+        assert!(target.visible.get());
+        assert_eq!(target.restored.take(), Some(cursor));
+        ctrl.sync_look(&target, false, true, Some(cursor));
+        ctrl.on_focus_changed(&target, false);
+        assert_eq!(target.restored.take(), Some(cursor));
+        ctrl.on_focus_changed(&target, true);
+        assert!(target.visible.get());
+        assert!(!ctrl.is_grabbed());
     }
 
     #[test]

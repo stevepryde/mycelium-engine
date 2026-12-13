@@ -51,12 +51,13 @@ pub struct WorldManager {
 
     chunk_states: FxHashMap<ChunkCoord, ChunkState>,
     chunk_generations: FxHashMap<ChunkCoord, u64>,
-    chunk_visuals: FxHashMap<ChunkCoord, Vec<ChunkVisualMesh>>,
+    chunk_visuals: FxHashMap<ChunkCoord, Arc<[ChunkVisualMesh]>>,
     chunk_entities: FxHashMap<ChunkCoord, Vec<EntityId>>,
     procgen_stages: Arc<Vec<ProcGenDescriptor>>,
     regions_snapshot: Arc<RegionRegistry>,
     regions_dirty: bool,
     global_generation: u64,
+    residency_generation: u64,
     in_flight: usize,
     desired_scratch: FxHashSet<ChunkCoord>,
     current_chunks_scratch: Vec<ChunkCoord>,
@@ -97,6 +98,7 @@ impl WorldManager {
             regions_snapshot: Arc::new(RegionRegistry::new()),
             regions_dirty: false,
             global_generation: 1,
+            residency_generation: 0,
             in_flight: 0,
             desired_scratch: FxHashSet::default(),
             current_chunks_scratch: Vec::new(),
@@ -106,6 +108,66 @@ impl WorldManager {
             #[cfg(target_arch = "wasm32")]
             pending_wasm: VecDeque::new(),
         }
+    }
+
+    /// Changes when chunk admission or eviction mutates the simulated environment.
+    #[must_use]
+    pub const fn residency_generation(&self) -> u64 {
+        self.residency_generation
+    }
+
+    /// Snapshot admitted chunks without sharing mutable query state or worker queues.
+    /// Pending requests belong to the source and can be scheduled independently by the fork.
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        self.snapshot(false)
+    }
+
+    /// Store only non-derivable spatial data. Rebuild the hierarchy and ECS
+    /// colliders from the matching world before querying a restored snapshot.
+    #[must_use]
+    pub fn history_snapshot(&self) -> Self {
+        self.snapshot(true)
+    }
+
+    fn snapshot(&self, history: bool) -> Self {
+        let mut fork = Self {
+            sim_radius: self.sim_radius,
+            render_radius: self.render_radius,
+            y_radius: self.y_radius,
+            hysteresis: self.hysteresis,
+            lineage: self.lineage.clone(),
+            prefabs: self.prefabs.clone(),
+            regions: self.regions.clone(),
+            hierarchy: if history {
+                HierarchyTransformCache::new()
+            } else {
+                self.hierarchy.clone()
+            },
+            nav: self.nav.fork(),
+            physics: if history {
+                self.physics.history_snapshot()
+            } else {
+                self.physics.clone()
+            },
+            delta_store: self.delta_store.clone(),
+            chunk_generations: self.chunk_generations.clone(),
+            chunk_visuals: self.chunk_visuals.clone(),
+            chunk_entities: self.chunk_entities.clone(),
+            procgen_stages: Arc::clone(&self.procgen_stages),
+            regions_snapshot: Arc::clone(&self.regions_snapshot),
+            regions_dirty: self.regions_dirty,
+            global_generation: self.global_generation,
+            residency_generation: self.residency_generation,
+            ..Self::new(self.chunk_size, self.world_seed)
+        };
+        // Reloading chunks may have a replacement in flight. Keep their last admitted data.
+        fork.chunk_states.extend(
+            self.chunk_visuals
+                .keys()
+                .map(|&c| (c, ChunkState::Resident)),
+        );
+        fork
     }
 
     pub fn set_radii(&mut self, sim_radius: i32, render_radius: i32, hysteresis: i32) {
@@ -158,7 +220,7 @@ impl WorldManager {
 
     #[must_use]
     pub fn chunk_visuals(&self, chunk: ChunkCoord) -> Option<&[ChunkVisualMesh]> {
-        self.chunk_visuals.get(&chunk).map(Vec::as_slice)
+        self.chunk_visuals.get(&chunk).map(AsRef::as_ref)
     }
 
     /// Load or reload a `.region.ron` file and incrementally re-queue ONLY affected resident chunks (`PG-4`).
@@ -306,6 +368,7 @@ impl WorldManager {
     }
 
     pub fn evict_chunk(&mut self, chunk: ChunkCoord, world: &mut World) {
+        self.residency_generation = self.residency_generation.wrapping_add(1);
         self.chunk_states.insert(chunk, ChunkState::Evicting);
         let extra = self.chunk_entities.remove(&chunk).unwrap_or_default();
         self.delta_store
@@ -344,6 +407,7 @@ impl WorldManager {
         if self.chunk_state(job.chunk) == ChunkState::Unloaded {
             return;
         }
+        self.residency_generation = self.residency_generation.wrapping_add(1);
         self.chunk_states.insert(job.chunk, ChunkState::Admitting);
 
         let mut remap: BTreeMap<LineageId, LineageId> = BTreeMap::new();
@@ -360,7 +424,7 @@ impl WorldManager {
         for m in &mut visuals {
             m.lineage = map_lin(m.lineage);
         }
-        self.chunk_visuals.insert(job.chunk, visuals);
+        self.chunk_visuals.insert(job.chunk, visuals.into());
 
         let mut phys = ChunkPhysicsData::new(job.chunk, self.chunk_size);
         phys.terrain_field = job.eval.terrain_field;

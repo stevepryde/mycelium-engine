@@ -274,6 +274,7 @@ impl DeixisState {
             hit.material.clone()
         };
         let pin = SpatialPin {
+            asset_path: None,
             name: name.clone(),
             chunk: hit.position.chunk,
             local_pos: hit.position.local,

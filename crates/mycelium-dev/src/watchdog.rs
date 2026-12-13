@@ -16,6 +16,7 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 struct WedgedProcess {
     id: String,
     role: String,
+    thread: Option<String>,
     pid: Option<u32>,
     child: Option<ChildHandle>,
 }
@@ -72,6 +73,10 @@ impl DevHost {
                     wedged.push(WedgedProcess {
                         id: rec.id.clone(),
                         role: rec.role.clone(),
+                        thread: rec
+                            .director_route
+                            .as_ref()
+                            .map(|route| route.thread.clone()),
                         pid: rec.pid,
                         child: rec.child.clone(),
                     });
@@ -121,7 +126,9 @@ impl DevHost {
             if let Some(child_arc) = item.child {
                 terminate_child(child_arc).await;
             }
-            let _ = self.start_process(&item.role, Some(&item.id)).await;
+            let _ = self
+                .start_process_with_thread(&item.role, Some(&item.id), item.thread.as_deref())
+                .await;
         }
     }
 }

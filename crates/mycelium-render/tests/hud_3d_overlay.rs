@@ -581,6 +581,25 @@ fn agent_view_include_hud_toggle_and_director_ui_isolation() {
         "Director UI must NOT appear in AgentView, got {px_dir_off:?}"
     );
 
+    // Hiding the aim/UI layer in Director must leave its own chrome visible and
+    // must not affect what an agent explicitly requests below.
+    bridge.set_presentation_state(true, false);
+    queue_director_rect(&mut bridge);
+    let paused = bridge
+        .render_offscreen_rgba8(&world, 128, 128, 1.0)
+        .unwrap();
+    let hidden = pixel_at(&paused, 128, 32, 32);
+    assert!(
+        !(hidden[0] > 210 && hidden[1] < 45 && hidden[2] < 45),
+        "game HUD leaked through paused Director view: {hidden:?}"
+    );
+    assert_rgb_near(
+        pixel_at(&paused, 128, 96, 96),
+        [26, 230, 230],
+        2,
+        "Director chrome survives hiding the game HUD",
+    );
+
     // 2. `observe_view_with_hud(..., include_hud: true)` includes Game HUD, STILL excludes Director chrome.
     queue_director_rect(&mut bridge);
     let out_with_hud = bridge
@@ -611,6 +630,8 @@ fn agent_view_include_hud_toggle_and_director_ui_isolation() {
         "Director UI must NEVER leak into AgentView even with include_hud=true, got {px_dir_with_hud:?}"
     );
 
+    bridge.set_presentation_state(false, true);
+
     // 3. Multi-view `[PrimaryView, AgentView]` on the SAME CommandEncoder:
     // PrimaryView gets BOTH Game HUD + Director UI; AgentView gets Game HUD ONLY.
     bridge
@@ -637,6 +658,21 @@ fn agent_view_include_hud_toggle_and_director_ui_isolation() {
         "multiview PrimaryView Director UI",
     );
 
+    // An annotation capture at a different size must leave the outstanding
+    // agent readback intact. Resizing its active staging ring loses this frame.
+    bridge.with_annotation_view(|b| {
+        b.observe_view(
+            &world,
+            None,
+            &pose,
+            ObservePreset::Single,
+            64,
+            64,
+            &[ObserveChannel::Rgb],
+            &[],
+        )
+        .unwrap();
+    });
     let mut captured = Vec::new();
     for _ in 0..8 {
         let _ = bridge.device.device.poll(wgpu::PollType::Wait {

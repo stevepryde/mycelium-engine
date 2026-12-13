@@ -75,6 +75,48 @@ struct CachedComponentIds {
     glow: Option<ComponentId>,
 }
 
+// Move the live map here for the duration of a seek session. A preview may
+// even despawn an entity or change its model without losing its live cursor.
+struct HistoryPoses {
+    live: FxHashMap<EntityId, PoseAnimator>,
+    seconds_back: f64,
+}
+
+impl HistoryPoses {
+    fn sample(&self, entity: EntityId, state: &mut AnimationState3d) {
+        let Some(live) = self.live.get(&entity).filter(|_| !state.paused) else {
+            return;
+        };
+        for (slot, layer) in state.layers.iter_mut().enumerate() {
+            let Some(cursor) = live.layer_cursor(slot) else {
+                continue;
+            };
+            if !cursor.initialized
+                || cursor.last_ecs_key != (layer.clip.0, layer.clip_hash, layer.clip_index)
+            {
+                continue;
+            }
+            // ECS-stepped clips already contain the exact historical pose. Only
+            // rewind the part advanced independently by the presentation clock.
+            if layer.playing && cursor.last_ecs_playing && layer.time == cursor.last_ecs_time {
+                let remaining = (cursor.render_time - layer.time).abs()
+                    - self.seconds_back as f32 * (layer.speed * state.playback_rate).abs();
+                layer.time += remaining.max(0.0).copysign(cursor.render_time - layer.time);
+            }
+            if layer.fade_rate > 0.0
+                && layer.weight == cursor.last_ecs_weight
+                && layer.fade_target == cursor.last_ecs_fade_target
+            {
+                let remaining = (cursor.render_weight - layer.weight).abs()
+                    - self.seconds_back as f32 * layer.fade_rate;
+                layer.weight += remaining
+                    .max(0.0)
+                    .copysign(cursor.render_weight - layer.weight);
+            }
+        }
+    }
+}
+
 /// Zero-steady-state-allocation bridge reading `mycelium_ecs::World` into `sgl_3d::Scene` (`REN-5`..`REN-7`, `REN-10`).
 pub struct SceneExtractor {
     primitives: BuiltinPrimitiveModels,
@@ -84,6 +126,8 @@ pub struct SceneExtractor {
     tracked_instances: FxHashMap<EntityId, TrackedInstance>,
     instance_to_entity: FxHashMap<InstanceId, (EntityId, LineageId)>,
     pose_animators: FxHashMap<EntityId, PoseAnimator>,
+    history: Option<HistoryPoses>,
+    restoring_live_poses: bool,
     deform_tracker: DeformationDirtyTracker,
     tracked_lights: FxHashMap<EntityId, TrackedLight>,
     camera_poses: FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
@@ -115,6 +159,8 @@ impl SceneExtractor {
             tracked_instances: FxHashMap::default(),
             instance_to_entity: FxHashMap::default(),
             pose_animators: FxHashMap::default(),
+            history: None,
+            restoring_live_poses: false,
             deform_tracker: DeformationDirtyTracker::new(),
             tracked_lights: FxHashMap::default(),
             camera_poses: FxHashMap::default(),
@@ -177,6 +223,32 @@ impl SceneExtractor {
     #[must_use]
     pub const fn deformation_upload_count(&self) -> u64 {
         self.deform_tracker.upload_count()
+    }
+
+    pub(crate) fn set_history_tick(&mut self, tick: Option<u64>, live_tick: u64, tick_hz: u32) {
+        if let Some(tick) = tick {
+            self.restoring_live_poses = false;
+            let history = self.history.get_or_insert_with(|| HistoryPoses {
+                live: std::mem::take(&mut self.pose_animators),
+                seconds_back: 0.0,
+            });
+            history.seconds_back =
+                live_tick.saturating_sub(tick) as f64 / f64::from(tick_hz.max(1));
+        } else if let Some(history) = self.history.take() {
+            self.pose_animators = history.live;
+            // The GPU may still hold a different model or animated deformation
+            // from the preview. Resubmit even a live model at rest once.
+            self.restoring_live_poses = true;
+            for animator in self.pose_animators.values_mut() {
+                animator.was_animated = true;
+            }
+        }
+    }
+
+    fn display_time(&self, seconds: f64) -> f64 {
+        self.history
+            .as_ref()
+            .map_or(seconds, |h| (seconds - h.seconds_back).max(0.0))
     }
 
     /// Inspect an entity's [`PoseAnimator`], if present.
@@ -632,7 +704,7 @@ impl SceneExtractor {
             camera,
             cam_vis_mask,
             cam_cut,
-            elapsed_seconds,
+            self.display_time(elapsed_seconds),
             frame_time_ms,
             &env,
         ))
@@ -740,7 +812,7 @@ impl SceneExtractor {
             camera,
             0,
             true,
-            elapsed_seconds,
+            self.display_time(elapsed_seconds),
             frame_time_ms,
             &env,
         )
@@ -866,6 +938,8 @@ impl SceneExtractor {
         let known_glb_models = &mut self.known_glb_models;
         let tracked = &mut self.tracked_instances;
         let instance_to_entity = &mut self.instance_to_entity;
+        let history = self.history.as_ref();
+        let restoring = std::mem::take(&mut self.restoring_live_poses);
         let pose_animators = &mut self.pose_animators;
         let deform_tracker = &mut self.deform_tracker;
 
@@ -930,7 +1004,9 @@ impl SceneExtractor {
                         let old_id = entry.instance_id;
                         instance_to_entity.remove(&old_id);
                         deform_tracker.remove(old_id);
-                        pose_animators.remove(&entity);
+                        if !restoring {
+                            pose_animators.remove(&entity);
+                        }
                         let _ = scene.remove_instance(old_id);
                         let new_mobility = if model_deforms || entry.mobility == Mobility::Moving {
                             Mobility::Moving
@@ -1156,6 +1232,7 @@ impl SceneExtractor {
                         queue,
                         instance_id,
                         pose_animators,
+                        history,
                         deform_tracker,
                     )
                 {
@@ -1252,7 +1329,9 @@ impl SceneExtractor {
                             let old_id = entry.instance_id;
                             instance_to_entity.remove(&old_id);
                             deform_tracker.remove(old_id);
-                            pose_animators.remove(&entity);
+                            if !restoring {
+                                pose_animators.remove(&entity);
+                            }
                             let _ = scene.remove_instance(old_id);
                             let state = InstanceState {
                                 model: model_id,
@@ -1427,6 +1506,7 @@ impl SceneExtractor {
                             queue,
                             instance_id,
                             pose_animators,
+                            history,
                             deform_tracker,
                         )
                     {
@@ -1545,6 +1625,7 @@ fn sync_entity_deformation(
     queue: &wgpu::Queue,
     instance_id: InstanceId,
     pose_animators: &mut FxHashMap<EntityId, PoseAnimator>,
+    history: Option<&HistoryPoses>,
     deform_tracker: &mut DeformationDirtyTracker,
 ) -> Result<(), String> {
     let mut anim_buf = [0u8; 256];
@@ -1554,7 +1635,11 @@ fn sync_entity_deformation(
         anim_cid.is_some_and(|cid| world.read_component_raw(entity, cid, &mut anim_buf[..anim_sz]));
 
     if has_anim {
-        let state = AnimationState3d::read_component_bytes(&anim_buf[..anim_sz]);
+        let mut state = AnimationState3d::read_component_bytes(&anim_buf[..anim_sz]);
+        if let Some(history) = history {
+            history.sample(entity, &mut state);
+            state.paused = true;
+        }
         let animator = pose_animators.entry(entity).or_default();
         animator.was_animated = true;
         animator.evaluate_state_and_sync(

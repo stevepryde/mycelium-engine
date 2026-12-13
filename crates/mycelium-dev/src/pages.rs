@@ -1,7 +1,7 @@
 //! Static HTTP server for browser role builds (`/<role>/`) with `Cache-Control: no-store`.
 
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
@@ -14,8 +14,68 @@ pub fn router(host: DevHost) -> axum::Router {
         .with_state(host)
 }
 
-async fn index(State(host): State<DevHost>, Path(role): Path<String>) -> Response {
-    serve(&host, &role, "index.html").await
+async fn index(
+    State(host): State<DevHost>,
+    Path(role): Path<String>,
+    uri: Uri,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(dir) = host.page_dir(&role) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(mut html) = tokio::fs::read_to_string(dir.join("index.html")).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if method == Method::GET
+        && let Some(proof) = launch_proof(&host, &role, &uri, &headers)
+    {
+        html = html.replacen(
+            "<head>",
+            &format!(r#"<head><meta id="mycelium-browser-launch" content="{proof}">"#),
+            1,
+        );
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+            (
+                header::HeaderName::from_static("cross-origin-opener-policy"),
+                "same-origin",
+            ),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// A fetch, iframe, prefetch or different role URL must not claim the launch.
+fn launch_proof(host: &DevHost, role: &str, uri: &Uri, headers: &HeaderMap) -> Option<String> {
+    if headers.get("sec-fetch-dest")? != "document"
+        || headers.get("sec-fetch-mode")? != "navigate"
+        || headers.contains_key("sec-purpose")
+        || headers.contains_key("purpose")
+        || headers.get(header::HOST)?.to_str().ok()? != host.web_origin().strip_prefix("http://")?
+    {
+        return None;
+    }
+    let url = format!("{}{}", host.web_origin(), uri.path_and_query()?);
+    let processes = host
+        .inner
+        .processes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let process = processes.values().find(|p| {
+        p.running && p.browser && p.role == role && p.page_url.as_deref() == Some(&url)
+    })?;
+    process
+        .director_route
+        .as_ref()?
+        .browser_launch
+        .issue()
+        .map(str::to_owned)
 }
 
 async fn file(State(host): State<DevHost>, Path((role, file)): Path<(String, String)>) -> Response {

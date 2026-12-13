@@ -159,8 +159,9 @@ fn capture_clip_on_fork_bounces_play_sound_events_and_emitters_with_telemetry() 
         .unwrap();
 
     // Create two headless forks: one clean, one spamming identical PlaySoundEvents.
-    rt.forks.insert("clean_fork".to_string(), rt.world.fork());
-    rt.forks.insert("spam_fork".to_string(), rt.world.fork());
+    for name in ["clean_fork", "spam_fork"] {
+        let _ = rt.handle_tool("fork_world", &json!({ "name": name }));
+    }
 
     SPAM_MODE.store(false, Ordering::Relaxed);
     let clean_outcome = rt.handle_tool(
@@ -203,6 +204,7 @@ fn capture_clip_on_fork_bounces_play_sound_events_and_emitters_with_telemetry() 
     );
     assert!(!clean.audio_telemetry.spam_warning);
 
+    let original_audio = std::fs::read(&clean.wav_path).unwrap();
     SPAM_MODE.store(true, Ordering::Relaxed);
     let spam_outcome = rt.handle_tool(
         "capture_clip",
@@ -215,6 +217,16 @@ fn capture_clip_on_fork_bounces_play_sound_events_and_emitters_with_telemetry() 
     );
     SPAM_MODE.store(false, Ordering::Relaxed);
     let spam = decode_report(spam_outcome);
+    assert_eq!(
+        std::fs::read(&clean.wav_path).unwrap(),
+        original_audio,
+        "capturing another fork overwrote the original clip"
+    );
+    assert_eq!(
+        rt.world.tick(),
+        0,
+        "recording a fork advanced the live world"
+    );
     assert!(
         spam.audio_telemetry.spam_warning,
         "60 Hz identical PlaySoundEvent burst must raise spam_warning in capture_clip"

@@ -550,7 +550,7 @@ struct PrevKinematicColliderSlot {
 #[derive(Clone, Debug)]
 pub struct PhysicsPartition {
     pub chunk_size: f32,
-    pub static_chunks: FxHashMap<ChunkCoord, ChunkPhysicsData>,
+    pub static_chunks: FxHashMap<ChunkCoord, Arc<ChunkPhysicsData>>,
     pub dynamic_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub static_ecs_3d: FxHashMap<ChunkCoord, DynamicChunkBucket>,
     pub world_2d: ColliderSet<Vec2>,
@@ -588,12 +588,23 @@ impl PhysicsPartition {
         }
     }
 
+    // Dynamic buckets are rebuilt by sync_from_world on a detached preview.
+    // Only static spatial data and the velocity history cannot be derived there.
+    pub(crate) fn history_snapshot(&self) -> Self {
+        Self {
+            static_chunks: self.static_chunks.clone(),
+            static_max_overhang: self.static_max_overhang,
+            prev_kinematic_slots: self.prev_kinematic_slots.clone(),
+            ..Self::new(self.chunk_size)
+        }
+    }
+
     pub fn insert_chunk(&mut self, data: ChunkPhysicsData) {
         if data.max_overhang > self.static_max_overhang {
             self.static_max_overhang = data.max_overhang;
             self.max_overhang = self.max_overhang.max(self.static_max_overhang);
         }
-        self.static_chunks.insert(data.chunk, data);
+        self.static_chunks.insert(data.chunk, Arc::new(data));
     }
 
     pub fn remove_chunk(&mut self, chunk: ChunkCoord) {

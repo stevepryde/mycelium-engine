@@ -5,7 +5,7 @@ use mycelium_schema::ChunkCoord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const ENV_CONTROL_URL: &str = "MYCELIUM_CONTROL_URL";
@@ -50,6 +50,14 @@ impl Hello {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostMessage {
     Welcome,
+    BrowserAnnotations {
+        submitted: bool,
+        result: Result<Vec<DirectorAnnotation>, String>,
+    },
+    DirectorDelivery {
+        id: String,
+        error: Option<String>,
+    },
     Refused {
         reason: String,
     },
@@ -88,6 +96,10 @@ pub enum HostMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GameMessage {
     Hello(Hello),
+    BrowserHello {
+        hello: Hello,
+        proof: BrowserProof,
+    },
     Response {
         id: u64,
         outcome: ToolOutcome,
@@ -110,6 +122,14 @@ pub enum GameMessage {
         rolled_back: bool,
     },
     DirectorFocus(DirectorFocusState),
+    BrowserAnnotations {
+        request: BrowserAnnotationRequest,
+    },
+    DirectorInstruction {
+        revision: u64,
+        ticket: String,
+        id: String,
+    },
     HeartbeatPong {
         seq: u64,
         tick: u64,
@@ -210,6 +230,9 @@ pub enum LineageInfo {
 /// 3D spatial pin (`@1`, `@tower_door`) placed in Director Mode (`DIR-4`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpatialPin {
+    /// Project-relative mesh key, stable across entity allocation changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_path: Option<String>,
     pub name: String,
     pub chunk: ChunkCoord,
     pub local_pos: Vec3,
@@ -258,6 +281,8 @@ pub struct DirtyTunerValue {
 /// Live human spatial & temporal context exposed via `get_director_focus` (`DIR-2`..`DIR-6`, `AGT-3`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirectorFocusState {
+    #[serde(default)]
+    pub annotations: Vec<DirectorAnnotation>,
     pub director_active: bool,
     pub paused: bool,
     pub tick: u64,
@@ -269,4 +294,114 @@ pub struct DirectorFocusState {
     pub zones: Vec<SpatialZone>,
     pub clips: Vec<RewindClipBookmark>,
     pub dirty_tuners: Vec<DirtyTunerValue>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    #[default]
+    Note,
+    Rule,
+    Instruction,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationStatus {
+    #[default]
+    Saved,
+    Queued,
+    Working,
+    NeedsInput,
+    Ready,
+    Resolved,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DirectorAnnotation {
+    pub kind: AnnotationKind,
+    pub text: String,
+    pub author: String,
+    pub id: String,
+    pub revision: u64,
+    pub status: AnnotationStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<AnnotationReply>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<SpatialPin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<SpatialZone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<RewindClipBookmark>,
+    #[serde(skip_serializing_if = "default_value")]
+    pub tick: u64,
+    #[serde(skip_serializing_if = "default_value")]
+    pub camera_chunk: ChunkCoord,
+    #[serde(skip_serializing_if = "default_value")]
+    pub camera_local: Vec3,
+    #[serde(skip_serializing_if = "default_value")]
+    pub camera_forward: Vec3,
+    #[serde(skip_serializing_if = "default_value")]
+    pub fov_y_degrees: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tape_path: Option<String>,
+}
+
+fn default_value<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationReply {
+    pub author: String,
+    pub text: String,
+}
+
+/// The browser never receives a filesystem or native agent delivery credential.
+/// The dev host applies edits against the revision the user saw.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserAnnotationRequest {
+    Refresh,
+    Retry {
+        id: String,
+        revision: u64,
+    },
+    Create {
+        note: Box<DirectorAnnotation>,
+    },
+    Update {
+        id: String,
+        revision: u64,
+        kind: AnnotationKind,
+        text: String,
+    },
+    Reply {
+        id: String,
+        revision: u64,
+        text: String,
+    },
+    Resolve {
+        id: String,
+        revision: u64,
+    },
+    Delete {
+        id: String,
+        revision: u64,
+    },
+    Undo,
+}
+
+/// Launch-specific socket proof. Never include its value in diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BrowserProof(pub String);
+
+impl std::fmt::Debug for BrowserProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }

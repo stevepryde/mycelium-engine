@@ -1,9 +1,9 @@
 //! Detached God-Mode camera (`DIR-2`) with large-world `(ChunkCoord, LocalPos)` normalization,
-//! logarithmic scroll speed (`0.5..=500.0 m/s`), surface glide-focus, `Ctrl+Click` teleport query,
+//! logarithmic scroll speed (`0.5..=500.0 m/s`), surface glide-focus,
 //! and 3D cursor ray unprojection / world-to-screen projection.
 
 use glam::{Vec2, Vec3};
-use mycelium_api::{SpatialQueryBackend, WorldPos3d};
+use mycelium_api::WorldPos3d;
 use mycelium_schema::ChunkCoord;
 
 /// Minimum flycam speed in metres/second (`DIR-2`).
@@ -291,25 +291,5 @@ impl DirectorFlycam {
         let ndc_x = x_cam / (z_cam * tan_half_x);
         let ndc_y = y_cam / (z_cam * tan_half_y);
         Some(Vec2::new((ndc_x * 0.5 + 0.5) * w, (0.5 - ndc_y * 0.5) * h))
-    }
-
-    /// Resolve a `Ctrl+Click` player avatar teleport destination on the surface under the cursor (`DIR-2`).
-    #[must_use]
-    pub fn ctrl_click_teleport_target<S: SpatialQueryBackend>(
-        &self,
-        cursor_px: Vec2,
-        viewport_px: Vec2,
-        spatial: &S,
-        max_dist: f32,
-    ) -> Option<WorldPos3d> {
-        let (origin, dir) = self.unproject_cursor_ray(cursor_px, viewport_px);
-        let hit = spatial.pick_ray3d(origin, dir, max_dist, u32::MAX)?;
-        let chunk_size = spatial.chunk_size();
-        let mut target = origin.add_offset(dir * hit.distance, chunk_size);
-        // Lift slightly along hit normal so an avatar capsule doesn't embed in the surface.
-        if hit.normal.is_finite() && hit.normal.length_squared() > 0.0 {
-            target = target.add_offset(hit.normal.normalize() * 0.1, chunk_size);
-        }
-        Some(target)
     }
 }

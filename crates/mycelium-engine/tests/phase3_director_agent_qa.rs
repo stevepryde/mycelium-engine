@@ -514,11 +514,15 @@ fn director_rewind_uses_physics_backends_preserves_anchor_and_exposes_viewport_s
     rt.director_focus.camera_chunk = ChunkCoord::ZERO;
     assert_eq!(rt.primary_gameplay_camera_chunk(), Some(far_chunk));
 
-    // Reconstruct tick 75 (between keyframes 60 and 120) via `reconstruct_live_tick`: must use
-    // live physics backends so player stays on the floor at the EXACT recorded pose & digest!
-    rt.reconstruct_live_tick(75).expect("reconstruct tick 75");
+    // Replay from a different keyframe, then advance within an interval. Neither operation
+    // can change the actual player, physics queries or controls at the current tick.
+    let live_digest = rt.world.state_digest();
+    let live_pose = rt.world_manager.hierarchy.get(player_eid).unwrap().position;
+    rt.inspect_history(Some(12)).unwrap();
+    rt.inspect_history(Some(65)).unwrap();
+    rt.inspect_history(Some(75)).expect("preview tick 75");
     let rewound_pos = rt
-        .world
+        .viewed_world()
         .get_component::<WorldTransform3d>(player_eid)
         .unwrap()
         .local_position;
@@ -526,7 +530,31 @@ fn director_rewind_uses_physics_backends_preserves_anchor_and_exposes_viewport_s
         (rewound_pos - tick_75_pos).length() < 1e-4,
         "physics-backed rewind must match recorded position {tick_75_pos:?}, got {rewound_pos:?}"
     );
-    assert_eq!(Some(rt.world.state_digest()), tick_75_digest);
+    assert_eq!(Some(rt.viewed_world().state_digest()), tick_75_digest);
+    assert_eq!(
+        rt.viewed_manager()
+            .hierarchy
+            .get(player_eid)
+            .unwrap()
+            .position
+            .local,
+        tick_75_pos,
+    );
+    assert_eq!(rt.world.state_digest(), live_digest);
+    assert_eq!(
+        rt.world_manager.hierarchy.get(player_eid).unwrap().position,
+        live_pose
+    );
+    assert!(rt.inspect_history(Some(90)).is_err());
+    assert_eq!(rt.world.state_digest(), live_digest);
+    rt.inspect_history(None).unwrap();
+    assert_eq!(rt.viewed_world().state_digest(), live_digest);
+    assert_eq!(rt.world.tick(), 85);
+    rt.step_once();
+    assert_eq!(rt.world.tick(), 86);
+    rt.inspect_history(Some(85)).unwrap();
+    assert_eq!(rt.viewed_world().state_digest(), live_digest);
+    rt.inspect_history(None).unwrap();
 
     // Viewport size is exposed via SystemCtx without mutating deterministic state_digest().
     let digest_before = rt.world.state_digest();

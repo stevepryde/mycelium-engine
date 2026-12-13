@@ -12,6 +12,7 @@ my-game/
   Cargo.lock                  # Committed
   engine.ron                  # Project manifest: title, mcp_port, chunk_size, tick_hz, roles, input actions
   .mcp.json                   # MCP server URL entry (`http://127.0.0.1:<mcp_port>/mcp`) for coding agents
+  world.annotations.json      # Tracked Director notes, rules and instructions, excluded from exports
   AGENTS.md                   # Concise agent guide pointing to `read_guide` / live MCP schema tools
   CLAUDE.md                   # `@AGENTS.md`
   crates/

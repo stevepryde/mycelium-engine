@@ -1,13 +1,15 @@
-//! In-Game Director Mode (`Tab` God-Mode flycam, `@pin` / `@zone` spatial deixis,
-//! 60-second CoW rewind scrubber, `#[tune]` commit-to-source drawer, and `AgentView` PiP)
-//! (`mycelium-director`, `DIR-1`..`DIR-7`).
+//! Director Mode provides a detached camera, world annotations, read-only
+//! history, live tuning and an optional view of the agent camera.
 
 pub mod deixis;
+pub mod editor;
 pub mod flycam;
 pub mod hud;
 mod hud_panels;
+mod hud_toolbar;
 mod hud_tuner;
 pub mod rewind_ui;
+pub mod timeline;
 pub mod tuner;
 mod tuner_rust;
 mod tuner_source;
@@ -16,6 +18,7 @@ pub use deixis::{
     DeixisState, GpuPickHit, HoverTarget, PIN_NAV_SEARCH_RADIUS, SELECTION_OUTLINE_HIDDEN_COLOR,
     SELECTION_OUTLINE_VISIBLE_COLOR, ZoneDrag, compute_global_pos,
 };
+pub use editor::{AnnotationEditor, EditorCommand};
 pub use flycam::{
     DirectorFlycam, FLYCAM_DEFAULT_SHIFT_BOOST, FLYCAM_DEFAULT_SPEED, FLYCAM_GLIDE_DURATION,
     FLYCAM_MAX_SPEED, FLYCAM_MIN_SPEED, FlycamInput,

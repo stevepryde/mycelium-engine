@@ -271,15 +271,7 @@ fn pin_placement_rename_zone_paint_and_director_focus_sync() {
     let viewport = Vec2::new(960.0, 540.0);
     let center = viewport * 0.5;
 
-    // Ctrl+Click avatar teleport target query.
-    let tp = dir
-        .flycam
-        .ctrl_click_teleport_target(center, viewport, &backend, 100.0)
-        .expect("teleport hit");
-    assert_eq!(tp.chunk, ChunkCoord::new(10_000, 0, -10_000));
-    assert!((tp.local - Vec3::new(16.0, 5.1, 6.0)).length() < 1e-4);
-
-    // Hybrid cursor picking + left-click `@1` pin placement.
+    // Hybrid cursor picking and explicit pin placement.
     let hit = dir
         .deixis
         .update_hover(&dir.flycam, center, viewport, &backend, 100.0, None)

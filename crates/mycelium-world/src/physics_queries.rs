@@ -67,7 +67,7 @@ impl PhysicsPartition {
                 for dx in min_dc.x..=max_dc.x {
                     let c =
                         ChunkCoord::new(base_chunk.x + dx, base_chunk.y + dy, base_chunk.z + dz);
-                    let static_data = self.static_chunks.get(&c);
+                    let static_data = self.static_chunks.get(&c).map(AsRef::as_ref);
                     let dynamic_bucket = self.dynamic_3d.get(&c);
                     let static_ecs_bucket = self.static_ecs_3d.get(&c);
                     if static_data.is_some()

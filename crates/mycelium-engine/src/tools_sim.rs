@@ -9,132 +9,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mycelium_api::{LogicVTable, ProbeOutcome, SimRole, SystemCtx};
-use mycelium_ecs::{HostWithBackends, StepOutcome, World};
+use mycelium_ecs::{HostWithBackends, StepOutcome};
 use mycelium_protocol::{
     DigestCheckpoint, ReplayTape, TickAimSample, TickInputEdge, ToolOutcome, WatchpointPredicate,
 };
-use mycelium_sim::SimRunner;
-use mycelium_world::WorldManager;
 use serde_json::{Value as Json, json};
 
 use crate::runtime::{EngineRuntime, RuntimeManifest};
 use crate::watchpoint::WatchpointTracker;
 
 impl EngineRuntime {
-    pub(crate) fn tool_fork_world(&mut self, args: &Json) -> Result<ToolOutcome, String> {
-        let from = args.get("from").and_then(Json::as_str).unwrap_or("live");
-        let vtable = self.logic.active_vtable();
-
-        let forked = if from == "live" {
-            self.world.fork()
-        } else if let Some(ago_str) = from.strip_prefix("rewind:") {
-            let ticks_ago: u64 = ago_str
-                .parse()
-                .map_err(|_| format!("invalid rewind offset `{ago_str}`"))?;
-            let target_tick = self.world.tick().saturating_sub(ticks_ago);
-            let mut copy = self.world.fork();
-            let cs = self.world_manager.chunk_size;
-            let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
-            let mut fork_sim = SimRunner::new(copy.tick_hz() as f32);
-            let wm = &mut self.world_manager;
-            let res = self
-                .rewind
-                .reconstruct_tick_with(&mut copy, target_tick, |w| {
-                    wm.physics.sync_from_world(w);
-                    wm.nav.sync_dynamic_blockers(w);
-                    wm.hierarchy.update(w, cs);
-                    let _ = fork_sim.step_tick(w, wm, wm, false);
-                })
-                .map_err(|e| e.to_string());
-            wm.physics.restore_kinematic_state(saved_kinematic);
-            wm.physics.sync_from_world(&self.world);
-            wm.nav.sync_dynamic_blockers(&self.world);
-            wm.hierarchy.update(&self.world, cs);
-            res?;
-            copy
-        } else if let Some(clip_name) = from
-            .strip_prefix("clip:")
-            .or_else(|| from.starts_with('@').then_some(from))
-        {
-            let clip = self
-                .director_focus
-                .clips
-                .iter()
-                .find(|c| {
-                    c.name == clip_name
-                        || c.name.trim_start_matches('@') == clip_name.trim_start_matches('@')
-                })
-                .ok_or_else(|| format!("unknown @clip `{clip_name}`"))?;
-            let mut copy = self.world.fork();
-            let cs = self.world_manager.chunk_size;
-            let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
-            let mut fork_sim = SimRunner::new(copy.tick_hz() as f32);
-            let wm = &mut self.world_manager;
-            let res = self
-                .rewind
-                .reconstruct_tick_with(&mut copy, clip.start_tick, |w| {
-                    wm.physics.sync_from_world(w);
-                    wm.nav.sync_dynamic_blockers(w);
-                    wm.hierarchy.update(w, cs);
-                    let _ = fork_sim.step_tick(w, wm, wm, false);
-                })
-                .map_err(|e| e.to_string());
-            wm.physics.restore_kinematic_state(saved_kinematic);
-            wm.physics.sync_from_world(&self.world);
-            wm.nav.sync_dynamic_blockers(&self.world);
-            wm.hierarchy.update(&self.world, cs);
-            res?;
-            copy
-        } else if let Some(seed_str) = from.strip_prefix("fresh_seed:") {
-            let seed: u64 = seed_str
-                .parse()
-                .map_err(|_| format!("invalid seed `{seed_str}`"))?;
-            if self.streaming_enabled && self.world_manager.resident_chunks().is_empty() {
-                self.flush_deterministic_streaming_anchors();
-            }
-            let mut fresh_manifest = self.manifest.clone();
-            fresh_manifest.world_seed = seed;
-            fresh_manifest.tick_hz = self.world.tick_hz();
-            let mut fresh_rt = EngineRuntime::with_manifest_and_bundle_and_virtual(
-                vtable,
-                SimRole::Standalone,
-                self.project_root.clone(),
-                fresh_manifest,
-                self.bundle_reader.clone(),
-                self.virtual_files.clone(),
-            )?;
-            fresh_rt.deterministic_sync_streaming = true;
-            if fresh_rt.streaming_enabled {
-                fresh_rt.flush_deterministic_streaming_anchors();
-            }
-            fresh_rt.world
-        } else {
-            return Err(format!(
-                "invalid `from` source `{from}` (expected `live`, `rewind:<n>`, `clip:<name>`, or `fresh_seed:<u64>`)"
-            ));
-        };
-
-        let fork_id = match args.get("name").and_then(Json::as_str) {
-            Some(custom) if !custom.is_empty() => custom.to_string(),
-            _ => {
-                let id = format!("fork-{}", self.next_fork_id);
-                self.next_fork_id += 1;
-                id
-            }
-        };
-        let tick = forked.tick();
-        let digest = forked.state_digest().to_hex();
-        self.forks.insert(fork_id.clone(), forked);
-
-        Ok(ToolOutcome::json(&json!({
-            "fork_id": fork_id,
-            "tick": tick,
-            "blake3_digest": digest,
-        })))
-    }
-
     pub(crate) fn tool_step_sim(&mut self, args: &Json) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
         let ticks = args
             .get("ticks")
             .and_then(Json::as_u64)
@@ -146,110 +31,50 @@ impl EngineRuntime {
             _ => Vec::new(),
         };
 
-        let is_live = target.is_none() || target == Some("live");
-        if is_live {
-            let mut tracker = WatchpointTracker::new(&self.world, predicates);
-            let mut steps_run = 0u64;
-            for _ in 0..ticks {
-                match self.step_once() {
-                    StepOutcome::Ok { .. } => {
-                        steps_run += 1;
-                        if let Some(hit) = tracker.check(&self.world) {
-                            return Ok(ToolOutcome::json(&json!({
-                                "status": "watchpoint_triggered",
-                                "ticks_run": steps_run,
-                                "tick": self.world.tick(),
-                                "watchpoint": hit.to_json(),
-                                "blake3_digest": self.world.state_digest().to_hex(),
-                            })));
-                        }
-                    }
-                    StepOutcome::Panicked {
-                        system_slug,
-                        message,
-                    } => {
-                        return Ok(ToolOutcome::json(&json!({
-                            "status": "panicked",
-                            "ticks_run": steps_run,
-                            "tick": self.world.tick(),
-                            "system": system_slug,
-                            "message": message,
-                            "blake3_digest": self.world.state_digest().to_hex(),
-                        })));
-                    }
-                }
-            }
-            return Ok(ToolOutcome::json(&json!({
-                "status": "completed",
-                "ticks_run": steps_run,
-                "tick": self.world.tick(),
-                "blake3_digest": self.world.state_digest().to_hex(),
-            })));
-        }
-
-        let fork_id = target.ok_or_else(|| "step_sim requires target fork id".to_string())?;
-        if self.streaming_enabled && self.world_manager.resident_chunks().is_empty() {
-            self.flush_deterministic_streaming_anchors();
-        }
-        let fork = self
-            .forks
-            .get_mut(fork_id)
-            .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
-        let mut tracker = WatchpointTracker::new(fork, predicates);
-        let mut fork_sim = SimRunner::new(fork.tick_hz() as f32);
-        let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
+        let mut tracker = WatchpointTracker::new(&self.world, predicates);
         let mut steps_run = 0u64;
-        let mut outcome_json: Option<Json> = None;
         for _ in 0..ticks {
-            self.world_manager.physics.sync_from_world(fork);
-            self.world_manager.nav.sync_dynamic_blockers(fork);
-            match fork_sim.step_tick(fork, &self.world_manager, &self.world_manager, true) {
+            match self.step_once() {
                 StepOutcome::Ok { .. } => {
                     steps_run += 1;
-                    if let Some(hit) = tracker.check(fork) {
-                        outcome_json = Some(json!({
+                    if let Some(hit) = tracker.check(&self.world) {
+                        return Ok(ToolOutcome::json(&json!({
                             "status": "watchpoint_triggered",
                             "ticks_run": steps_run,
-                            "tick": fork.tick(),
+                            "tick": self.world.tick(),
                             "watchpoint": hit.to_json(),
-                            "blake3_digest": fork.state_digest().to_hex(),
-                        }));
-                        break;
+                            "blake3_digest": self.world.state_digest().to_hex(),
+                        })));
                     }
                 }
                 StepOutcome::Panicked {
                     system_slug,
                     message,
                 } => {
-                    outcome_json = Some(json!({
+                    return Ok(ToolOutcome::json(&json!({
                         "status": "panicked",
                         "ticks_run": steps_run,
-                        "tick": fork.tick(),
+                        "tick": self.world.tick(),
                         "system": system_slug,
                         "message": message,
-                        "blake3_digest": fork.state_digest().to_hex(),
-                    }));
-                    break;
+                        "blake3_digest": self.world.state_digest().to_hex(),
+                    })));
                 }
             }
         }
-        let result = outcome_json.unwrap_or_else(|| {
-            json!({
-                "status": "completed",
-                "ticks_run": steps_run,
-                "tick": fork.tick(),
-                "blake3_digest": fork.state_digest().to_hex(),
-            })
-        });
-        self.world_manager
-            .physics
-            .restore_kinematic_state(saved_kinematic);
-        self.world_manager.physics.sync_from_world(&self.world);
-        self.world_manager.nav.sync_dynamic_blockers(&self.world);
-        Ok(ToolOutcome::json(&result))
+        Ok(ToolOutcome::json(&json!({
+            "status": "completed",
+            "ticks_run": steps_run,
+            "tick": self.world.tick(),
+            "blake3_digest": self.world.state_digest().to_hex(),
+        })))
     }
 
-    pub(crate) fn tool_run_probe(&mut self, args: &Json) -> Result<ToolOutcome, String> {
+    pub(crate) fn tool_run_probe(
+        &mut self,
+        args: &Json,
+        is_fork: bool,
+    ) -> Result<ToolOutcome, String> {
         let probe_slug = args
             .get("probe")
             .and_then(Json::as_str)
@@ -259,7 +84,6 @@ impl EngineRuntime {
             .and_then(Json::as_u64)
             .unwrap_or(600)
             .clamp(1, 100_000);
-        let target = args.get("target").and_then(Json::as_str);
 
         let vtable = self.logic.active_vtable();
         let probe = vtable
@@ -269,42 +93,19 @@ impl EngineRuntime {
             .copied()
             .ok_or_else(|| format!("unknown probe `{probe_slug}`"))?;
 
-        if self.streaming_enabled && self.world_manager.resident_chunks().is_empty() {
-            self.flush_deterministic_streaming_anchors();
-        }
-        let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
-        let outcome = match target {
-            Some(fork_id) if fork_id != "live" => {
-                let fork = self
-                    .forks
-                    .get_mut(fork_id)
-                    .ok_or_else(|| format!("unknown fork target `{fork_id}`"))?;
-                let mut fork_sim = SimRunner::new(fork.tick_hz() as f32);
-                execute_probe_with_backends(
-                    fork,
-                    &mut fork_sim,
-                    &mut self.world_manager,
-                    probe.step_bot,
-                    max_ticks,
-                )
-            }
-            _ => {
-                let mut ephemeral = self.world.fork();
-                let mut fork_sim = SimRunner::new(ephemeral.tick_hz() as f32);
-                execute_probe_with_backends(
-                    &mut ephemeral,
-                    &mut fork_sim,
-                    &mut self.world_manager,
-                    probe.step_bot,
-                    max_ticks,
-                )
-            }
+        // Running a probe without a named fork is a one-shot operation. Even
+        // materialising a missing chunk must happen on the detached copy.
+        let mut scratch;
+        let rt = if is_fork {
+            self
+        } else {
+            scratch = self.fork_runtime(self.fork_at(None)?);
+            &mut scratch
         };
-        self.world_manager
-            .physics
-            .restore_kinematic_state(saved_kinematic);
-        self.world_manager.physics.sync_from_world(&self.world);
-        self.world_manager.nav.sync_dynamic_blockers(&self.world);
+        if rt.streaming_enabled && rt.world_manager.resident_chunks().is_empty() {
+            rt.flush_deterministic_streaming_anchors();
+        }
+        let outcome = execute_probe_with_backends(rt, probe.step_bot, max_ticks);
 
         Ok(ToolOutcome::json(
             &serde_json::to_value(&outcome).map_err(|e| e.to_string())?,
@@ -375,8 +176,7 @@ impl EngineRuntime {
             if !item.outcome.passed
                 && let Some(tape) = item.repro_tape
             {
-                let tape_path =
-                    repro_dir.join(format!("{probe_slug}_seed_{}.tape.ron", item.seed));
+                let tape_path = repro_dir.join(format!("{probe_slug}_seed_{}.tape.ron", item.seed));
                 let ron_text = tape.to_ron_pretty()?;
                 std::fs::write(&tape_path, ron_text)
                     .map_err(|e| format!("writing {}: {e}", tape_path.display()))?;
@@ -409,13 +209,73 @@ impl EngineRuntime {
         })))
     }
 
-    pub(crate) fn tool_save_tape(&mut self, args: &Json) -> Result<ToolOutcome, String> {
+    pub(crate) fn tool_save_tape(&self, args: &Json, is_fork: bool) -> Result<ToolOutcome, String> {
         let rel = args
             .get("path")
             .and_then(Json::as_str)
             .ok_or_else(|| "save_tape requires `path`".to_string())?;
-        let from = args.get("from").and_then(Json::as_str).unwrap_or("live");
+        let from = if is_fork {
+            "live"
+        } else {
+            args.get("from").and_then(Json::as_str).unwrap_or("live")
+        };
 
+        if from != "live" {
+            let clip_key = from.strip_prefix("clip:").unwrap_or(from);
+            let clip = self
+                .director_focus
+                .clips
+                .iter()
+                .find(|c| {
+                    c.name == clip_key
+                        || c.name.trim_start_matches('@') == clip_key.trim_start_matches('@')
+                })
+                .ok_or_else(|| format!("unknown fork or @clip `{from}`"))?;
+
+            return self.save_clip_tape(clip, rel);
+        }
+        let tick = self.world.tick();
+        self.write_tape(
+            rel,
+            tick,
+            vec![DigestCheckpoint {
+                tick,
+                blake3_hex: self.world.state_digest().to_hex(),
+            }],
+        )
+    }
+
+    pub(crate) fn save_clip_tape(
+        &self,
+        clip: &mycelium_protocol::RewindClipBookmark,
+        rel_path: &str,
+    ) -> Result<ToolOutcome, String> {
+        let start_t = clip.start_tick.min(clip.end_tick);
+        let end_t = clip.end_tick.max(clip.start_tick);
+        let digest = |tick| -> Result<String, String> {
+            let (world, _, _) = self.fork_at(Some(tick))?;
+            Ok(world.state_digest().to_hex())
+        };
+        let start_hex = digest(start_t)?;
+        let mut cps = vec![DigestCheckpoint {
+            tick: start_t,
+            blake3_hex: start_hex,
+        }];
+        if end_t != start_t {
+            cps.push(DigestCheckpoint {
+                tick: end_t,
+                blake3_hex: digest(end_t)?,
+            });
+        }
+        self.write_tape(rel_path, end_t, cps)
+    }
+
+    fn write_tape(
+        &self,
+        rel: &str,
+        end_tick: u64,
+        checkpoints: Vec<DigestCheckpoint>,
+    ) -> Result<ToolOutcome, String> {
         let path = resolve_project_path(&self.project_root, rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -428,90 +288,6 @@ impl EngineRuntime {
             .unwrap_or("replay")
             .trim_end_matches(".tape")
             .to_string();
-
-        let (world_seed, tick_hz, end_tick, checkpoints) = if from == "live" {
-            let t = self.world.tick();
-            (
-                self.world.seed(),
-                self.world.tick_hz(),
-                t,
-                vec![DigestCheckpoint {
-                    tick: t,
-                    blake3_hex: self.world.state_digest().to_hex(),
-                }],
-            )
-        } else if let Some(fork_world) = self.forks.get(from) {
-            let t = fork_world.tick();
-            (
-                fork_world.seed(),
-                fork_world.tick_hz(),
-                t,
-                vec![DigestCheckpoint {
-                    tick: t,
-                    blake3_hex: fork_world.state_digest().to_hex(),
-                }],
-            )
-        } else {
-            let clip_key = from.strip_prefix("clip:").unwrap_or(from);
-            let clip = self
-                .director_focus
-                .clips
-                .iter()
-                .find(|c| {
-                    c.name == clip_key
-                        || c.name.trim_start_matches('@') == clip_key.trim_start_matches('@')
-                })
-                .cloned()
-                .ok_or_else(|| format!("unknown fork or @clip `{from}`"))?;
-
-            let start_t = clip.start_tick.min(clip.end_tick);
-            let end_t = clip.end_tick.max(clip.start_tick);
-            let cs = self.world_manager.chunk_size;
-            let saved_kinematic = self.world_manager.physics.snapshot_kinematic_state();
-
-            let reconstruct_digest = |rt: &mut Self, target_tick: u64| -> Result<String, String> {
-                let mut copy = rt.world.fork();
-                let mut fork_sim = SimRunner::new(copy.tick_hz() as f32);
-                let wm = &mut rt.world_manager;
-                rt.rewind
-                    .reconstruct_tick_with(&mut copy, target_tick, |w| {
-                        wm.physics.sync_from_world(w);
-                        wm.nav.sync_dynamic_blockers(w);
-                        wm.hierarchy.update(w, cs);
-                        let _ = fork_sim.step_tick(w, wm, wm, false);
-                    })
-                    .map_err(|e| e.to_string())?;
-                Ok(copy.state_digest().to_hex())
-            };
-
-            let start_res = reconstruct_digest(self, start_t);
-            let end_res = if start_t == end_t {
-                start_res.clone()
-            } else {
-                reconstruct_digest(self, end_t)
-            };
-
-            self.world_manager
-                .physics
-                .restore_kinematic_state(saved_kinematic);
-            self.world_manager.physics.sync_from_world(&self.world);
-            self.world_manager.nav.sync_dynamic_blockers(&self.world);
-            self.world_manager.hierarchy.update(&self.world, cs);
-
-            let start_hex = start_res?;
-            let end_hex = end_res?;
-            let mut cps = vec![DigestCheckpoint {
-                tick: start_t,
-                blake3_hex: start_hex,
-            }];
-            if end_t != start_t {
-                cps.push(DigestCheckpoint {
-                    tick: end_t,
-                    blake3_hex: end_hex,
-                });
-            }
-            (self.world.seed(), self.world.tick_hz(), end_t, cps)
-        };
 
         let inputs: Vec<TickInputEdge> = self
             .recorded_inputs
@@ -540,12 +316,13 @@ impl EngineRuntime {
 
         let tape = ReplayTape {
             name: tape_name,
-            world_seed,
-            tick_hz,
+            world_seed: self.world.seed(),
+            tick_hz: self.world.tick_hz(),
             start_tick: 0,
             total_ticks: end_tick,
             inputs,
             aims,
+            presentation: self.history.presentation_through(end_tick),
             checkpoints,
         };
 
@@ -612,6 +389,7 @@ pub fn replay_tape_in_project(
         bundle_reader,
         BTreeMap::new(),
     )?;
+    rt.history.skip_recording = true;
     rt.deterministic_sync_streaming = true;
     if rt.streaming_enabled {
         rt.flush_deterministic_streaming_anchors();
@@ -638,6 +416,7 @@ pub fn replay_tape_with_vtable(
         None,
         BTreeMap::new(),
     )?;
+    rt.history.skip_recording = true;
     rt.deterministic_sync_streaming = true;
     if rt.streaming_enabled {
         rt.flush_deterministic_streaming_anchors();
@@ -653,8 +432,7 @@ fn replay_tape_on_runtime(
     let mut sorted_checkpoints = tape.checkpoints.clone();
     sorted_checkpoints.sort_by_key(|c| c.tick);
 
-    let mut input_cursor = 0usize;
-    let mut aim_cursor = 0usize;
+    let mut cursor = crate::history::TapeCursor::default();
     let mut checkpoint_cursor = 0usize;
     let mut verified = 0usize;
 
@@ -676,34 +454,8 @@ fn replay_tape_on_runtime(
     }
 
     let end_tick = tape.start_tick + tape.total_ticks;
-    for target_tick in 1..=end_tick {
-        while input_cursor < tape.inputs.len() && tape.inputs[input_cursor].tick <= target_tick {
-            let edge = &tape.inputs[input_cursor];
-            if edge.tick == target_tick {
-                rt.world
-                    .set_player_action(edge.player, &edge.action, edge.held, edge.value);
-            }
-            input_cursor += 1;
-        }
-        while aim_cursor < tape.aims.len() && tape.aims[aim_cursor].tick <= target_tick {
-            let sample = &tape.aims[aim_cursor];
-            if sample.tick == target_tick {
-                rt.world
-                    .set_player_aim(sample.player, sample.yaw, sample.pitch);
-            }
-            aim_cursor += 1;
-        }
-
-        if let StepOutcome::Panicked {
-            system_slug,
-            message,
-        } = rt.step_once()
-        {
-            return Err(format!(
-                "tape `{}` panicked in system `{system_slug}` at tick {}: {message}",
-                tape.name, target_tick
-            ));
-        }
+    for _ in 0..end_tick {
+        cursor.step(rt, tape)?;
 
         while checkpoint_cursor < sorted_checkpoints.len()
             && sorted_checkpoints[checkpoint_cursor].tick == rt.world.tick()
@@ -733,23 +485,20 @@ fn replay_tape_on_runtime(
 }
 
 fn execute_probe_with_backends(
-    world: &mut World,
-    sim: &mut SimRunner,
-    world_manager: &mut WorldManager,
+    rt: &mut EngineRuntime,
     step_bot: fn(&mut SystemCtx<'_>, u64) -> Option<ProbeOutcome>,
     max_ticks: u64,
 ) -> ProbeOutcome {
     for elapsed in 1..=max_ticks {
-        world_manager.physics.sync_from_world(world);
-        world_manager.nav.sync_dynamic_blockers(world);
-        match sim.step_tick(world, world_manager, world_manager, true) {
+        match rt.step_once() {
             StepOutcome::Ok { tick } => {
-                world_manager.physics.sync_from_world(world);
-                world_manager.nav.sync_dynamic_blockers(world);
-                let mut host = HostWithBackends::new(world, world_manager, world_manager);
+                rt.world_manager.physics.sync_from_world(&rt.world);
+                rt.world_manager.nav.sync_dynamic_blockers(&rt.world);
+                let mut host =
+                    HostWithBackends::new(&mut rt.world, &rt.world_manager, &rt.world_manager);
                 let mut ctx = SystemCtx::new(&mut host);
-                if let Some(outcome) = step_bot(&mut ctx, tick) {
-                    return outcome;
+                if let Some(out) = step_bot(&mut ctx, tick) {
+                    return out;
                 }
             }
             StepOutcome::Panicked {
@@ -765,6 +514,7 @@ fn execute_probe_with_backends(
             }
         }
     }
+
     ProbeOutcome {
         passed: false,
         ticks_run: max_ticks,
@@ -801,46 +551,13 @@ fn execute_single_batch_seed(
         bundle_reader.cloned(),
         virtual_files.clone(),
     )?;
+    rt.history.skip_recording = true;
     rt.deterministic_sync_streaming = true;
     if rt.streaming_enabled {
         rt.flush_deterministic_streaming_anchors();
     }
 
-    let mut outcome: Option<ProbeOutcome> = None;
-    for elapsed in 1..=max_ticks {
-        match rt.step_once() {
-            StepOutcome::Ok { tick } => {
-                rt.world_manager.physics.sync_from_world(&rt.world);
-                rt.world_manager.nav.sync_dynamic_blockers(&rt.world);
-                let mut host =
-                    HostWithBackends::new(&mut rt.world, &rt.world_manager, &rt.world_manager);
-                let mut ctx = SystemCtx::new(&mut host);
-                if let Some(out) = step_bot(&mut ctx, tick) {
-                    outcome = Some(out);
-                    break;
-                }
-            }
-            StepOutcome::Panicked {
-                system_slug,
-                message,
-            } => {
-                outcome = Some(ProbeOutcome {
-                    passed: false,
-                    ticks_run: elapsed,
-                    message: format!("system `{system_slug}` panicked: {message}"),
-                    metrics: json!({ "panicked_system": system_slug }),
-                });
-                break;
-            }
-        }
-    }
-
-    let final_outcome = outcome.unwrap_or_else(|| ProbeOutcome {
-        passed: false,
-        ticks_run: max_ticks,
-        message: format!("probe timed out after {max_ticks} ticks without returning ProbeOutcome"),
-        metrics: json!({ "timed_out": true }),
-    });
+    let final_outcome = execute_probe_with_backends(&mut rt, step_bot, max_ticks);
 
     let repro_tape = (!final_outcome.passed).then(|| {
         let total_ticks = rt.world.tick();
@@ -875,6 +592,7 @@ fn execute_single_batch_seed(
             total_ticks,
             inputs,
             aims,
+            presentation: rt.history.presentation_through(total_ticks),
             checkpoints: vec![DigestCheckpoint {
                 tick: total_ticks,
                 blake3_hex: rt.world.state_digest().to_hex(),

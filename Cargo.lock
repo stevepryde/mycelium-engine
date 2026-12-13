@@ -1790,6 +1790,7 @@ dependencies = [
  "base64 0.23.1",
  "bevy_mikktspace",
  "futures-util",
+ "getrandom 0.4.4",
  "glam",
  "gltf",
  "image",

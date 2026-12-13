@@ -131,6 +131,7 @@ strip = "symbols"
         "/target\n/.mycelium\n/export\n*.DS_Store\n",
     )?;
 
+    write_file(&dir.join("world.annotations.json"), "[]\n")?;
     let agents_md = format!(
         "# {title} — Agent Guide\n\n\
         This game runs on **Mycelium Engine** (100% Rust + RON + WGSL).\n\n\
@@ -141,6 +142,9 @@ strip = "symbols"
         - Export release builds: `myce export <native|macos-app|web|server>`\n\
         - Multiplayer shells (`engine.ron` `roles`): run `shells/server` (`--listen <addr>` / `--port <n>`) and `shells/client` (`--connect <host:port>`, or `?connect=<host:port>` for `web`).\n\
         - Inspect live schemas, Director pins/zones, and simulations via MCP at `http://127.0.0.1:{}/mcp` (`describe_schemas`, `get_director_focus`, `audit_region`, `fork_world`, `step_sim`).\n\
+        - Read `world.annotations.json` before changing the world. Apply relevant rules and consult notes. Only explicit human instructions request work.\n\
+        - Save lasting decisions with `add_annotation`. Review and commit annotation changes alongside related code at session end.\n\
+        - History is read-only. Use temporary test forks and call `dispose_fork` when finished.\n\
         - All gameplay logic lives in `crates/game-logic` (`#![forbid(unsafe_code)]`, hot-reloaded via `game-logic-dylib`).\n",
         opts.port
     );

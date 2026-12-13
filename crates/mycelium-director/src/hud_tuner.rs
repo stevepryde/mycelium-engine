@@ -22,7 +22,7 @@ pub(crate) fn draw_tuner_drawer(
     viewport: Vec2,
     bottom_limit: f32,
     world: &mut World,
-) {
+) -> Rect {
     let w = 300.0_f32.min((viewport.x - 16.0).max(160.0));
     let top = 48.0;
     let h = (bottom_limit - top - 8.0).max(120.0);
@@ -33,12 +33,18 @@ pub(crate) fn draw_tuner_drawer(
     let title_style = TextStyle::new(13.0, [0.95, 0.96, 0.98, 1.0]);
     frame.label(
         Rect::new(drawer.min.x + 8.0, drawer.min.y + 4.0, w - 16.0, 22.0),
-        "#[tune] Live Tuners",
+        "Live tuning",
         &title_style,
         HAlign::Left,
         VAlign::Center,
     );
 
+    let bounds = Rect::new(0.0, 0.0, viewport.x, viewport.y);
+    let close = Rect::new(drawer.max.x - 64.0, drawer.min.y + 4.0, 56.0, 22.0);
+    if frame.button("tuner_close", close, "Close", 12.0) {
+        tuner.open = false;
+    }
+    frame.tooltip(close, bounds, "Close live tuning (F2)", 12.0);
     let fields = tuner.collect_fields(world, selected_entity);
     let mut content_h = 0.0_f32;
     for item in &fields {
@@ -89,6 +95,19 @@ pub(crate) fn draw_tuner_drawer(
     {
         tuner.last_error = Some(err);
     }
+    frame.tooltip(
+        Rect::new(drawer.min.x + 8.0, foot_y, half_w, 24.0),
+        bounds,
+        "Write the changed values to the project files",
+        12.0,
+    );
+    frame.tooltip(
+        Rect::new(drawer.min.x + 14.0 + half_w, foot_y, half_w, 24.0),
+        bounds,
+        "Undo unsaved tuning changes",
+        12.0,
+    );
+    drawer
 }
 
 fn vector_channels(kind: FieldKind) -> Option<usize> {
@@ -180,12 +199,7 @@ fn draw_tuner_row(
         };
         let mut changed = false;
         for (c, comp) in comps.iter_mut().enumerate().take(channels) {
-            let cell_rect = Rect::new(
-                label_x + (c as f32) * (cell_w + gap),
-                sub_y,
-                cell_w,
-                sub_h,
-            );
+            let cell_rect = Rect::new(label_x + (c as f32) * (cell_w + gap), sub_y, cell_w, sub_h);
             let sub_id = format!("tune.{}.{}.{c}", item.target, item.field);
             if frame.number_field(&sub_id, cell_rect, comp, opts, 11.0) {
                 changed = true;

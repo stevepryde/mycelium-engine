@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use mycelium_api::{PlayerAim, SystemPhase};
+use mycelium_schema::input::PresentationInput;
 use mycelium_schema::{
     ComponentId, EntityFlags, EntityId, MigrationPlan, SchemaDescriptor, SchemaInfo, SymbolId,
     fnv1a_64,
@@ -340,6 +341,8 @@ pub struct PlayerActionFrame {
     pub aims: Vec<PlayerAimEntry>,
     #[serde(default)]
     pub pointer_capture_requested: bool,
+    #[serde(default)]
+    pub presentation: PresentationInput,
 }
 
 /// Live player input state exposed via `WorldHost` (`NET-4`).
@@ -349,6 +352,7 @@ pub struct PlayerInputState {
     pub actions: Vec<PlayerActionEntry>,
     pub aims: Vec<PlayerAimEntry>,
     pub pointer_capture_requested: bool,
+    pub presentation: PresentationInput,
 }
 
 impl PlayerInputState {
@@ -560,6 +564,7 @@ impl PlayerInputState {
             actions: self.actions.clone(),
             aims: self.aims.clone(),
             pointer_capture_requested: self.pointer_capture_requested,
+            presentation: self.presentation,
         }
     }
 
@@ -571,6 +576,7 @@ impl PlayerInputState {
         self.aims.clear();
         self.aims.extend_from_slice(&frame.aims);
         self.pointer_capture_requested = frame.pointer_capture_requested;
+        self.presentation = frame.presentation;
     }
 }
 

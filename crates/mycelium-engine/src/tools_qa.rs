@@ -3,7 +3,9 @@
 
 #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
 use glam::Vec3;
-use mycelium_api::{Camera3d, Component, Mover3d, WorldHost, WorldPos3d, WorldTransform3d};
+#[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
+use mycelium_api::WorldTransform3d;
+use mycelium_api::{Camera3d, Component, Mover3d, WorldHost, WorldPos3d};
 use mycelium_ecs::{StepOutcome, World};
 use mycelium_protocol::{TacticalStep, TargetRef, ToolOutcome, WatchpointPredicate};
 use mycelium_schema::{ChunkCoord, EntityId, SymbolId};
@@ -22,17 +24,11 @@ impl EngineRuntime {
         args: &Json,
         #[cfg(feature = "client")] live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
-        let is_live = target.is_none() || target == Some("live");
-        if !is_live && !self.forks.contains_key(target.expect("checked")) {
-            return Err(format!("unknown fork `{}`", target.expect("checked")));
-        }
         let cs = self.world_manager.chunk_size;
         let bounds = self.parse_audit_bounds(args, cs)?;
 
         #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
-        let (visual_health, render_status) =
-            self.sample_audit_visual_health(target, is_live, &bounds, live_bridge);
+        let (visual_health, render_status) = self.sample_audit_visual_health(&bounds, live_bridge);
 
         #[cfg(not(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32"))))]
         let (visual_health, render_status): (
@@ -44,11 +40,7 @@ impl EngineRuntime {
             (None, None)
         };
 
-        let world_ref = if is_live {
-            &self.world
-        } else {
-            self.forks.get(target.expect("checked")).expect("checked")
-        };
+        let world_ref = &self.world;
         self.world_manager.physics.sync_from_world(world_ref);
         self.world_manager.nav.sync_dynamic_blockers(world_ref);
         self.world_manager.hierarchy.update(world_ref, cs);
@@ -73,12 +65,6 @@ impl EngineRuntime {
                 })
             })
             .collect();
-
-        if !is_live {
-            self.world_manager.physics.sync_from_world(&self.world);
-            self.world_manager.nav.sync_dynamic_blockers(&self.world);
-            self.world_manager.hierarchy.update(&self.world, cs);
-        }
 
         let mut out = json!({
             "passed": report.passed,
@@ -152,19 +138,16 @@ impl EngineRuntime {
                 }
                 if let Some(center_vec) = parse_json_vec3(obj.get("center")) {
                     let chunk = parse_json_chunk(obj.get("chunk")).unwrap_or(ChunkCoord::ZERO);
-                    let center =
-                        WorldPos3d::from_chunk_and_local_normalized(chunk, center_vec, cs);
+                    let center = WorldPos3d::from_chunk_and_local_normalized(chunk, center_vec, cs);
                     if let Some(half_extents) = parse_json_vec3(obj.get("half_extents")) {
                         return Ok(AuditBounds::BoxVolume {
                             center,
                             half_extents,
                         });
                     }
-                    let radius = obj
-                        .get("radius")
-                        .and_then(Json::as_f64)
-                        .ok_or_else(|| "bounds with `center` requires `radius` or `half_extents`".to_string())?
-                        as f32;
+                    let radius = obj.get("radius").and_then(Json::as_f64).ok_or_else(|| {
+                        "bounds with `center` requires `radius` or `half_extents`".to_string()
+                    })? as f32;
                     return Ok(AuditBounds::SphereVolume {
                         center,
                         radius: radius.max(0.1),
@@ -173,8 +156,8 @@ impl EngineRuntime {
             }
         }
 
-        let center_chunk =
-            parse_json_chunk(args.get("center_chunk")).unwrap_or_else(|| self.primary_anchor_chunk());
+        let center_chunk = parse_json_chunk(args.get("center_chunk"))
+            .unwrap_or_else(|| self.primary_anchor_chunk());
         let r = args
             .get("radius_chunks")
             .and_then(Json::as_i64)
@@ -189,8 +172,6 @@ impl EngineRuntime {
     #[cfg(all(feature = "client", feature = "render-3d", not(target_arch = "wasm32")))]
     fn sample_audit_visual_health(
         &mut self,
-        target: Option<&str>,
-        is_live: bool,
         bounds: &AuditBounds,
         live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> (Option<mycelium_world::VisualHealthInput>, Option<Json>) {
@@ -246,11 +227,7 @@ impl EngineRuntime {
         if let Some(bridge) = live_bridge {
             bridge.set_gpu_timing_enabled(true);
             let _ = self.sync_chunks_to_render_bridge(bridge);
-            let world_ref = if is_live {
-                &self.world
-            } else {
-                self.forks.get(target.expect("checked")).expect("checked")
-            };
+            let world_ref = &self.world;
             let active_cam = find_active_camera_pose_in_bounds(world_ref, bounds, cs);
             let primary_pose = if matches!(bounds, AuditBounds::ChunkBox { .. }) {
                 active_cam.unwrap_or(exterior_pose)
@@ -261,7 +238,10 @@ impl EngineRuntime {
             if vh.as_ref().is_some_and(|v| v.dark_pixel_ratio > 0.98) {
                 let fallback = active_cam.unwrap_or(interior_pose);
                 let (vh2, st2) = sample_with_bridge(bridge, world_ref, fallback);
-                if vh2.as_ref().is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0) {
+                if vh2
+                    .as_ref()
+                    .is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0)
+                {
                     vh = vh2;
                     status = st2;
                 }
@@ -281,11 +261,7 @@ impl EngineRuntime {
         };
         bridge.set_gpu_timing_enabled(true);
         let _ = self.sync_chunks_to_render_bridge(&mut bridge);
-        let world_ref = if is_live {
-            &self.world
-        } else {
-            self.forks.get(target.expect("checked")).expect("checked")
-        };
+        let world_ref = &self.world;
         let active_cam = find_active_camera_pose_in_bounds(world_ref, bounds, cs);
         let primary_pose = if matches!(bounds, AuditBounds::ChunkBox { .. }) {
             active_cam.unwrap_or(exterior_pose)
@@ -296,7 +272,10 @@ impl EngineRuntime {
         if vh.as_ref().is_some_and(|v| v.dark_pixel_ratio > 0.98) {
             let fallback = active_cam.unwrap_or(interior_pose);
             let (vh2, st2) = sample_with_bridge(&mut bridge, world_ref, fallback);
-            if vh2.as_ref().is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0) {
+            if vh2
+                .as_ref()
+                .is_some_and(|v| v.dark_pixel_ratio < 0.98 || v.triangle_count > 0)
+            {
                 vh = vh2;
                 status = st2;
             }
@@ -312,7 +291,6 @@ impl EngineRuntime {
         args: &Json,
         #[cfg(feature = "client")] mut live_bridge: Option<&mut mycelium_render::RenderBridge>,
     ) -> Result<ToolOutcome, String> {
-        let target = args.get("target").and_then(Json::as_str);
         let steps_val = args
             .get("steps")
             .ok_or_else(|| "run_sequence requires `steps` array".to_string())?;
@@ -330,17 +308,11 @@ impl EngineRuntime {
 
         let cs = self.world_manager.chunk_size;
         let pins = self.director_focus.pins.clone();
-        let is_live = target.is_none() || target == Some("live");
 
-        let default_actor = {
-            let w = self.resolve_world(target)?;
-            find_default_mover_actor(w)
-        };
+        let default_actor = find_default_mover_actor(&self.world);
 
         let prev_locked = self.agent_input_locked;
-        if is_live {
-            self.agent_input_locked = true;
-        }
+        self.agent_input_locked = true;
 
         #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
         let mut clip_recorder = if want_clip {
@@ -392,7 +364,7 @@ impl EngineRuntime {
                 audio_assets.set_bundle(reader.clone());
             }
             let mut bouncer = OfflineAudioMixer::new();
-            bouncer.sync_cursor_to_world(self.resolve_world(target)?);
+            bouncer.sync_cursor_to_world(&self.world);
             Some((
                 width,
                 height,
@@ -419,13 +391,7 @@ impl EngineRuntime {
         for (step_idx, step) in steps.iter().enumerate() {
             match step {
                 TacticalStep::Assert { predicate } => {
-                    let w = match self.resolve_world(target) {
-                        Ok(w) => w,
-                        Err(e) => {
-                            self.agent_input_locked = prev_locked;
-                            return Err(e);
-                        }
-                    };
+                    let w = &self.world;
                     if !evaluate_predicate_once(w, predicate) {
                         failure_json = Some(json!({
                             "completed": false,
@@ -444,19 +410,7 @@ impl EngineRuntime {
                 } => {
                     let mut matched = false;
                     for _ in 0..(*timeout_ticks).max(1) {
-                        let step_res = if is_live {
-                            self.step_once()
-                        } else {
-                            let fork_id = target.expect("checked not live");
-                            let Some(fk) = self.forks.get_mut(fork_id) else {
-                                self.agent_input_locked = prev_locked;
-                                return Err(format!("unknown fork `{fork_id}`"));
-                            };
-                            self.world_manager.physics.sync_from_world(fk);
-                            self.world_manager.nav.sync_dynamic_blockers(fk);
-                            self.sim
-                                .step_tick(fk, &self.world_manager, &self.world_manager, true)
-                        };
+                        let step_res = self.step_once();
                         #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
                         if let Some((
                             width,
@@ -469,11 +423,7 @@ impl EngineRuntime {
                             ref mut frames,
                         )) = clip_recorder
                         {
-                            let w_ref = if is_live {
-                                &self.world
-                            } else {
-                                self.forks.get(target.expect("checked")).expect("checked")
-                            };
+                            let w_ref = &self.world;
                             bouncer.mix_world_tick(w_ref.tick(), tick_hz, w_ref, cs, Some(assets));
                             if total_ticks.is_multiple_of(stride) {
                                 let active_bridge = match live_bridge.as_deref_mut() {
@@ -505,7 +455,7 @@ impl EngineRuntime {
                             }));
                             break;
                         }
-                        let w = self.resolve_world(target)?;
+                        let w = &self.world;
                         if evaluate_predicate_once(w, predicate) {
                             matched = true;
                             break;
@@ -540,7 +490,7 @@ impl EngineRuntime {
                         None => self.headless_render.as_mut(),
                     };
                     let mut step_tick_cursor = total_ticks;
-                    let report = if is_live {
+                    let report = {
                         self.world_manager.physics.sync_from_world(&self.world);
                         self.world_manager.nav.sync_dynamic_blockers(&self.world);
                         let mut wp = WatchpointTracker::new(&self.world, watchpoints.clone());
@@ -579,54 +529,8 @@ impl EngineRuntime {
                                 wp.check(w).map(|h| h.to_json().to_string())
                             },
                         )
-                    } else {
-                        let fork_id = target.expect("checked not live");
-                        let Some(fk) = self.forks.get_mut(fork_id) else {
-                            self.agent_input_locked = prev_locked;
-                            return Err(format!("unknown fork `{fork_id}`"));
-                        };
-                        self.world_manager.physics.sync_from_world(fk);
-                        self.world_manager.nav.sync_dynamic_blockers(fk);
-                        let mut wp = WatchpointTracker::new(fk, watchpoints.clone());
-                        let rep = self.sim.run_tactical_commands(
-                            fk,
-                            &self.world_manager,
-                            &self.world_manager,
-                            &[cmd],
-                            true,
-                            |w| {
-                                #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
-                                if let Some((
-                                    width,
-                                    height,
-                                    _,
-                                    tick_hz,
-                                    stride,
-                                    ref mut assets,
-                                    ref mut bouncer,
-                                    ref mut frames,
-                                )) = clip_recorder
-                                {
-                                    bouncer.mix_world_tick(w.tick(), tick_hz, w, cs, Some(assets));
-                                    if step_tick_cursor.is_multiple_of(stride) {
-                                        frames.push(crate::tools_media::capture_frame_or_fallback(
-                                            active_bridge.as_deref_mut(),
-                                            w,
-                                            width,
-                                            height,
-                                            #[cfg(feature = "render-3d")]
-                                            None,
-                                        ));
-                                    }
-                                }
-                                step_tick_cursor += 1;
-                                wp.check(w).map(|h| h.to_json().to_string())
-                            },
-                        );
-                        self.world_manager.physics.sync_from_world(&self.world);
-                        self.world_manager.nav.sync_dynamic_blockers(&self.world);
-                        rep
                     };
+                    self.checkpoint_director_edit();
                     total_ticks += report.ticks_elapsed;
                     if !report.completed {
                         let reason = match report.stop_reason {
@@ -656,11 +560,14 @@ impl EngineRuntime {
 
         self.agent_input_locked = prev_locked;
 
-        #[cfg_attr(not(all(feature = "client", not(target_arch = "wasm32"))), allow(unused_mut))]
+        #[cfg_attr(
+            not(all(feature = "client", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
         let mut response = match failure_json {
             Some(fail) => fail,
             None => {
-                let final_tick = self.resolve_world(target)?.tick();
+                let final_tick = self.world.tick();
                 json!({
                     "completed": true,
                     "steps_completed": steps_completed,
@@ -677,11 +584,7 @@ impl EngineRuntime {
                     Some(b) => Some(b),
                     None => self.headless_render.as_mut(),
                 };
-                let w_ref = if is_live {
-                    &self.world
-                } else {
-                    self.forks.get(target.expect("checked")).expect("checked")
-                };
+                let w_ref = &self.world;
                 frames.push(crate::tools_media::capture_frame_or_fallback(
                     active_bridge,
                     w_ref,
@@ -693,7 +596,7 @@ impl EngineRuntime {
             }
             let clip_id = format!("clip_{}", self.clip_counter);
             self.clip_counter += 1;
-            let out_dir = self.project_root.join(".mycelium/captures");
+            let out_dir = self.capture_directory(args);
             let mut clip_report = mycelium_render::encode_clip_artifacts(
                 &out_dir,
                 &clip_id,
@@ -716,10 +619,9 @@ impl EngineRuntime {
                     clip_report.drawn_triangles = status.drawn_triangles;
                 }
             }
-            if let (Some(obj), Ok(val)) = (
-                response.as_object_mut(),
-                serde_json::to_value(&clip_report),
-            ) {
+            if let (Some(obj), Ok(val)) =
+                (response.as_object_mut(), serde_json::to_value(&clip_report))
+            {
                 obj.insert("clip".into(), val);
             }
         }
@@ -729,7 +631,7 @@ impl EngineRuntime {
 }
 
 /// Choose the primary player `Mover3d` entity (preferring `Mover3d + Camera3d`, then `"player"` name,
-/// then first `Mover3d`) so tactical sequences and `Ctrl+Click` teleport control the player rather than enemies.
+/// then first `Mover3d`) so tactical sequences and Director teleport target the player.
 pub(crate) fn find_default_mover_actor(world: &World) -> Option<EntityId> {
     let mover_cid = world.components().id_by_slug(Mover3d::SCHEMA.slug)?;
     if let Some(cam_cid) = world.components().id_by_slug(Camera3d::SCHEMA.slug) {

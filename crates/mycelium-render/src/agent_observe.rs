@@ -159,6 +159,35 @@ pub(crate) async fn run_observe_view(
     })
 }
 
+impl ObserveOutput {
+    /// Compare two independent renders at the same pose, including depth,
+    /// normals and segmentation. Keep the after frame's entity list.
+    pub fn compare_to(mut self, before: &Self) -> Result<Self, String> {
+        let (w, h) = (self.width, self.height);
+        let decode = |png: &[u8]| {
+            let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            if image.width() != w || image.height() != h {
+                return Err("Observation dimensions differ".to_string());
+            }
+            Ok(image.into_rgba8())
+        };
+        for (name, png) in &mut self.channels {
+            let first = before
+                .channels
+                .get(name)
+                .ok_or_else(|| format!("Missing baseline for {name}"))?;
+            let first = decode(first)?;
+            let last = decode(png)?;
+            let diff = build_amplified_diff_rgba8(&first, &last);
+            let sheet = compose_three_panel_sheet(&first, &last, &diff, w, h);
+            *png = encode_rgba_png(&sheet, w * 3, h)?;
+        }
+        self.width *= 3;
+        Ok(self)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_before_after(
     bridge: &mut RenderBridge,

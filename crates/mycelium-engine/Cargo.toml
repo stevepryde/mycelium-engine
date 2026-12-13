@@ -46,7 +46,7 @@ console_error_panic_hook.workspace = true
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys.workspace = true
+web-sys = { workspace = true, features = ["Navigator", "Clipboard", "ClipboardEvent", "DataTransfer", "KeyboardEvent", "Storage"] }
 
 [dev-dependencies]
 mycelium-test-alloc.workspace = true

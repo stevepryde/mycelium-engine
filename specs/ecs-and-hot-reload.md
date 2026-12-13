@@ -32,7 +32,7 @@
 - **ECS-7 — Host `Arena` CoW.** Interned `SymbolId` tables are append-only per world lineage, and `BlobId` / `TypedSlice<T>` payloads reside in 64 KiB CoW arena pages under the same refcounted discipline, so snapshots and forks share variable-length strings/paths/inventories in `O(1)`.
 - **ECS-8 — Snapshots, Rewind Ring, and `<1 ms` Forks.**
   - Taking a `WorldSnapshot` clones only the page-pointer table (`Vec<Arc<PageData>>`), entity slot directory pages, RNG cursor, tick counter, active event queue, and chunk delta headers — completing in **`<100 µs` for 100,000 entities**.
-  - **Continuous Rewind Ring (`dev` builds):** Automatically retains a `WorldSnapshot` keyframe every `60` ticks (1 second at 60 Hz) for the last `60` seconds (`60` keyframes) plus the compact per-tick player input & external command log between keyframes, reconstructing any exact tick in `[now - 3600, now]` in `<15 ms`.
+  - **Continuous Rewind Ring (`dev` builds).** Keep one minute of recorded input and periodic snapshots, with additional checkpoints for edits and changes in chunk residency. Retain matching spatial and steering state. Reconstruct into a separate inspection world. Where an operation bypasses recording, begin a new seekable interval at its end.
   - **`World::fork()`:** Clones any live or historical `WorldSnapshot` into an independent `SimWorld` instance (`Send`) in `<1 ms` for parallel headless simulation (`AGT-9`).
 - **ECS-9 — Canonical `BLAKE3` World Digest.** `World::state_digest()` feeds tick, RNG cursor, sorted live `EntityId`s, and every authoritative component's declared field bytes (skipping padding bytes via `SchemaDescriptor`) into `sgl_core::StateHasher` (`CanonicalWrite`), yielding a platform-independent 32-byte `Digest` (`ARCH-5`).
 

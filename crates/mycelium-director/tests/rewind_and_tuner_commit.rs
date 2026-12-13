@@ -74,12 +74,13 @@ fn rewind_scrub_pin_clip_and_tuner_revert_and_commit_to_source() {
 
     // Scrub backward 120 ticks (`T - 120` = tick 120).
     let target_tick = world.tick() - 120;
-    dir.rewind
-        .scrub_to(target_tick, &mut world, &ring)
-        .expect("scrub backward");
-    assert_eq!(world.tick(), 120);
-    assert!(dir.rewind.is_rewound());
-    let wt_rewound = world
+    dir.rewind.sync_range(&ring);
+    dir.rewind.seek(target_tick);
+    let mut preview = world.fork();
+    let preview_tick = dir.sync_focus_state(world.tick(), true).tick;
+    ring.reconstruct_tick(&mut preview, preview_tick)
+        .expect("preview historical selection");
+    let wt_rewound = preview
         .get_component::<WorldTransform3d>(actor)
         .expect("rewound transform");
     assert!((wt_rewound.local_position.x - 60.0).abs() < 1e-4);
@@ -104,6 +105,9 @@ fn rewind_scrub_pin_clip_and_tuner_revert_and_commit_to_source() {
         .place_pin(&hover, &nav, &|_| LineageInfo::Dynamic, None);
     assert_eq!(pin.name, "@1");
     assert_eq!(pin.entity, Some(actor.raw()));
+
+    dir.rewind.latest();
+    assert_eq!(dir.sync_focus_state(world.tick(), true).tick, 240);
 
     // Scrub `#[tune]` fields live in `World`, verify immediate update + Revert.
     dir.tuner.present_tuners(&[
@@ -190,7 +194,6 @@ impl Default for PlayerTuning {
     // Sync focus state before committing to verify clips + pins + dirty tuners.
     {
         let focus = dir.sync_focus_state(world.tick(), true);
-        assert_eq!(focus.tick, 120);
         assert_eq!(focus.clips.len(), 1);
         assert_eq!(focus.pins.len(), 1);
         assert_eq!(focus.dirty_tuners.len(), 2);
@@ -264,13 +267,6 @@ impl Default for PlayerTuning {
         updated_rs_const.contains("pub const GRAVITY: f32 = 12.5;"),
         "{updated_rs_const}"
     );
-
-    // Also verify `resume_live` restores tick 240.
-    dir.rewind
-        .resume_live(&mut world, &ring)
-        .expect("resume live");
-    assert_eq!(world.tick(), 240);
-    assert!(!dir.rewind.is_rewound());
 
     // Verify Vec3/Vec4 color tuner scrubbing & revert (`DIR-6`) and cylinder `@zone` handle resize (`DIR-4`).
     dir.tuner

@@ -229,6 +229,7 @@ async fn control_hub_handshake_origin_check_forwarding_and_director_focus() {
         ..DirectorFocusState::default()
     };
     focus.pins.push(SpatialPin {
+        asset_path: None,
         name: "@1".to_string(),
         chunk: mycelium_schema::ChunkCoord::new(1, 0, -2),
         local_pos: [3.0, 1.5, 4.0].into(),

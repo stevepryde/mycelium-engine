@@ -133,6 +133,9 @@ pub struct ReplayTape {
     pub inputs: Vec<TickInputEdge>,
     #[serde(default)]
     pub aims: Vec<TickAimSample>,
+    /// Recorded only when the game's window inputs change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presentation: Vec<(u64, mycelium_schema::input::PresentationInput)>,
     pub checkpoints: Vec<DigestCheckpoint>,
 }
 

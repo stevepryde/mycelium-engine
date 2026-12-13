@@ -1,7 +1,7 @@
 //! Resident [`NavMeshWorld`], `<0.5 ms` cardinal portal stitching, and static/dynamic blocker
 //! cutting (`NAV-1`, `NAV-2`, `NAV-3`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mycelium_api::builtins::{Collider3d, NavLink3d, WorldTransform3d};
 use mycelium_api::{Component, LAYER_WORLD_SOLID, NavAgentProfile, NavIslandSummary, WorldPos3d};
@@ -34,7 +34,8 @@ pub struct SyncedNavLink {
 pub struct NavMeshWorld {
     pub chunk_size: f32,
     pub profiles: Vec<NavAgentProfile>,
-    pub tiles: FxHashMap<(u32, ChunkCoord), NavTile>,
+    /// Unchanged tile geometry is shared between live state, history and temporary forks.
+    pub tiles: FxHashMap<(u32, ChunkCoord), Arc<NavTile>>,
     pub links: Vec<SyncedNavLink>,
     pub(crate) scratch: Mutex<NavSearchScratch>,
     generation: u64,
@@ -84,6 +85,19 @@ impl NavMeshWorld {
         }
     }
 
+    /// Retain topology and blocker state, but give each simulation fresh query scratch.
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            profiles: self.profiles.clone(),
+            tiles: self.tiles.clone(),
+            links: self.links.clone(),
+            generation: self.generation,
+            last_link_digest: self.last_link_digest,
+            links_dirty: self.links_dirty,
+            ..Self::new(self.chunk_size)
+        }
+    }
+
     /// Monotonically increasing topology generation bumped whenever any tile is inserted, removed, or re-cut (`NAV-2`, `NAV-3`).
     #[inline]
     #[must_use]
@@ -100,7 +114,7 @@ impl NavMeshWorld {
     /// Admit a baked [`NavTile`] and stitch portals to its cardinal resident neighbors in `<0.5 ms` (`NAV-2`).
     pub fn insert_tile(&mut self, tile: NavTile) {
         let key = (tile.profile.id, tile.chunk);
-        self.tiles.insert(key, tile);
+        self.tiles.insert(key, Arc::new(tile));
         self.stitch_tile_portals(key.0, key.1);
         self.links_dirty = true;
         self.generation = self.generation.wrapping_add(1);
@@ -130,7 +144,10 @@ impl NavMeshWorld {
     fn clear_neighbor_backlinks(&mut self, profile_id: u32, chunk: ChunkCoord) {
         for (dx, dz) in DIRS_4 {
             let n_chunk = ChunkCoord::new(chunk.x + dx, chunk.y, chunk.z + dz);
-            if let Some(neighbor) = self.tiles.get_mut(&(profile_id, n_chunk)) {
+            if let Some(neighbor) = self.tiles.get_mut(&(profile_id, n_chunk))
+                && neighbor.portals.iter().any(|p| p.neighbor_chunk == chunk)
+            {
+                let neighbor = Arc::make_mut(neighbor);
                 for np in &mut neighbor.portals {
                     if np.neighbor_chunk == chunk {
                         np.neighbor_portal = None;
@@ -144,10 +161,11 @@ impl NavMeshWorld {
     /// Stitch border portals between `(profile_id, chunk)` and its cardinal neighbors without rebuilding neighbors (`NAV-2`).
     pub fn stitch_tile_portals(&mut self, profile_id: u32, chunk: ChunkCoord) {
         self.clear_neighbor_backlinks(profile_id, chunk);
-        let Some(mut tile) = self.tiles.remove(&(profile_id, chunk)) else {
+        let Some(mut shared) = self.tiles.remove(&(profile_id, chunk)) else {
             return;
         };
 
+        let tile = Arc::make_mut(&mut shared);
         for portal in &mut tile.portals {
             portal.neighbor_portal = None;
             portal.neighbor_portals.clear();
@@ -211,7 +229,7 @@ impl NavMeshWorld {
                 if !portal.neighbor_portals.contains(&np_id) {
                     portal.neighbor_portals.push(np_id);
                 }
-                if let Some(np) = neighbor.portals.get_mut(np_id as usize) {
+                if let Some(np) = Arc::make_mut(neighbor).portals.get_mut(np_id as usize) {
                     if np.neighbor_portal.is_none() {
                         np.neighbor_portal = Some(portal.id);
                     }
@@ -222,7 +240,7 @@ impl NavMeshWorld {
             }
         }
 
-        self.tiles.insert((profile_id, chunk), tile);
+        self.tiles.insert((profile_id, chunk), shared);
     }
 
     /// Cut static ECS/prefab and dynamic non-sensor `Collider3d` blockers into affected resident NavTiles (`NAV-1`, `NAV-2`).
@@ -317,8 +335,7 @@ impl NavMeshWorld {
                                 if !has_tile {
                                     continue;
                                 }
-                                let shift =
-                                    glam::Vec3::new(dx as f32, dy as f32, dz as f32) * cs;
+                                let shift = glam::Vec3::new(dx as f32, dy as f32, dz as f32) * cs;
                                 let lmin = bmin - shift;
                                 let lmax = bmax - shift;
                                 self.per_chunk_scratch
@@ -354,6 +371,7 @@ impl NavMeshWorld {
             if tile.blocker_digest == new_digest {
                 continue;
             }
+            let tile = Arc::make_mut(tile);
             tile.blocker_digest = new_digest;
             for c in &mut tile.cells {
                 c.blocked = false;

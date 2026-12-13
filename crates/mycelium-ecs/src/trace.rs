@@ -221,6 +221,25 @@ impl CausalTraceRing {
         slot
     }
 
+    /// Ticks of emitted events and failures recorded after a previous
+    /// [`Self::total_written`] cursor. Skip overwritten slots and avoid resolving
+    /// (or allocating) the full trace entries for the Director timeline.
+    pub fn event_ticks_since(&self, cursor: u64) -> impl Iterator<Item = u64> + '_ {
+        let unread = self
+            .total_written
+            .saturating_sub(cursor)
+            .min(self.len() as u64) as usize;
+        let start = self.write_cursor + TRACE_RING_CAPACITY - unread;
+        (0..unread).filter_map(move |offset| {
+            let slot = &self.slots[(start + offset) % TRACE_RING_CAPACITY];
+            matches!(
+                slot.kind,
+                TraceKind::EventEmitted | TraceKind::SystemPanicked
+            )
+            .then_some(slot.tick)
+        })
+    }
+
     /// Query matching entries in chronological order (most recent up to `limit`, default `50`).
     #[must_use]
     pub fn query(&self, filter: &TraceFilter, arena: &Arena) -> Vec<TraceEntry> {
@@ -335,6 +354,33 @@ fn format_hex_sample(buf: &[u8; 32], len: u8) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeline_cursor_skips_overwritten_events_and_unrelated_mutations() {
+        let mut ring = CausalTraceRing::new(true);
+        let emit = |ring: &mut CausalTraceRing, tick, kind| {
+            ring.record(
+                tick,
+                None,
+                kind,
+                SymbolId::EMPTY,
+                None,
+                SymbolId::EMPTY,
+                None,
+                None,
+            );
+        };
+        emit(&mut ring, 2, TraceKind::EventEmitted);
+        for _ in 1..TRACE_RING_CAPACITY {
+            emit(&mut ring, 3, TraceKind::ComponentMutated);
+        }
+        emit(&mut ring, 5, TraceKind::EventEmitted);
+        let cursor = ring.total_written();
+        emit(&mut ring, 6, TraceKind::Spawned);
+        emit(&mut ring, 8, TraceKind::SystemPanicked);
+        assert!(ring.event_ticks_since(0).eq([5, 8]));
+        assert!(ring.event_ticks_since(cursor).eq([8]));
+    }
 
     #[test]
     fn ring_overwrites_oldest_and_filters_by_entity_and_system() {

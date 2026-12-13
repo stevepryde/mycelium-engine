@@ -14,15 +14,17 @@ use std::path::Path;
 
 use mycelium_api::prelude::*;
 use mycelium_api::{SpatialQueryBackend, TerrainSample};
+use mycelium_engine::mycelium_director::{EditorCommand, sgl_2d::assets::Texture};
 use mycelium_engine::mycelium_render::RenderBridge;
 use mycelium_engine::{
     DirectorWindowHarness, EngineRuntime, RuntimeManifest, run_cli_audit, run_cli_replay_tapes,
 };
 use mycelium_protocol::{
-    GameMessage, HostMessage, ReplayTape, RewindClipBookmark, ToolContent, ToolOutcome,
+    AnnotationKind, GameMessage, HostMessage, ReplayTape, RewindClipBookmark, ToolContent,
+    ToolOutcome,
 };
 use serde_json::{Value as Json, json};
-use winit::event::MouseButton;
+use winit::event::{DeviceEvent, MouseButton};
 use winit::keyboard::KeyCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Tune)]
@@ -320,6 +322,33 @@ fn spawn_sun_light(rt: &mut EngineRuntime) {
         .unwrap();
 }
 
+fn shortcut(
+    harness: &mut DirectorWindowHarness,
+    bridge: &mut RenderBridge,
+    code: KeyCode,
+    shift: bool,
+) {
+    harness.modifiers_changed(Some(bridge), shift, true);
+    harness.key_event(Some(bridge), code, true);
+    harness.key_event(Some(bridge), code, false);
+    harness.modifiers_changed(Some(bridge), false, false);
+    harness.frame(bridge, 1.0 / 60.0);
+}
+
+fn click_control(harness: &mut DirectorWindowHarness, bridge: &mut RenderBridge, x: f64, y: f64) {
+    harness.cursor_moved(Some(bridge), x, y);
+    harness.frame(bridge, 1.0 / 60.0);
+    harness.mouse_input(Some(bridge), MouseButton::Left, true);
+    harness.frame(bridge, 1.0 / 60.0);
+    harness.mouse_input(Some(bridge), MouseButton::Left, false);
+    harness.frame(bridge, 1.0 / 60.0);
+}
+
+fn save_note(harness: &mut DirectorWindowHarness, bridge: &mut RenderBridge, text: &str) {
+    harness.director_mut().unwrap().editor.insert_text(text);
+    shortcut(harness, bridge, KeyCode::KeyS, false);
+}
+
 #[test]
 fn client_window_app_director_mode_interactive_loop_end_to_end() {
     let Ok(mut bridge) = RenderBridge::new_headless(800, 600, 32.0) else {
@@ -330,7 +359,7 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     write_test_project_files(tmp.path());
 
-    let manifest = RuntimeManifest {
+    let mut manifest = RuntimeManifest {
         title: "DirectorWindowTest".into(),
         chunk_size: 32,
         tick_hz: 60,
@@ -340,18 +369,20 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         world_seed: 101,
         ..RuntimeManifest::default()
     };
+    manifest.input.mouse_sensitivity = 0.004;
+    manifest.input.invert_y = true;
     let mut rt = EngineRuntime::with_manifest(
         logic_vtable(),
         SimRole::Standalone,
         tmp.path().to_path_buf(),
-        manifest,
+        manifest.clone(),
     )
     .expect("create runtime");
     rt.flush_deterministic_streaming_anchors();
     spawn_sun_light(&mut rt);
 
     // Spawn an enemy mover FIRST, and the local player mover + Camera3d SECOND, to verify
-    // `Ctrl+Click` teleport targets the player avatar rather than an enemy!
+    // contextual teleport targets the player avatar.
     let enemy_eid = rt
         .world
         .spawn_immediate(
@@ -426,11 +457,23 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     harness.init(&mut bridge);
     assert!(!harness.is_director_active());
 
-    // 1. Toggle Director Mode on with `Tab` (`DIR-2`).
+    // Compare the same device motion across gameplay and a detached, paused camera.
+    let motion = DeviceEvent::MouseMotion {
+        delta: (100.0, -50.0),
+    };
+    harness.device_event(&motion, true);
+    harness.frame(&mut bridge, 0.05);
+    let player_aim = harness
+        .runtime()
+        .world
+        .player_aim(harness.runtime().local_player_id());
+    assert!(player_aim.yaw < 0.0 && player_aim.pitch < 0.0);
+    let live_tick = harness.runtime().world.tick();
     harness.key_event(Some(&mut bridge), KeyCode::Tab, true);
     harness.key_event(Some(&mut bridge), KeyCode::Tab, false);
     assert!(harness.is_director_active());
     assert!(harness.runtime().director_focus.director_active);
+    assert!(harness.runtime().paused);
 
     // Aim flycam directly at `test_crate` at `(16.0, 0.5, 16.0)` from `(16.0, 0.5, 22.0)` (`-Z`).
     {
@@ -446,28 +489,48 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     harness.cursor_moved(Some(&mut bridge), 600.0, 150.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Right, true);
     harness.frame(&mut bridge, 1.0 / 60.0);
-    assert!(harness.director().unwrap().flycam.forward().distance(Vec3::NEG_Z) < 1e-3);
+    assert!(
+        harness
+            .director()
+            .unwrap()
+            .flycam
+            .forward()
+            .distance(Vec3::NEG_Z)
+            < 1e-3
+    );
 
-    // Drag right and up, then release before the next frame. The turn still applies.
-    harness.cursor_moved(Some(&mut bridge), 700.0, 100.0);
+    // Release before the frame to check the final captured delta is not lost.
+    harness.device_event(&motion, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Right, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
-    let turned = harness.director().unwrap().flycam.forward();
-    // In an 800×600 viewport at 60° vertical FOV, 100 right and 50 up
-    // correspond to this point on the view plane one metre away.
-    let target = Vec3::new(0.19245, 0.096225, -1.0).normalize();
-    assert!(
-        turned.distance(target) < 1e-4,
-        "100×50 pixel drag aimed along {turned:?}, expected {target:?}"
-    );
+    let flycam = &harness.director().unwrap().flycam;
+    assert!((flycam.yaw_rad - player_aim.yaw).abs() < 1e-5);
+    assert!((flycam.pitch_rad - player_aim.pitch).abs() < 1e-5);
+    let turned = flycam.forward();
+    harness.device_event(&motion, false);
 
     // Moving the pointer with the button up leaves the new heading alone.
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
     harness.frame(&mut bridge, 1.0 / 60.0);
-    assert!(harness.director().unwrap().flycam.forward().distance(turned) < 1e-3);
+    assert!(
+        harness
+            .director()
+            .unwrap()
+            .flycam
+            .forward()
+            .distance(turned)
+            < 1e-3
+    );
     let flycam = &mut harness.director_mut().unwrap().flycam;
     flycam.yaw_rad = 0.0;
     flycam.pitch_rad = 0.0;
+
+    harness.key_event(Some(&mut bridge), KeyCode::KeyW, true);
+    harness.frame(&mut bridge, 0.05);
+    harness.key_event(Some(&mut bridge), KeyCode::KeyW, false);
+    assert!(harness.director().unwrap().flycam.local_pos.z < 22.0);
+    harness.director_mut().unwrap().flycam.local_pos.z = 22.0;
+    assert_eq!(harness.runtime().world.tick(), live_tick);
 
     // 2. Move cursor over viewport center `(400, 300)` -> hover hits `test_crate` and sets hover `sgl_3d::Outline` (`DIR-3`).
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
@@ -484,24 +547,100 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     );
     assert_eq!(bridge.director_outline_entities(), &[crate_eid]);
 
-    // Place `@1` on the previewed crate.
+    // Select, type and cancel. A normal click and an abandoned draft have no side effects.
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
+    assert!(harness.runtime().director_focus.pins.is_empty());
+    let dir = harness.director().unwrap();
+    assert_eq!(dir.editor.selected[0].entity, Some(crate_eid));
+    let camera_pos = dir.flycam.local_pos;
+    harness.key_event_with_text(Some(&mut bridge), KeyCode::KeyW, true, Some("w"), false);
+    harness.frame(&mut bridge, 0.05);
+    harness.key_event(Some(&mut bridge), KeyCode::KeyW, false);
+    harness.key_event_with_text(Some(&mut bridge), KeyCode::Space, true, Some(" "), false);
+    harness.key_event(Some(&mut bridge), KeyCode::Space, false);
+    harness.key_event(Some(&mut bridge), KeyCode::F2, true);
+    harness.key_event(Some(&mut bridge), KeyCode::F2, false);
+    harness.frame(&mut bridge, 0.05);
+    let dir = harness.director().unwrap();
+    assert_eq!(dir.editor.draft, "w ");
+    assert_eq!(dir.flycam.local_pos, camera_pos);
+    assert!(!dir.tuner.open);
+    assert_eq!(harness.runtime().world.tick(), live_tick);
+    harness.key_event(Some(&mut bridge), KeyCode::Escape, true);
+    harness.key_event(Some(&mut bridge), KeyCode::Escape, false);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert!(!harness.director().unwrap().editor.visible());
+    assert!(
+        mycelium_protocol::annotations::load(tmp.path())
+            .unwrap()
+            .is_empty()
+    );
 
+    // Only explicit submission creates a persistent pin and captures its context.
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    save_note(
+        &mut harness,
+        &mut bridge,
+        "Keep the crate near the entrance.",
+    );
+    let crate_note = harness
+        .runtime()
+        .director_focus
+        .annotations
+        .first()
+        .expect("saved note");
+    let crate_note_id = crate_note.id.clone();
+    assert_eq!(crate_note.kind, AnnotationKind::Note);
+    assert_eq!(crate_note.tick, live_tick);
+    let original = Texture::load(
+        &tmp.path()
+            .join(crate_note.screenshot_path.as_ref().expect("scene capture")),
+    )
+    .unwrap();
     let pins = &harness.runtime().director_focus.pins;
     assert_eq!(pins.len(), 1);
     let pin1 = &pins[0];
     assert_eq!(pin1.name, "@1");
     assert_eq!(pin1.entity, Some(crate_eid.raw()));
-    let thumb_path = Path::new(pin1.thumbnail_path.as_deref().expect("pin thumbnail path"));
-    assert!(thumb_path.is_file(), "expected auto-captured @1 PNG on disk");
-    assert_eq!(read_png_dimensions(thumb_path), (384, 384));
+    let thumb_path = tmp
+        .path()
+        .join(pin1.thumbnail_path.as_deref().expect("pin thumbnail path"));
+    assert!(
+        thumb_path.is_file(),
+        "expected auto-captured @1 PNG on disk"
+    );
+    assert_eq!(read_png_dimensions(&thumb_path), (384, 384));
     let gp = pin1.global_pos.expect("pin global_pos");
     assert!((gp[0] - 16.0).abs() < 0.6 && (gp[1] - 0.5).abs() < 0.6);
-    assert!(pin1.components.as_ref().is_some_and(|c| c.get("mesh3d").is_some()));
+    assert!(
+        pin1.components
+            .as_ref()
+            .is_some_and(|c| c.get("mesh3d").is_some())
+    );
     let (aabb_min, aabb_max) = pin1.world_aabb.expect("pin world_aabb");
     assert!((aabb_min[0] - 15.5).abs() < 1e-3 && (aabb_max[0] - 16.5).abs() < 1e-3);
+
+    // Compare must bring back the original camera and recorded pixels after the
+    // user has moved the camera.
+    let dir = harness.director_mut().unwrap();
+    dir.flycam.local_pos.x += 4.0;
+    dir.editor.open_annotation(&crate_note_id);
+    dir.editor.command = Some(EditorCommand::Compare(crate_note_id.clone()));
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    let dir = harness.director().unwrap();
+    let loaded = bridge
+        .assets_2d
+        .get(dir.editor.comparison.expect("before view"))
+        .unwrap();
+    assert_eq!(dir.flycam.local_pos, camera_pos);
+    assert!(
+        loaded.rgba == original.rgba,
+        "comparison must use the selected note's screenshot"
+    );
+    harness.director_mut().unwrap().editor.cancel();
 
     // Look down through the dynamic lamp toward the procedurally generated floor.
     {
@@ -528,83 +667,102 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     // The collider-less lamp is outlined on hover alongside the pinned crate.
     harness.frame(&mut bridge, 1.0 / 60.0);
     assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
-    // A small pointer movement while clicking the visible preview must still pin the lamp.
+    // A small movement while clicking the visible preview must still select the lamp.
     harness.cursor_moved(Some(&mut bridge), 78.0, 239.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.cursor_moved(Some(&mut bridge), 80.0, 239.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    let editor = &mut harness.director_mut().unwrap().editor;
+    assert_eq!(editor.selected[0].entity, Some(lamp_eid));
+    editor.insert_text("Keep this lamp warm.");
+    shortcut(&mut harness, &mut bridge, KeyCode::KeyS, true);
+    let lamp_rule = harness
+        .runtime()
+        .director_focus
+        .annotations
+        .iter()
+        .find(|a| a.kind == AnnotationKind::Rule)
+        .unwrap();
+    let lamp_id = lamp_rule.id.clone();
     let [_, lamp_pin] = harness.runtime().director_focus.pins.as_slice() else {
         panic!("expected both pins");
     };
     assert_eq!(lamp_pin.entity, Some(lamp_eid.raw()));
-    assert!(matches!(lamp_pin.lineage, mycelium_protocol::LineageInfo::Dynamic));
-    let lamp_pos = WorldPos3d::new(lamp_pin.chunk, lamp_pin.local_pos);
-
-    // Put terrain behind the lamp's delete control and move off both meshes.
-    {
-        let dir = harness.director_mut().unwrap();
-        dir.flycam.local_pos.y = 3.5;
-        dir.flycam.pitch_rad = -0.35;
-    }
-    harness.cursor_moved(Some(&mut bridge), 6.0, 60.0);
-    harness.frame(&mut bridge, 1.0 / 60.0);
-    assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
-    let dir = harness.director().unwrap();
-    let viewport = Vec2::new(800.0, 600.0);
-    let delete_pos = dir
-        .flycam
-        .project_world_point(lamp_pos, viewport, dir.chunk_size)
-        .unwrap()
-        + Vec2::new(118.0, 0.0);
-    let (origin, ray) = dir.flycam.unproject_cursor_ray(delete_pos, viewport);
-    assert!(
-        harness
-            .runtime()
-            .world_manager
-            .pick_ray3d(origin, ray, 500.0, u32::MAX)
-            .is_some(),
-        "the delete control must overlap a pinnable surface"
+    assert!(matches!(
+        lamp_pin.lineage,
+        mycelium_protocol::LineageInfo::Dynamic
+    ));
+    // The rule badge sits over terrain. Its click must reopen the rule instead of
+    // selecting the floor. Delete and undo must affect only this rule, including on disk.
+    click_control(&mut harness, &mut bridge, 102.0, 239.0);
+    assert_eq!(
+        harness.director().unwrap().editor.open_id(),
+        Some(lamp_id.as_str())
     );
-    harness.cursor_moved(Some(&mut bridge), delete_pos.x as f64, delete_pos.y as f64);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    harness.cursor_moved(Some(&mut bridge), 6.0, 60.0);
+    harness.key_event(Some(&mut bridge), KeyCode::Delete, true);
+    harness.key_event(Some(&mut bridge), KeyCode::Delete, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
     let [remaining] = harness.runtime().director_focus.pins.as_slice() else {
-        panic!("the X click must remove only the lamp pin");
+        panic!("expected only the crate to remain");
     };
     assert_eq!(remaining.entity, Some(crate_eid.raw()));
-    assert_eq!(bridge.director_outline_entities(), &[crate_eid]);
+    assert_eq!(
+        mycelium_protocol::annotations::load(tmp.path())
+            .unwrap()
+            .len(),
+        1
+    );
+    shortcut(&mut harness, &mut bridge, KeyCode::KeyZ, false);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    let notes = mycelium_protocol::annotations::load(tmp.path()).unwrap();
+    let restored = notes
+        .iter()
+        .find(|a| a.id == lamp_id)
+        .expect("undo restores the lamp rule");
+    assert_eq!(restored.pins[0].entity, Some(lamp_eid.raw()));
+    assert_eq!(restored.text, "Keep this lamp warm.");
+    assert_eq!(bridge.director_outline_entities(), &[crate_eid, lamp_eid]);
 
-    // 3. Click-Drag `@zone_1` cylinder volume (`DIR-4`).
+    // 3. Ordinary drags cannot paint a volume. Even in Area mode a draft needs saving.
     {
         let dir = harness.director_mut().unwrap();
         dir.flycam.local_pos = Vec3::new(16.0, 8.0, 26.0);
         dir.flycam.pitch_rad = -0.55;
-        dir.deixis.zone_shape_cylinder = true;
     }
-    harness.cursor_moved(Some(&mut bridge), 260.0, 260.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
-    harness.cursor_moved(Some(&mut bridge), 520.0, 420.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
-    harness.frame(&mut bridge, 1.0 / 60.0);
+    for shape in [None, Some(true), Some(false)] {
+        if let Some(cylinder) = shape {
+            if !harness.director().unwrap().area_mode {
+                click_control(&mut harness, &mut bridge, 275.0, 24.0);
+            }
+            if harness.director().unwrap().deixis.zone_shape_cylinder != cylinder {
+                click_control(&mut harness, &mut bridge, 275.0, 60.0);
+            }
+        }
+        harness.cursor_moved(Some(&mut bridge), 260.0, 260.0);
+        harness.frame(&mut bridge, 1.0 / 60.0);
+        harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
+        harness.cursor_moved(Some(&mut bridge), 520.0, 420.0);
+        harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+        harness.frame(&mut bridge, 1.0 / 60.0);
+        let editor = &harness.director().unwrap().editor;
+        assert_eq!(editor.zone.as_ref().map(|z| z.cylinder), shape);
+        if shape.is_some() {
+            save_note(&mut harness, &mut bridge, "Keep this area clear.");
+        } else {
+            assert!(!editor.visible());
+            assert!(harness.runtime().director_focus.zones.is_empty());
+        }
+    }
+    let [first, second] = harness.runtime().director_focus.zones.as_slice() else {
+        panic!("both volume annotations should be saved");
+    };
+    assert!(first.cylinder && !second.cylinder);
+    assert!(first.half_extents.x > 0.5);
+    assert_ne!(first.name, second.name);
+    click_control(&mut harness, &mut bridge, 204.0, 24.0);
 
-    assert_eq!(harness.runtime().director_focus.zones.len(), 1);
-    let zone1 = &harness.runtime().director_focus.zones[0];
-    assert_eq!(zone1.name, "@zone_1");
-    assert!(zone1.cylinder);
-    assert!(zone1.half_extents.x > 0.5);
-
-    // Also paint a box `@zone_2`.
-    harness.director_mut().unwrap().deixis.zone_shape_cylinder = false;
-    harness.cursor_moved(Some(&mut bridge), 300.0, 280.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
-    harness.cursor_moved(Some(&mut bridge), 480.0, 400.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
-    harness.frame(&mut bridge, 1.0 / 60.0);
-    assert_eq!(harness.runtime().director_focus.zones.len(), 2);
-    assert!(!harness.runtime().director_focus.zones[1].cylinder);
-
-    // 4. Double-Click surface glide-focus (`DIR-2`).
+    // 4. Focus the hovered surface without dropping an annotation.
     {
         let dir = harness.director_mut().unwrap();
         dir.flycam.local_pos = Vec3::new(16.0, 0.5, 25.0);
@@ -614,15 +772,9 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     let start_z = harness.director().unwrap().flycam.local_pos.z;
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
     harness.frame(&mut bridge, 1.0 / 60.0);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
-    // Second click immediately at the same pixel triggers double-click glide!
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
-    harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
-    assert!(
-        harness.director().unwrap().flycam.is_gliding(),
-        "double-click on 3D surface must initiate flycam glide"
-    );
+    harness.key_event(Some(&mut bridge), KeyCode::KeyF, true);
+    harness.key_event(Some(&mut bridge), KeyCode::KeyF, false);
+    assert!(harness.director().unwrap().flycam.is_gliding());
     harness.frame(&mut bridge, 0.25);
     let glided_z = harness.director().unwrap().flycam.local_pos.z;
     assert!(
@@ -631,7 +783,7 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     );
     harness.director_mut().unwrap().flycam.cancel_glide();
 
-    // 5. `Ctrl+Click` teleports local player avatar (and NOT `enemy_grunt`!) (`DIR-2`).
+    // 5. Teleport is an explicit selection action, no longer a Ctrl+click.
     {
         let dir = harness.director_mut().unwrap();
         dir.flycam.local_pos = Vec3::new(24.0, 6.0, 24.0);
@@ -645,11 +797,29 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         .unwrap()
         .local_position;
     harness.cursor_moved(Some(&mut bridge), 400.0, 300.0);
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    let player_before = harness
+        .runtime()
+        .world
+        .get_component::<WorldTransform3d>(player_eid)
+        .unwrap()
+        .local_position;
     harness.modifiers_changed(Some(&mut bridge), false, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
     harness.modifiers_changed(Some(&mut bridge), false, false);
-
+    harness.frame(&mut bridge, 1.0 / 60.0);
+    assert_eq!(
+        harness
+            .runtime()
+            .world
+            .get_component::<WorldTransform3d>(player_eid)
+            .unwrap()
+            .local_position,
+        player_before
+    );
+    harness.director_mut().unwrap().editor.command = Some(EditorCommand::Teleport);
+    harness.frame(&mut bridge, 1.0 / 60.0);
     let player_after = harness
         .runtime()
         .world
@@ -667,12 +837,13 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
         (player_after.x - 24.0).abs() < 1.0 && player_after.z < 20.0,
         "player avatar should teleport onto clicked floor target, got {player_after:?}"
     );
-    // A plain click on the previewed floor keeps spatial pinning and NavMesh metadata.
+    // Saved floor annotations retain spatial and NavMesh metadata.
     let pins_before = harness.runtime().director_focus.pins.len();
     harness.cursor_moved(Some(&mut bridge), 420.0, 310.0);
     harness.frame(&mut bridge, 1.0 / 60.0);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, true);
     harness.mouse_input(Some(&mut bridge), MouseButton::Left, false);
+    save_note(&mut harness, &mut bridge, "Walkable landing.");
     let pins = &harness.runtime().director_focus.pins;
     assert_eq!(pins.len(), pins_before + 1);
     let floor_pin = &pins[pins_before];
@@ -752,17 +923,61 @@ fn client_window_app_director_mode_interactive_loop_end_to_end() {
     assert!(harness.director().unwrap().show_agent_pip);
     assert!(harness.director().unwrap().agent_pip_texture.is_some());
 
-    // 8. `BuildDiagnostics` updates `host_compile_errors` and clears on `SwapLogic` / status flags (`DIR-1`).
-    harness.runtime_mut().host_compile_errors = 3;
-    harness.frame(&mut bridge, 1.0 / 60.0);
-    assert_eq!(harness.runtime().host_compile_errors, 3);
-
-    // 9. Exit Director Mode with `Tab` -> clears outline (`DIR-2`, `DIR-3`).
+    // 8. Exit Director Mode with `Tab` -> clears outline (`DIR-2`, `DIR-3`).
     harness.key_event(Some(&mut bridge), KeyCode::Tab, true);
     harness.key_event(Some(&mut bridge), KeyCode::Tab, false);
     harness.frame(&mut bridge, 1.0 / 60.0);
     assert!(!harness.is_director_active());
     assert!(bridge.director_outline_entities().is_empty());
+    assert!(harness.runtime().world.tick() > live_tick);
+
+    // A fresh window must recover saved rules and notes without transient UI state.
+    drop(harness);
+    let mut runtime = EngineRuntime::with_manifest(
+        logic_vtable(),
+        SimRole::Standalone,
+        tmp.path().to_path_buf(),
+        manifest,
+    )
+    .unwrap();
+    // Change spawn order so that the saved IDs no longer identify these objects.
+    runtime.flush_deterministic_streaming_anchors();
+    let new_crate = runtime
+        .world_manager
+        .prefabs
+        .spawn_prefab(
+            "test_crate",
+            &mut runtime.world,
+            &mut runtime.world_manager.lineage,
+        )
+        .unwrap();
+    let mut restarted = DirectorWindowHarness::new(runtime);
+    restarted.init(&mut bridge);
+    restarted.key_event(Some(&mut bridge), KeyCode::Tab, true);
+    restarted.frame(&mut bridge, 1.0 / 60.0);
+    let pins = &restarted.runtime().director_focus.pins;
+    assert_eq!(
+        pins[0].entity,
+        Some(new_crate.raw()),
+        "resolve the crate by prefab"
+    );
+    assert_eq!(
+        pins[1].entity, None,
+        "the absent lamp must remain a spatial anchor"
+    );
+    let editor = &restarted.director().unwrap().editor;
+    let note = editor
+        .annotations
+        .iter()
+        .find(|a| a.id == crate_note_id)
+        .expect("crate note after restart");
+    assert_eq!(note.text, "Keep the crate near the entrance.");
+    assert!(
+        editor
+            .annotations
+            .iter()
+            .any(|a| a.id == lamp_id && a.kind == AnnotationKind::Rule)
+    );
 }
 
 #[test]
@@ -868,6 +1083,7 @@ fn mcp_inspection_spatial_and_mutation_tools_verification() {
 
     // Register `@1` on `test_crate` at `(16.0, 0.5, 16.0)`.
     let mut pin1 = mycelium_protocol::SpatialPin {
+        asset_path: None,
         name: "@1".into(),
         chunk: ChunkCoord::ZERO,
         local_pos: Vec3::new(16.0, 0.5, 16.0),
@@ -900,10 +1116,8 @@ fn mcp_inspection_spatial_and_mutation_tools_verification() {
     assert!(steps_list.contains(&json!("move_to")) && steps_list.contains(&json!("assert")));
 
     // 2. `query_entities` with string `lineage`, substring `name`, and `near: { pin: "@1", radius }` (`AGT-5`).
-    let by_lineage = parse_tool_json(rt.handle_tool(
-        "query_entities",
-        &json!({ "lineage": "test_crate" }),
-    ));
+    let by_lineage =
+        parse_tool_json(rt.handle_tool("query_entities", &json!({ "lineage": "test_crate" })));
     assert_eq!(by_lineage["count"], 1);
     assert_eq!(by_lineage["entities"][0]["entity"], crate_eid.raw());
 
@@ -990,10 +1204,9 @@ fn mcp_inspection_spatial_and_mutation_tools_verification() {
 
     // Fork the world, despawn `test_crate` ONLY on the fork, and verify `spatial_query(target: fork)` sees clear LOS
     // while `"live"` still sees `test_crate` blocking LOS!
-    let fk = parse_tool_json(rt.handle_tool(
-        "fork_world",
-        &json!({ "from": "live", "name": "los_fork" }),
-    ));
+    let fk = parse_tool_json(
+        rt.handle_tool("fork_world", &json!({ "from": "live", "name": "los_fork" })),
+    );
     assert_eq!(fk["fork_id"], "los_fork");
     let _ = parse_tool_json(rt.handle_tool(
         "patch_world",
@@ -1040,11 +1253,11 @@ fn mcp_inspection_spatial_and_mutation_tools_verification() {
             < 1e-4
     );
 
-    let live_count_before =
-        parse_tool_json(rt.handle_tool("query_entities", &json!({ "lineage": "test_crate" })))
-            ["count"]
-            .as_u64()
-            .unwrap();
+    let live_count_before = parse_tool_json(
+        rt.handle_tool("query_entities", &json!({ "lineage": "test_crate" })),
+    )["count"]
+        .as_u64()
+        .unwrap();
     let fork_prefab_spawn = parse_tool_json(rt.handle_tool(
         "patch_world",
         &json!({
@@ -1055,17 +1268,30 @@ fn mcp_inspection_spatial_and_mutation_tools_verification() {
         }),
     ));
     assert_eq!(fork_prefab_spawn["prefab"], "test_crate");
-    let live_count_after =
-        parse_tool_json(rt.handle_tool("query_entities", &json!({ "lineage": "test_crate" })))
-            ["count"]
-            .as_u64()
-            .unwrap();
+    let live_count_after = parse_tool_json(
+        rt.handle_tool("query_entities", &json!({ "lineage": "test_crate" })),
+    )["count"]
+        .as_u64()
+        .unwrap();
     assert_eq!(live_count_after, live_count_before);
     let fork_crates = parse_tool_json(rt.handle_tool(
         "query_entities",
         &json!({ "target": "los_fork", "lineage": "test_crate" }),
     ));
     assert_eq!(fork_crates["count"], 1);
+
+    // A late request after disposal may never fall back to the live project.
+    parse_tool_json(rt.handle_tool("dispose_fork", &json!({ "target": "los_fork" })));
+    assert!(matches!(
+        rt.handle_tool(
+            "patch_world",
+            &json!({
+                "target": "los_fork", "op": "despawn", "entity": crate_eid.raw()
+            })
+        ),
+        ToolOutcome::Error { .. }
+    ));
+    assert!(rt.world.entities().is_alive(crate_eid));
 
     let ts = parse_tool_json(rt.handle_tool(
         "patch_world",
@@ -1142,11 +1368,17 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
     rt.flush_deterministic_streaming_anchors();
     spawn_sun_light(&mut rt);
 
+    let original = rt.world.state_digest();
     let probe_ok = parse_tool_json(rt.handle_tool(
         "run_probe",
         &json!({ "probe": "arena_survival", "max_ticks": 40 }),
     ));
     assert_eq!(probe_ok["passed"], true, "run_probe failed: {probe_ok}");
+    assert_eq!(
+        rt.world.state_digest(),
+        original,
+        "probe must not advance the live scene"
+    );
 
     let batch = parse_tool_json(rt.handle_tool(
         "sim_batch",
@@ -1186,6 +1418,8 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         "fresh_seed fork must have physics & NavMesh ready: {fresh_probe}"
     );
 
+    parse_tool_json(rt.handle_tool("dispose_fork", &json!({ "target": "fresh_555" })));
+
     let actor_raw = parse_tool_json(rt.handle_tool(
         "patch_world",
         &json!({
@@ -1199,10 +1433,9 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         .unwrap();
 
     // Watchpoint `Changed` halts on the very next tick (`hp: 100 -> 95`)!
-    let _ = parse_tool_json(rt.handle_tool(
-        "fork_world",
-        &json!({ "from": "live", "name": "wp_fork" }),
-    ));
+    let _ = parse_tool_json(
+        rt.handle_tool("fork_world", &json!({ "from": "live", "name": "wp_fork" })),
+    );
     let wp_changed = parse_tool_json(rt.handle_tool(
         "step_sim",
         &json!({
@@ -1270,13 +1503,12 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
             "fields": { "trigger_panic": true }
         }),
     ));
-    let panic_res = parse_tool_json(rt.handle_tool(
-        "step_sim",
-        &json!({ "target": "wp_fork", "ticks": 10 }),
-    ));
+    let panic_res =
+        parse_tool_json(rt.handle_tool("step_sim", &json!({ "target": "wp_fork", "ticks": 10 })));
     assert_eq!(panic_res["status"], "panicked");
     assert_eq!(panic_res["system"], "arena_sim_system");
     assert_eq!(panic_res["tick"], tick_before_panic);
+    parse_tool_json(rt.handle_tool("dispose_fork", &json!({ "target": "wp_fork" })));
 
     // 3. `save_tape(from: "@clip_1")` + `replay_tape(verify_digests: true)` + `fork_world(from: "clip:@clip_1")`
     //    + CLI `run_cli_replay_tapes` on a real 3D `ProcGenStage` + `Mover3d` physics world (`AGT-12`, `PROJ-2`)!
@@ -1363,12 +1595,18 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         end_tick: 35,
     });
 
+    let live_digest = tape_rt.world.state_digest();
     let clip_fork = parse_tool_json(tape_rt.handle_tool(
         "fork_world",
         &json!({ "from": "clip:@clip_1", "name": "from_clip_1" }),
     ));
     assert_eq!(clip_fork["tick"], 12);
     assert_eq!(clip_fork["blake3_digest"], digest_at_12);
+    parse_tool_json(
+        tape_rt.handle_tool("step_sim", &json!({ "target": "from_clip_1", "ticks": 2 })),
+    );
+    parse_tool_json(tape_rt.handle_tool("dispose_fork", &json!({ "target": "from_clip_1" })));
+    assert_eq!(tape_rt.world.state_digest(), live_digest);
 
     let saved_clip_tape = parse_tool_json(tape_rt.handle_tool(
         "save_tape",
@@ -1376,6 +1614,20 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
     ));
     assert_eq!(saved_clip_tape["total_ticks"], 35);
     assert_eq!(saved_clip_tape["checkpoints"], 2);
+
+    // Review must stop at the end of the saved clip, even with enough elapsed time
+    // to run past the live tick. The live world and recording are untouched.
+    tape_rt
+        .review_tape("tapes/mover3d_clip.tape.ron", 12, 35)
+        .unwrap();
+    assert_eq!(tape_rt.viewed_world().state_digest().to_hex(), digest_at_12);
+    for _ in 0..60 {
+        tape_rt.advance_review(1.0 / 60.0).unwrap();
+    }
+    assert_eq!(tape_rt.viewed_world().state_digest().to_hex(), digest_at_35);
+    assert_eq!(tape_rt.world.state_digest(), live_digest);
+    tape_rt.inspect_history(None).unwrap();
+    assert_eq!(tape_rt.viewed_world().state_digest(), live_digest);
 
     let replayed_clip = parse_tool_json(tape_rt.handle_tool(
         "replay_tape",
@@ -1421,9 +1673,7 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
             },
         )
         .unwrap();
-    rt.world
-        .insert_component(bot, Mover3d::default())
-        .unwrap();
+    rt.world.insert_component(bot, Mover3d::default()).unwrap();
     rt.world
         .insert_component(
             bot,
@@ -1468,6 +1718,7 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         .unwrap();
 
     rt.director_focus.pins.push(mycelium_protocol::SpatialPin {
+        asset_path: None,
         name: "@1".into(),
         chunk: ChunkCoord::ZERO,
         local_pos: Vec3::new(16.0, 0.5, 16.0),
@@ -1482,13 +1733,15 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
         components: None,
         thumbnail_path: None,
     });
-    rt.director_focus.zones.push(mycelium_protocol::SpatialZone {
-        name: "@zone_1".into(),
-        center_chunk: ChunkCoord::ZERO,
-        center_local: Vec3::new(16.0, 1.0, 16.0),
-        half_extents: Vec3::new(6.0, 3.0, 6.0),
-        cylinder: false,
-    });
+    rt.director_focus
+        .zones
+        .push(mycelium_protocol::SpatialZone {
+            name: "@zone_1".into(),
+            center_chunk: ChunkCoord::ZERO,
+            center_local: Vec3::new(16.0, 1.0, 16.0),
+            half_extents: Vec3::new(6.0, 3.0, 6.0),
+            cylinder: false,
+        });
 
     let obs_orbit = parse_tool_json(rt.handle_tool(
         "observe_view",
@@ -1549,7 +1802,11 @@ fn fork_watchpoints_probes_sim_batch_tapes_media_and_cli_verification() {
     // CLI `run_cli_audit` with `--region arena_yard` also passes cleanly!
     let cli_audit = run_cli_audit(
         &mut rt,
-        &["--audit".to_string(), "--region".to_string(), "arena_yard".to_string()],
+        &[
+            "--audit".to_string(),
+            "--region".to_string(),
+            "arena_yard".to_string(),
+        ],
     )
     .expect("CLI audit");
     assert_eq!(cli_audit["passed"], true);
@@ -1622,7 +1879,8 @@ fn control_poll_with_bridge_routes_shader_diagnostics_and_build_errors() {
     // Push an invalid WGSL shader via `apply_dev_content_files` + `reload_changed_files` + `sync_chunks_to_render_bridge`
     // and verify `shader_diagnostics` captures the structured WGSL compile error!
     use base64::Engine as _;
-    let bad_wgsl = "fn material_surface(s: MaterialSurface) -> MaterialSurface { let broken = ; return s; }";
+    let bad_wgsl =
+        "fn material_surface(s: MaterialSurface) -> MaterialSurface { let broken = ; return s; }";
     let _ = rt.apply_dev_content_files(vec![mycelium_protocol::ContentFile {
         path: "shaders/broken.wgsl".into(),
         bytes_base64: Some(base64::engine::general_purpose::STANDARD.encode(bad_wgsl.as_bytes())),

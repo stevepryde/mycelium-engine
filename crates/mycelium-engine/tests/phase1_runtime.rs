@@ -353,3 +353,66 @@ fn tape_aim_replay_parity_legacy_tape_and_engine_ron_hot_reload() {
     assert!(!bad_errs.is_empty());
     assert_eq!(rt.input_config_generation, prev_gen + 1);
 }
+
+#[test]
+fn director_forks_discard_changes_and_never_resolve_a_bad_target_to_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rt =
+        EngineRuntime::new(logic_vtable(), SimRole::Standalone, tmp.path().into()).unwrap();
+    let _ = parse_tool_json(rt.handle_tool("step_sim", &json!({"ticks": 10})));
+    let live = rt.world.state_digest();
+    let speed = rt.time_scale;
+    rt.paused = true;
+    rt.director_focus.director_active = true;
+    rt.inspect_history(Some(3)).unwrap();
+    let inspected = rt.viewed_world().state_digest();
+    for (tool, args) in [
+        ("fork_world", json!({"name": "live"})),
+        ("dispose_fork", json!({"target": "live"})),
+        ("step_sim", json!({})),
+        ("patch_world", json!({"op": "resume"})),
+        ("patch_world", json!({"target": null, "op": "resume"})),
+    ] {
+        assert!(
+            matches!(rt.handle_tool(tool, &args), ToolOutcome::Error { .. }),
+            "{tool} {args}"
+        );
+    }
+    let fork = parse_tool_json(rt.handle_tool("fork_world", &json!({"from": "director"})));
+    assert_eq!(fork["blake3_digest"], inspected.to_hex());
+    let id = &fork["fork_id"];
+    for patch in [
+        json!({"target":id,"op":"resume"}),
+        json!({"target":id,"op":"set_time_scale", "time_scale": 0.25}),
+        json!({"target":id,"op":"spawn","name":"sandbox_only"}),
+    ] {
+        let _ = parse_tool_json(rt.handle_tool("patch_world", &patch));
+    }
+    let args = json!({"target":id, "ticks": 30});
+    let advanced = parse_tool_json(rt.handle_tool("step_sim", &args));
+    assert_eq!(advanced["tick"], 33);
+    let _ = parse_tool_json(rt.handle_tool("dispose_fork", &json!({"target":id})));
+    assert!(matches!(
+        rt.handle_tool("step_sim", &args),
+        ToolOutcome::Error { .. }
+    ));
+    assert_eq!(rt.world.state_digest(), live);
+    assert_eq!(rt.viewed_world().state_digest(), inspected);
+    assert!(rt.paused);
+    assert_eq!(rt.time_scale, speed);
+    rt.inspect_history(None).unwrap();
+
+    // Requests that fail after a partial mutation must also release the fork.
+    let fork = parse_tool_json(rt.handle_tool("fork_world", &json!({})));
+    let id = &fork["fork_id"];
+    let bad_patch = json!({"target": id,"op":"spawn","component":"missing","fields":{}});
+    assert!(matches!(
+        rt.handle_tool("patch_world", &bad_patch),
+        ToolOutcome::Error { .. }
+    ));
+    assert!(matches!(
+        rt.handle_tool("step_sim", &json!({"target":id})),
+        ToolOutcome::Error { .. }
+    ));
+    assert_eq!(rt.world.state_digest(), live);
+}

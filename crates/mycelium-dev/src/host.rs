@@ -41,6 +41,7 @@ pub(crate) struct ProcessRecord {
     pub link: Option<ControlLink>,
     pub logs: VecDeque<LogLine>,
     pub director_focus: Option<DirectorFocusState>,
+    pub director_route: Option<Arc<crate::delivery::DirectorRoute>>,
     pub last_pong_at: Option<Instant>,
     pub last_tick: u64,
     pub watchdog_restarts: u64,
@@ -195,6 +196,7 @@ impl DevHost {
                 link: None,
                 logs: VecDeque::new(),
                 director_focus: None,
+                director_route: None,
                 last_pong_at: None,
                 last_tick: 0,
                 watchdog_restarts: 0,
@@ -302,6 +304,7 @@ impl DevHost {
                     "exit_status": rec.exit_status,
                     "pid": rec.pid,
                     "connected": rec.link.is_some(),
+                    "director_bound": rec.director_route.is_some(),
                     "data_dir": rec.data_dir.as_ref().map(|p| p.display().to_string()),
                     "url": rec.page_url,
                     "last_tick": rec.last_tick,
@@ -343,7 +346,7 @@ impl DevHost {
 
     pub async fn restart_process(&self, process: Option<&str>) -> Result<Value, String> {
         let id = self.resolve_process_id(process)?;
-        let role = {
+        let (role, thread) = {
             let procs = self
                 .inner
                 .processes
@@ -351,11 +354,17 @@ impl DevHost {
                 .unwrap_or_else(|e| e.into_inner());
             procs
                 .get(&id)
-                .map(|r| r.role.clone())
+                .map(|r| {
+                    (
+                        r.role.clone(),
+                        r.director_route.as_ref().map(|route| route.thread.clone()),
+                    )
+                })
                 .ok_or_else(|| format!("unknown process `{id}`"))?
         };
         let _ = self.stop_process(Some(&id)).await?;
-        self.start_process(&role, Some(&id)).await
+        self.start_process_with_thread(&role, Some(&id), thread.as_deref())
+            .await
     }
 
     pub fn read_logs(

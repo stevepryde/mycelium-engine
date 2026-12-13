@@ -9,6 +9,8 @@ use mycelium_schema::EntityId;
 use mycelium_schema::{AssetId, ChunkCoord};
 use winit::window::Window;
 
+#[cfg(feature = "render-3d")]
+use crate::agent_view::FrameTarget;
 use crate::asset_source::AssetSource;
 use crate::audio::AudioBridge;
 #[cfg(feature = "render-3d")]
@@ -23,8 +25,6 @@ use crate::extract::SceneExtractor;
 #[cfg(feature = "render-3d")]
 use crate::glb_loader::GlbModelRegistry;
 use crate::hud_2d::Hud2dCompositor;
-#[cfg(feature = "render-3d")]
-use crate::agent_view::FrameTarget;
 #[cfg(feature = "render-3d")]
 use crate::lighting::{graphics_settings_to_sgl, sizing_changed};
 #[cfg(feature = "render-3d")]
@@ -90,6 +90,7 @@ pub struct RenderBridge {
     pub draw_list_2d: sgl_2d::canvas::DrawList,
     pub white_tex_2d: sgl_2d::assets::Handle<sgl_2d::assets::Texture>,
     pub hud_2d: Hud2dCompositor,
+    pub(crate) presentation_paused: bool,
     pub elapsed_seconds: f64,
     pub frame_time_ms: f32,
 
@@ -312,6 +313,7 @@ impl RenderBridge {
                 draw_list_2d: sgl_2d::canvas::DrawList::new(),
                 white_tex_2d,
                 hud_2d,
+                presentation_paused: false,
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 scene,
@@ -365,6 +367,7 @@ impl RenderBridge {
                 draw_list_2d: sgl_2d::canvas::DrawList::new(),
                 white_tex_2d,
                 hud_2d,
+                presentation_paused: false,
                 elapsed_seconds: 0.0,
                 frame_time_ms: 1000.0 / 60.0,
                 surface_state,
@@ -643,6 +646,30 @@ impl RenderBridge {
         Ok(stats)
     }
 
+    /// Switch the presentation clock and animation cursors without moving the live clock.
+    #[cfg(feature = "render-3d")]
+    pub fn set_history_tick(&mut self, tick: Option<u64>, live_tick: u64, tick_hz: u32) {
+        self.extractor.set_history_tick(tick, live_tick, tick_hz);
+    }
+
+    /// Freeze gameplay presentation while the editor still receives real-time frames.
+    pub fn set_presentation_state(&mut self, paused: bool, show_game_hud: bool) {
+        self.hud_2d.show_game_hud = show_game_hud;
+        if self.presentation_paused != paused {
+            self.presentation_paused = paused;
+            self.audio.engine_mut().set_paused(paused);
+        }
+    }
+
+    // A historical view has its own cues and emitters. It must never consume
+    // audio events or move the live listener when the playhead moves.
+    fn sync_live_audio(&mut self, world: &World) {
+        if !self.presentation_paused {
+            self.audio
+                .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
+        }
+    }
+
     /// Attempt to unlock browser Web Audio on the first user gesture (`CAP-4`, `ARCH-10`).
     pub fn unlock_web_audio(&mut self) {
         self.audio.unlock_web_audio();
@@ -789,8 +816,7 @@ impl RenderBridge {
         self.sync_assets_and_dirty(world);
         #[cfg(feature = "render-3d")]
         let _ = self.sync_origin_from_world(world)?;
-        self.audio
-            .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
+        self.sync_live_audio(world);
 
         #[cfg(feature = "render-3d")]
         {
@@ -1073,8 +1099,7 @@ impl RenderBridge {
         self.sync_assets_and_dirty(world);
         #[cfg(feature = "render-3d")]
         let _ = self.sync_origin_from_world(world)?;
-        self.audio
-            .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));
+        self.sync_live_audio(world);
 
         #[cfg(feature = "render-3d")]
         crate::agent_view::render_3d_multiview_pass(

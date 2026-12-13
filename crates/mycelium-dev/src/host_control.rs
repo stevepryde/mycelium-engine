@@ -15,6 +15,7 @@ impl DevHost {
         role: &str,
         pid: Option<u32>,
         link: ControlLink,
+        proof: Option<&mycelium_protocol::wire::BrowserProof>,
     ) -> Result<(), String> {
         let is_browser = {
             let procs = self
@@ -56,6 +57,15 @@ impl DevHost {
                 "process `{id}` expected role `{}`, got `{role}`",
                 rec.role
             ));
+        }
+        if rec.browser
+            && let Some(route) = &rec.director_route
+        {
+            if !rec.running || !route.browser_launch.accepts(proof) {
+                return Err("This Director session belongs to a different browser launch".into());
+            }
+        } else if proof.is_some() {
+            return Err("No matching browser launch".into());
         }
         if pid.is_some() {
             rec.pid = pid;
@@ -105,7 +115,10 @@ impl DevHost {
 
     pub(crate) fn handle_game_message(&self, id: &str, conn_id: u64, msg: GameMessage) {
         match msg {
-            GameMessage::Hello(_) => {}
+            // Browser annotation edits require the origin and session of the socket.
+            GameMessage::Hello(_)
+            | GameMessage::BrowserHello { .. }
+            | GameMessage::BrowserAnnotations { .. } => {}
             GameMessage::Response {
                 id: req_id,
                 outcome,
@@ -224,6 +237,13 @@ impl DevHost {
                         format!("[panic] `{system_slug}` @ tick {tick}: {message}"),
                     );
                 }
+            }
+            GameMessage::DirectorInstruction {
+                id: annotation,
+                revision,
+                ticket,
+            } => {
+                self.deliver_instruction(id, conn_id, annotation, revision, &ticket);
             }
             GameMessage::DirectorFocus(focus) => {
                 *self

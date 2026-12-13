@@ -1,5 +1,7 @@
 //! Immortal streamable HTTP MCP endpoint (`DEV-1`, `DEV-3`, `AGT-1`, `AGT-2`).
 
+mod annotations;
+
 use std::sync::Arc;
 
 use mycelium_protocol::{ToolContent, ToolOutcome, game_tools};
@@ -14,7 +16,7 @@ use serde_json::{Value, json};
 use crate::export::{ExportTarget, export_target};
 use crate::host::DevHost;
 
-const INSTRUCTIONS: &str = "Mycelium Engine dev host. Use host tools (`list_processes`, `start_process`, `build_status`, `read_logs`, `export_game`) to supervise the game, and game tools (`get_director_focus`, `describe_schemas`, `observe_view`, `audit_region`, `fork_world`, `step_sim`, etc.) to inspect, verify, and playtest.";
+const INSTRUCTIONS: &str = "Mycelium Engine dev host. Before changing world content, read persistent rules and notes with list_annotations. Keep new decisions alongside the world with add_annotation. Include world.annotations.json like any other source file when committing session changes. Use update_annotation to post progress, questions and results for human instructions. Use host tools (`list_processes`, `start_process`, `build_status`, `read_logs`, `export_game`) to supervise the game, and game tools (`get_director_focus`, `describe_schemas`, `observe_view`, `audit_region`, `fork_world`, `step_sim`, etc.) to inspect, verify, and playtest.";
 const DEFAULT_LOG_TAIL: usize = 200;
 const PROCESS_PARAM: &str =
     "Process id from `list_processes`. Defaults to the sole running process.";
@@ -48,6 +50,7 @@ fn host_tools() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "role": { "type": "string", "description": "Role name from engine.ron." },
+                    "director_thread": { "type": "string", "description": "T3 Code thread id to receive explicit Director instructions. Defaults to the dev host launch thread." },
                     "name": { "type": "string", "description": "Optional stable process id (1..=64 ASCII alphanumeric, `-`, or `_`)." }
                 },
                 "required": ["role"],
@@ -137,6 +140,7 @@ impl McpHandler {
     #[must_use]
     pub fn list_all_tools(&self) -> Vec<Tool> {
         let mut tools = host_tools();
+        tools.extend(annotations::tools());
         tools.extend(forwarded_tools());
         tools
     }
@@ -149,17 +153,24 @@ impl McpHandler {
         let process = str_arg("process");
 
         Ok(match name {
+            "list_annotations" | "add_annotation" | "update_annotation" | "delete_annotation" => {
+                json_result(annotations::call(&self.host, name, Value::Object(args)).await)
+            }
             "list_processes" => json_result(Ok(self.host.list_processes())),
             "start_process" => match str_arg("role") {
                 Some(role) => {
-                    let custom_name = match args.get("name") {
+                    let optional_string = |key: &str| match args.get(key) {
                         None | Some(Value::Null) => Ok(None),
-                        Some(Value::String(s)) => Ok(Some(s.clone())),
-                        Some(_) => Err("`name` must be a string".to_string()),
+                        Some(Value::String(s)) => Ok(Some(s.as_str())),
+                        Some(_) => Err(format!("`{key}` must be a string")),
                     };
-                    match custom_name {
-                        Ok(n) => json_result(self.host.start_process(&role, n.as_deref()).await),
-                        Err(e) => text_err(e),
+                    match (optional_string("name"), optional_string("director_thread")) {
+                        (Ok(name), Ok(thread)) => json_result(
+                            self.host
+                                .start_process_with_thread(&role, name, thread)
+                                .await,
+                        ),
+                        (Err(e), _) | (_, Err(e)) => text_err(e),
                     }
                 }
                 None => text_err("`role` is required"),
@@ -275,3 +286,6 @@ impl ServerHandler for McpHandler {
         self.call(&request.name, args).await.map(Into::into)
     }
 }
+
+#[cfg(test)]
+mod annotation_tests;

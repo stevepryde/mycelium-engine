@@ -4,6 +4,24 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Per-frame inputs visible to game systems, including menu and level selection.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PresentationInput {
+    pub viewport_size: glam::Vec2,
+    pub cursor_position: glam::Vec2,
+    pub frame_time_ms: f32,
+}
+
+impl Default for PresentationInput {
+    fn default() -> Self {
+        Self {
+            viewport_size: glam::Vec2::new(1280.0, 720.0),
+            cursor_position: glam::Vec2::new(-1.0, -1.0),
+            frame_time_ms: 16.666_666,
+        }
+    }
+}
+
 /// Look sensitivity, deadzone, trigger threshold, and initial pointer-capture settings in `engine.ron`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

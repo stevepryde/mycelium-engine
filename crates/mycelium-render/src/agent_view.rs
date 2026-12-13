@@ -82,6 +82,23 @@ impl AgentViewState {
 }
 
 impl RenderBridge {
+    /// Keep annotation captures out of the agent's comparison buffer and leave
+    /// any in-flight multiview readbacks at their original dimensions.
+    pub fn with_annotation_view<T>(&mut self, capture: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.last_agent_rgba.take();
+        let active = if self.agent_view_active() {
+            self.agent_view.take()
+        } else {
+            None
+        };
+        let result = capture(self);
+        if active.is_some() {
+            self.agent_view = active;
+        }
+        self.last_agent_rgba = previous;
+        result
+    }
+
     /// Whether `AgentView` is currently active in windowed/multi-view rendering (`REN-11`).
     #[must_use]
     pub fn agent_view_active(&self) -> bool {

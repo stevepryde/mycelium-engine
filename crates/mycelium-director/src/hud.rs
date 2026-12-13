@@ -1,4 +1,4 @@
-//! In-Game Director Mode HUD controller (`DIR-1`..`DIR-7`).
+//! Director HUD and input dispatch. Timeline gestures only move a read-only playhead.
 
 use std::path::PathBuf;
 
@@ -7,25 +7,24 @@ use mycelium_ecs::{RewindRing, World};
 use mycelium_protocol::DirectorFocusState;
 use sgl_2d::assets::{Assets, Handle, Texture};
 use sgl_2d::canvas::draw::{DrawList, Rect};
-use sgl_2d::canvas::text::TextRenderer;
+use sgl_2d::canvas::text::{HAlign, TextRenderer, TextStyle, VAlign};
 use sgl_2d::ui::{Ui, UiInput, UiTheme};
 use winit::keyboard::KeyCode;
 
-use crate::deixis::DeixisState;
-use crate::flycam::DirectorFlycam;
 use crate::hud_panels::{
-    draw_agent_pip, draw_pin_labels, draw_rewind_scrubber, draw_spatial_overlays, draw_status_pill,
-    draw_toolbar, scrubber_y_for,
+    draw_agent_pip, draw_markers, draw_review, draw_spatial_overlays, draw_status_pill,
 };
+use crate::hud_toolbar::{Menu, Toolbar, ToolbarState};
 use crate::hud_tuner::draw_tuner_drawer;
-use crate::rewind_ui::RewindScrubber;
-use crate::tuner::TunerDrawer;
+use crate::timeline::{draw_timeline, scrubber_y_for};
+use crate::{
+    AnnotationEditor, DeixisState, DirectorFlycam, EditorCommand, RewindScrubber, TunerDrawer,
+};
 
-/// Fixed logical dimensions of the optional `AgentView` Picture-in-Picture inset (`DIR-7`).
 pub const AGENT_PIP_WIDTH: f32 = 240.0;
 pub const AGENT_PIP_HEIGHT: f32 = 135.0;
 
-/// Flags controlling the subtle single-line bottom status pill during normal play (`DIR-1`).
+/// Conditions which warrant a status pill even outside Director mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatusBarFlags {
     pub paused: bool,
@@ -41,27 +40,33 @@ impl StatusBarFlags {
     }
 }
 
-/// Top-level In-Game Director Mode controller (`DIR-1`..`DIR-7`).
 pub struct DirectorController {
     pub active: bool,
     pub paused: bool,
+    pub tick_hz: u32,
+    pub review_tick: Option<u64>,
     pub flycam: DirectorFlycam,
     pub deixis: DeixisState,
+    pub editor: AnnotationEditor,
     pub rewind: RewindScrubber,
     pub tuner: TunerDrawer,
     pub show_agent_pip: bool,
     pub agent_pip_rect: Option<Rect>,
     pub agent_pip_texture: Option<Handle<Texture>>,
+    pub area_mode: bool,
+    pub show_game_hud: bool,
+    pub hide_ui: bool,
     pub ui: Ui,
     pub focus: DirectorFocusState,
     pub chunk_size: f32,
     pub project_root: Option<PathBuf>,
-    scrubber_dragging: bool,
-    pin_controls: Vec<Rect>,
+    paused_on_entry: bool,
+    toolbar: Toolbar,
+    controls: Vec<Rect>,
+    annotation_ticks: Vec<u64>,
 }
 
 impl DirectorController {
-    /// Create a new [`DirectorController`] with `sgl_2d::ui::Ui` initialized to [`UiTheme::tools_dark`].
     #[must_use]
     pub fn new(assets: &mut Assets<Texture>) -> Self {
         let mut ui = Ui::new(assets);
@@ -69,82 +74,169 @@ impl DirectorController {
         Self {
             active: false,
             paused: false,
+            tick_hz: 60,
+            review_tick: None,
             flycam: DirectorFlycam::default(),
             deixis: DeixisState::default(),
+            editor: AnnotationEditor::default(),
             rewind: RewindScrubber::default(),
             tuner: TunerDrawer::default(),
             show_agent_pip: false,
             agent_pip_rect: None,
             agent_pip_texture: None,
+            area_mode: false,
+            show_game_hud: false,
+            hide_ui: false,
             ui,
             focus: DirectorFocusState::default(),
             chunk_size: 32.0,
             project_root: None,
-            scrubber_dragging: false,
-            pin_controls: Vec::new(),
+            paused_on_entry: false,
+            toolbar: Toolbar::default(),
+            controls: Vec::new(),
+            annotation_ticks: Vec::new(),
         }
     }
 
-    /// Toggle God-Mode Director overlay (`Tab`, `DIR-2`).
+    /// The host supplies its current pause state before entry. Exiting always
+    /// discards inspection, even when a replay was playing at the time.
     pub fn toggle_director(&mut self) {
         self.active = !self.active;
-        if !self.active {
-            self.scrubber_dragging = false;
-            self.deixis.renaming_pin = None;
-            self.pin_controls.clear();
+        if self.active {
+            self.paused_on_entry = self.paused;
+            self.paused = true;
+        } else {
+            self.paused = self.paused_on_entry;
+            self.rewind.latest();
+            self.review_tick = None;
+            self.deixis.cancel_zone_drag();
+            self.deixis.selected_entity = None;
+            self.editor.cancel();
+            self.toolbar.menu = Menu::None;
+            self.tuner.open = false;
+            self.area_mode = false;
+            self.hide_ui = false;
+            self.controls.clear();
             self.ui.cancel_interactions();
             self.ui.clear_focus();
         }
     }
 
-    /// Whether the pointer is over a pin control drawn in the latest HUD frame.
+    /// Keep UI hit targets in the same coordinate space as the draw commands.
     #[must_use]
-    pub fn pointer_over_pin_control(&self, pos: Vec2) -> bool {
-        self.pin_controls.iter().any(|rect| {
-            pos.x >= rect.min.x && pos.x < rect.max.x && pos.y >= rect.min.y && pos.y < rect.max.y
-        })
+    pub fn pointer_over_controls(&self, pos: Vec2, viewport: Vec2) -> bool {
+        self.active
+            && !self.hide_ui
+            && ((pos.y >= scrubber_y_for(viewport) && pos.y < viewport.y)
+                || self
+                    .controls
+                    .iter()
+                    .any(|r| pos.cmpge(r.min).all() && pos.cmplt(r.max).all())
+                || (!self.editor.suspended && self.editor.pointer_over(pos)))
     }
 
-    /// Handle a `winit` keyboard press/release for `Tab` (God Mode), `F2` (`#[tune]` drawer),
-    /// and `Space` (simulation pause while in Director Mode). Returns `true` if consumed.
+    #[must_use]
+    pub fn show_markers(&self) -> bool {
+        self.toolbar.show_markers && !self.hide_ui
+    }
+
+    pub fn flash_speed(&mut self) {
+        self.toolbar.speed_seconds = 1.3;
+    }
+
     pub fn handle_winit_key(&mut self, key: KeyCode, pressed: bool) -> bool {
-        if !pressed {
+        self.handle_key(key, pressed, false)
+    }
+
+    /// Editor input has priority. The host sends key releases to the flycam
+    /// even when the key went down before a text field gained focus.
+    pub fn handle_key(&mut self, key: KeyCode, pressed: bool, shift: bool) -> bool {
+        if !pressed || (!self.hide_ui && (self.ui.has_focus() || self.editor.captures_keyboard())) {
+            return false;
+        }
+        if key == KeyCode::Tab {
+            self.toggle_director();
+            return true;
+        }
+        if !self.active {
             return false;
         }
         match key {
-            KeyCode::Tab if !self.ui.has_focus() => {
-                self.toggle_director();
-                true
+            KeyCode::KeyH => self.hide_ui = !self.hide_ui,
+            KeyCode::Escape if self.hide_ui => self.hide_ui = false,
+            _ if self.hide_ui => return false,
+            KeyCode::Escape if self.review_tick.is_some() && !self.editor.has_draft() => {
+                self.review_tick = None;
+                self.paused = true;
             }
-            KeyCode::F2 if self.active => {
+            KeyCode::Space | KeyCode::ArrowLeft | KeyCode::ArrowRight
+                if self.review_tick.is_some() || self.editor.has_draft() => {}
+            KeyCode::Escape => {
+                if self.toolbar.menu != Menu::None {
+                    self.toolbar.menu = Menu::None;
+                } else if self.tuner.open {
+                    self.tuner.open = false;
+                } else {
+                    self.area_mode = false;
+                    self.deixis.cancel_zone_drag();
+                    self.deixis.selected_entity = None;
+                    self.editor.cancel();
+                }
+                self.ui.clear_focus();
+            }
+            KeyCode::F1 => self.toolbar.toggle(Menu::Help),
+            KeyCode::F2 if self.rewind.scrubbed_tick.is_none() && self.review_tick.is_none() => {
+                self.toolbar.menu = Menu::None;
                 self.tuner.open = !self.tuner.open;
-                true
             }
-            KeyCode::Space if self.active && !self.ui.keyboard_captured() => {
-                self.paused = !self.paused;
-                true
+            KeyCode::KeyF => {
+                if self.editor.visible() {
+                    self.editor.command = Some(EditorCommand::Focus);
+                } else if let Some(hit) = &self.deixis.hovered {
+                    self.flycam
+                        .begin_glide_to(hit.position, (hit.distance * 0.35).clamp(1.5, 12.0));
+                }
             }
-            _ => false,
+            KeyCode::Space => self.rewind.toggle_play(&mut self.paused),
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                self.paused = true;
+                self.rewind
+                    .step(key == KeyCode::ArrowRight, shift, self.tick_hz);
+            }
+            _ => return false,
         }
+        true
     }
 
-    /// Synchronize and return the live [`DirectorFocusState`] for `get_director_focus` (`AGT-3`).
+    /// Synchronize the spatial and temporal context exposed through MCP.
     pub fn sync_focus_state(&mut self, current_tick: u64, paused: bool) -> &DirectorFocusState {
         self.focus.director_active = self.active;
         self.focus.paused = paused;
-        self.focus.tick = self.rewind.scrubbed_tick.unwrap_or(current_tick);
+        self.focus.tick = self
+            .review_tick
+            .or(self.rewind.scrubbed_tick)
+            .unwrap_or(current_tick);
         self.focus.camera_chunk = self.flycam.chunk;
         self.focus.camera_local = self.flycam.local_pos;
         self.focus.camera_forward = self.flycam.forward();
         self.focus.fov_y_degrees = self.flycam.fov_y_degrees;
-        self.focus.pins.clone_from(&self.deixis.pins);
-        self.focus.zones.clone_from(&self.deixis.zones);
+        // Avoid copying component snapshots, annotation text and replies
+        // when only the camera or playhead has moved.
+        if self.focus.pins != self.deixis.pins {
+            self.focus.pins.clone_from(&self.deixis.pins);
+        }
+        if self.focus.zones != self.deixis.zones {
+            self.focus.zones.clone_from(&self.deixis.zones);
+        }
+        if self.focus.annotations != self.editor.annotations {
+            self.focus.annotations.clone_from(&self.editor.annotations);
+        }
         self.focus.clips.clone_from(&self.rewind.clips);
         self.focus.dirty_tuners.clone_from(&self.tuner.dirty_tuners);
         &self.focus
     }
 
-    /// Build the frame's `sgl-2d` HUD draw commands into `draw_list` and `text` (`DIR-1`, `DIR-4`..`DIR-7`).
+    /// Draw the HUD. Only the live tuning drawer has mutable world access.
     #[allow(clippy::too_many_arguments)]
     pub fn build_hud(
         &mut self,
@@ -157,131 +249,152 @@ impl DirectorController {
         world: &mut World,
         ring: &RewindRing,
     ) {
-        let _ = self.build_hud_with_step(
-            text,
-            draw_list,
-            white_tex,
-            ui_input,
-            viewport,
-            status,
-            world,
-            ring,
-            World::step,
-        );
-    }
-
-    /// Build the frame's `sgl-2d` HUD draw commands, using `step_world` whenever the rewind
-    /// scrubber reconstructs a historical or live tick. Returns `true` if `world` was
-    /// reconstructed by the scrubber this frame.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_hud_with_step<F>(
-        &mut self,
-        text: &mut TextRenderer,
-        draw_list: &mut DrawList,
-        white_tex: Handle<Texture>,
-        ui_input: &UiInput,
-        viewport: Vec2,
-        status: StatusBarFlags,
-        world: &mut World,
-        ring: &RewindRing,
-        mut step_world: F,
-    ) -> bool
-    where
-        F: FnMut(&mut World),
-    {
+        self.controls.clear();
+        self.agent_pip_rect = None;
         if !self.active {
-            self.agent_pip_rect = None;
-            self.scrubber_dragging = false;
-            if !status.any_active() {
-                return false;
+            if status.any_active() {
+                let mut frame = self.ui.begin(text, draw_list, ui_input);
+                draw_status_pill(&mut frame, viewport, status);
+                frame.end();
             }
-            let mut frame = self.ui.begin(text, draw_list, ui_input);
-            draw_status_pill(&mut frame, viewport, status);
-            frame.end();
-            return false;
+            return;
         }
+        if self.hide_ui {
+            return;
+        }
+        let bottom = scrubber_y_for(viewport);
+        let mut frame = self.ui.begin(text, draw_list, ui_input);
+        self.tick_hz = world.tick_hz();
+        if self.editor.has_draft() {
+            // Preserve the selected instant even with the inbox or tools over
+            // the draft. Omitting the transport also releases any UI drag.
+            self.paused = true;
+            self.rewind.playing = false;
+            let rect = Rect::new(8.0, viewport.y - 40.0, (viewport.x - 16.0).max(1.0), 32.0);
+            frame.panel(rect);
+            frame.label(
+                rect,
+                "Save or cancel the draft to use the timeline",
+                &TextStyle::new(12.0, [0.80, 0.86, 0.93, 1.0]),
+                HAlign::Center,
+                VAlign::Center,
+            );
+        } else if let Some(tick) = self.review_tick {
+            self.paused = true;
+            self.rewind.latest();
+            if draw_review(&mut frame, viewport, bottom, tick) {
+                self.review_tick = None;
+            }
+        } else {
+            self.annotation_ticks.clear();
+            self.annotation_ticks
+                .extend(self.editor.annotations.iter().map(|note| note.tick));
+            draw_timeline(
+                &mut frame,
+                &mut self.rewind,
+                &mut self.paused,
+                ui_input,
+                viewport,
+                ring,
+                self.tick_hz,
+                &self.annotation_ticks,
+            );
+        }
+        self.editor.read_only = self.rewind.scrubbed_tick.is_some() || self.review_tick.is_some();
+        if self.editor.read_only {
+            self.tuner.open = false;
+        }
+        // New world selections take precedence over a menu or tuning drawer.
+        if self.editor.visible() && !self.editor.suspended && ui_input.mouse_released {
+            self.toolbar.menu = Menu::None;
+            self.tuner.open = false;
+        }
+        let was_suspended = self.editor.suspended;
+        let was_menu = self.toolbar.menu != Menu::None;
 
-        let scrubber_y = scrubber_y_for(viewport);
-        let pip_rect = if self.show_agent_pip {
-            Some(Rect::new(
-                (viewport.x - AGENT_PIP_WIDTH - 12.0).max(8.0),
-                (scrubber_y - AGENT_PIP_HEIGHT - 10.0).max(48.0),
+        self.toolbar.draw(
+            &mut frame,
+            viewport,
+            ui_input,
+            &mut self.controls,
+            ToolbarState {
+                status,
+                flycam: &self.flycam,
+                rewind: &self.rewind,
+                paused: self.paused,
+                review_tick: self.review_tick,
+                area: &mut self.area_mode,
+                cylinder: &mut self.deixis.zone_shape_cylinder,
+                editor: &mut self.editor,
+                tuning: &mut self.tuner.open,
+                pip: &mut self.show_agent_pip,
+                game_hud: &mut self.show_game_hud,
+                hide: &mut self.hide_ui,
+            },
+        );
+        self.editor.suspended = self.toolbar.menu != Menu::None || self.tuner.open || self.hide_ui;
+        // SGL buttons activate on press. Don't deliver a closing menu's press
+        // to the tuning controls or editor that it just uncovered.
+        let consumed =
+            ui_input.mouse_pressed && (was_menu || (was_suspended && !self.editor.suspended));
+        let editor_open = !self.editor.suspended && self.editor.visible();
+        if self.show_agent_pip
+            && !editor_open
+            && self.toolbar.menu == Menu::None
+            && viewport.x >= AGENT_PIP_WIDTH + 16.0
+            && bottom >= AGENT_PIP_HEIGHT + if self.tuner.open { 190.0 } else { 58.0 }
+        {
+            let pip = Rect::new(
+                viewport.x - AGENT_PIP_WIDTH - 12.0,
+                bottom - AGENT_PIP_HEIGHT - 10.0,
                 AGENT_PIP_WIDTH,
                 AGENT_PIP_HEIGHT,
-            ))
-        } else {
-            None
-        };
-        self.agent_pip_rect = pip_rect;
-
-        let mut frame = self.ui.begin(text, draw_list, ui_input);
-        draw_pin_labels(
-            &mut frame,
-            &self.flycam,
-            &mut self.deixis,
-            self.chunk_size,
-            ui_input,
-            viewport,
-            &mut self.pin_controls,
-        );
-        draw_toolbar(
-            &mut frame,
-            &self.flycam,
-            &mut self.deixis,
-            &mut self.tuner,
-            &mut self.paused,
-            &mut self.show_agent_pip,
-            viewport,
-            status,
-        );
-        let reconstructed = draw_rewind_scrubber(
-            &mut frame,
-            &mut self.rewind,
-            &mut self.scrubber_dragging,
-            &mut self.paused,
-            ui_input,
-            viewport,
-            scrubber_y,
-            world,
-            ring,
-            &mut step_world,
-        );
-
-        let pip_clearance = if self.show_agent_pip {
-            AGENT_PIP_HEIGHT + 18.0
-        } else {
-            0.0
-        };
-        if self.tuner.open {
-            draw_tuner_drawer(
+            );
+            self.agent_pip_rect = Some(pip);
+            self.controls.push(pip);
+            draw_agent_pip(&mut frame, pip, self.agent_pip_texture);
+        }
+        if self.tuner.open && self.toolbar.menu == Menu::None && !consumed {
+            let limit = self.agent_pip_rect.map_or(bottom, |pip| pip.min.y);
+            self.controls.push(draw_tuner_drawer(
                 &mut frame,
                 &mut self.tuner,
                 self.deixis.selected_entity,
                 self.project_root.as_deref(),
                 viewport,
-                scrubber_y - pip_clearance,
+                limit,
                 world,
-            );
+            ));
         }
-
-        if let Some(pip) = pip_rect {
-            draw_agent_pip(&mut frame, pip, self.agent_pip_texture);
+        if !self.editor.suspended && !consumed {
+            if !editor_open && self.toolbar.show_markers {
+                draw_markers(
+                    &mut frame,
+                    &self.flycam,
+                    &mut self.editor,
+                    self.chunk_size,
+                    viewport,
+                    bottom,
+                    &mut self.controls,
+                );
+            }
+            self.editor.draw(&mut frame, ui_input, viewport, bottom);
         }
-
         frame.end();
         let hover_cursor = (self.deixis.hovered.is_some()
             && !self.ui.pointer_captured()
-            && !self.pointer_over_pin_control(ui_input.mouse_pos))
+            && !self.pointer_over_controls(ui_input.mouse_pos, viewport))
         .then_some(ui_input.mouse_pos);
         draw_spatial_overlays(
             &self.flycam,
             &self.deixis,
+            &self.editor,
             self.chunk_size,
             draw_list,
             white_tex,
             viewport,
             hover_cursor,
+            self.toolbar.show_markers,
         );
-        reconstructed
     }
 }

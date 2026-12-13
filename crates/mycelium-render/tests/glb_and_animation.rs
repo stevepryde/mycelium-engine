@@ -440,6 +440,48 @@ fn glb_loads_from_disk_and_bundle_and_renders_skinned_pose() {
         "expected non-black reddish skinned .glb pixels in offscreen render, got {bright_red_pixels}"
     );
 
+    // The model's Wave clip moves the root 0.8 m to the right each second.
+    // Let the renderer (not ECS) play it, then seek in both directions.
+    let root_x = |b: &RenderBridge| {
+        b.extractor.pose_animator(bot).unwrap().pose.nodes[0]
+            .translation
+            .x
+    };
+    bridge.elapsed_seconds += 0.25;
+    bridge.render_offscreen_rgba8(&world, 96, 96, 1.0).unwrap();
+    let live_x = root_x(&bridge);
+    bridge.set_presentation_state(true, false);
+    for (tick, expected_x) in [(0, 0.4), (12, 0.56), (6, 0.48)] {
+        bridge.set_history_tick(Some(tick), 15, 60);
+        bridge.render_offscreen_rgba8(&world, 96, 96, 1.0).unwrap();
+        assert!(
+            (root_x(&bridge) - expected_x).abs() < 1e-4,
+            "incorrect historical Wave pose at {tick}: {}",
+            root_x(&bridge)
+        );
+    }
+    // A different earlier clip must not reset the live Wave cursor.
+    let mut past = world.fork();
+    let old_asset = bridge
+        .assets
+        .insert_virtual("assets/chars/old.glb", glb_bytes.clone());
+    past.insert_component(
+        bot,
+        Mesh3d {
+            primitive_kind: 3,
+            asset: old_asset,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    past.insert_component(bot, AnimationState3d::play_clip_name("Idle", true))
+        .unwrap();
+    bridge.render_offscreen_rgba8(&past, 96, 96, 1.0).unwrap();
+    assert!(root_x(&bridge).abs() < 1e-4);
+    bridge.set_history_tick(None, 15, 60);
+    bridge.render_offscreen_rgba8(&world, 96, 96, 1.0).unwrap();
+    assert!((root_x(&bridge) - live_x).abs() < 1e-4);
+
     // 1b. Bundle load via BundleReader (no disk root) renders non-black skinned pose.
     let mut bundle_bridge =
         RenderBridge::new_headless(96, 96, 32.0).expect("headless bridge for bundle");

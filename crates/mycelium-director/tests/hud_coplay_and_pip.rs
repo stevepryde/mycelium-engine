@@ -312,3 +312,144 @@ fn active_director_mode_renders_toolbar_pins_and_agent_pip() {
         "preview's bottom-right edge"
     );
 }
+
+#[test]
+fn saved_rules_are_clickable_without_blocking_the_world_after_hiding() {
+    use mycelium_protocol::{AnnotationKind, DirectorAnnotation, SpatialZone};
+    use winit::keyboard::KeyCode;
+
+    let mut assets = Assets::<Texture>::new();
+    let white = white_texture(&mut assets);
+    let mut text = TextRenderer::new(&minimal_valid_ttf()).unwrap();
+    let mut draw_list = DrawList::new();
+    let mut dir = DirectorController::new(&mut assets);
+    dir.toggle_director();
+    let mut world = World::new(2, 60, SimRole::Standalone);
+    let ring = RewindRing::new();
+    let viewport = Vec2::new(640.0, 360.0);
+    let mut draw = |dir: &mut DirectorController, input: &UiInput| {
+        draw_list.clear();
+        dir.build_hud(
+            &mut text,
+            &mut draw_list,
+            white,
+            input,
+            viewport,
+            StatusBarFlags::default(),
+            &mut world,
+            &ring,
+        );
+        let _ = text.end_frame(&mut assets, &mut draw_list);
+        draw_list.screen.len()
+    };
+    // Two annotations on the same region. A click on the visible marker
+    // must open only its own detail view, without acting on that view.
+    for id in ["older", "latest"] {
+        dir.editor.annotations.push(DirectorAnnotation {
+            id: id.to_owned(),
+            author: "agent".to_owned(),
+            kind: AnnotationKind::Rule,
+            text: "Keep this aisle clear".to_owned(),
+            zone: Some(SpatialZone {
+                name: "@aisle".to_owned(),
+                center_chunk: dir.flycam.chunk,
+                center_local: dir.flycam.local_pos + Vec3::NEG_Z * 5.0,
+                half_extents: Vec3::ONE,
+                cylinder: false,
+            }),
+            ..DirectorAnnotation::default()
+        });
+    }
+    let marker = viewport * 0.5 + Vec2::new(21.0, 0.0);
+    draw(&mut dir, &UiInput::default());
+    assert!(dir.pointer_over_controls(marker, viewport));
+    draw(
+        &mut dir,
+        &UiInput {
+            mouse_pos: marker,
+            mouse_pressed: true,
+            mouse_released: true,
+            ..UiInput::default()
+        },
+    );
+    draw(&mut dir, &UiInput::default());
+    assert_eq!(dir.editor.open_id(), Some("latest"));
+    assert!(dir.editor.command.is_none());
+    dir.handle_winit_key(KeyCode::KeyH, true);
+    assert_eq!(draw(&mut dir, &UiInput::default()), 0);
+    assert!(!dir.pointer_over_controls(marker, viewport));
+    dir.handle_winit_key(KeyCode::Escape, true);
+    assert!(draw(&mut dir, &UiInput::default()) > 0);
+    assert_eq!(dir.editor.open_id(), Some("latest"));
+}
+
+#[test]
+fn saved_clip_review_cannot_start_live_play_or_change_an_existing_pause() {
+    use winit::keyboard::KeyCode;
+    let mut assets = Assets::<Texture>::new();
+    let mut dir = DirectorController::new(&mut assets);
+    dir.paused = true;
+    dir.handle_winit_key(KeyCode::Tab, true);
+    dir.review_tick = Some(350);
+    dir.handle_winit_key(KeyCode::Space, true);
+    dir.handle_winit_key(KeyCode::F2, true);
+    assert!(dir.paused);
+    assert!(!dir.tuner.open);
+    assert_eq!(dir.sync_focus_state(1080, true).tick, 350);
+    dir.handle_winit_key(KeyCode::Escape, true);
+    assert_eq!(dir.sync_focus_state(1080, true).tick, 1080);
+    dir.handle_winit_key(KeyCode::Space, true);
+    assert!(!dir.paused);
+    dir.handle_winit_key(KeyCode::Tab, true);
+    assert!(dir.paused, "a pre-existing pause belongs to the host");
+}
+
+#[test]
+fn timeline_does_not_retarget_an_in_progress_annotation() {
+    let mut assets = Assets::<Texture>::new();
+    let white = white_texture(&mut assets);
+    let mut text = TextRenderer::new(&minimal_valid_ttf()).unwrap();
+    let mut draw_list = DrawList::new();
+    let mut dir = DirectorController::new(&mut assets);
+    dir.toggle_director();
+    let mut world = World::new(2, 60, SimRole::Standalone);
+    let mut ring = RewindRing::new();
+    for _ in 0..60 {
+        ring.step_and_record(&mut world);
+    }
+    let viewport = Vec2::new(640.0, 360.0);
+    let mut press_track = |dir: &mut DirectorController| {
+        draw_list.clear();
+        let press = UiInput {
+            mouse_pos: Vec2::new(320., 335.),
+            mouse_pressed: true,
+            mouse_down: true,
+            ..UiInput::default()
+        };
+        dir.build_hud(
+            &mut text,
+            &mut draw_list,
+            white,
+            &press,
+            viewport,
+            StatusBarFlags::default(),
+            &mut world,
+            &ring,
+        );
+        let _ = text.end_frame(&mut assets, &mut draw_list);
+    };
+    dir.editor.select_clip(
+        mycelium_protocol::RewindClipBookmark {
+            name: "@clip_1".into(),
+            start_tick: 0,
+            end_tick: 60,
+        },
+        viewport * 0.5,
+    );
+    dir.editor.draft.push_str("Inspect this turn");
+    press_track(&mut dir);
+    assert!(dir.rewind.scrubbed_tick.is_none());
+    dir.editor.cancel();
+    press_track(&mut dir);
+    assert_eq!(dir.rewind.scrubbed_tick, Some(30));
+}
