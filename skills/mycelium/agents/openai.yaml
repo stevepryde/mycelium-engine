@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mycelium"
+  short_description: "Create, run and playtest games with Mycelium"
+  default_prompt: "Use $mycelium to start the game and connect Director Mode."

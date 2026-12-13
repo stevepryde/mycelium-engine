@@ -1,6 +1,7 @@
 //! `myce` CLI entry point (`PROJ-1`, `PROJ-2`).
 
 mod check;
+mod init;
 mod scaffold;
 
 #[cfg(test)]
@@ -9,7 +10,9 @@ mod tests;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mycelium_dev::{ExportTarget, export_target, load_engine_config, run_cli_session};
+use mycelium_dev::{
+    ExportTarget, export_target, find_project_root, load_engine_config, run_cli_session,
+};
 use scaffold::{ScaffoldOptions, scaffold_project};
 
 fn main() -> ExitCode {
@@ -36,7 +39,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             print_help();
             Ok(())
         }
-        ["new", rest @ ..] => cmd_new(rest),
+        ["new", dir, rest @ ..] => cmd_project(PathBuf::from(dir), rest, false),
+        ["init", rest @ ..] => cmd_init(rest),
         ["check"] => {
             let root = find_project_root()?;
             check::run_check(&root)
@@ -62,16 +66,41 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn cmd_new(args: &[&str]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("usage: myce new <dir> [--engine <path>] [--port <n>] [--2d]".to_string());
+fn cmd_init(args: &[&str]) -> Result<(), String> {
+    let (dir, options) = match args.split_first() {
+        Some((path, rest)) if !path.starts_with('-') => (PathBuf::from(path), rest),
+        _ => {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            (find_project_root().unwrap_or(cwd), args)
+        }
+    };
+    if dir.join("engine.ron").is_file() {
+        if !options.is_empty() {
+            return Err("Existing games keep their engine, port and rendering settings. Run myce init without creation options.".into());
+        }
+        let config = load_engine_config(&dir)?;
+        let mut files = init::ProjectFiles::new(&dir);
+        files.integration(config.mcp_port)?;
+        let changed = files.apply()?;
+        if changed == 0 {
+            println!("Mycelium setup is current in {}", dir.display());
+        } else {
+            println!("Updated Mycelium setup in {}", dir.display());
+        }
+        return Ok(());
     }
-    let dir = PathBuf::from(args[0]);
+    cmd_project(dir, options, true)
+}
+
+fn cmd_project(dir: PathBuf, args: &[&str], init: bool) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || dir.as_os_str().to_string_lossy().starts_with('-') {
+        return Err("Expected a game directory.".into());
+    }
     let mut engine_path: Option<PathBuf> = None;
     let mut port: u16 = 7801;
     let mut mode_2d = false;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i] {
             "--engine" => {
@@ -94,7 +123,7 @@ fn cmd_new(args: &[&str]) -> Result<(), String> {
                 mode_2d = true;
                 i += 1;
             }
-            other => return Err(format!("unexpected argument `{other}` for `myce new`")),
+            other => return Err(format!("unexpected project option `{other}`")),
         }
     }
 
@@ -107,12 +136,17 @@ fn cmd_new(args: &[&str]) -> Result<(), String> {
             .is_file()
             .then_some(local.as_path())
     });
-    scaffold_project(&ScaffoldOptions {
+    let options = ScaffoldOptions {
         dir: &dir,
         engine_path: engine,
         port,
         mode_2d,
-    })?;
+    };
+    if init {
+        scaffold::initialize_project(&options)?;
+    } else {
+        scaffold_project(&options)?;
+    }
     println!("Created Mycelium project at {}", dir.display());
     Ok(())
 }
@@ -129,19 +163,12 @@ fn cmd_export(target_raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn find_project_root() -> Result<PathBuf, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
-    cwd.ancestors()
-        .find(|dir| dir.join("engine.ron").is_file())
-        .map(std::path::Path::to_owned)
-        .ok_or_else(|| "No engine.ron found. Run myce inside a Mycelium game.".to_owned())
-}
-
 fn print_help() {
     println!(
         "myce — Mycelium Engine CLI\n\n\
         USAGE:\n  \
         myce new <dir> [--engine <path>] [--port <n>] [--2d]\n  \
+        myce init [dir] [--engine <path>] [--port <n>] [--2d]\n  \
         myce [dev] [--web | --host-only] [--port <n>] [--no-open]\n  \
         myce status\n  \
         myce stop\n  \

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::init::ProjectFiles;
 use mycelium_protocol::EngineConfig;
 
 #[derive(Clone, Debug)]
@@ -24,33 +25,22 @@ pub fn scaffold_project(opts: &ScaffoldOptions<'_>) -> Result<(), String> {
                 dir.display()
             ));
         }
-    } else {
-        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
+    initialize_project(opts)
+}
 
-    let raw_name = dir
+/// Set up a starter in a populated repository only if every game path is free.
+pub fn initialize_project(opts: &ScaffoldOptions<'_>) -> Result<(), String> {
+    let dir = opts.dir;
+    let mut files = ProjectFiles::new(dir);
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let raw_name = canonical
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("mycelium-game");
     let pkg_slug = sanitize_crate_slug(raw_name);
     let title = title_from_slug(raw_name);
-
-    for rel in [
-        "crates/game-logic/src",
-        "crates/game-logic-dylib/src",
-        "shells/client/src",
-        "shells/server/src",
-        "shells/dev/src",
-        "world/prefabs",
-        "world/regions",
-        "world/tuning",
-        "shaders",
-        "assets",
-        "tapes",
-    ] {
-        std::fs::create_dir_all(dir.join(rel)).map_err(|e| format!("creating {rel}: {e}"))?;
-    }
 
     let engine_deps = format_engine_workspace_deps(opts.engine_path)?;
     let mut root_cargo = format!(
@@ -125,7 +115,7 @@ strip = "symbols"
             }
         }
     }
-    write_file(&dir.join("Cargo.toml"), &root_cargo)?;
+    files.create("Cargo.toml", &root_cargo)?;
 
     let cfg = EngineConfig {
         title: title.clone(),
@@ -133,48 +123,13 @@ strip = "symbols"
         ..EngineConfig::default()
     };
     let engine_ron = cfg.to_ron_pretty()?;
-    write_file(&dir.join("engine.ron"), &engine_ron)?;
+    files.create("engine.ron", &engine_ron)?;
 
-    let mcp_json = serde_json::json!({
-        "mcpServers": {
-            "mycelium": {
-                "type": "http",
-                "url": format!("http://127.0.0.1:{}/mcp", opts.port)
-            }
-        }
-    });
-    let mcp_text = serde_json::to_string_pretty(&mcp_json).map_err(|e| e.to_string())?;
-    write_file(&dir.join(".mcp.json"), &format!("{mcp_text}\n"))?;
-
-    write_file(
-        &dir.join(".gitignore"),
-        "/target\n/.mycelium\n/export\n*.DS_Store\n",
-    )?;
-
-    write_file(&dir.join("world.annotations.json"), "[]\n")?;
-    let agents_md = format!(
-        "# {title} — Agent Guide\n\n\
-        This game runs on **Mycelium Engine** (100% Rust + RON + WGSL).\n\n\
-        - **Start the game** — read `world.annotations.json`, run `myce dev` in the current T3 thread and confirm game and agent connection with `myce status`. Busy includes the current turn. Leave it running. Use `myce dev --web` for a browser or `myce dev --host-only` for MCP alone.\n\
-        - **Finish the session** — check `myce status`, resolve outstanding requests and save lasting decisions. Review, test and commit session changes including `world.annotations.json`. Leave unrelated edits alone. Run `myce stop` and confirm with `myce status`. Push only when explicitly requested.\n\
-        - Validate code, RON manifests, WGSL shaders, and dependency boundaries: `myce check`\n\
-        - Run unit/probe/tape tests: `myce test`\n\
-        - Run visual/spatial QA audit: `myce audit [--region <slug>]`\n\
-        - Export release builds: `myce export <native|macos-app|web|server>`\n\
-        - Multiplayer shells (`engine.ron` `roles`): run `shells/server` (`--listen <addr>` / `--port <n>`) and `shells/client` (`--connect <host:port>`, or `?connect=<host:port>` for `web`).\n\
-        - Inspect live schemas, Director pins/zones, and simulations via MCP at `http://127.0.0.1:{}/mcp` (`describe_schemas`, `get_director_focus`, `audit_region`, `fork_world`, `step_sim`).\n\
-        - Read `world.annotations.json` before changing the world. Apply relevant rules and consult notes. Only explicit human instructions request work.\n\
-        - Save lasting decisions with `add_annotation`. Review and commit annotation changes alongside related code at session end.\n\
-        - History is read-only. Use temporary test forks and call `dispose_fork` when finished.\n\
-        - All gameplay logic lives in `crates/game-logic` (`#![forbid(unsafe_code)]`, hot-reloaded via `game-logic-dylib`).\n",
-        opts.port
-    );
-    write_file(&dir.join("AGENTS.md"), &agents_md)?;
-    write_file(&dir.join("CLAUDE.md"), "@AGENTS.md\n")?;
+    files.integration(opts.port)?;
 
     // crates/game-logic
-    write_file(
-        &dir.join("crates/game-logic/Cargo.toml"),
+    files.create(
+        "crates/game-logic/Cargo.toml",
         r#"[package]
 name = "game-logic"
 version.workspace = true
@@ -196,11 +151,11 @@ serde_json.workspace = true
     } else {
         GAME_LOGIC_3D_RS
     };
-    write_file(&dir.join("crates/game-logic/src/lib.rs"), game_logic_lib)?;
+    files.create("crates/game-logic/src/lib.rs", game_logic_lib)?;
 
     // crates/game-logic-dylib
-    write_file(
-        &dir.join("crates/game-logic-dylib/Cargo.toml"),
+    files.create(
+        "crates/game-logic-dylib/Cargo.toml",
         r#"[package]
 name = "game-logic-dylib"
 version.workspace = true
@@ -219,8 +174,7 @@ game-logic = { path = "../game-logic" }
 mycelium-loader = { workspace = true, features = ["dev-hot"] }
 "#,
     )?;
-    write_file(
-        &dir.join("crates/game-logic-dylib/src/lib.rs"),
+    files.create("crates/game-logic-dylib/src/lib.rs",
         "//! Hot-reloadable cdylib wrapper (`HOT-1`).\nmycelium_loader::export_dylib_entry!(game_logic);\n",
     )?;
 
@@ -253,9 +207,9 @@ game-logic = {{ path = "../../crates/game-logic" }}
 mycelium-engine.workspace = true
 "#
     );
-    write_file(&dir.join("shells/client/Cargo.toml"), &client_cargo)?;
-    write_file(
-        &dir.join("shells/client/src/main.rs"),
+    files.create("shells/client/Cargo.toml", &client_cargo)?;
+    files.create(
+        "shells/client/src/main.rs",
         &format!(
             r#"//! {pkg_slug} client shell (`standalone`, `client`, and `web` roles).
 
@@ -267,8 +221,8 @@ fn main() -> std::process::ExitCode {{
     )?;
 
     // shells/server
-    write_file(
-        &dir.join("shells/server/Cargo.toml"),
+    files.create(
+        "shells/server/Cargo.toml",
         r#"[package]
 name = "server"
 version.workspace = true
@@ -290,8 +244,8 @@ game-logic = { path = "../../crates/game-logic" }
 mycelium-engine.workspace = true
 "#,
     )?;
-    write_file(
-        &dir.join("shells/server/src/main.rs"),
+    files.create(
+        "shells/server/src/main.rs",
         &format!(
             r#"//! {pkg_slug} headless authoritative server shell (`server` role).
 
@@ -303,8 +257,8 @@ fn main() -> std::process::ExitCode {{
     )?;
 
     // shells/dev
-    write_file(
-        &dir.join("shells/dev/Cargo.toml"),
+    files.create(
+        "shells/dev/Cargo.toml",
         r#"[package]
 name = "dev"
 version.workspace = true
@@ -319,8 +273,8 @@ workspace = true
 mycelium-dev.workspace = true
 "#,
     )?;
-    write_file(
-        &dir.join("shells/dev/src/main.rs"),
+    files.create(
+        "shells/dev/src/main.rs",
         r#"//! Version-pinned dev host runner (`PROJ-1`).
 
 fn main() -> std::process::ExitCode {
@@ -341,18 +295,17 @@ fn main() -> std::process::ExitCode {
     )?;
 
     // Content directories
-    write_file(
-        &dir.join("world/prefabs/sample.prefab.ron"),
+    files.create("world/prefabs/sample.prefab.ron",
         "(\n    slug: \"sample_actor\",\n    components: {\n        \"sample_actor\": (speed: 5.0, active: true),\n    },\n)\n",
     )?;
-    write_file(
-        &dir.join("world/regions/start.region.ron"),
+    files.create("world/regions/start.region.ron",
         "(\n    slug: \"start\",\n    stamps: [\n        (\n            key: \"spawn_sample\",\n            priority: 0,\n            shape: Box3d(\n                center: (16.0, 0.0, 16.0),\n                half_extents: (4.0, 2.0, 4.0),\n            ),\n            op: SpawnPrefab(\n                prefab: \"sample_actor\",\n            ),\n        ),\n    ],\n)\n",
     )?;
-    write_file(&dir.join("world/tuning/.gitkeep"), "")?;
-    write_file(&dir.join("shaders/.gitkeep"), "")?;
-    write_file(&dir.join("assets/.gitkeep"), "")?;
-    write_file(&dir.join("tapes/.gitkeep"), "")?;
+    files.create("world/tuning/.gitkeep", "")?;
+    files.create("shaders/.gitkeep", "")?;
+    files.create("assets/.gitkeep", "")?;
+    files.create("tapes/.gitkeep", "")?;
+    files.apply()?;
 
     Ok(())
 }
@@ -469,10 +422,6 @@ fn format_engine_workspace_deps(engine_path: Option<&Path>) -> Result<String, St
         }
     }
     Ok(lines.join("\n"))
-}
-
-fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    std::fs::write(path, content).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
 fn sanitize_crate_slug(raw: &str) -> String {

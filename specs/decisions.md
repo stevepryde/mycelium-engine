@@ -20,6 +20,7 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
   *Why:* Editing a prefab's scale, tint, or tuning constant updates live actors immediately without wiping played positions, health, or scores.
 - **D-9** An out-of-process dev host (`mycelium-dev`) is the project's single immortal MCP endpoint; game processes (`standalone`, `server`, `client`, `web` browser tabs) connect *out* to it over loopback WebSocket.
   The game's pinned shell owns a background session per checkout. The CLI discovers it from subdirectories and reuses supervised windows. Session control and launch credentials are local and ephemeral.
+  Keep the reusable agent skill in the engine. Generate a self-contained, refreshable section of each game's agent guide so updates preserve project instructions and work without a global installation.
   *Why:* The agent's MCP connection survives game rebuilds, panics, hangs, multi-process multiplayer restarts, and browser reloads.
 - **D-10** Repository files (`.rs`, `.ron`, `.wgsl`, `world.annotations.json`, source assets) are the sole durable source of truth. Runtime mutations (MCP patches, `#[tune]` slider scrubs, spawned test entities) are ephemeral until explicitly committed back to files.
   *Why:* Keeps the entire game deterministic, reviewable, and diffable in Git with no hidden binary editor state.

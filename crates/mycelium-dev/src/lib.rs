@@ -19,7 +19,7 @@ pub mod mcp;
 pub mod notices;
 pub mod pages;
 mod session;
-pub use session::{run_cli_session, run_dev_session};
+pub use session::{find_project_root, run_cli_session, run_dev_session};
 pub mod watch;
 mod watchdog;
 pub mod wgsl_check;

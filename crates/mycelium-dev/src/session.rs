@@ -87,8 +87,20 @@ fn parse(args: &[String]) -> Result<(Action, Option<u16>, bool), String> {
     Ok((action, port, open))
 }
 
+/// Resolve the invoking checkout even when two games share a Cargo target directory.
+pub fn find_project_root() -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    cwd.ancestors()
+        .find(|dir| dir.join("engine.ron").is_file())
+        .map(std::path::Path::to_owned)
+        .ok_or_else(|| "No engine.ron found. Run myce inside a Mycelium game.".to_owned())
+}
+
 /// Entry point for the project's own dev shell, including bare `cargo run -p dev`.
-pub fn run_dev_session(root: PathBuf, args: &[String]) -> Result<(), String> {
+pub fn run_dev_session(manifest_root: PathBuf, args: &[String]) -> Result<(), String> {
+    // A cached dev binary can embed another checkout's CARGO_MANIFEST_DIR.
+    // myce enters the requested game directory before invoking Cargo.
+    let root = find_project_root().unwrap_or(manifest_root);
     run(&root, args, false)
 }
 
