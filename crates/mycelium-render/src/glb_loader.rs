@@ -17,6 +17,33 @@ use sgl_3d::{
 };
 
 use crate::asset_source::{AssetRevision, AssetSource};
+use crate::shaders::ShaderRegistry;
+
+/// SGL binds a shader to the model's materials, not to an individual instance.
+/// Keep the asset path as the key across shader generations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GlbKey {
+    pub asset: AssetId,
+    pub shader: AssetId,
+}
+
+impl GlbKey {
+    pub fn plain(asset: AssetId) -> Self {
+        Self {
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+}
+
+impl From<&mycelium_api::Mesh3d> for GlbKey {
+    fn from(mesh: &mycelium_api::Mesh3d) -> Self {
+        Self {
+            asset: mesh.asset,
+            shader: mesh.shader,
+        }
+    }
+}
 
 /// Events emitted during `.glb` live hot-reload via `Scene::set_model` (`PROJ-3`).
 ///
@@ -35,6 +62,7 @@ pub enum GlbReloadEvent {
     },
     Reloaded {
         asset: AssetId,
+        shader: AssetId,
         model_id: ModelId,
         deforms: bool,
     },
@@ -93,7 +121,7 @@ impl LoadedGlbModel {
 
 #[cfg(target_arch = "wasm32")]
 struct DecodedBrowserGlb {
-    asset_id: AssetId,
+    key: GlbKey,
     path: String,
     revision: AssetRevision,
     result: Result<Asset, String>,
@@ -101,14 +129,15 @@ struct DecodedBrowserGlb {
 
 /// Manages runtime `.glb` / `.gltf` assets uploaded to `sgl_3d::Scene` (`REN-5`, `REN-6`).
 pub struct GlbModelRegistry {
-    loaded: FxHashMap<AssetId, LoadedGlbModel>,
-    failed_revisions: FxHashMap<AssetId, AssetRevision>,
+    loaded: FxHashMap<GlbKey, LoadedGlbModel>,
+    pending_shaders: Vec<GlbKey>,
+    failed_revisions: FxHashMap<GlbKey, AssetRevision>,
     #[cfg(target_arch = "wasm32")]
-    in_flight_counts: FxHashMap<AssetId, usize>,
+    in_flight_counts: FxHashMap<GlbKey, usize>,
     #[cfg(target_arch = "wasm32")]
     in_flight_total: usize,
     #[cfg(target_arch = "wasm32")]
-    latest_requested_revision: FxHashMap<AssetId, AssetRevision>,
+    latest_requested_revision: FxHashMap<GlbKey, AssetRevision>,
     #[cfg(target_arch = "wasm32")]
     tx: mpsc::Sender<DecodedBrowserGlb>,
     #[cfg(target_arch = "wasm32")]
@@ -128,6 +157,7 @@ impl GlbModelRegistry {
         let (tx, rx) = mpsc::channel();
         Self {
             loaded: FxHashMap::default(),
+            pending_shaders: Vec::new(),
             failed_revisions: FxHashMap::default(),
             #[cfg(target_arch = "wasm32")]
             in_flight_counts: FxHashMap::default(),
@@ -146,7 +176,26 @@ impl GlbModelRegistry {
     #[inline]
     #[must_use]
     pub fn get(&self, id: AssetId) -> Option<&LoadedGlbModel> {
-        self.loaded.get(&id)
+        self.get_variant(GlbKey::plain(id))
+    }
+
+    pub(crate) fn get_variant(&self, key: GlbKey) -> Option<&LoadedGlbModel> {
+        self.loaded.get(&key)
+    }
+
+    // Both synchronous and browser uploads, including GLB replacements, converge here
+    // before the bridge plans pipelines or renders a camera.
+    pub(crate) fn bind_pending_shaders(
+        &mut self,
+        shaders: &mut ShaderRegistry,
+        scene: &mut Scene,
+        queue: &wgpu::Queue,
+    ) -> Result<(), String> {
+        while let Some(&key) = self.pending_shaders.last() {
+            shaders.bind_glb_materials(scene, queue, key.shader, &self.loaded[&key].materials)?;
+            self.pending_shaders.pop();
+        }
+        Ok(())
     }
 
     /// Number of currently loaded `.glb` models.
@@ -168,7 +217,7 @@ impl GlbModelRegistry {
     pub fn is_in_flight(&self, id: AssetId) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
-            self.in_flight_counts.get(&id).copied().unwrap_or(0) > 0
+            self.in_flight_counts.keys().any(|key| key.asset == id)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -204,16 +253,28 @@ impl GlbModelRegistry {
         assets: &mut AssetSource,
         asset: AssetId,
     ) -> Option<&LoadedGlbModel> {
+        self.get_or_load_variant(scene, device, queue, assets, GlbKey::plain(asset))
+    }
+
+    pub(crate) fn get_or_load_variant(
+        &mut self,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &mut AssetSource,
+        key: GlbKey,
+    ) -> Option<&LoadedGlbModel> {
+        let asset = key.asset;
         if asset.is_none() {
             return None;
         }
-        if self.loaded.contains_key(&asset) {
-            return self.loaded.get(&asset);
+        if self.loaded.contains_key(&key) {
+            return self.loaded.get(&key);
         }
         // Fast zero-alloc early exit when the asset path has not been registered in `AssetSource`.
         assets.resolve_path(asset)?;
         let rev = assets.revision(asset);
-        if self.failed_revisions.get(&asset).copied() == Some(rev) {
+        if self.failed_revisions.get(&key).copied() == Some(rev) {
             return None;
         }
 
@@ -232,20 +293,23 @@ impl GlbModelRegistry {
                     match admit_new_asset(scene, device, queue, asset, path, rev_after, asset_data)
                     {
                         Ok(loaded) => {
-                            self.failed_revisions.remove(&asset);
-                            self.loaded.insert(asset, loaded);
-                            self.loaded.get(&asset)
+                            self.failed_revisions.remove(&key);
+                            self.loaded.insert(key, loaded);
+                            if !key.shader.is_none() {
+                                self.pending_shaders.push(key);
+                            }
+                            self.loaded.get(&key)
                         }
                         Err(err) => {
                             log::warn!("GlbModelRegistry: failed admitting {asset:?}: {err}");
-                            self.failed_revisions.insert(asset, rev_after);
+                            self.failed_revisions.insert(key, rev_after);
                             None
                         }
                     }
                 }
                 Err(err) => {
                     log::warn!("GlbModelRegistry: failed loading {asset:?}: {err}");
-                    self.failed_revisions.insert(asset, rev_after);
+                    self.failed_revisions.insert(key, rev_after);
                     None
                 }
             }
@@ -254,7 +318,7 @@ impl GlbModelRegistry {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = queue;
-            if self.is_in_flight(asset) {
+            if self.in_flight_counts.contains_key(&key) {
                 return None;
             }
             let path = assets.resolve_path(asset).unwrap_or_default().to_owned();
@@ -263,13 +327,13 @@ impl GlbModelRegistry {
                 Err(err) => {
                     let rev_after = assets.revision(asset);
                     log::warn!("GlbModelRegistry: failed reading {asset:?}: {err}");
-                    self.failed_revisions.insert(asset, rev_after);
+                    self.failed_revisions.insert(key, rev_after);
                     return None;
                 }
             };
             let rev_after = assets.revision(asset);
             self.spawn_browser_decode(
-                asset,
+                key,
                 path,
                 rev_after,
                 owned,
@@ -292,7 +356,8 @@ impl GlbModelRegistry {
         if asset.is_none() {
             return Err("cannot load AssetId::NONE".to_string());
         }
-        if let Some(existing) = self.loaded.get(&asset) {
+        let key = GlbKey::plain(asset);
+        if let Some(existing) = self.loaded.get(&key) {
             return Ok(existing.model_id);
         }
         let path = assets
@@ -316,8 +381,8 @@ impl GlbModelRegistry {
 
         let loaded = admit_new_asset(scene, device, queue, asset, path, rev_after, asset_data)?;
         let model_id = loaded.model_id;
-        self.failed_revisions.remove(&asset);
-        self.loaded.insert(asset, loaded);
+        self.failed_revisions.remove(&key);
+        self.loaded.insert(key, loaded);
         Ok(model_id)
     }
 
@@ -337,15 +402,28 @@ impl GlbModelRegistry {
     ) where
         F: FnMut(&mut Scene, &wgpu::Device, &wgpu::Queue, GlbReloadEvent),
     {
-        for &asset in dirty {
-            self.failed_revisions.remove(&asset);
-            if !self.loaded.contains_key(&asset) {
-                continue;
-            }
+        self.failed_revisions
+            .retain(|key, _| !dirty.contains(&key.asset));
+        let keys = self.loaded.keys();
+        // An edit can arrive before a browser's initial decode finishes. Supersede that
+        // request too, while scheduling each resident variant only once.
+        #[cfg(target_arch = "wasm32")]
+        let keys = keys.chain(
+            self.in_flight_counts
+                .keys()
+                .filter(|key| !self.loaded.contains_key(key)),
+        );
+        let variants: Vec<_> = keys
+            .copied()
+            .filter(|key| dirty.contains(&key.asset))
+            .collect();
+        for key in variants {
+            let asset = key.asset;
             let path = assets
                 .resolve_path(asset)
                 .map(str::to_owned)
-                .unwrap_or_else(|| self.loaded[&asset].path.clone());
+                .or_else(|| self.loaded.get(&key).map(|model| model.path.clone()))
+                .unwrap_or_default();
 
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -358,7 +436,7 @@ impl GlbModelRegistry {
                 let rev_after = assets.revision(asset);
                 match decoded {
                     Ok(new_asset) => {
-                        let existing = self.loaded.get_mut(&asset).expect("checked above");
+                        let existing = self.loaded.get_mut(&key).expect("checked above");
                         match replace_loaded_asset(
                             scene,
                             device,
@@ -370,13 +448,16 @@ impl GlbModelRegistry {
                             &mut on_event,
                         ) {
                             Ok((model_id, deforms)) => {
-                                self.failed_revisions.remove(&asset);
+                                if !key.shader.is_none() {
+                                    self.pending_shaders.push(key);
+                                }
                                 on_event(
                                     scene,
                                     device,
                                     queue,
                                     GlbReloadEvent::Reloaded {
                                         asset,
+                                        shader: key.shader,
                                         model_id,
                                         deforms,
                                     },
@@ -386,7 +467,7 @@ impl GlbModelRegistry {
                                 log::warn!(
                                     "GlbModelRegistry: set_model hot-reload failed for {asset:?} (keeping previous model): {err}"
                                 );
-                                self.failed_revisions.insert(asset, rev_after);
+                                self.failed_revisions.insert(key, rev_after);
                             }
                         }
                     }
@@ -394,7 +475,7 @@ impl GlbModelRegistry {
                         log::warn!(
                             "GlbModelRegistry: failed decoding hot-reloaded {asset:?} (keeping previous model): {err}"
                         );
-                        self.failed_revisions.insert(asset, rev_after);
+                        self.failed_revisions.insert(key, rev_after);
                     }
                 }
             }
@@ -409,13 +490,14 @@ impl GlbModelRegistry {
                         log::warn!(
                             "GlbModelRegistry: failed reading hot-reloaded {asset:?} (keeping previous model): {err}"
                         );
-                        self.failed_revisions.insert(asset, rev_after);
+                        self.failed_revisions.insert(key, rev_after);
+                        self.latest_requested_revision.insert(key, rev_after);
                         continue;
                     }
                 };
                 let rev_after = assets.revision(asset);
                 self.spawn_browser_decode(
-                    asset,
+                    key,
                     path,
                     rev_after,
                     owned,
@@ -442,22 +524,22 @@ impl GlbModelRegistry {
         }
         while let Ok(decoded) = self.rx.try_recv() {
             self.in_flight_total = self.in_flight_total.saturating_sub(1);
-            if let Some(count) = self.in_flight_counts.get_mut(&decoded.asset_id) {
+            if let Some(count) = self.in_flight_counts.get_mut(&decoded.key) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.in_flight_counts.remove(&decoded.asset_id);
+                    self.in_flight_counts.remove(&decoded.key);
                 }
             }
             if self
                 .latest_requested_revision
-                .get(&decoded.asset_id)
+                .get(&decoded.key)
                 .is_some_and(|&latest| decoded.revision < latest)
             {
                 continue;
             }
             match decoded.result {
                 Ok(asset_data) => {
-                    if let Some(existing) = self.loaded.get_mut(&decoded.asset_id) {
+                    if let Some(existing) = self.loaded.get_mut(&decoded.key) {
                         match replace_loaded_asset(
                             scene,
                             device,
@@ -469,13 +551,17 @@ impl GlbModelRegistry {
                             &mut on_event,
                         ) {
                             Ok((model_id, deforms)) => {
-                                self.failed_revisions.remove(&decoded.asset_id);
+                                self.failed_revisions.remove(&decoded.key);
+                                if !decoded.key.shader.is_none() {
+                                    self.pending_shaders.push(decoded.key);
+                                }
                                 on_event(
                                     scene,
                                     device,
                                     queue,
                                     GlbReloadEvent::Reloaded {
-                                        asset: decoded.asset_id,
+                                        asset: decoded.key.asset,
+                                        shader: decoded.key.shader,
                                         model_id,
                                         deforms,
                                     },
@@ -484,10 +570,9 @@ impl GlbModelRegistry {
                             Err(err) => {
                                 log::warn!(
                                     "GlbModelRegistry: async set_model hot-reload failed for {:?}: {err}",
-                                    decoded.asset_id
+                                    decoded.key
                                 );
-                                self.failed_revisions
-                                    .insert(decoded.asset_id, decoded.revision);
+                                self.failed_revisions.insert(decoded.key, decoded.revision);
                             }
                         }
                     } else {
@@ -495,7 +580,7 @@ impl GlbModelRegistry {
                             scene,
                             device,
                             queue,
-                            decoded.asset_id,
+                            decoded.key.asset,
                             decoded.path,
                             decoded.revision,
                             asset_data,
@@ -503,14 +588,18 @@ impl GlbModelRegistry {
                             Ok(loaded) => {
                                 let model_id = loaded.model_id;
                                 let deforms = loaded.deforms;
-                                self.failed_revisions.remove(&decoded.asset_id);
-                                self.loaded.insert(decoded.asset_id, loaded);
+                                self.failed_revisions.remove(&decoded.key);
+                                if !decoded.key.shader.is_none() {
+                                    self.pending_shaders.push(decoded.key);
+                                }
+                                self.loaded.insert(decoded.key, loaded);
                                 on_event(
                                     scene,
                                     device,
                                     queue,
                                     GlbReloadEvent::Reloaded {
-                                        asset: decoded.asset_id,
+                                        asset: decoded.key.asset,
+                                        shader: decoded.key.shader,
                                         model_id,
                                         deforms,
                                     },
@@ -519,10 +608,9 @@ impl GlbModelRegistry {
                             Err(err) => {
                                 log::warn!(
                                     "GlbModelRegistry: async admit failed for {:?}: {err}",
-                                    decoded.asset_id
+                                    decoded.key
                                 );
-                                self.failed_revisions
-                                    .insert(decoded.asset_id, decoded.revision);
+                                self.failed_revisions.insert(decoded.key, decoded.revision);
                             }
                         }
                     }
@@ -530,10 +618,9 @@ impl GlbModelRegistry {
                 Err(err) => {
                     log::warn!(
                         "GlbModelRegistry: async browser glTF decode failed for {:?}: {err}",
-                        decoded.asset_id
+                        decoded.key
                     );
-                    self.failed_revisions
-                        .insert(decoded.asset_id, decoded.revision);
+                    self.failed_revisions.insert(decoded.key, decoded.revision);
                 }
             }
         }
@@ -542,16 +629,16 @@ impl GlbModelRegistry {
     #[cfg(target_arch = "wasm32")]
     fn spawn_browser_decode(
         &mut self,
-        asset_id: AssetId,
+        key: GlbKey,
         path: String,
         revision: AssetRevision,
         bytes: Vec<u8>,
         baseline: bool,
     ) {
         self.in_flight_total = self.in_flight_total.saturating_add(1);
-        *self.in_flight_counts.entry(asset_id).or_insert(0) += 1;
+        *self.in_flight_counts.entry(key).or_insert(0) += 1;
         self.latest_requested_revision
-            .entry(asset_id)
+            .entry(key)
             .and_modify(|latest| {
                 if revision > *latest {
                     *latest = revision;
@@ -562,7 +649,7 @@ impl GlbModelRegistry {
         wasm_bindgen_futures::spawn_local(async move {
             let result = decode_browser_model(&bytes, baseline).await;
             let _ = tx.send(DecodedBrowserGlb {
-                asset_id,
+                key,
                 path,
                 revision,
                 result,

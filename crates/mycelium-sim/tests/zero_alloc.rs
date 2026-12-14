@@ -302,4 +302,21 @@ fn sim_runner_performs_zero_heap_allocations_across_100_ticks_with_200_nav_mover
     );
     assert_eq!(world.page_pool().stats(), pool_before);
     assert_eq!(world.arena().blob_page_count(), arena_before);
+
+    // Keeping the menu alive should neither run a single mover nor allocate.
+    let menu = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, None, LineageId::DYNAMIC)
+        .unwrap();
+    world
+        .insert_component(menu, GameplayPause { active: true })
+        .unwrap();
+    runner.step_tick(&mut world, &backend, &backend, false);
+    let before = COLLISION_READ_COUNT.load(Ordering::Relaxed);
+    let paused_allocs = count_allocations(|| {
+        for _ in 0..10 {
+            runner.step_tick(&mut world, &backend, &backend, false);
+        }
+    });
+    assert_eq!(paused_allocs, 0);
+    assert_eq!(COLLISION_READ_COUNT.load(Ordering::Relaxed), before);
 }

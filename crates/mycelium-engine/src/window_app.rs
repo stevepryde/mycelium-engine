@@ -842,7 +842,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                 return;
             }
 
-            if pointer_locked && !self.runtime.paused {
+            if pointer_locked && !self.runtime.paused && !self.runtime.world.gameplay_paused() {
                 self.input_mapper
                     .accumulate_mouse_motion(*dx as f32, *dy as f32);
             }
@@ -977,7 +977,12 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
         while self.runtime.sim.clock.step() {
             if !self.runtime.paused {
                 let pid = self.runtime.local_player_id();
-                let fixed_dt = mycelium_api::WorldHost::fixed_dt(&self.runtime.world);
+                // Sample menu actions, but don't integrate right-stick look behind the menu.
+                let fixed_dt = if self.runtime.world.gameplay_paused() {
+                    0.
+                } else {
+                    mycelium_api::WorldHost::fixed_dt(&self.runtime.world)
+                };
                 let mut next_aim: Option<(f32, f32)> = None;
                 self.input_mapper.sample_tick(
                     fixed_dt,
@@ -1138,10 +1143,6 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
                     self.annotations.bind(dir, &self.runtime, reconstructed);
                 }
                 self.runtime.paused = dir.paused || self.runtime.history_tick().is_some();
-                bridge.set_presentation_state(
-                    self.runtime.paused,
-                    !dir.active || (!dir.hide_ui && dir.show_game_hud),
-                );
                 if was_paused && !self.runtime.paused {
                     self.input_mapper.force_resync();
                 }
@@ -1204,7 +1205,16 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             self.execute_editor_command(bridge);
             self.sync_and_broadcast_director_focus();
         }
-        let alpha = if self.runtime.paused {
+        #[cfg(feature = "dev")]
+        let show_hud = self
+            .director
+            .as_ref()
+            .is_none_or(|dir| !dir.active || (!dir.hide_ui && dir.show_game_hud));
+        #[cfg(not(feature = "dev"))]
+        let show_hud = true;
+        let paused = self.runtime.paused || self.runtime.world.gameplay_paused();
+        bridge.set_presentation_state(paused, show_hud);
+        let alpha = if paused {
             1.0
         } else {
             self.runtime.sim.clock.alpha

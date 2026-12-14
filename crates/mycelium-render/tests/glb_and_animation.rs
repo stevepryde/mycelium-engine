@@ -238,6 +238,7 @@ fn build_rigid_quad_glb(color: [f32; 4], half: f32) -> Vec<u8> {
         "nodes": [{ "name": "RigidQuad", "mesh": 0 }],
         "materials": [{
             "name": "RigidMat",
+            "alphaMode": if color[3] < 1.0 { "BLEND" } else { "OPAQUE" },
             "doubleSided": true,
             "emissiveFactor": [color[0] * 0.6, color[1] * 0.6, color[2] * 0.6],
             "pbrMetallicRoughness": {
@@ -1373,4 +1374,123 @@ fn animation_state3d_and_bone_attachment_deterministic_blake3_digest() {
     }
 
     assert_eq!(build_and_step_world(), build_and_step_world());
+}
+
+#[test]
+fn mesh_shader_isolated_from_plain_glb_survives_material_replacement() {
+    let Ok(mut bridge) = RenderBridge::new_headless(96, 96, 32.0) else {
+        eprintln!("skipping mesh shader test: no wgpu adapter available");
+        return;
+    };
+    let path = "assets/quad.glb";
+    let asset = bridge
+        .assets
+        .insert_virtual(path, build_rigid_quad_glb([1., 0., 0., 0.9], 0.7));
+    let shader = AssetId::from_path("shaders/quad.wgsl");
+    let wgsl = r#"// mycelium: (displacement_bound: 0.35, reflective_blend: true)
+struct ShaderParams { reserved: vec4<f32>, }
+fn material_vertex(v: MaterialVertex, ctx: VertexContext, params: ShaderParams) -> MaterialVertex {
+    var out = v;
+    out.custom = ctx.instance;
+    return out;
+}
+fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParams) -> MaterialSurface {
+    var out = s;
+    out.base_color = vec4<f32>(ctx.custom.rgb, s.base_color.a);
+    out.emission = ctx.custom.rgb;
+    return out;
+}
+"#;
+    bridge
+        .shaders
+        .register_or_reload_surface_shader(
+            &mut bridge.scene,
+            &bridge.device.queue,
+            shader,
+            "quad",
+            wgsl,
+        )
+        .unwrap();
+    let mut world = World::new(10, 60, SimRole::Standalone);
+    spawn_lit_scene_with_camera(&mut world, ChunkCoord::ZERO, Vec3::new(0., 0.7, 4.));
+    world.set_tuner(Environment3d {
+        exposure_stops: -10.,
+        bloom_intensity: 0.,
+        procedural_sky: false,
+        dynamic_gi: false,
+        ..Default::default()
+    });
+    let plain = Mesh3d {
+        primitive_kind: 3,
+        asset,
+        shader_data: glam::Vec4::Y,
+        ..Default::default()
+    };
+    let mut spawn = |x: f32, mesh: Mesh3d| {
+        let entity = world.reserve_entity();
+        world.queue_spawn(entity, None, EntityFlags::DEFAULT_STATIC, SymbolId::EMPTY);
+        world.flush_commands();
+        world
+            .insert_component(
+                entity,
+                WorldTransform3d {
+                    local_position: Vec3::new(x, 0., 0.),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world.insert_component(entity, mesh).unwrap();
+        entity
+    };
+    spawn(-0.9, plain);
+    let shaded = spawn(0.9, Mesh3d { shader, ..plain });
+    let render_pair = |bridge: &mut RenderBridge, world: &World| {
+        let pixels = bridge.render_offscreen_rgba8(world, 96, 96, 1.).unwrap();
+        let sample = |x: usize| {
+            let i = (48 * 96 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        (sample(32), sample(64))
+    };
+    let (left, right) = render_pair(&mut bridge, &world);
+    assert!(
+        left[0] > left[1].saturating_add(40) && right[1] > right[0].saturating_add(40),
+        "expected plain red and shader green, got {left:?} and {right:?}"
+    );
+    bridge
+        .assets
+        .insert_virtual(path, build_rigid_quad_glb([0., 0., 1., 0.9], 0.75));
+    world
+        .insert_component(
+            shaded,
+            Mesh3d {
+                shader,
+                shader_data: glam::Vec4::X,
+                ..plain
+            },
+        )
+        .unwrap();
+    let (left, right) = render_pair(&mut bridge, &world);
+    assert!(
+        left[2] > left[0].saturating_add(40) && right[0] > right[2].saturating_add(40),
+        "expected replaced blue and updated shader red, got {left:?} and {right:?}"
+    );
+
+    // A subsequent shader edit must find the replacement materials, not the retired ones.
+    let updated = wgsl.replace("ctx.custom.rgb", "ctx.custom.brg");
+    bridge
+        .shaders
+        .register_or_reload_surface_shader(
+            &mut bridge.scene,
+            &bridge.device.queue,
+            shader,
+            "quad",
+            &updated,
+        )
+        .unwrap();
+    let (left, right) = render_pair(&mut bridge, &world);
+    assert!(
+        left[2] > left[1].saturating_add(40) && right[1] > right[0].saturating_add(40),
+        "expected blue and reloaded shader green, got {left:?} and {right:?}"
+    );
 }

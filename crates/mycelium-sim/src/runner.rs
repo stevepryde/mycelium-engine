@@ -84,9 +84,11 @@ impl SimRunner {
         let pre_tick = transactional.then(|| world.snapshot());
 
         self.prev_transforms.capture_pre_tick(world);
-        step_nav_agents_3d(world, nav, spatial.chunk_size(), &mut self.nav_cache);
-        step_movers_3d(world, spatial, &mut self.mover_scratch);
-        step_movers_2d(world, spatial, &mut self.mover_scratch);
+        if !world.gameplay_paused() {
+            step_nav_agents_3d(world, nav, spatial.chunk_size(), &mut self.nav_cache);
+            step_movers_3d(world, spatial, &mut self.mover_scratch);
+            step_movers_2d(world, spatial, &mut self.mover_scratch);
+        }
 
         if transactional {
             let outcome = world.step_transactional_with_backends(spatial, nav);

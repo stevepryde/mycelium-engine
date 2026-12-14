@@ -46,6 +46,7 @@
   5. **`Physics`** systems (built-in 3D/2D `sgl-physics` movers, sweep contacts, trigger overlaps, and optional `rapier3d` step).
   6. **`PostSim`** systems (`game-logic` reaction handlers to `CollisionEvent` / `TriggerEvent`, hierarchy world-matrix & spatial broadphase cache refresh).
   7. Flush deferred `Commands` (`spawn`, `despawn`, `insert`, `remove`, typed `Event` buffers) deterministically at each phase barrier in ascending issuing `(system_index, thread_lane, sequence)` order.
+  - In standalone play, sample the built-in `GameplayPause` at the tick boundary. While active only presentation systems run. Tick numbers and input history still advance for replay. Use gameplay elapsed time for game timers. Server and network client schedules ignore local pause requests (D-35).
 - **ECS-11 — Typed Event Ring.** Gameplay events (`#[derive(Event)]`, `#[repr(C)]` Pod/Arena payloads) live in double-buffered typed ring queues (readable during the current and next phase, cleared after `PostSim`), capped by `max_events_per_step` (`65,536` default) so runaway event emitters drop and report a diagnostic rather than exhausting RAM.
 - **ECS-12 — Causal Trace Ring (`dev` builds).** Records up to `8,192` recent structural commands, emitted gameplay events, panic reports, and sampled component-field mutations (`(tick, phase, system_slug, entity, component_slug, old_bytes, new_bytes)`), filterable by entity, component, event, or system via MCP (`AGT-5`). Zero overhead when disabled or in release builds.
 

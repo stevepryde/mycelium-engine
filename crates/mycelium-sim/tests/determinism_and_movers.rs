@@ -458,3 +458,66 @@ fn soft_push_separation_is_deterministic_regardless_of_spawn_order_and_chunk() {
     assert_eq!(l1.x.to_bits(), lf.x.to_bits());
     assert_eq!(r1.x.to_bits(), rf.x.to_bits());
 }
+
+#[test]
+fn menu_pause_is_local_to_standalone_and_replays_across_both_schedulers() {
+    let backend = build_arena_backend(ChunkCoord::ZERO);
+    let nav = EmptySpatialNavBackend::default();
+    let run = |role, transactional| {
+        let mut world = World::new(42, 60, role);
+        let mut runner = SimRunner::new(60.);
+        let id = world
+            .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, None, LineageId::DYNAMIC)
+            .unwrap();
+        let start = Vec3::new(24., 1., 16.);
+        world
+            .insert_component(
+                id,
+                WorldTransform3d {
+                    local_position: start,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(
+                id,
+                Mover3d {
+                    velocity: Vec3::X * 6.,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(id, GameplayPause { active: true })
+            .unwrap();
+        for _ in 0..5 {
+            runner.step_tick(&mut world, &backend, &nav, transactional);
+        }
+        let during = world
+            .get_component::<WorldTransform3d>(id)
+            .unwrap()
+            .local_position;
+        if role == SimRole::Standalone {
+            assert_eq!(during, start);
+        } else {
+            assert!(during.x > start.x);
+        }
+        world
+            .insert_component(id, GameplayPause { active: false })
+            .unwrap();
+        runner.step_tick(&mut world, &backend, &nav, transactional);
+        assert!(
+            world
+                .get_component::<WorldTransform3d>(id)
+                .unwrap()
+                .local_position
+                .x
+                > during.x
+        );
+        world.state_digest()
+    };
+    for role in [SimRole::Standalone, SimRole::Server, SimRole::Client] {
+        assert_eq!(run(role, false), run(role, true));
+    }
+}

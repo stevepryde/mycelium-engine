@@ -834,6 +834,14 @@ impl Default for Environment3d {
     }
 }
 
+/// Standalone menu pause. Only presentation systems continue to receive ticks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
+#[component(slug = "gameplay_pause")]
+#[repr(C)]
+pub struct GameplayPause {
+    pub active: bool,
+}
+
 /// Local master sound preference. A world without this component plays normally.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
 #[component(slug = "audio_settings")]

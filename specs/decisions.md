@@ -71,3 +71,7 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
 - **D-32** Keep full-screen scene effects local to presentation. The game selects a WGSL asset and a four-float parameter block. The renderer resolves it against the current shader registry each frame so hot reload, the startup loading gate and game-view captures share the same SGL effect. Rebuild the game and host together for the new built-in component.
 
 - **D-33** Let games request the existing window loading gate for scene changes. The game draws its loading HUD and schedules entry actions on the following tick. The host waits between ticks, keeping render timing out of snapshots, replays and headless simulation. Rebuild host and game together for the new WorldHost method.
+
+- **D-34** Keep GLB surface shader selection on `Mesh3d`. SGL assigns shaders to materials shared by a model, so each model and shader pair gets its own upload. Instances sharing that pair vary their four shader values independently. WGSL reload replaces the shader on the existing materials.
+
+- **D-35** A standalone game can pause gameplay from its own menu. Keep stepping input and presentation so the menu can resume, restart or change scenes. Freeze navigation, movers, game systems, live audio and the render clock. The Director's separate pause still stops the entire scheduler. Rebuild host and game together for the new built-in component.

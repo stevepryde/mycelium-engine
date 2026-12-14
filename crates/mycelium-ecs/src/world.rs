@@ -213,6 +213,27 @@ impl World {
         self.role
     }
 
+    /// Menus can stop the standalone simulation while still accepting input.
+    #[must_use]
+    pub fn gameplay_paused(&self) -> bool {
+        if self.role != SimRole::Standalone {
+            return false;
+        }
+        use mycelium_api::GameplayPause;
+        let Some(id) = self.component_id_by_slug(GameplayPause::SCHEMA.slug) else {
+            return false;
+        };
+        let mut paused = false;
+        self.for_each_read_pages(&[id], &[], &mut |_, cols| {
+            paused |= cols[0]
+                .as_chunks::<{ GameplayPause::SCHEMA.size }>()
+                .0
+                .iter()
+                .any(|bytes| GameplayPause::read_component_bytes(bytes).active);
+        });
+        paused
+    }
+
     #[inline]
     #[must_use]
     pub fn is_prediction_step(&self) -> bool {
@@ -372,6 +393,7 @@ impl World {
         spatial: &dyn SpatialQueryBackend,
         nav: &dyn NavQueryBackend,
     ) {
+        let paused = self.gameplay_paused();
         self.tick += 1;
         self.scene_load_requested = false;
         self.events.begin_step();
@@ -382,7 +404,9 @@ impl World {
             let len = self.schedule.phases[phase_idx].len();
             for sys_idx in 0..len {
                 let sys = self.schedule.phases[phase_idx][sys_idx];
-                if !sys.domain.runs_in_role(self.role, self.is_prediction_step) {
+                if (paused && sys.domain != SystemDomain::Presentation)
+                    || !sys.domain.runs_in_role(self.role, self.is_prediction_step)
+                {
                     continue;
                 }
                 if self.faulted_systems.contains(sys.slug) {
@@ -421,6 +445,7 @@ impl World {
         nav: &dyn NavQueryBackend,
     ) -> StepOutcome {
         let pre_tick = self.snapshot();
+        let paused = self.gameplay_paused();
         self.tick += 1;
         self.scene_load_requested = false;
         self.events.begin_step();
@@ -431,7 +456,9 @@ impl World {
             let len = self.schedule.phases[phase_idx].len();
             for sys_idx in 0..len {
                 let sys = self.schedule.phases[phase_idx][sys_idx];
-                if !sys.domain.runs_in_role(self.role, self.is_prediction_step) {
+                if (paused && sys.domain != SystemDomain::Presentation)
+                    || !sys.domain.runs_in_role(self.role, self.is_prediction_step)
+                {
                     continue;
                 }
                 if self.faulted_systems.contains(sys.slug) {
@@ -574,7 +601,10 @@ impl World {
         let mut live: Vec<(EntityId, EntitySlot)> = Vec::with_capacity(self.entities.live_count());
         self.entities.collect_live_sorted(&mut live);
         live.retain(|(id, slot)| {
-            !id.is_local() && !slot.flags.contains(mycelium_schema::EntityFlags::LOCAL_ONLY)
+            !id.is_local()
+                && !slot
+                    .flags
+                    .contains(mycelium_schema::EntityFlags::LOCAL_ONLY)
         });
         hasher.length(live.len());
 

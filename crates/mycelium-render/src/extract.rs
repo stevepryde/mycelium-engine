@@ -24,7 +24,7 @@ use crate::deform::{DeformationDirtyTracker, PoseAnimator};
 use crate::extract_effects::{
     EffectsExtractorState, step_live_probe_refreshes, sync_decals, sync_glows, sync_live_probes,
 };
-use crate::glb_loader::{GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
+use crate::glb_loader::{GlbKey, GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
 use crate::lighting::{
     CachedDdgiConfig, TrackedLight, build_frame_input, extract_environment,
     extract_graphics_settings, extract_primary_camera, material_override_for, primary_camera,
@@ -121,7 +121,7 @@ impl HistoryPoses {
 pub struct SceneExtractor {
     primitives: BuiltinPrimitiveModels,
     asset_models: FxHashMap<AssetId, ModelId>,
-    known_glb_models: FxHashMap<AssetId, (ModelId, bool)>,
+    known_glb_models: FxHashMap<GlbKey, (ModelId, bool)>,
     asset_shaders: FxHashMap<AssetId, ShaderId>,
     tracked_instances: FxHashMap<EntityId, TrackedInstance>,
     instance_to_entity: FxHashMap<InstanceId, (EntityId, LineageId)>,
@@ -202,8 +202,9 @@ impl SceneExtractor {
     /// Record a loaded `.glb` model's `(ModelId, deforms)` pair so secondary camera passes that
     /// run without `&mut GlbModelRegistry` keep those instances live (`REN-11`).
     pub fn sync_known_glb_model(&mut self, asset: AssetId, model_id: ModelId, deforms: bool) {
-        if self.known_glb_models.get(&asset).copied() != Some((model_id, deforms)) {
-            self.known_glb_models.insert(asset, (model_id, deforms));
+        let key = GlbKey::plain(asset);
+        if self.known_glb_models.get(&key).copied() != Some((model_id, deforms)) {
+            self.known_glb_models.insert(key, (model_id, deforms));
         }
     }
 
@@ -359,10 +360,12 @@ impl SceneExtractor {
             }
             GlbReloadEvent::Reloaded {
                 asset,
+                shader,
                 model_id,
                 deforms,
             } => {
-                self.known_glb_models.insert(asset, (model_id, deforms));
+                self.known_glb_models
+                    .insert(GlbKey { asset, shader }, (model_id, deforms));
                 for (&entity, entry) in &mut self.tracked_instances {
                     if entry.last_model == model_id {
                         entry.is_deforming = deforms;
@@ -386,17 +389,11 @@ impl SceneExtractor {
     ) -> Option<(WorldPos3d, Mat4)> {
         let parent_eid = att.parent_entity.get()?;
         let parent_tracked = self.tracked_instances.get(&parent_eid)?;
-        let bone_model_mat =
-            glb_registry
-                .get(parent_tracked.last_mesh.asset)
-                .map_or(Mat4::IDENTITY, |loaded| {
-                    resolve_bone_model_matrix(
-                        world,
-                        loaded,
-                        self.pose_animators.get(&parent_eid),
-                        att,
-                    )
-                });
+        let bone_model_mat = glb_registry
+            .get_variant(GlbKey::from(&parent_tracked.last_mesh))
+            .map_or(Mat4::IDENTITY, |loaded| {
+                resolve_bone_model_matrix(world, loaded, self.pose_animators.get(&parent_eid), att)
+            });
         let local_mat = Mat4::from_scale_rotation_translation(
             att.local_scale,
             normalize_quat_or_identity(att.local_rotation),
@@ -1220,7 +1217,7 @@ impl SceneExtractor {
 
                 if model_deforms
                     && let Some(reg) = glb_models.as_deref()
-                    && let Some(loaded) = reg.get(mesh.asset)
+                    && let Some(loaded) = reg.get_variant(GlbKey::from(&mesh))
                     && let Err(err) = sync_entity_deformation(
                         world,
                         entity,
@@ -1291,7 +1288,7 @@ impl SceneExtractor {
 
                     let bone_model_mat = glb_models
                         .as_deref()
-                        .and_then(|reg| reg.get(parent_tracked.last_mesh.asset))
+                        .and_then(|reg| reg.get_variant(GlbKey::from(&parent_tracked.last_mesh)))
                         .map_or(Mat4::IDENTITY, |loaded| {
                             resolve_bone_model_matrix(
                                 world,
@@ -1494,7 +1491,7 @@ impl SceneExtractor {
 
                     if model_deforms
                         && let Some(reg) = glb_models.as_deref()
-                        && let Some(loaded) = reg.get(mesh.asset)
+                        && let Some(loaded) = reg.get_variant(GlbKey::from(&mesh))
                         && let Err(err) = sync_entity_deformation(
                             world,
                             entity,
@@ -1584,7 +1581,7 @@ fn resolve_mesh_model(
     mesh: &Mesh3d,
     primitives: BuiltinPrimitiveModels,
     asset_models: &FxHashMap<AssetId, ModelId>,
-    known_glb_models: &mut FxHashMap<AssetId, (ModelId, bool)>,
+    known_glb_models: &mut FxHashMap<GlbKey, (ModelId, bool)>,
     glb_models: Option<&mut GlbModelRegistry>,
     scene: &mut Scene,
     device: &wgpu::Device,
@@ -1595,17 +1592,18 @@ fn resolve_mesh_model(
         if let Some(&m) = asset_models.get(&mesh.asset) {
             return Some((m, false));
         }
+        let key = GlbKey::from(mesh);
         if let Some(reg) = glb_models {
-            if let Some(loaded) = reg.get_or_load(scene, device, queue, assets, mesh.asset) {
+            if let Some(loaded) = reg.get_or_load_variant(scene, device, queue, assets, key) {
                 let pair = (loaded.model_id, loaded.deforms);
-                if known_glb_models.get(&mesh.asset).copied() != Some(pair) {
-                    known_glb_models.insert(mesh.asset, pair);
+                if known_glb_models.get(&key).copied() != Some(pair) {
+                    known_glb_models.insert(key, pair);
                 }
                 return Some(pair);
             }
             return None;
         }
-        known_glb_models.get(&mesh.asset).copied()
+        known_glb_models.get(&key).copied()
     } else {
         primitives
             .model_for_primitive(mesh.primitive_kind)

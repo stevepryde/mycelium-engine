@@ -105,11 +105,52 @@ impl ShaderCompileDiagnostic {
     }
 }
 
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SurfaceOptions {
+    displacement_bound: f32,
+    reflective_blend: bool,
+}
+
+impl SurfaceOptions {
+    fn parse(wgsl: &str, label: &str) -> Result<Option<Self>, ShaderCompileDiagnostic> {
+        const PREFIX: &str = "// mycelium:";
+        let Some(header) = wgsl
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix(PREFIX))
+        else {
+            return Ok(None);
+        };
+        let options: Self = ron::from_str(header).map_err(|err| ShaderCompileDiagnostic {
+            label: label.to_owned(),
+            kind: "SurfaceOptions".into(),
+            message: err.code.to_string(),
+            line: Some(1),
+            column: Some((PREFIX.len() + err.span.start.col) as u32),
+        })?;
+        if !options.displacement_bound.is_finite() || options.displacement_bound < 0.0 {
+            return Err(ShaderCompileDiagnostic::simple(
+                label.to_owned(),
+                "SurfaceOptions",
+                "displacement_bound must be finite and nonnegative".into(),
+            ));
+        }
+        Ok(Some(options))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceShader {
+    id: ShaderId,
+    options: Option<SurfaceOptions>,
+}
+
 /// Manages validated WGSL surface shaders and HDR full-screen effects (`REN-9`).
 /// Failing edits leave the previously active shader intact and return [`ShaderCompileDiagnostic`].
 #[derive(Default)]
 pub struct ShaderRegistry {
-    surface_shaders: FxHashMap<AssetId, ShaderId>,
+    surface_shaders: FxHashMap<AssetId, SurfaceShader>,
     bound_materials: FxHashMap<AssetId, Vec<MaterialId>>,
     hdr_effects: FxHashMap<AssetId, HdrEffectId>,
 }
@@ -122,7 +163,7 @@ impl ShaderRegistry {
 
     #[must_use]
     pub fn surface_shader_id(&self, asset: AssetId) -> Option<ShaderId> {
-        self.surface_shaders.get(&asset).copied()
+        self.surface_shaders.get(&asset).map(|s| s.id)
     }
 
     #[must_use]
@@ -157,6 +198,28 @@ impl ShaderRegistry {
             .ok()
     }
 
+    pub(crate) fn bind_glb_materials(
+        &mut self,
+        scene: &mut Scene,
+        queue: &wgpu::Queue,
+        asset: AssetId,
+        materials: &[MaterialId],
+    ) -> Result<(), String> {
+        // GLB reload replaces its materials. Drop superseded handles before tracking the new ones.
+        if let Some(bound) = self.bound_materials.get_mut(&asset) {
+            bound.retain(|&id| scene.material(id).is_ok());
+        }
+        for &id in materials {
+            // A shader can first become available after the GLB (e.g. fixing invalid WGSL).
+            self.bind_material_shader(asset, id);
+            if let Some(shader) = self.surface_shaders.get(&asset) {
+                set_surface_shader(scene, queue, id, shader.id, shader.options)
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Track `material` as using surface shader `asset` so hot-reloads rebind it automatically.
     pub fn bind_material_shader(&mut self, asset: AssetId, material: MaterialId) {
         let list = self.bound_materials.entry(asset).or_default();
@@ -176,6 +239,7 @@ impl ShaderRegistry {
         wgsl: &str,
     ) -> Result<ShaderId, ShaderCompileDiagnostic> {
         let label = label.into();
+        let options = SurfaceOptions::parse(wgsl, &label)?;
         let new_id = scene
             .add_shader(ShaderSource {
                 wgsl: wgsl.to_owned(),
@@ -183,21 +247,23 @@ impl ShaderRegistry {
             })
             .map_err(|err| ShaderCompileDiagnostic::from_scene_error(label.clone(), err))?;
 
-        let old_id = self.surface_shaders.insert(asset, new_id);
+        let old = self.surface_shaders.insert(
+            asset,
+            SurfaceShader {
+                id: new_id,
+                options,
+            },
+        );
+        // Removing a header resets its overrides. Unmarked shaders leave caller-authored
+        // material values alone, including any explicitly assigned culling bound.
+        let options = options.or_else(|| old?.options.map(|_| SurfaceOptions::default()));
         if let Some(materials) = self.bound_materials.get(&asset) {
             for &mat_id in materials {
-                if let Ok(mut values) = scene.material(mat_id) {
-                    let displacement_bound = values.shader.map_or(0.0, |s| s.displacement_bound);
-                    values.shader = Some(MaterialShader {
-                        shader: new_id,
-                        displacement_bound,
-                    });
-                    let _ = scene.set_material(queue, mat_id, values);
-                }
+                let _ = set_surface_shader(scene, queue, mat_id, new_id, options);
             }
         }
-        if let Some(old_id) = old_id {
-            let _ = scene.remove_shader(old_id);
+        if let Some(old) = old {
+            let _ = scene.remove_shader(old.id);
         }
         Ok(new_id)
     }
@@ -224,6 +290,33 @@ impl ShaderRegistry {
         }
         Ok(new_id)
     }
+}
+
+fn set_surface_shader(
+    scene: &mut Scene,
+    queue: &wgpu::Queue,
+    id: MaterialId,
+    shader: ShaderId,
+    options: Option<SurfaceOptions>,
+) -> Result<(), SceneError> {
+    let mut values = scene.material(id)?;
+    let displacement_bound = if let Some(options) = options {
+        if let sgl_3d::AlphaMode::Blend { .. } = values.alpha {
+            values.alpha = sgl_3d::AlphaMode::Blend {
+                receives_screen_space_reflections: options.reflective_blend,
+                keeps_specular: options.reflective_blend,
+            };
+        }
+        options.displacement_bound
+    } else {
+        values.shader.map_or(0., |s| s.displacement_bound)
+    };
+    // SGL initializes the shader's material parameter block to zero on assignment.
+    values.shader = Some(MaterialShader {
+        shader,
+        displacement_bound,
+    });
+    scene.set_material(queue, id, values)
 }
 
 /// Result of pipeline precompilation (`REN-8`).

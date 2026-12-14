@@ -454,6 +454,11 @@ impl RenderBridge {
             self.elapsed_seconds,
             self.frame_time_ms,
         )?;
+        self.glb_models.bind_pending_shaders(
+            &mut self.shaders,
+            &mut self.scene,
+            &self.device.queue,
+        )?;
         if include_hud {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
             self.hud_2d.extract_game_hud_for_agent(
