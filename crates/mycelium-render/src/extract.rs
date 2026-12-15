@@ -2,9 +2,9 @@
 
 use glam::{Mat4, Vec3, Vec4};
 use mycelium_api::{
-    AnimationState3d, BoneAttachment3d, Camera3d, Component, Decal3d, DirectionalLight3d,
-    Environment3d, Glow3d, GraphicsSettings3d, LiveSpecularProbe3d, Mesh3d, PointSpotLight3d,
-    WorldHost, WorldPos3d, WorldTransform3d,
+    AnimationState3d, BoneAttachment3d, BonePose3d, Camera3d, Component, Decal3d,
+    DirectionalLight3d, Environment3d, Glow3d, GraphicsSettings3d, LiveSpecularProbe3d, Mesh3d,
+    PointSpotLight3d, WorldHost, WorldPos3d, WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{
@@ -1632,41 +1632,24 @@ fn sync_entity_deformation(
     let has_anim =
         anim_cid.is_some_and(|cid| world.read_component_raw(entity, cid, &mut anim_buf[..anim_sz]));
 
-    if has_anim {
+    let (state, bone_pose, dt) = if has_anim {
         let mut state = AnimationState3d::read_component_bytes(&anim_buf[..anim_sz]);
         if let Some(history) = history {
             history.sample(entity, &mut state);
             state.paused = true;
         }
-        let animator = pose_animators.entry(entity).or_default();
-        animator.was_animated = true;
-        animator.evaluate_state_and_sync(
-            world,
-            loaded,
-            &state,
-            world_pose,
-            dt_sec,
-            scene,
-            queue,
-            instance_id,
-            deform_tracker,
-        )?;
+        (state, world.get_component::<BonePose3d>(entity), dt_sec)
     } else if pose_animators.get(&entity).is_none_or(|a| a.was_animated) {
-        let state = AnimationState3d::default();
-        let animator = pose_animators.entry(entity).or_default();
-        animator.was_animated = false;
-        animator.evaluate_state_and_sync(
-            world,
-            loaded,
-            &state,
-            world_pose,
-            0.0,
-            scene,
-            queue,
-            instance_id,
-            deform_tracker,
-        )?;
-    }
+        (AnimationState3d::default(), None, 0.0)
+    } else {
+        return Ok(());
+    };
+    let animator = pose_animators.entry(entity).or_default();
+    animator.was_animated = has_anim;
+    animator
+        .evaluate_state_with_pose(world, loaded, &state, bone_pose.as_ref(), world_pose, dt)
+        .map_err(|err| format!("Rig::joint_matrices failed: {err}"))?;
+    animator.sync_pose(scene, queue, instance_id, deform_tracker)?;
     Ok(())
 }
 

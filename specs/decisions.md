@@ -75,3 +75,5 @@ Durable architectural decisions for Mycelium Engine (clean-slate 2026 architectu
 - **D-34** Keep GLB surface shader selection on `Mesh3d`. SGL assigns shaders to materials shared by a model, so each model and shader pair gets its own upload. Instances sharing that pair vary their four shader values independently. WGSL reload replaces the shader on the existing materials.
 
 - **D-35** A standalone game can pause gameplay from its own menu. Keep stepping input and presentation so the menu can resume, restart or change scenes. Freeze navigation, movers, game systems, live audio and the render clock. The Director's separate pause still stops the entire scheduler. Rebuild host and game together for the new built-in component.
+
+- **D-36** The native window owns audio output recovery. An unavailable device at launch is temporary. Keep simulation and presentation responsive while the host retries SGL output. Device choice follows the system. A deliberately headless renderer stays headless.

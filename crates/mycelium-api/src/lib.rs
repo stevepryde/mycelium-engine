@@ -19,11 +19,11 @@ pub use sgl_physics;
 
 pub use builtins::{
     AnimationClipLayer3d, AnimationState3d, AudioEmitter3d, AudioSettings, AuditPlacement3d,
-    BoneAttachment3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d, CrushEvent3d,
-    DirectionalLight3d, Environment3d, GameplayPause, MAX_ANIM_LAYERS, Mesh3d, Mover2d, Mover3d,
-    NavAgent3d, NavLink3d, PlacementMode3d, PlaySoundEvent, PointSpotLight3d, Sprite2d,
-    TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d, Transform2d, Transform3d,
-    WorldTransform3d,
+    BoneAttachment3d, BonePose3d, Camera3d, Collider3d, CollisionEvent3d, ColorGradingSection3d,
+    CrushEvent3d, DirectionalLight3d, Environment3d, GameplayPause, MAX_ANIM_LAYERS, Mesh3d,
+    Mover2d, Mover3d, NavAgent3d, NavLink3d, PlacementMode3d, PlaySoundEvent, PointSpotLight3d,
+    Sprite2d, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d, Transform2d,
+    Transform3d, WorldTransform3d,
 };
 pub use graphics::*;
 pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
@@ -52,7 +52,7 @@ pub mod prelude {
     pub use crate::graphics::*;
     pub use crate::{
         AnimationClipLayer3d, AnimationState3d, AssetId, AudioEmitter3d, AudioSettings,
-        AuditPlacement3d, BlobId, BoneAttachment3d, Camera3d, ChunkCoord, ChunkGenCtx,
+        AuditPlacement3d, BlobId, BoneAttachment3d, BonePose3d, Camera3d, ChunkCoord, ChunkGenCtx,
         ChunkGenOutput, ClientIntent, Collider3d, CollisionEvent3d, ColorGradingSection3d,
         Component, CrushEvent3d, DirectionalLight3d, EntityFlags, EntityId, Environment3d, Event,
         GameplayPause, GroundHit3d, LAYER_ACTOR, LAYER_ALL, LAYER_SENSOR, LAYER_WINDOW_BLOCK_SHOT,

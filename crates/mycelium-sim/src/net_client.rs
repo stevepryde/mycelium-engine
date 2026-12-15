@@ -327,6 +327,7 @@ impl NetClient {
         self.rep.last_server_tick = welcome.server_tick;
         self.rep.estimated_server_tick = welcome.server_tick;
         self.rep.last_delta_server_tick = 0;
+        self.rep.received_delta_entities.clear();
         self.rep.has_reconciled = false;
         self.rep.predictor = None;
         self.rep.last_server_avatar_state = None;

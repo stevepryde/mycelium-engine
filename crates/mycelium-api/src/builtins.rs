@@ -1203,6 +1203,35 @@ impl Default for AnimationState3d {
     }
 }
 
+/// Optional local pose overrides applied after [`AnimationState3d`] and spring motion (`REN-6`).
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[component(slug = "bone_pose3d", replicated)]
+#[repr(C)]
+pub struct BonePose3d {
+    /// Absolute local rotations indexed by source glTF node.
+    pub rotations: [Quat; 24],
+    /// Bit `i` selects `rotations[i]`. Nodes outside the rig are ignored.
+    pub mask: u32,
+    /// Blend from animation (0) to the supplied transforms (1).
+    pub weight: f32,
+    /// Source glTF node for the translation, independent of `mask` (-1 disables).
+    pub translation_node: i32,
+    /// Absolute local translation in the node's parent space.
+    pub translation: Vec3,
+}
+
+impl Default for BonePose3d {
+    fn default() -> Self {
+        Self {
+            rotations: [Quat::IDENTITY; 24],
+            mask: 0,
+            weight: 0.0,
+            translation_node: -1,
+            translation: Vec3::ZERO,
+        }
+    }
+}
+
 /// Attaches an entity's rendered 3D pose to a named or indexed rig node on `parent_entity` (`REN-6`).
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 #[component(slug = "bone_attachment3d", replicated)]

@@ -262,7 +262,7 @@ impl RenderBridge {
             white_tex_2d,
         );
         let audio = if surface_state.is_some() {
-            AudioBridge::new_live().unwrap_or_else(|_| AudioBridge::new_headless())
+            AudioBridge::for_window()
         } else {
             AudioBridge::new_headless()
         };
@@ -669,6 +669,8 @@ impl RenderBridge {
     // A historical view has its own cues and emitters. It must never consume
     // audio events or move the live listener when the playhead moves.
     fn sync_live_audio(&mut self, world: &World) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.audio.poll_output(self.presentation_paused);
         if !self.presentation_paused {
             self.audio
                 .sync_from_world_with_assets(world, &self.origin, Some(&mut self.assets));

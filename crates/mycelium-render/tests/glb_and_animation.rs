@@ -8,8 +8,8 @@ use std::f32::consts::FRAC_PI_2;
 
 use glam::{Mat4, Quat, Vec3};
 use mycelium_api::{
-    AnimationClipLayer3d, AnimationState3d, BoneAttachment3d, Camera3d, DirectionalLight3d,
-    Environment3d, Mesh3d, SimRole, WorldHost, WorldTransform3d,
+    AnimationClipLayer3d, AnimationState3d, BoneAttachment3d, BonePose3d, Camera3d, Component,
+    DirectionalLight3d, Environment3d, Mesh3d, SimRole, WorldHost, WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_render::{
@@ -884,29 +884,32 @@ fn bone_attachment3d_tracks_animated_joint_across_far_chunks() {
     let interp = PoseInterpolator::default();
     let settings = sgl_3d::settings::Settings::default();
 
-    // At t = 0.0: Root=(0,0,0), Hand=(0,1,0) rot=0, local_pos=(0,1,0) => offset (0, 2, 0) from parent.
-    extractor
-        .extract_with_glb(
-            &world,
-            &mut scene,
-            &gpu.device,
-            &gpu.queue,
-            &origin,
-            &interp,
-            &mut decal_atlas,
-            &mut glb_models,
-            &mut assets,
-            &settings,
-            1.0,
-            [64, 64],
-            0.0,
-            16.67,
-        )
-        .unwrap();
+    let mut extract = |world: &World, extractor: &mut SceneExtractor, time: f64| {
+        extractor
+            .extract_with_glb(
+                world,
+                &mut scene,
+                &gpu.device,
+                &gpu.queue,
+                &origin,
+                &interp,
+                &mut decal_atlas,
+                &mut glb_models,
+                &mut assets,
+                &settings,
+                1.0,
+                [64, 64],
+                time,
+                16.67,
+            )
+            .unwrap();
+        extractor
+            .resolve_bone_world_pose(world, &glb_models, &origin, &att)
+            .expect("resolve animated socket")
+    };
 
-    let (pos0, mat0) = extractor
-        .resolve_bone_world_pose(&world, &glb_models, &origin, &att)
-        .expect("resolve socket at t=0");
+    // At t = 0.0: Root=(0,0,0), Hand=(0,1,0) rot=0, local_pos=(0,1,0) => offset (0, 2, 0) from parent.
+    let (pos0, mat0) = extract(&world, &mut extractor, 0.0);
     assert_eq!(pos0.chunk, far_chunk);
     let expected0 = parent_local + Vec3::new(0.0, 2.0, 0.0);
     assert!(
@@ -922,28 +925,7 @@ fn bone_attachment3d_tracks_animated_joint_across_far_chunks() {
     anim.layers[0].time = 1.0;
     world.insert_component(parent, anim).unwrap();
 
-    extractor
-        .extract_with_glb(
-            &world,
-            &mut scene,
-            &gpu.device,
-            &gpu.queue,
-            &origin,
-            &interp,
-            &mut decal_atlas,
-            &mut glb_models,
-            &mut assets,
-            &settings,
-            1.0,
-            [64, 64],
-            1.0,
-            16.67,
-        )
-        .unwrap();
-
-    let (pos1, mat1) = extractor
-        .resolve_bone_world_pose(&world, &glb_models, &origin, &att)
-        .expect("resolve socket at t=1");
+    let (pos1, mat1) = extract(&world, &mut extractor, 1.0);
     assert_eq!(pos1.chunk, far_chunk);
     let expected1 = parent_local + Vec3::new(-0.2, 1.0, 0.0);
     assert!(
@@ -951,6 +933,46 @@ fn bone_attachment3d_tracks_animated_joint_across_far_chunks() {
         "far-chunk bone pose at t=1 must preserve sub-0.01mm precision (D-15): expected {expected1:?}, got {:?}",
         pos1.local
     );
+    assert_eq!(extractor.tracked_instance_pose(sword), Some(mat1));
+
+    // Blend the hand back towards identity through the shortest arc, moving
+    // the root independently. Its rotation is deliberately outside the mask.
+    let mut pose = BonePose3d {
+        mask: 1 << 1,
+        translation_node: 0,
+        translation: Vec3::Z * 2.0,
+        ..Default::default()
+    };
+    pose.rotations[0] = Quat::from_rotation_y(FRAC_PI_2);
+    pose.rotations[1] = -Quat::IDENTITY;
+    let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+    for (time, weight, expected) in [
+        (2.0, 0.5, Vec3::new(0.4 - diagonal, 1.0 + diagonal, 1.0)),
+        (3.0, 1.0, Vec3::new(0.0, 2.0, 2.0)),
+    ] {
+        pose.weight = weight;
+        world.insert_component(parent, pose).unwrap();
+        extract(&world, &mut extractor, time);
+        let socket = extractor
+            .tracked_instance_pose(sword)
+            .unwrap()
+            .transform_point3(Vec3::ZERO);
+        assert!(socket.abs_diff_eq(parent_local + expected, 1e-5));
+        // The midpoint of the top edge at bind height 2 coincides with the socket.
+        let skin = extractor
+            .pose_animator(parent)
+            .unwrap()
+            .joint_matrices
+            .matrices()[1];
+        assert!(
+            skin.transform_point3(Vec3::Y * 2.0)
+                .abs_diff_eq(expected, 1e-5)
+        );
+    }
+    let cid = world.component_id_by_slug(BonePose3d::SCHEMA.slug).unwrap();
+    world.queue_remove(parent, cid);
+    world.flush_commands();
+    extract(&world, &mut extractor, 4.0);
     assert_eq!(extractor.tracked_instance_pose(sword), Some(mat1));
 }
 
@@ -1223,6 +1245,13 @@ fn steady_state_animated_glb_and_bone_attachment_allocate_zero_bytes() {
     let mut paused_anim = anim;
     paused_anim.paused = true;
     world.insert_component(bot, paused_anim).unwrap();
+    let mut pose = BonePose3d {
+        mask: 1 << 1,
+        weight: 0.5,
+        ..Default::default()
+    };
+    pose.rotations[1] = Quat::from_rotation_x(FRAC_PI_2);
+    world.insert_component(bot, pose).unwrap();
     for warmup in 0..2 {
         extractor
             .extract_with_glb(

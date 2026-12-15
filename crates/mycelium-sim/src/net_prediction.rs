@@ -9,7 +9,7 @@ use mycelium_api::{
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, ComponentFlags, EntityFlags, EntityId};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sgl_core::prediction::{
     Correction, Playback, Predictor, ReconcileError, Sampled, SnapshotBuffer,
 };
@@ -199,6 +199,7 @@ pub(crate) struct ClientReplicationState {
     pub has_reconciled: bool,
     pub last_server_tick: u64,
     pub last_delta_server_tick: u64,
+    pub received_delta_entities: FxHashSet<EntityId>,
     pub estimated_server_tick: u64,
     pub last_acked_aim: (f32, f32),
     pub last_server_avatar_state: Option<PredictedAvatarState>,
@@ -218,6 +219,7 @@ impl ClientReplicationState {
             has_reconciled: false,
             last_server_tick: 0,
             last_delta_server_tick: 0,
+            received_delta_entities: FxHashSet::default(),
             estimated_server_tick: 0,
             last_acked_aim: (0.0, 0.0),
             last_server_avatar_state: None,
@@ -294,6 +296,7 @@ impl ClientReplicationState {
         }
     }
 
+    /// Returns whether to advance the interpolation clock to a new server tick.
     pub fn apply_delta_batch(
         &mut self,
         batch: QuantizedDeltaBatch,
@@ -303,11 +306,16 @@ impl ClientReplicationState {
         nav: &dyn NavQueryBackend,
         config: &NetClientConfig,
     ) -> bool {
-        if batch.server_tick <= self.last_delta_server_tick && self.last_delta_server_tick > 0 {
+        if batch.server_tick < self.last_delta_server_tick {
             return false;
         }
-        self.last_delta_server_tick = batch.server_tick;
-        self.last_server_tick = self.last_server_tick.max(batch.server_tick);
+        // The server can split a tick over several datagrams, but sends each entity once.
+        let new_tick = batch.server_tick > self.last_delta_server_tick;
+        if new_tick {
+            self.received_delta_entities.clear();
+            self.last_delta_server_tick = batch.server_tick;
+            self.last_server_tick = self.last_server_tick.max(batch.server_tick);
+        }
 
         let playback = Playback {
             delay_ticks: config.interp_delay_ticks,
@@ -317,6 +325,9 @@ impl ClientReplicationState {
         let mut avatar_delta: Option<&QuantizedEntityDelta> = None;
 
         for delta in &batch.deltas {
+            if !self.received_delta_entities.insert(delta.entity) {
+                continue;
+            }
             if Some(delta.entity) == self.avatar_entity {
                 avatar_delta = Some(delta);
                 continue;
@@ -363,17 +374,17 @@ impl ClientReplicationState {
 
         if let Some(delta) = avatar_delta {
             self.update_server_avatar_baseline(delta, world);
+            self.reconcile_avatar(
+                batch.server_tick,
+                batch.acked_input_tick,
+                sim,
+                world,
+                spatial,
+                nav,
+                config,
+            );
         }
-        self.reconcile_avatar(
-            batch.server_tick,
-            batch.acked_input_tick,
-            sim,
-            world,
-            spatial,
-            nav,
-            config,
-        );
-        true
+        new_tick
     }
 
     fn update_server_avatar_baseline(&mut self, delta: &QuantizedEntityDelta, world: &mut World) {

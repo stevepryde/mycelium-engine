@@ -3166,8 +3166,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-2d"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3190,8 +3190,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-3d"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3219,8 +3219,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-audio"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "glam",
  "js-sys",
@@ -3232,8 +3232,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-core"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3242,8 +3242,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-input"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -3256,8 +3256,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-net"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -3270,16 +3270,16 @@ dependencies = [
 
 [[package]]
 name = "sgl-physics"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "sgl-core",
 ]
 
 [[package]]
 name = "sgl-post-fx"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3287,8 +3287,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-webgpu"
-version = "0.18.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=eda99f378e101e003c6d82c49eb1a09d6a34ba39#eda99f378e101e003c6d82c49eb1a09d6a34ba39"
+version = "0.19.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=5705d5baa5d30104871646c5f7ae57bd9c1a6799#5705d5baa5d30104871646c5f7ae57bd9c1a6799"
 dependencies = [
  "js-sys",
  "log",
@@ -3436,15 +3436,15 @@ dependencies = [
 
 [[package]]
 name = "sp-fidelity"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a454dddce664e9a4379ffc29f42c910bd72ddcaa0c5115951a143f97f850ce8"
+checksum = "4a5142bd6bf74db06b6a904579848f69ed4f1525d3b62adf3836d51e44d3830b"
 
 [[package]]
 name = "sp-fidelity-wgpu"
-version = "0.3.5"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8513d52014970a49a58ce455cbb8203fd6a0260b418983911e01169e9dd927c0"
+checksum = "29e461a560003002c4e3b1a1d83764337fec5c61d769ab54c9170cc3aa5d428f"
 dependencies = [
  "bytemuck",
  "naga",

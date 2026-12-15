@@ -472,3 +472,65 @@ fn build_entity_delta(
         extra_components,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net_prediction::ClientReplicationState;
+    use crate::{NetClientConfig, SimRunner};
+    use mycelium_api::{BonePose3d, EmptySpatialNavBackend, LineageId, SimRole};
+
+    #[test]
+    fn same_tick_batches_deliver_distinct_bone_poses_once() {
+        let mut server = World::new(1, 60, SimRole::Server);
+        let mut client = World::new(1, 60, SimRole::Client);
+        let config = NetClientConfig::default();
+        let mut rep = ClientReplicationState::new(config.correction_fade);
+        let mut sim = SimRunner::new(60.0);
+        let backend = EmptySpatialNavBackend::default();
+
+        let [mut a, b] = [0.5, 1.0].map(|weight| {
+            let entity = server
+                .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, None, LineageId::DYNAMIC)
+                .unwrap();
+            rep.apply_aoi_enter(
+                vec![build_aoi_spawn(&server, entity).unwrap()],
+                &mut client,
+                &config,
+            );
+            let pose = BonePose3d {
+                weight,
+                translation_node: 0,
+                translation: glam::Vec3::Y * weight,
+                ..Default::default()
+            };
+            server.insert_component(entity, pose).unwrap();
+            QuantizedDeltaBatch {
+                server_tick: 10,
+                acked_input_tick: 0,
+                deltas: vec![build_entity_delta(&server, entity, None, None, 32.0)],
+            }
+        });
+        let mut deliver = |batch, world: &mut World| {
+            rep.apply_delta_batch(batch, &mut sim, world, &backend, &backend, &config)
+        };
+        deliver(a.clone(), &mut client);
+        deliver(b.clone(), &mut client);
+        assert_eq!(
+            client.replicated_state_digest(),
+            server.replicated_state_digest()
+        );
+
+        // Replaying B both before and after the next tick must leave its new pose alone.
+        let entity = b.deltas[0].entity;
+        client
+            .insert_component(entity, BonePose3d::default())
+            .unwrap();
+        let before = client.replicated_state_digest();
+        assert!(!deliver(b.clone(), &mut client));
+        a.server_tick += 1;
+        assert!(deliver(a, &mut client));
+        assert!(!deliver(b, &mut client));
+        assert_eq!(client.replicated_state_digest(), before);
+    }
+}

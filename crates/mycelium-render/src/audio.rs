@@ -12,6 +12,9 @@ use sgl_audio::{AudioEngine, AudioError, ClipId, EmitterState, Listener3d, Spati
 use crate::asset_source::{AssetRevision, AssetSource};
 use crate::origin::{FloatingOriginTracker, normalize_quat_or_identity};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod output;
+
 const MANUAL_CLIP_REVISION: u64 = u64::MAX;
 
 #[derive(Clone, Debug)]
@@ -25,6 +28,9 @@ struct LoadedClipEntry {
     /// ensuring hot-reloaded clips re-sync stationary emitters even when position/volume are unchanged.
     load_count: u64,
     dirty: bool,
+    // Only manual clips lack an AssetSource to reload after a device swap.
+    #[cfg(not(target_arch = "wasm32"))]
+    manual_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +63,8 @@ struct AudioCompIds {
 /// Web Audio unlock, and zero steady-state heap allocations (`CAP-4`, `ARCH-4`).
 pub struct AudioBridge {
     engine: AudioEngine,
+    #[cfg(not(target_arch = "wasm32"))]
+    output: Option<output::WindowOutput>,
     clips: FxHashMap<AssetId, LoadedClipEntry>,
     missing_clips: FxHashMap<AssetId, AssetRevision>,
     tracked_emitters: FxHashMap<u64, TrackedEmitterEntry>,
@@ -71,6 +79,11 @@ pub struct AudioBridge {
 }
 
 impl AudioBridge {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn for_window() -> Self {
+        Self::new_live().unwrap_or_else(|_| Self::new_headless())
+    }
+
     /// Open a live spatial audio engine (`rodio` on native, Web Audio on `wasm32`).
     pub fn new_live() -> Result<Self, AudioError> {
         Ok(Self::from_engine(AudioEngine::open()?))
@@ -86,6 +99,8 @@ impl AudioBridge {
     pub fn from_engine(engine: AudioEngine) -> Self {
         Self {
             engine,
+            #[cfg(not(target_arch = "wasm32"))]
+            output: None,
             clips: FxHashMap::default(),
             missing_clips: FxHashMap::default(),
             tracked_emitters: FxHashMap::default(),
@@ -145,6 +160,8 @@ impl AudioBridge {
         bytes: Vec<u8>,
     ) -> ClipId {
         let name = clip_name.as_ref().to_owned();
+        #[cfg(not(target_arch = "wasm32"))]
+        let manual_bytes = self.output.as_ref().map(|_| bytes.clone());
         let clip_id = self.engine.load_clip(&name, bytes);
         let load_count = self
             .clips
@@ -156,6 +173,8 @@ impl AudioBridge {
                 name,
                 clip_id,
                 revision: MANUAL_CLIP_REVISION,
+                #[cfg(not(target_arch = "wasm32"))]
+                manual_bytes,
                 load_count,
                 dirty: false,
             },
@@ -487,6 +506,8 @@ fn ensure_clip_inner(
                     name: clip_name,
                     clip_id,
                     revision: loaded_rev,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    manual_bytes: None,
                     load_count,
                     dirty: false,
                 },

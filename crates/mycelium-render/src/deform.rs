@@ -1,7 +1,7 @@
 //! Dirty-checked skeletal deformation and multi-layer CPU pose / spring-bone stepping (`REN-6`).
 
 use glam::{Mat4, Quat, Vec3, Vec4};
-use mycelium_api::{AnimationClipLayer3d, AnimationState3d, MAX_ANIM_LAYERS, bytemuck};
+use mycelium_api::{AnimationClipLayer3d, AnimationState3d, BonePose3d, MAX_ANIM_LAYERS, bytemuck};
 use mycelium_ecs::World;
 use mycelium_schema::{SymbolId, fnv1a_64};
 use rustc_hash::FxHashMap;
@@ -196,6 +196,18 @@ impl PoseAnimator {
         world_matrix: Mat4,
         dt_seconds: f32,
     ) -> Result<(), RigError> {
+        self.evaluate_state_with_pose(world, loaded, state, None, world_matrix, dt_seconds)
+    }
+
+    pub(crate) fn evaluate_state_with_pose(
+        &mut self,
+        world: &World,
+        loaded: &LoadedGlbModel,
+        state: &AnimationState3d,
+        bone_pose: Option<&BonePose3d>,
+        world_matrix: Mat4,
+        dt_seconds: f32,
+    ) -> Result<(), RigError> {
         let rig = &loaded.rig;
         set_pose_rest(&mut self.pose, rig);
 
@@ -359,7 +371,12 @@ impl PoseAnimator {
             spring.step(rig, &mut self.pose, world_matrix, Vec3::ZERO, dt);
         }
 
-        // 6. Compose local matrices, model-space globals (for `BoneAttachment3d`), and skin joint matrices.
+        // 6. Apply local overrides once for both attachments and skinning.
+        if let Some(overrides) = bone_pose {
+            blend_bone_pose(&mut self.pose, overrides);
+        }
+
+        // 7. Compose local matrices, model-space globals (for `BoneAttachment3d`), and skin joint matrices.
         self.pose.local_matrices(&mut self.locals);
         compute_node_globals(
             rig,
@@ -389,6 +406,16 @@ impl PoseAnimator {
     ) -> Result<bool, String> {
         self.evaluate_state(world, loaded, state, world_matrix, dt_seconds)
             .map_err(|err| format!("Rig::joint_matrices failed: {err}"))?;
+        self.sync_pose(scene, queue, instance, tracker)
+    }
+
+    pub(crate) fn sync_pose(
+        &self,
+        scene: &mut Scene,
+        queue: &wgpu::Queue,
+        instance: InstanceId,
+        tracker: &mut DeformationDirtyTracker,
+    ) -> Result<bool, String> {
         // Pass `actively_animating = false` so exact FNV-1a hashes upload whenever matrices
         // actually change while skipping redundant GPU uploads on paused/clamped/idle rigs.
         tracker.sync_deformation(
@@ -457,6 +484,23 @@ fn fill_node_mask(
                 *allowed = bit != 0;
             }
         }
+    }
+}
+
+fn blend_bone_pose(pose: &mut Pose, overrides: &BonePose3d) {
+    let weight = overrides.weight.clamp(0.0, 1.0);
+    if weight == 0.0 || weight.is_nan() {
+        return;
+    }
+    for (index, (node, &rotation)) in pose.nodes.iter_mut().zip(&overrides.rotations).enumerate() {
+        if overrides.mask & (1 << index) != 0 {
+            node.rotation = shortest_slerp(node.rotation, rotation, weight);
+        }
+    }
+    if let Ok(index) = usize::try_from(overrides.translation_node)
+        && let Some(node) = pose.nodes.get_mut(index)
+    {
+        node.translation = node.translation.lerp(overrides.translation, weight);
     }
 }
 
