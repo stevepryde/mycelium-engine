@@ -16,6 +16,7 @@ struct Route {
     id: cpal::DeviceId,
     rate: u32,
     channels: u16,
+    format: cpal::SampleFormat,
 }
 
 fn default_route() -> Option<Route> {
@@ -25,6 +26,7 @@ fn default_route() -> Option<Route> {
         id: device.id().ok()?,
         rate: config.sample_rate(),
         channels: config.channels(),
+        format: config.sample_format(),
     })
 }
 

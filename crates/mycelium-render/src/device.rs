@@ -36,31 +36,14 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
         let required_features = sgl_3d::graphics_device::features(adapter)
             | sgl_3d::graphics_device::fsr_features(adapter)
             | optional;
-        let descriptor = wgpu::DeviceDescriptor {
+        wgpu::DeviceDescriptor {
             label: Some("mycelium-render device"),
             required_features,
             required_limits: sgl_3d::graphics_device::limits(adapter),
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let rays = sgl_3d::graphics_device::ray_tracing_features(adapter);
-            if rays.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
-                // SAFETY (ARCH-1): the host accepts wgpu’s experimental ray-query
-                // risks and will report any safety bugs upstream. Request only
-                // this feature, only when SGL finds it on this native adapter.
-                #[allow(unsafe_code)]
-                let opt_in = unsafe { wgpu::ExperimentalFeatures::enabled() };
-                return wgpu::DeviceDescriptor {
-                    required_features: required_features | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-                    experimental_features: opt_in,
-                    ..descriptor
-                };
-            }
         }
-        descriptor
     }
     #[cfg(not(feature = "render-3d"))]
     {
@@ -74,6 +57,34 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
             trace: wgpu::Trace::Off,
         }
     }
+}
+
+// Keep the copyable experimental token private to the device request.
+async fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let descriptor = device_descriptor(adapter);
+    #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+    let descriptor = {
+        let rays = sgl_3d::graphics_device::ray_tracing_features(adapter);
+        if rays.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            // SAFETY (ARCH-1): the host accepts wgpu's experimental ray-query
+            // risks and will report any safety bugs upstream. Only opt into
+            // this feature on native adapters where SGL finds it.
+            #[allow(unsafe_code)]
+            let opt_in = unsafe { wgpu::ExperimentalFeatures::enabled() };
+            wgpu::DeviceDescriptor {
+                required_features: descriptor.required_features
+                    | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                experimental_features: opt_in,
+                ..descriptor
+            }
+        } else {
+            descriptor
+        }
+    };
+    adapter
+        .request_device(&descriptor)
+        .await
+        .map_err(|err| format!("failed to request wgpu device: {err}"))
 }
 
 /// Select a non-sRGB surface format (`Bgra8Unorm` / `Rgba8Unorm`) so SGL3D's exact sRGB
@@ -223,10 +234,7 @@ impl RenderDevice {
             })
             .await
             .map_err(|err| format!("no wgpu adapter available: {err}"))?;
-        let (device, queue) = adapter
-            .request_device(&device_descriptor(&adapter))
-            .await
-            .map_err(|err| format!("failed to request wgpu device: {err}"))?;
+        let (device, queue) = request_device(&adapter).await?;
         Ok(Self {
             instance,
             adapter,
@@ -267,10 +275,7 @@ impl RenderDevice {
             })
             .await
             .map_err(|err| format!("no compatible wgpu adapter: {err}"))?;
-        let (device, queue) = adapter
-            .request_device(&device_descriptor(&adapter))
-            .await
-            .map_err(|err| format!("failed to request wgpu device: {err}"))?;
+        let (device, queue) = request_device(&adapter).await?;
         let capabilities = surface.get_capabilities(&adapter);
         let (phys_w, phys_h, _scale) = resolve_window_physical_size(&window, (1280, 720));
         let config = surface_configuration(

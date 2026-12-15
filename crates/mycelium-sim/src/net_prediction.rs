@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use glam::Vec3;
 use mycelium_api::{
-    Component, Mover3d, NavQueryBackend, SpatialQueryBackend, WorldPos3d, WorldTransform3d,
+    BonePose3d, Component, Mover3d, NavQueryBackend, SpatialQueryBackend, WorldPos3d,
+    WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ChunkCoord, ComponentFlags, EntityFlags, EntityId};
@@ -324,9 +325,20 @@ impl ClientReplicationState {
         let buf_cap = (config.interp_delay_ticks as usize + 16).max(16);
         let mut avatar_delta: Option<&QuantizedEntityDelta> = None;
 
+        let pose = resolve_component_id::<BonePose3d>(world);
         for delta in &batch.deltas {
             if !self.received_delta_entities.insert(delta.entity) {
                 continue;
+            }
+            // Each received entity carries its complete set of replicated
+            // extras. A removed override must release both local and remote rigs.
+            if let Some(id) = pose
+                && !delta
+                    .extra_components
+                    .iter()
+                    .any(|(hash, _)| *hash == BonePose3d::SCHEMA.slug_hash)
+            {
+                world.remove_raw(delta.entity, id);
             }
             if Some(delta.entity) == self.avatar_entity {
                 avatar_delta = Some(delta);

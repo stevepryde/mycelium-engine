@@ -529,8 +529,25 @@ mod tests {
         let before = client.replicated_state_digest();
         assert!(!deliver(b.clone(), &mut client));
         a.server_tick += 1;
-        assert!(deliver(a, &mut client));
+        assert!(deliver(a.clone(), &mut client));
         assert!(!deliver(b, &mut client));
         assert_eq!(client.replicated_state_digest(), before);
+
+        // The next complete snapshot drops both overrides, including the
+        // locally owned avatar, which uses a separate reconciliation path.
+        rep.avatar_entity = Some(entity);
+        let pose = crate::interpolation::resolve_component_id::<BonePose3d>(&server).unwrap();
+        a.server_tick += 1;
+        a.deltas = [entity, a.deltas[0].entity]
+            .map(|id| {
+                assert!(server.remove_raw(id, pose));
+                build_entity_delta(&server, id, None, None, 32.)
+            })
+            .into();
+        rep.apply_delta_batch(a, &mut sim, &mut client, &backend, &backend, &config);
+        assert_eq!(
+            client.replicated_state_digest(),
+            server.replicated_state_digest()
+        );
     }
 }

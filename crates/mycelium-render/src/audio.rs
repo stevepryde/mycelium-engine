@@ -2,7 +2,8 @@
 
 use glam::{Quat, Vec3};
 use mycelium_api::{
-    AudioEmitter3d, AudioSettings, Camera3d, Component, PlaySoundEvent, WorldHost, WorldPos3d, WorldTransform3d,
+    AudioEmitter3d, AudioSettings, Camera3d, Component, PlaySoundEvent, WorldHost, WorldPos3d,
+    WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ComponentId, EntityId};

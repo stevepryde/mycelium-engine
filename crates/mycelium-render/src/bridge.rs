@@ -1265,16 +1265,15 @@ impl RenderBridge {
 
     pub fn sync_assets_and_dirty(&mut self, world: &World) {
         #[cfg(feature = "render-3d")]
-        self.retired_procedural_models.retain(|&model| {
-            match self.scene.remove_model(model) {
+        self.retired_procedural_models
+            .retain(|&model| match self.scene.remove_model(model) {
                 Ok(()) => false,
                 Err(sgl_3d::SceneError::ModelInUse) => true,
                 Err(err) => {
                     log::warn!("retiring procedural model: {err}");
                     false
                 }
-            }
-        });
+            });
         self.assets.sync_arena_symbols(world.arena());
         #[cfg(all(feature = "render-3d", target_arch = "wasm32"))]
         {
