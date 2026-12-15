@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.18`). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
+Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.19`). AI coding agents are the sole authors and maintainers of both this engine and the games built on it; the human owner steers visually and spatially from inside the running game (`D-1`, `D-11`, `D-12`).
 
 Never assume a person writes Rust/RON/WGSL by hand or performs authoring steps in a traditional GUI editor. Every build, hot-reload, spatial inspection, visual/audio capture, automated QA audit, simulation fork, playtest, and release export must be deterministic and drivable programmatically by agents.
 
@@ -10,7 +10,7 @@ Never assume a person writes Rust/RON/WGSL by hand or performs authoring steps i
 2. **Host-Owned State & Fast `cdylib` / Static `rlib` Dual Linkage (`D-2`..`D-7`):**
    - Authoritative state lives in `mycelium-ecs`'s 64 KiB Copy-on-Write archetype pages and host `Arena` (`#[repr(C)]` Pod/value components + `SymbolId`/`BlobId` handles — never dylib heap pointers).
    - `mycelium-api` and `game-logic` must **never** transitively depend on `wgpu`, `sgl-3d`, `sgl-2d`, `winit`, `rodio`, or `tokio` (`ARCH-2`). Incremental `dev-hot` reloads must stay `<450 ms` (`ARCH-3`).
-   - Workspace root enforces `unsafe_code = "forbid"`. Only `mycelium-loader`'s single native `dev-hot` `dlopen` shim (<50 LoC) may opt out (`ARCH-1`).
+   - Workspace root enforces `unsafe_code = "forbid"`. Runtime exceptions are confined to the native `dev-hot` loader shim and the single native 3D wgpu ray-query opt-in in `mycelium-render` (`ARCH-1`).
 3. **Zero Steady-State Allocations (`ARCH-4`, `D-21`):** Warmed-up simulation ticks and render frames allocate zero CPU heap memory and create zero GPU resources/views/bind-groups.
 4. **Large-World First (`D-15`..`D-20`):** Never build flat global scene or global `TriangleSet` assumptions. All spatial systems operate on `(ChunkCoord, LocalPos)` chunks, `ProcGen ⊕ .region.ron Stamps ⊕ Entities` layers, chunk-aligned `sgl_3d::Scene::move_origin`, chunk-local `sgl-physics` worlds (respecting `4,096` triangle/cell query caps), `Mobility::Static` defaults, and dirty-checked skeletal deformations.
 5. **Native & Browser Parity (`ARCH-10`, `D-25`):** Desktop native and `wasm32-unknown-unknown` (`sgl-webgpu`) are both first-class targets. Headless servers (`server` feature) and headless simulation forks compile and run with zero `wgpu` or `winit`.

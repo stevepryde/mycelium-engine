@@ -1,6 +1,6 @@
 //! Isolated `cdylib` hot-reload loader (`mycelium-loader`, `ARCH-1`, `HOT-1`, `HOT-3`).
 //!
-//! This is the sole crate in the Mycelium workspace permitted to opt out of
+//! The loader opts out of
 //! `unsafe_code = "forbid"` (`ARCH-1`). It sets `unsafe_code = "deny"` and confines
 //! `#[allow(unsafe_code)]` to the single private [`load_verified_dylib`] helper
 //! behind `#[cfg(all(feature = "dev-hot", not(target_arch = "wasm32")))]`.

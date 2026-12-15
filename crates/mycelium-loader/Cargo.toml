@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Per ARCH-1 & D-4: mycelium-loader is the ONLY crate in the workspace that opts out
+# Per ARCH-1 & D-4: mycelium-loader opts out
 # of workspace `unsafe_code = "forbid"`, restricting `#[allow(unsafe_code)]` to its
 # single `<50` LoC native `dev-hot` dlopen function.
 [lints.rust]

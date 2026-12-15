@@ -367,6 +367,26 @@ fn graphics_settings_presets_extended_environment_and_render_status() {
             assert!(secondary.diffuse_environment.intensity > 0.);
             assert!(secondary.reflection_environment.intensity > 0.);
         }
+        if tm == ToneMapping3d::Agx {
+            // Ultra traces world reflections. Check the rendered box actually
+            // entered the TLAS on capable adapters, then switch on the same device.
+            let supports_queries = bridge
+                .device
+                .adapter
+                .features()
+                .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+            let stats = bridge.renderer_3d.ray_tracing_stats();
+            eprintln!("ray queries supported={supports_queries}, rendered instances={stats:?}");
+            assert_eq!(status.ray_tracing_in_effect, supports_queries, "{status:?}");
+            assert_eq!(stats.hardware > 0, supports_queries);
+            preset.hardware_ray_tracing = false;
+            world.set_tuner(preset);
+            bridge
+                .render_offscreen_rgba8(&world, 128, 128, 1.0)
+                .unwrap();
+            assert!(!bridge.render_status().ray_tracing_in_effect);
+            assert_eq!(bridge.renderer_3d.ray_tracing_stats().hardware, 0);
+        }
         assert_eq!(status.antialiasing_in_effect, expected_aa);
         assert!(status.render_size[0] > 0 && status.render_size[1] > 0);
     }

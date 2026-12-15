@@ -274,6 +274,7 @@ impl RenderBridge {
             let renderer_3d = sgl_3d::Renderer::new(&device.device);
             let settings_3d = sgl_3d::settings::Settings {
                 antialiasing: sgl_3d::settings::Antialiasing::Smaa,
+                hardware_ray_tracing: true,
                 ..Default::default()
             };
 

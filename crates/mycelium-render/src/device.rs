@@ -31,21 +31,36 @@ pub fn new_instance() -> wgpu::Instance {
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     #[cfg(feature = "render-3d")]
     {
-        // Note (`ARCH-1`): intentionally omit `ray_tracing_features(adapter)` because `wgpu 30`
-        // requires `unsafe { ExperimentalFeatures::enabled() }` for `EXPERIMENTAL_RAY_QUERY`.
         let optional = sgl_3d::graphics_device::texture_compression_features(adapter)
             | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY);
         let required_features = sgl_3d::graphics_device::features(adapter)
             | sgl_3d::graphics_device::fsr_features(adapter)
             | optional;
-        wgpu::DeviceDescriptor {
+        let descriptor = wgpu::DeviceDescriptor {
             label: Some("mycelium-render device"),
             required_features,
             required_limits: sgl_3d::graphics_device::limits(adapter),
             experimental_features: wgpu::ExperimentalFeatures::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rays = sgl_3d::graphics_device::ray_tracing_features(adapter);
+            if rays.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                // SAFETY (ARCH-1): the host accepts wgpu’s experimental ray-query
+                // risks and will report any safety bugs upstream. Request only
+                // this feature, only when SGL finds it on this native adapter.
+                #[allow(unsafe_code)]
+                let opt_in = unsafe { wgpu::ExperimentalFeatures::enabled() };
+                return wgpu::DeviceDescriptor {
+                    required_features: required_features | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+                    experimental_features: opt_in,
+                    ..descriptor
+                };
+            }
         }
+        descriptor
     }
     #[cfg(not(feature = "render-3d"))]
     {
