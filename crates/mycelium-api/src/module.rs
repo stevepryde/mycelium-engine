@@ -1243,7 +1243,9 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         Mover2d, Mover3d, NavAgent3d, NavLink3d, PointSpotLight3d, Sprite2d, Text2d, Transform2d,
         Transform3d, WorldTransform3d,
     };
-    use crate::graphics::{Decal3d, Glow3d, GraphicsSettings3d, HdrEffect3d, LiveSpecularProbe3d};
+    use crate::graphics::{
+        Decal3d, Glow3d, GraphicsSettings3d, HdrEffect3d, LiveSpecularProbe3d, PreloadAsset3d,
+    };
     static BUILTINS: &[ComponentBinding] = &[
         ComponentBinding::of::<Transform2d>(),
         ComponentBinding::of::<Transform3d>(),
@@ -1270,6 +1272,7 @@ pub fn builtin_component_bindings() -> &'static [ComponentBinding] {
         ComponentBinding::of::<LiveSpecularProbe3d>(),
         ComponentBinding::of::<Glow3d>(),
         ComponentBinding::of::<HdrEffect3d>(),
+        ComponentBinding::of::<PreloadAsset3d>(),
         ComponentBinding::of::<crate::PlanarReflector3d>(),
         ComponentBinding::of::<crate::ParticlePool3d>(),
         ComponentBinding::of::<crate::ParticleBurst3d>(),

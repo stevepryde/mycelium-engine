@@ -127,6 +127,8 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     pub glb_models: GlbModelRegistry,
     #[cfg(feature = "render-3d")]
+    pub(crate) preloads: crate::preload::PreloadState,
+    #[cfg(feature = "render-3d")]
     pub precompiler: PipelinePrecompiler,
     #[cfg(feature = "render-3d")]
     pub gate_on_compile: bool,
@@ -337,6 +339,7 @@ impl RenderBridge {
                 shaders: ShaderRegistry::new(),
                 decal_atlas: DecalAtlasRegistry::new(),
                 glb_models: GlbModelRegistry::new(),
+                preloads: crate::preload::PreloadState::default(),
                 precompiler: PipelinePrecompiler::new(),
                 gate_on_compile: cfg!(target_arch = "wasm32"),
                 gpu_timing: None,
@@ -623,7 +626,8 @@ impl RenderBridge {
     ) -> Result<CompileStats, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let mut input = self.prepare_3d_frame_inner(world, w, h, 1.0, 1.0, false, false)?;
+        let mut input =
+            self.prepare_3d_frame_inner(world, w, h, 1.0, 1.0, false, false, true, true)?;
         input.hdr_effect = self.shaders.frame_effect(world, &self.scene, true);
         let needs_alloc = self
             .offscreen
@@ -648,6 +652,8 @@ impl RenderBridge {
                 }],
             )
         })?;
+        self.preloads
+            .retire_bootstraps(&mut self.scene, &mut self.extractor.particles);
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
         Ok(stats)
     }
@@ -1277,6 +1283,7 @@ impl RenderBridge {
             self.audio.invalidate_dirty(&self.dirty_assets_scratch);
             #[cfg(feature = "render-3d")]
             {
+                self.preloads.invalidate_assets(&self.dirty_assets_scratch);
                 self.decal_atlas.reload_dirty(
                     &mut self.scene,
                     &mut self.assets,
@@ -1289,6 +1296,9 @@ impl RenderBridge {
                     &mut self.assets,
                     &self.dirty_assets_scratch,
                     |scene, device, queue, event| {
+                        if let crate::glb_loader::GlbReloadEvent::Reloaded { model_id, .. } = event {
+                            self.preloads.invalidate_model(model_id);
+                        }
                         self.extractor
                             .handle_glb_reload_event(scene, device, queue, event);
                     },
@@ -1327,7 +1337,17 @@ impl RenderBridge {
         alpha: f32,
         interactive: bool,
     ) -> Result<sgl_3d::FrameInput, String> {
-        self.prepare_3d_frame_inner(world, width, height, device_scale, alpha, interactive, true)
+        self.prepare_3d_frame_inner(
+            world,
+            width,
+            height,
+            device_scale,
+            alpha,
+            interactive,
+            true,
+            false,
+            false,
+        )
     }
 
     #[cfg(feature = "render-3d")]
@@ -1341,6 +1361,8 @@ impl RenderBridge {
         alpha: f32,
         interactive: bool,
         advance_sim: bool,
+        loading_gate: bool,
+        drain_all_audio: bool,
     ) -> Result<sgl_3d::FrameInput, String> {
         self.sync_assets_and_dirty(world);
 
@@ -1417,6 +1439,24 @@ impl RenderBridge {
         };
         self.sync_water_with_alpha(world, self.settings_3d.ocean, sim_dt, alpha)?;
         self.sync_scene_fx(world, sim_dt)?;
+        let default_mat = self.chunks.default_material();
+        self.preloads.sync_and_warm(
+            world,
+            &input.camera,
+            loading_gate || self.precompiler.is_loading_gate_active(),
+            drain_all_audio,
+            &mut self.scene,
+            &self.device.device,
+            &self.device.queue,
+            &mut self.assets,
+            &mut self.glb_models,
+            &mut self.shaders,
+            &mut self.decal_atlas,
+            &mut self.materials,
+            default_mat,
+            &mut self.audio,
+            &self.extractor.particles,
+        )?;
         if self.director_camera_override.is_none() {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
         }

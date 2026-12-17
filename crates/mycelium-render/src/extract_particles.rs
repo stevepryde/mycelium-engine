@@ -53,6 +53,54 @@ impl Particles {
         self.stepped_this_frame = false;
     }
 
+    /// Emit a single warmup particle inside the active pool's bounds during `LoadingGate` planning
+    /// so SGL compiles the particle compute, cull, and render pipelines before gameplay starts.
+    /// Returns `true` if a warmup burst was injected and should be cleared before live rendering.
+    pub fn warmup_idle_pool(&self, scene: &mut Scene) -> bool {
+        let Some((_, _, _, _)) = self.pool else {
+            return false;
+        };
+        if self.stepped_this_frame || !self.pending.is_empty() {
+            return false;
+        }
+        let center = self.min + self.extent * 0.5;
+        if !center.is_finite() {
+            return false;
+        }
+        scene
+            .step_particles(
+                0.01,
+                Some(ParticleBurst {
+                    position: center,
+                    velocity: Vec3::ZERO,
+                    spread: 0.0,
+                    count: 1,
+                }),
+            )
+            .is_ok()
+    }
+
+    /// Recreate the active particle pool cleanly after `LoadingGate` warmup so no warmup particle
+    /// is ever rendered to the screen.
+    pub fn reset_after_warmup(&mut self, scene: &mut Scene) {
+        let Some((_, c, _, _)) = self.pool else {
+            return;
+        };
+        let bounds = [self.min, self.min + self.extent];
+        let _ = scene.set_particle_pool(Some(ParticlePool {
+            capacity: c.capacity,
+            bounds,
+            lifetime: c.lifetime,
+            seed: c.seed,
+            gravity: c.gravity,
+            drag: c.drag,
+            velocity_field: None,
+            size: c.size,
+            color: c.color.to_array(),
+            soft_distance: c.soft_distance,
+        }));
+    }
+
     fn burst_valid_in_bounds(&self, origin: &FloatingOriginTracker, wt: &WorldTransform3d, b: ParticleBurst3d) -> bool {
         if !b.active || b.count == 0 || !b.velocity.is_finite() || !b.spread.is_finite() || b.spread < 0. {
             return false;

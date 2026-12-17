@@ -49,6 +49,8 @@ pub mod materials;
 pub mod offline_audio;
 pub mod origin;
 #[cfg(feature = "render-3d")]
+mod preload;
+#[cfg(feature = "render-3d")]
 pub mod primitives;
 pub mod readback;
 #[cfg(feature = "render-3d")]

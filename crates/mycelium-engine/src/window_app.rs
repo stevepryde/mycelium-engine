@@ -911,7 +911,7 @@ impl mycelium_render::FrameCallback for ClientWindowApp {
             }
             let _ = self.runtime.sync_chunks_to_render_bridge(bridge);
 
-            const MAX_STARTUP_WAIT_FRAMES: u32 = 180;
+            const MAX_STARTUP_WAIT_FRAMES: u32 = 600;
             let rendered = bridge.render_loading_frame(
                 &self.runtime.world,
                 self.runtime.world_manager.pending_chunk_count() != 0,

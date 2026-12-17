@@ -1466,6 +1466,242 @@ fn pipeline_precompiler_blocking_compiles_full_scene_cleanly() {
     assert_eq!(flash.jobs_run, 0, "first glow triggered compilation");
 }
 
+#[cfg(feature = "render-3d")]
+fn build_minimal_triangle_glb() -> Vec<u8> {
+    let mut bin = Vec::new();
+    let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals: [[f32; 3]; 3] = [[0.0, 0.0, 1.0]; 3];
+    let indices: [u16; 3] = [0, 1, 2];
+    let pos_bytes: &[u8] = bytemuck::cast_slice(&positions);
+    let nrm_bytes: &[u8] = bytemuck::cast_slice(&normals);
+    let idx_bytes: &[u8] = bytemuck::cast_slice(&indices);
+    let pos_off = 0usize;
+    bin.extend_from_slice(pos_bytes);
+    let nrm_off = bin.len();
+    bin.extend_from_slice(nrm_bytes);
+    let idx_off = bin.len();
+    bin.extend_from_slice(idx_bytes);
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let json = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.4, 0.2, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.6}}],
+        "buffers": [{"byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len(), "target": 34962},
+            {"buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len(), "target": 34962},
+            {"buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len(), "target": 34963}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"}
+        ]
+    });
+    let mut json_bytes = serde_json::to_vec(&json).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"glTF");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(&bin);
+    out
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn preload_assets_and_idle_particles_compile_before_first_use() {
+    use mycelium_api::{
+        Camera3d, Decal3d, Mesh3d, ParticleBurst3d, ParticlePool3d, PreloadAsset3d, SimRole,
+        WorldHost, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{ChunkCoord, EntityFlags, SymbolId};
+
+    let mut bridge = match RenderBridge::new_headless(128, 128, 32.0) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("skipping preload_assets_and_idle_particles_compile_before_first_use: {err}");
+            return;
+        }
+    };
+
+    // Minimal valid 1x1 PNG, minimal valid PCM WAV, minimal valid GLB, and simple .mat.ron.
+    let mut png_bytes = Vec::new();
+    {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 180, 120, 255]));
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+    }
+    let wav_bytes = {
+        let mut out = Vec::new();
+        let data_len: u32 = 16;
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1u16.to_le_bytes()); // mono
+        out.extend_from_slice(&22050u32.to_le_bytes());
+        out.extend_from_slice(&(22050u32 * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out
+    };
+    let glb_bytes = build_minimal_triangle_glb();
+    let mat_ron = b"(name: \"preload_mat\", base_color: (0.6, 0.5, 0.4, 1.0), roughness_factor: 0.7, metallic_factor: 0.0)".to_vec();
+
+    let model_asset = bridge
+        .assets
+        .insert_virtual("assets/test/preload_tri.glb", glb_bytes);
+    let decal_asset = bridge
+        .assets
+        .insert_virtual("assets/test/preload_decal.png", png_bytes);
+    let audio_asset = bridge
+        .assets
+        .insert_virtual("assets/test/preload_sfx.wav", wav_bytes);
+    let mat_asset = bridge
+        .assets
+        .insert_virtual("assets/materials/preload_mat.mat.ron", mat_ron);
+
+    let mut world = World::new(1, 60, SimRole::Standalone);
+
+    // Camera + idle particle pool + PreloadAsset3d entries (none of the dynamic assets spawned yet).
+    let cam_e = world.reserve_entity();
+    world.queue_spawn(cam_e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    let pool_e = world.reserve_entity();
+    world.queue_spawn(pool_e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    let pre_ents = [
+        (world.reserve_entity(), PreloadAsset3d::model(model_asset)),
+        (world.reserve_entity(), PreloadAsset3d::decal_color(decal_asset)),
+        (world.reserve_entity(), PreloadAsset3d::audio(audio_asset)),
+        (world.reserve_entity(), PreloadAsset3d::material(mat_asset)),
+    ];
+    for &(e, _) in &pre_ents {
+        world.queue_spawn(e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    }
+    world.flush_commands();
+
+    world
+        .insert_component(
+            cam_e,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: glam::Vec3::new(0.0, 1.5, 4.0),
+                ..WorldTransform3d::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(cam_e, Camera3d { active: true, ..Camera3d::default() })
+        .unwrap();
+    world
+        .insert_component(
+            pool_e,
+            WorldTransform3d {
+                chunk: ChunkCoord::ZERO,
+                local_position: glam::Vec3::ZERO,
+                ..WorldTransform3d::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            pool_e,
+            ParticlePool3d {
+                capacity: 64,
+                half_extents: glam::Vec3::splat(16.0),
+                active: true,
+                ..ParticlePool3d::default()
+            },
+        )
+        .unwrap();
+    for (e, comp) in pre_ents {
+        world.insert_component(e, comp).unwrap();
+    }
+
+    let initial = bridge.precompile_blocking(&world, 128, 128).unwrap();
+    assert!(initial.ready && initial.errors.is_empty());
+    assert!(bridge.glb_models.get(model_asset).is_some(), "GLB preloaded");
+    assert!(bridge.decal_atlas.get(decal_asset).is_some(), "decal prewarmed");
+    assert_eq!(bridge.audio.clip_load_count(audio_asset), 1, "audio preloaded");
+    assert!(bridge.materials.variant_count() >= 1, "material preloaded");
+
+    // Now spawn the model, decal, and first particle burst live — must require ZERO new compilations.
+    let live_mesh = world.reserve_entity();
+    let live_decal = world.reserve_entity();
+    let live_burst = world.reserve_entity();
+    for e in [live_mesh, live_decal, live_burst] {
+        world.queue_spawn(e, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    }
+    world.flush_commands();
+    let front = WorldTransform3d {
+        chunk: ChunkCoord::ZERO,
+        local_position: glam::Vec3::new(0.0, 1.5, 0.0),
+        ..WorldTransform3d::default()
+    };
+    world.insert_component(live_mesh, front).unwrap();
+    world
+        .insert_component(
+            live_mesh,
+            Mesh3d {
+                asset: model_asset,
+                primitive_kind: 3,
+                visible: true,
+                casts_shadow: true,
+                ..Mesh3d::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(live_decal, front).unwrap();
+    world
+        .insert_component(
+            live_decal,
+            Decal3d {
+                base_color_map: decal_asset,
+                size: glam::Vec3::ONE,
+                ..Decal3d::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(live_burst, front).unwrap();
+    world
+        .insert_component(
+            live_burst,
+            ParticleBurst3d {
+                count: 8,
+                serial: 1,
+                active: true,
+                ..ParticleBurst3d::default()
+            },
+        )
+        .unwrap();
+
+    let after = bridge.precompile_blocking(&world, 128, 128).unwrap();
+    assert!(after.ready && after.errors.is_empty());
+    assert_eq!(
+        after.jobs_run, 0,
+        "preloaded model, decal, and first particle burst should trigger zero pipeline compilations"
+    );
+}
+
 #[cfg(not(feature = "render-3d"))]
 #[test]
 fn headless_2d_offscreen_renders_sprite() {

@@ -695,3 +695,115 @@ impl Default for Glow3d {
         }
     }
 }
+
+/// Asset category requested by [`PreloadAsset3d`] for upfront level preloading (`REN-8`, `ARCH-4`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreloadAssetKind3d {
+    /// `.glb` / `.gltf` model (optionally paired with a custom `.wgsl` surface shader).
+    #[default]
+    Model = 0,
+    /// Decal or spotlight cookie image sampled in sRGB (`Sampling::Color`).
+    DecalColor = 1,
+    /// Decal normal or ORM image sampled linearly (`Sampling::Data`).
+    DecalData = 2,
+    /// Decal image sampled in both sRGB and linear modes.
+    DecalColorAndData = 3,
+    /// `.wav` audio clip decoded into the audio engine before first playback.
+    Audio = 4,
+    /// `.mat.ron` PBR kit material decoded and uploaded before chunk streaming.
+    Material = 5,
+}
+
+impl PreloadAssetKind3d {
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::DecalColor,
+            2 => Self::DecalData,
+            3 => Self::DecalColorAndData,
+            4 => Self::Audio,
+            5 => Self::Material,
+            _ => Self::Model,
+        }
+    }
+}
+
+/// Declarative scene-preload request processed during `LoadingGate` so dynamically spawned models,
+/// custom shaders, decals, PBR materials, and audio clips never stall mid-gameplay (`REN-8`, `ARCH-4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Component)]
+#[component(slug = "preload_asset3d", replicated)]
+#[repr(C)]
+pub struct PreloadAsset3d {
+    /// [`PreloadAssetKind3d`] discriminant.
+    pub kind: u32,
+    /// Primary asset path (`AssetId` of `.glb`, decal image, `.wav`, or `.mat.ron`).
+    pub asset: AssetId,
+    /// Optional custom `.wgsl` surface shader paired with a [`PreloadAssetKind3d::Model`] asset.
+    pub shader: AssetId,
+}
+
+impl PreloadAsset3d {
+    #[must_use]
+    pub const fn model(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::Model as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+
+    #[must_use]
+    pub const fn model_with_shader(asset: AssetId, shader: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::Model as u32,
+            asset,
+            shader,
+        }
+    }
+
+    #[must_use]
+    pub const fn decal_color(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::DecalColor as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+
+    #[must_use]
+    pub const fn decal_data(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::DecalData as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+
+    #[must_use]
+    pub const fn decal_color_and_data(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::DecalColorAndData as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+
+    #[must_use]
+    pub const fn audio(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::Audio as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+
+    #[must_use]
+    pub const fn material(asset: AssetId) -> Self {
+        Self {
+            kind: PreloadAssetKind3d::Material as u32,
+            asset,
+            shader: AssetId::NONE,
+        }
+    }
+}

@@ -151,6 +151,19 @@ impl AudioBridge {
         self.engine.resume();
     }
 
+    /// Eagerly read and decode `asset` into the audio engine so first playback never stalls (`ARCH-4`).
+    /// Returns `true` when the clip is loaded and ready.
+    pub fn preload_clip(&mut self, asset: AssetId, assets: &mut AssetSource) -> bool {
+        ensure_clip_inner(
+            &mut self.engine,
+            &mut self.clips,
+            &mut self.missing_clips,
+            asset,
+            Some(assets),
+        )
+        .is_some()
+    }
+
     /// Register and decode an audio clip manually under both `asset` and `clip_name`.
     /// Manually registered clips are pinned (`revision = u64::MAX`) so `AssetSource` does not
     /// clobber explicit programmatic or test clips.

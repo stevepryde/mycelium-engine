@@ -674,6 +674,8 @@ pub(crate) fn render_3d_multiview_pass(
     let copy_offscreen_primary = matches!(target, FrameTarget::Offscreen);
     let interactive = !copy_offscreen_primary;
     let advance_sim = !matches!(target, FrameTarget::Loading { .. });
+    let loading_gate = matches!(target, FrameTarget::Loading { .. })
+        || (interactive && bridge.precompiler.is_loading_gate_active());
     let primary_input = bridge.prepare_3d_frame_inner(
         world,
         width,
@@ -682,6 +684,8 @@ pub(crate) fn render_3d_multiview_pass(
         alpha,
         interactive,
         advance_sim,
+        loading_gate,
+        false,
     )?;
 
     if interactive && bridge.precompiler.is_loading_gate_active() {
@@ -699,23 +703,28 @@ pub(crate) fn render_3d_multiview_pass(
                 sgl_3d::ViewOutput::Texture(primary_output_view),
             )
         })?;
-        // Extraction can start model loads and drain chunk uploads. Decide
-        // after preparation so a late arrival gets its own planning pass.
+        // Extraction can start model loads, preload audio/decals/models, and drain chunk uploads.
+        // Decide after preparation so every late arrival gets its own planning pass.
         let waiting = match target {
             FrameTarget::Loading {
                 streaming,
                 timed_out,
             } => {
                 bridge.chunks.pending_upload_count() != 0
+                    || bridge.preloads.has_pending_work()
                     || (!timed_out && (streaming || bridge.glb_models.pending_async_count() != 0))
             }
             _ => false,
         };
         if ready && !waiting {
             bridge
+                .preloads
+                .retire_bootstraps(&mut bridge.scene, &mut bridge.extractor.particles);
+            bridge
                 .decal_atlas
                 .retire_bootstrap_and_stale(&mut bridge.scene);
         } else {
+            bridge.preloads.clear_added_bootstrap();
             if ready {
                 bridge
                     .precompiler

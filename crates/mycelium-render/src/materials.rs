@@ -343,6 +343,7 @@ pub struct PbrMaterialRegistry {
     // Caustics and ray emission retain receivers independently of model meshes.
     pub(crate) emission_receivers: Vec<MaterialId>,
     pub(crate) caustics_receiver: Option<MaterialId>,
+    pinned_material_keys: FxHashSet<AssetId>,
     diagnostics: Vec<String>,
 }
 
@@ -443,6 +444,43 @@ impl PbrMaterialRegistry {
     #[must_use]
     pub fn material_info(&self, id: MaterialId) -> Option<&ResolvedMaterialInfo> {
         self.info_by_id.get(&id)
+    }
+
+    /// Pin `material_keys` declared by active [`mycelium_api::PreloadAsset3d`] entities so chunk
+    /// eviction during level transitions does not discard preloaded materials before their chunks arrive.
+    pub fn set_pinned_materials(&mut self, keys: impl IntoIterator<Item = AssetId>) {
+        self.pinned_material_keys.clear();
+        for key in keys {
+            if !key.is_none() {
+                self.pinned_material_keys.insert(key);
+            }
+        }
+    }
+
+    /// Preload the default opaque chunk variant for `material_key` so its `.mat.ron` and textures
+    /// are decoded and uploaded before chunk streaming arrives (`REN-8`, `ARCH-4`).
+    pub fn preload_material(
+        &mut self,
+        assets: &mut AssetSource,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        material_key: AssetId,
+        default_terrain_material: MaterialId,
+    ) -> Result<MaterialId, String> {
+        if material_key.is_none() {
+            return Ok(default_terrain_material);
+        }
+        let mut dummy = ChunkVisualMesh::default();
+        dummy.material_key = material_key;
+        self.resolve_for_chunk_mesh(
+            assets,
+            scene,
+            device,
+            queue,
+            &dummy,
+            default_terrain_material,
+        )
     }
 
     /// Resolve (or upload and cache) the `sgl_3d::MaterialId` for one [`ChunkVisualMesh`] submesh.
@@ -820,8 +858,11 @@ impl PbrMaterialRegistry {
     ) {
         let protected = |id| chunks.is_material_pending_or_in_flight(id);
         self.collect_retired_if(scene, protected);
-        self.variants.retain(|_, &mut id| {
-            if self.caustics_receiver == Some(id) || protected(id) {
+        self.variants.retain(|key, &mut id| {
+            if self.caustics_receiver == Some(id)
+                || self.pinned_material_keys.contains(&key.material_key)
+                || protected(id)
+            {
                 return true;
             }
             if scene.remove_material(id).is_ok() {
