@@ -197,6 +197,7 @@ pub struct CompileStats {
     pub jobs_run: usize,
     pub ready: bool,
     pub errors: Vec<CompileError>,
+    pub job_labels: Vec<String>,
 }
 
 /// Pipeline precompilation mode (`REN-8`).
@@ -647,7 +648,9 @@ impl PipelinePrecompiler {
             self.progress.total_jobs_seen += job_count;
             stats.jobs_run += job_count;
             for job in compilation.jobs {
-                self.progress.last_label = Some(job.label().to_owned());
+                let label = job.label().to_owned();
+                stats.job_labels.push(label.clone());
+                self.progress.last_label = Some(label);
                 self.workers.submit(job);
                 self.progress.jobs_dispatched += 1;
             }
@@ -697,6 +700,7 @@ pub fn compile_scene_pipelines_slice(
     );
     for (idx, job) in compilation.jobs.into_iter().enumerate() {
         if idx < limit {
+            stats.job_labels.push(job.label().to_owned());
             job.run();
             stats.jobs_run += 1;
         } else {

@@ -471,8 +471,10 @@ impl PbrMaterialRegistry {
         if material_key.is_none() {
             return Ok(default_terrain_material);
         }
-        let mut dummy = ChunkVisualMesh::default();
-        dummy.material_key = material_key;
+        let dummy = ChunkVisualMesh {
+            material_key,
+            ..ChunkVisualMesh::default()
+        };
         self.resolve_for_chunk_mesh(
             assets,
             scene,

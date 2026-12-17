@@ -9,7 +9,7 @@ use mycelium_api::{Component, PreloadAsset3d, PreloadAssetKind3d, WorldHost};
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ComponentId};
 use rustc_hash::FxHashSet;
-use sgl_3d::{InstanceId, InstanceState, Mobility, ModelId, Scene};
+use sgl_3d::{Decal, DecalId, DecalImageId, InstanceId, InstanceState, Mobility, ModelId, Scene};
 
 use crate::{
     asset_source::AssetSource,
@@ -31,10 +31,19 @@ pub(crate) struct PreloadState {
     comp_id: Option<ComponentId>,
     entries_scratch: Vec<PreloadAsset3d>,
     pinned_materials_scratch: Vec<AssetId>,
-    /// Models that have already been bootstrapped through a planning pass on this renderer.
+    /// Models that have already been bootstrapped during the current `LoadingGate` pass.
+    /// Cleared on `retire_bootstraps` so subsequent level loads or settings transitions re-warm
+    /// every preloaded model against the new `LitConstants` / environment / graphics specialization.
     compiled_models: FxHashSet<ModelId>,
     bootstrap_instances: Vec<InstanceId>,
+    /// Decal `(asset, kind)` pairs already bootstrapped during the current `LoadingGate` pass.
+    /// Cleared on `retire_bootstraps` so every new level load packs its full combat + authored
+    /// decal set together into SGL's atlas instead of letting static decals evict combat decals.
     prewarmed_decals: FxHashSet<(AssetId, u32)>,
+    /// Dormant zero-alpha decal kept off-view while a scene declares `PreloadAsset3d::Decal*`,
+    /// keeping SGL's `decals_enabled` pipeline specialization stable across `LoadingGate`, frame 0,
+    /// and the first dynamically spawned combat decal (bullet hole, scorch, blood).
+    decal_anchor: Option<(AssetId, DecalId, DecalImageId)>,
     queued_audio: FxHashSet<AssetId>,
     pending_audio: Vec<AssetId>,
     particle_warmup_active: bool,
@@ -107,6 +116,7 @@ impl PreloadState {
         );
 
         let mut loaded_any_shader_model = false;
+        let mut first_decal_asset: Option<AssetId> = None;
 
         for idx in 0..self.entries_scratch.len() {
             let entry = self.entries_scratch[idx];
@@ -143,8 +153,11 @@ impl PreloadState {
                 PreloadAssetKind3d::DecalColor
                 | PreloadAssetKind3d::DecalData
                 | PreloadAssetKind3d::DecalColorAndData => {
+                    if first_decal_asset.is_none() {
+                        first_decal_asset = Some(entry.asset);
+                    }
                     let key = (entry.asset, entry.kind);
-                    if !self.prewarmed_decals.contains(&key) {
+                    if loading_gate && self.prewarmed_decals.insert(key) {
                         let mask = match PreloadAssetKind3d::from_u32(entry.kind) {
                             PreloadAssetKind3d::DecalData => DecalSamplingMask::Data,
                             PreloadAssetKind3d::DecalColorAndData => DecalSamplingMask::ColorAndData,
@@ -159,10 +172,9 @@ impl PreloadState {
                         ) {
                             log::warn!("PreloadAsset3d decal {:?}: {err}", entry.asset);
                         }
-                        self.prewarmed_decals.insert(key);
-                        if loading_gate {
-                            self.added_bootstrap_this_frame = true;
-                        }
+                        self.added_bootstrap_this_frame = true;
+                    } else if decal_atlas.get(entry.asset).is_none() {
+                        let _ = decal_atlas.resolve_or_load(scene, assets, entry.asset);
                     }
                 }
                 PreloadAssetKind3d::Material => {
@@ -184,6 +196,37 @@ impl PreloadState {
                     {
                         self.pending_audio.push(entry.asset);
                     }
+                }
+            }
+        }
+
+        // Maintain one off-view zero-alpha decal anchor while this scene declares dynamic decal
+        // preloads so SGL never toggles `decals_enabled` off after `LoadingGate` or back on at the
+        // first gunshot/explosion.
+        match first_decal_asset.and_then(|asset| decal_atlas.get(asset).map(|img| (asset, img))) {
+            Some((asset, image_id)) => {
+                let needs_update = self
+                    .decal_anchor
+                    .is_none_or(|(a, _, img)| a != asset || img != image_id);
+                if needs_update {
+                    if let Some((_, old_id, _)) = self.decal_anchor.take() {
+                        let _ = scene.remove_decal(old_id);
+                    }
+                    let mut anchor = Decal::new(image_id);
+                    anchor.position = Vec3::new(0.0, -10_000.0, 0.0);
+                    anchor.size = Vec3::splat(0.001);
+                    anchor.color = [0.0; 4];
+                    if let Ok(decal_id) = scene.add_decal(device, queue, anchor) {
+                        self.decal_anchor = Some((asset, decal_id, image_id));
+                        if loading_gate {
+                            self.added_bootstrap_this_frame = true;
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some((_, old_id, _)) = self.decal_anchor.take() {
+                    let _ = scene.remove_decal(old_id);
                 }
             }
         }
@@ -214,12 +257,15 @@ impl PreloadState {
         Ok(())
     }
 
-    /// Remove all temporary `LoadingGate` bootstrap model instances and reset any warmed idle
-    /// particle pool so the first rendered gameplay frame is completely clean.
+    /// Remove all temporary `LoadingGate` bootstrap model instances, clear per-gate model
+    /// bootstrap deduplication so future level loads / tier changes re-warm against the new
+    /// scene specialization, and reset any warmed idle particle pool.
     pub fn retire_bootstraps(&mut self, scene: &mut Scene, particles: &mut Particles) {
         for inst in self.bootstrap_instances.drain(..) {
             let _ = scene.remove_instance(inst);
         }
+        self.compiled_models.clear();
+        self.prewarmed_decals.clear();
         if self.particle_warmup_active {
             particles.reset_after_warmup(scene);
             self.particle_warmup_active = false;
