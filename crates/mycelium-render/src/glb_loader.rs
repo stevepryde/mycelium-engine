@@ -53,6 +53,7 @@ impl From<&mycelium_api::Mesh3d> for GlbKey {
 /// [`Self::Reloaded`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlbReloadEvent {
+    RetiringMaterial(MaterialId),
     BeforeDeformingSetModel {
         model_id: ModelId,
     },
@@ -177,6 +178,10 @@ impl GlbModelRegistry {
     #[must_use]
     pub fn get(&self, id: AssetId) -> Option<&LoadedGlbModel> {
         self.get_variant(GlbKey::plain(id))
+    }
+
+    pub(crate) fn variants(&self) -> impl Iterator<Item = (GlbKey, &LoadedGlbModel)> {
+        self.loaded.iter().map(|(&key, model)| (key, model))
     }
 
     pub(crate) fn get_variant(&self, key: GlbKey) -> Option<&LoadedGlbModel> {
@@ -353,10 +358,22 @@ impl GlbModelRegistry {
         assets: &mut AssetSource,
         asset: AssetId,
     ) -> Result<ModelId, String> {
+        self.load_variant_async(scene, device, queue, assets, GlbKey::plain(asset))
+            .await
+    }
+
+    pub(crate) async fn load_variant_async(
+        &mut self,
+        scene: &mut Scene,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        assets: &mut AssetSource,
+        key: GlbKey,
+    ) -> Result<ModelId, String> {
+        let asset = key.asset;
         if asset.is_none() {
             return Err("cannot load AssetId::NONE".to_string());
         }
-        let key = GlbKey::plain(asset);
         if let Some(existing) = self.loaded.get(&key) {
             return Ok(existing.model_id);
         }
@@ -383,6 +400,9 @@ impl GlbModelRegistry {
         let model_id = loaded.model_id;
         self.failed_revisions.remove(&key);
         self.loaded.insert(key, loaded);
+        if !key.shader.is_none() {
+            self.pending_shaders.push(key);
+        }
         Ok(model_id)
     }
 
@@ -787,6 +807,7 @@ where
     }
     let old_materials = std::mem::replace(&mut existing.materials, new_materials);
     for m in old_materials {
+        on_event(scene, device, queue, GlbReloadEvent::RetiringMaterial(m));
         let _ = scene.remove_material(m);
     }
 

@@ -431,12 +431,16 @@ impl RenderBridge {
                 .relative_to(self.origin.render_origin_chunk, self.origin.chunk_size)
         });
         let av = self.agent_view.as_mut().expect("agent_view initialized");
-        av.settings.dynamic_gi = self
+        let settings = self
             .extractor
             .read_graphics_settings(world)
-            .map_or(self.settings_3d.dynamic_gi, |gs| {
-                crate::lighting::graphics_settings_to_sgl(&gs).dynamic_gi
+            .map_or(self.settings_3d, |gs| {
+                crate::lighting::graphics_settings_to_sgl(&gs)
             });
+        av.settings.dynamic_gi = settings.dynamic_gi;
+        av.settings.ocean = settings.ocean;
+        av.settings.water_caustics = settings.water_caustics;
+        av.settings.fog_fields = settings.fog_fields;
         let mut input = self.extractor.extract_for_secondary_camera(
             world,
             &mut self.scene,
@@ -459,6 +463,16 @@ impl RenderBridge {
             &mut self.scene,
             &self.device.queue,
         )?;
+        self.sync_water(world, settings.ocean, 0.)?;
+        self.sync_scene_fx(world, 0.)?;
+        self.extractor
+            .emission
+            .retire_unused(&mut self.scene)
+            .map_err(|e| e.to_string())?;
+        // Free detached water/ocean fields that no unfinished frame holds so
+        // inspection-only sessions do not accumulate GPU memory.
+        let _ = self.extractor.water.retire_unused(&mut self.scene);
+        let av = self.agent_view.as_mut().expect("agent_view initialized");
         if include_hud {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
             self.hud_2d.extract_game_hud_for_agent(
@@ -659,8 +673,16 @@ pub(crate) fn render_3d_multiview_pass(
     }
     let copy_offscreen_primary = matches!(target, FrameTarget::Offscreen);
     let interactive = !copy_offscreen_primary;
-    let primary_input =
-        bridge.prepare_3d_frame(world, width, height, device_scale, alpha, interactive)?;
+    let advance_sim = !matches!(target, FrameTarget::Loading { .. });
+    let primary_input = bridge.prepare_3d_frame_inner(
+        world,
+        width,
+        height,
+        device_scale,
+        alpha,
+        interactive,
+        advance_sim,
+    )?;
 
     if interactive && bridge.precompiler.is_loading_gate_active() {
         let mut planning = primary_input;
@@ -714,6 +736,9 @@ pub(crate) fn render_3d_multiview_pass(
     let agent_input = if bridge.agent_view_active() {
         let av = bridge.agent_view.as_mut().expect("active");
         av.settings.dynamic_gi = bridge.settings_3d.dynamic_gi;
+        av.settings.ocean = bridge.settings_3d.ocean;
+        av.settings.water_caustics = bridge.settings_3d.water_caustics;
+        av.settings.fog_fields = bridge.settings_3d.fog_fields;
         let aspect = (av.target.width.max(1) as f32) / (av.target.height.max(1) as f32);
         let cam = av.pose.to_sgl_camera(
             bridge.origin.render_origin_chunk,
@@ -907,7 +932,7 @@ pub(crate) fn render_3d_multiview_pass(
         timing.submitted(&bridge.device.queue);
     }
     bridge.renderer_3d.finish_frame(&mut bridge.scene);
-    bridge.post_finish_frame_3d(&primary_input);
+    bridge.post_finish_frame_3d(&primary_input)?;
     if interactive && bridge.precompiler.is_background_warm_active() {
         let _ = bridge.precompiler.step_background_warm(
             &mut bridge.renderer_3d,

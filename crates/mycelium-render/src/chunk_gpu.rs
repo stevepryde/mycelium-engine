@@ -1014,3 +1014,76 @@ impl ChunkSceneTable {
         }
     }
 }
+
+impl crate::SceneExtractor {
+    pub(crate) fn upload_procedural_model(
+        &mut self,
+        scene: &mut sgl_3d::Scene,
+        gpu: &crate::RenderDevice,
+        assets: &mut crate::AssetSource,
+        materials: &mut crate::PbrMaterialRegistry,
+        asset: mycelium_schema::AssetId,
+        meshes: &[(String, mycelium_api::ChunkVisualMesh)],
+    ) -> Result<(), String> {
+        let default_material = self.primitives().default_material;
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        let mut submeshes = Vec::with_capacity(meshes.len());
+        for (material_path, mesh) in meshes {
+            let mut mesh = mesh.clone();
+            mesh.material_key = assets.register_path(material_path);
+            let material = materials.resolve_for_chunk_mesh(
+                assets,
+                scene,
+                device,
+                queue,
+                &mesh,
+                default_material,
+            )?;
+            submeshes.push((mesh, material));
+        }
+        let model = prepare_chunk_visual_meshes(
+            ChunkCoord::ZERO,
+            0,
+            &submeshes,
+            PreparedModelOptions {
+                ray_data: scene.ray_data(),
+            },
+        )?
+        .prepared_model
+        .ok_or_else(|| "no renderable submeshes".to_string())?;
+        let wants_ray_displacement = submeshes.iter().any(|(mesh, _)| mesh.ray_displacement);
+        let model = if wants_ray_displacement {
+            if scene.ray_data() == sgl_3d::RayData::Disabled {
+                return Err(
+                    "ray_displacement requires a scene with ray data enabled".to_string(),
+                );
+            }
+            let [(mesh, material)] = submeshes.as_slice() else {
+                return Err(
+                    "ray_displacement requires a single-mesh procedural model".to_string(),
+                );
+            };
+            let mat = scene.material(*material).map_err(|e| e.to_string())?;
+            if !mesh.ray_displacement || !crate::extract_water::is_opaque_or_masked(&mat) {
+                return Err(
+                    "ray_displacement requires an opaque or masked material".to_string(),
+                );
+            }
+            model.with_ray_displacement().map_err(|e| e.to_string())?
+        } else {
+            model
+        };
+        if let Some(id) = self.registered_asset_model(asset) {
+            scene
+                .set_model(device, queue, id, model)
+                .map_err(|err| err.to_string())?;
+        } else {
+            let id = scene
+                .add_model(device, queue, model)
+                .map_err(|err| err.to_string())?;
+            self.register_asset_model(asset, id);
+        }
+        Ok(())
+    }
+}

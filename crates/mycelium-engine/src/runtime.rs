@@ -1171,9 +1171,7 @@ impl EngineRuntime {
             }
         }
         if !self.stale_chunks_scratch.is_empty() {
-            bridge
-                .materials
-                .release_unused(&mut bridge.scene, &bridge.chunks);
+            bridge.release_unused_materials();
         }
         let default_mat = bridge.chunks.default_material();
         let ray_data = bridge.scene.ray_data();

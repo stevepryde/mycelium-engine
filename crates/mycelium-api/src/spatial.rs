@@ -199,6 +199,8 @@ pub struct ChunkVisualMesh {
     pub double_sided: bool,
     pub alpha_masked: bool,
     pub emits_into_gi: bool,
+    /// Retain topology for per-instance ray positions on single-mesh procedural models.
+    pub ray_displacement: bool,
 }
 
 impl Default for ChunkVisualMesh {
@@ -223,6 +225,7 @@ impl Default for ChunkVisualMesh {
             double_sided: false,
             alpha_masked: false,
             emits_into_gi: true,
+            ray_displacement: false,
         }
     }
 }

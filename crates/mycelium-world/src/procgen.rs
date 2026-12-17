@@ -362,6 +362,7 @@ pub fn evaluate_chunk(
             double_sided: pm.double_sided,
             alpha_masked: pm.alpha_masked,
             emits_into_gi: pm.emits_into_gi,
+            ray_displacement: false,
         });
     }
 

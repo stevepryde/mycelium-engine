@@ -12,6 +12,10 @@ pub mod bitmap_font;
 pub mod bridge;
 #[cfg(feature = "render-3d")]
 pub mod chunk_gpu;
+#[cfg(feature = "render-3d")]
+pub mod cinematic_capture;
+#[cfg(feature = "render-3d")]
+pub use cinematic_capture::{CinematicCaptureConfig, CinematicCapturer, CinematicStillResult};
 pub mod clip_recorder;
 #[cfg(feature = "render-3d")]
 pub mod decal_atlas;
@@ -22,6 +26,18 @@ pub mod device;
 pub mod extract;
 #[cfg(feature = "render-3d")]
 pub mod extract_effects;
+#[cfg(feature = "render-3d")]
+mod extract_fog_fields;
+#[cfg(feature = "render-3d")]
+mod extract_fx;
+#[cfg(feature = "render-3d")]
+mod extract_ocean;
+#[cfg(feature = "render-3d")]
+mod extract_particles;
+#[cfg(feature = "render-3d")]
+mod extract_ray_emission;
+#[cfg(feature = "render-3d")]
+mod extract_water;
 #[cfg(feature = "render-3d")]
 pub mod glb_loader;
 pub mod hud_2d;

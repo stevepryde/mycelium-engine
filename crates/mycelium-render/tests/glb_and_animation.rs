@@ -1473,6 +1473,18 @@ fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParam
     };
     spawn(-0.9, plain);
     let shaded = spawn(0.9, Mesh3d { shader, ..plain });
+    // Keep a live ray image across material replacement. Raster colours remain authored.
+    world
+        .insert_component(
+            shaded,
+            mycelium_api::RayEmission3d {
+                target_asset: asset,
+                target_shader: shader,
+                color_a: Vec3::splat(20.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let render_pair = |bridge: &mut RenderBridge, world: &World| {
         let pixels = bridge.render_offscreen_rgba8(world, 96, 96, 1.).unwrap();
         let sample = |x: usize| {
@@ -1523,3 +1535,7 @@ fn material_surface(s: MaterialSurface, ctx: SurfaceContext, params: ShaderParam
         "expected blue and reloaded shader green, got {left:?} and {right:?}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "water/mod.rs"]
+mod water;

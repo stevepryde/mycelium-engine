@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use sgl_3d::shader::SHADER_LOOP_BUDGET;
 
@@ -39,7 +40,91 @@ pub fn validate_wgsl_source(label: &str, src: &str) -> Result<(), String> {
         return Err(format!("{label}:1:1: WGSL file is empty"));
     }
     check_balanced_delimiters(label, &toks)?;
-    validate_module(label, &toks)
+    validate_module(label, &toks)?;
+    if let Some(header) = src
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix(mycelium_schema::SurfaceOptions::PREFIX))
+    {
+        let options: mycelium_schema::SurfaceOptions = ron::from_str(header).map_err(|e| {
+            let col = mycelium_schema::SurfaceOptions::PREFIX.len() + e.span.start.col;
+            format!("{label}:1:{col}: {}", e.code)
+        })?;
+        options.validate().map_err(|e| format!("{label}:1:1: {e}"))?;
+        if !options.resources.is_empty() {
+            validate_resource_shader(label, src, &options.resources)?;
+        }
+    }
+    Ok(())
+}
+
+struct ValidationGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn shared_validation_gpu() -> Option<&'static Mutex<ValidationGpu>> {
+    static GPU: OnceLock<Option<Mutex<ValidationGpu>>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: sgl_3d::graphics_device::limits(&adapter),
+            required_features: sgl_3d::graphics_device::features(&adapter),
+            ..Default::default()
+        }))
+        .ok()?;
+        Some(Mutex::new(ValidationGpu { device, queue }))
+    })
+    .as_ref()
+}
+
+fn format_scene_shader_error(label: &str, err: sgl_3d::SceneError) -> String {
+    match err {
+        sgl_3d::SceneError::Shader(sgl_3d::shader::ShaderError::Parse {
+            message,
+            line,
+            column,
+        }) if line > 0 => format!("{label}:{line}:{}: {message}", column.max(1)),
+        other => format!("{label}:1:1: {other}"),
+    }
+}
+
+// Only shaders using generated storage accessors need an SGL scene for type checking.
+fn validate_resource_shader(label: &str, src: &str, slots: &[String]) -> Result<(), String> {
+    let Some(gpu_lock) = shared_validation_gpu() else {
+        // On headless machines with no hardware or software wgpu adapter, lexical and
+        // header validation above have already succeeded; do not report missing GPU as invalid WGSL.
+        return Ok(());
+    };
+    let gpu = gpu_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut scene = sgl_3d::Scene::new(&gpu.device, &gpu.queue);
+    let mut ids = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let id = if slot == "ocean" {
+            scene.add_ocean(Default::default())
+        } else {
+            scene.add_water_field(
+                sgl_3d::WaterField {
+                    resolution: 2,
+                    ..Default::default()
+                },
+                &[],
+            )
+        }
+        .map_err(|e| format_scene_shader_error(label, e))?;
+        ids.push(id);
+    }
+    scene
+        .add_shader(
+            sgl_3d::ShaderSource {
+                label: label.into(),
+                wgsl: src.into(),
+            }
+            .with_resources(ids),
+        )
+        .map_err(|e| format_scene_shader_error(label, e))?;
+    Ok(())
 }
 
 fn collect_wgsl_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -436,4 +521,20 @@ fn count_block_iterations(
         i += 1;
     }
     Ok(total)
+}
+
+#[test]
+fn resource_shader_validation_checks_generated_accessor_signatures() {
+    let src = r#"// mycelium: (resources:["ocean","water_field"])
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position+=shader_vertex_0(ctx,v.position,v.uv.x).displacement;
+ out.position.y+=shader_vertex_1(ctx,0u).x;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface{return s;}"#;
+    validate_wgsl_source("sea.wgsl", src).unwrap();
+    let wrong_slot = src.replace("shader_vertex_1", "shader_vertex_0");
+    assert!(validate_wgsl_source("sea.wgsl", &wrong_slot).is_err());
 }

@@ -340,6 +340,9 @@ pub struct PbrMaterialRegistry {
     path_dependencies: FxHashMap<String, Vec<MaterialVariantKey>>,
     asset_dependencies: FxHashMap<AssetId, Vec<MaterialVariantKey>>,
     retired_materials: Vec<MaterialId>,
+    // Caustics and ray emission retain receivers independently of model meshes.
+    pub(crate) emission_receivers: Vec<MaterialId>,
+    pub(crate) caustics_receiver: Option<MaterialId>,
     diagnostics: Vec<String>,
 }
 
@@ -347,6 +350,63 @@ impl PbrMaterialRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn receivers_into(
+        &self,
+        asset: AssetId,
+        eligible: impl Fn(MaterialId) -> bool,
+        out: &mut Vec<MaterialId>,
+    ) {
+        out.clear();
+        if asset.is_none() {
+            return;
+        }
+        for (key, &id) in &self.variants {
+            if key.material_key == asset && eligible(id) {
+                out.push(id);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable_by_key(|&id| {
+                self.variants
+                    .iter()
+                    .find_map(|(key, &mid)| {
+                        (mid == id).then_some((
+                            key.uv_scale_bits,
+                            key.roughness_bits,
+                            key.metallic_bits,
+                            key.emissive_bits,
+                            key.alpha_cutoff_bits,
+                            key.flags,
+                        ))
+                    })
+            });
+        }
+    }
+
+    pub(crate) fn receiver(
+        &self,
+        asset: AssetId,
+        eligible: impl Fn(MaterialId) -> bool,
+    ) -> Option<MaterialId> {
+        if asset.is_none() {
+            return None;
+        }
+        self.variants
+            .iter()
+            .filter(|(key, id)| key.material_key == asset && eligible(**id))
+            .min_by_key(|(key, _)| {
+                (
+                    key.uv_scale_bits,
+                    key.roughness_bits,
+                    key.metallic_bits,
+                    key.emissive_bits,
+                    key.alpha_cutoff_bits,
+                    key.flags,
+                )
+            })
+            .map(|(_, &id)| id)
     }
 
     /// Programmatically register a [`PbrMaterialDef`] for `material_key`, retiring any cached
@@ -723,7 +783,10 @@ impl PbrMaterialRegistry {
         let mut idx = 0usize;
         while idx < self.retired_materials.len() {
             let id = self.retired_materials[idx];
-            if is_protected(id) {
+            if self.caustics_receiver == Some(id)
+                || self.emission_receivers.contains(&id)
+                || is_protected(id)
+            {
                 idx += 1;
                 continue;
             }
@@ -746,14 +809,28 @@ impl PbrMaterialRegistry {
         scene: &mut Scene,
         chunks: &crate::chunk_gpu::ChunkSceneTable,
     ) {
+        self.release_unused_with(scene, chunks, |_, _| {});
+    }
+
+    pub(crate) fn release_unused_with(
+        &mut self,
+        scene: &mut Scene,
+        chunks: &crate::chunk_gpu::ChunkSceneTable,
+        mut on_detach_emission: impl FnMut(&mut Scene, MaterialId),
+    ) {
         let protected = |id| chunks.is_material_pending_or_in_flight(id);
         self.collect_retired_if(scene, protected);
         self.variants.retain(|_, &mut id| {
-            if protected(id) || scene.remove_material(id).is_err() {
+            if self.caustics_receiver == Some(id) || protected(id) {
                 return true;
             }
-            self.info_by_id.remove(&id);
-            false
+            if scene.remove_material(id).is_ok() {
+                on_detach_emission(scene, id);
+                self.emission_receivers.retain(|&m| m != id);
+                self.info_by_id.remove(&id);
+                return false;
+            }
+            true
         });
         self.path_dependencies.retain(|_, keys| {
             keys.retain(|key| self.variants.contains_key(key));

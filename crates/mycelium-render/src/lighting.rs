@@ -3,22 +3,23 @@
 use glam::{Vec3, camera};
 use mycelium_api::{
     AgxLook3d, AmbientOcclusionQuality3d, AnisotropicFiltering3d, Antialiasing3d, BloomMode3d,
-    Camera3d, ColorGradingSection3d, Component, ContactShadows3d, DepthOfFieldQuality3d,
-    DirectionalLight3d, DynamicGiQuality3d, Environment3d, FogQuality3d, FsrQuality3d,
-    GraphicsSettings3d, MotionBlurQuality3d, PlanarReflections3d, PointSpotLight3d,
-    RayTracedShadowQuality3d, ReflectionMethod3d, RenderPreset3d, SceneResolution3d,
-    ScreenSpaceReflections3d, ShadowQuality3d, Sharpening3d, SmaaQuality3d, SoftShadows3d,
-    ToneMapping3d, Tune, Upscaling3d, WorldHost, WorldSpaceReflections3d, WorldTransform3d,
+    Camera3d, CausticsQuality3d, ColorGradingSection3d, Component, ContactShadows3d,
+    DepthOfFieldQuality3d, DirectionalLight3d, DynamicGiQuality3d, Environment3d, FogQuality3d,
+    FsrQuality3d, GraphicsSettings3d, MotionBlurQuality3d, OceanQuality3d, PlanarReflections3d,
+    PointSpotLight3d, RayTracedShadowQuality3d, ReflectionMethod3d, RenderPreset3d,
+    SceneResolution3d, ScreenSpaceReflections3d, ShadowQuality3d, Sharpening3d, SmaaQuality3d,
+    SoftShadows3d, ToneMapping3d, Tune, Upscaling3d, WorldHost, WorldSpaceReflections3d,
+    WorldTransform3d,
 };
 use mycelium_ecs::World;
 use mycelium_schema::{ComponentId, EntityFlags, EntityId};
 use rustc_hash::FxHashMap;
 use sgl_3d::settings::{
-    AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, ContactShadows,
-    DepthOfField, DynamicGiQuality, FogQuality, FsrQuality, MotionBlur, PlanarReflections,
-    RayTracedShadowQuality, ReflectionMethod, RenderPreset, SceneResolution,
-    ScreenSpaceReflections, Settings, ShadowQuality, Sharpening, SmaaQuality, SoftShadows,
-    Upscaling, WorldSpaceReflections,
+    AmbientOcclusionQuality, AnisotropicFiltering, Antialiasing, Bloom, CausticsQuality,
+    ContactShadows, DepthOfField, DynamicGiQuality, FogQuality, FsrQuality, MotionBlur,
+    OceanQuality, PlanarReflections, RayTracedShadowQuality, ReflectionMethod, RenderPreset,
+    SceneResolution, ScreenSpaceReflections, Settings, ShadowQuality, Sharpening, SmaaQuality,
+    SoftShadows, Upscaling, WorldSpaceReflections,
 };
 use sgl_3d::{
     AgxLook, AutoExposure, Backdrop, BloomParameters, Camera, ColorGrading, ColorGradingGlobal,
@@ -77,6 +78,12 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             Antialiasing3d::Smaa => Antialiasing::Smaa,
             Antialiasing3d::Taa => Antialiasing::Taa,
             Antialiasing3d::Fsr3 => Antialiasing::Fsr3,
+        },
+        ocean: match OceanQuality3d::from_u32(gs.ocean) {
+            OceanQuality3d::Off => OceanQuality::Off,
+            OceanQuality3d::Low => OceanQuality::Low,
+            OceanQuality3d::Medium => OceanQuality::Medium,
+            OceanQuality3d::High => OceanQuality::High,
         },
         fsr_quality: match FsrQuality3d::from_u32(gs.fsr_quality) {
             FsrQuality3d::NativeAa => FsrQuality::NativeAa,
@@ -157,6 +164,11 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             PlanarReflections3d::Half => PlanarReflections::Half,
             PlanarReflections3d::Full => PlanarReflections::Full,
         },
+        water_caustics: match CausticsQuality3d::from_u32(gs.water_caustics) {
+            CausticsQuality3d::Off => CausticsQuality::Off,
+            CausticsQuality3d::Low => CausticsQuality::Low,
+            CausticsQuality3d::High => CausticsQuality::High,
+        },
         hardware_ray_tracing: gs.hardware_ray_tracing,
         ray_traced_shadows: gs.ray_traced_shadows,
         ray_traced_shadow_quality: match RayTracedShadowQuality3d::from_u32(
@@ -178,6 +190,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             FogQuality3d::Low => FogQuality::Low,
             FogQuality3d::High => FogQuality::High,
         },
+        fog_fields: gs.fog_fields,
         dynamic_gi: match DynamicGiQuality3d::from_u32(gs.dynamic_gi) {
             DynamicGiQuality3d::Off => DynamicGiQuality::Off,
             DynamicGiQuality3d::Low => DynamicGiQuality::Low,
@@ -891,6 +904,31 @@ pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::Mate
 mod tests {
     use super::*;
     use crate::RenderBridge;
+
+    #[test]
+    fn water_profiles_resolve_without_view_resize() {
+        use CausticsQuality as Light;
+        use OceanQuality as Sea;
+        for (profile, ocean, caustics, fog) in [
+            (GraphicsSettings3d::low(), Sea::Off, Light::Off, false),
+            (GraphicsSettings3d::medium(), Sea::Low, Light::Low, true),
+            (GraphicsSettings3d::high(), Sea::Medium, Light::Low, true),
+            (GraphicsSettings3d::ultra(), Sea::High, Light::High, true),
+        ] {
+            let s = graphics_settings_to_sgl(&profile);
+            assert_eq!(
+                (s.ocean, s.water_caustics, s.fog_fields),
+                (ocean, caustics, fog)
+            );
+            let disabled = Settings {
+                ocean: Sea::Off,
+                water_caustics: Light::Off,
+                fog_fields: false,
+                ..s
+            };
+            assert!(!sizing_changed(&s, &disabled));
+        }
+    }
 
     #[test]
     fn rotated_strip_keeps_its_footprint_through_ecs_extraction() {

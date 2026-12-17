@@ -774,3 +774,180 @@ fn steady_state_loading_overlay_formatting_allocates_zero_bytes() {
         "steady-state Hud2dCompositor::build_loading_overlay must allocate 0 heap bytes, got {allocs}"
     );
 }
+
+#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+#[test]
+fn warm_water_extraction_reuses_heap_and_gpu_resources() {
+    use mycelium_api::{
+        GraphicsSettings3d, Ocean3d, PlanarReflector3d, WaterField3d, WaterObstacle3d,
+    };
+    use mycelium_render::RenderBridge;
+    let mut bridge = RenderBridge::new_headless(32, 32, 32.).unwrap();
+    let mut world = World::new(1, 60, SimRole::Standalone);
+    world.set_tuner(GraphicsSettings3d::medium());
+    let entity = world.reserve_entity();
+    world.queue_spawn(entity, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    world.flush_commands();
+    world
+        .insert_component(entity, WorldTransform3d::default())
+        .unwrap();
+    world
+        .insert_component(entity, WaterField3d::default())
+        .unwrap();
+    world
+        .insert_component(entity, WaterObstacle3d::default())
+        .unwrap();
+    world
+        .insert_component(entity, PlanarReflector3d::default())
+        .unwrap();
+    let shader = AssetId::from_path("shaders/sea.wgsl");
+    let source = r#"// mycelium: (resources:["ocean"])
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position+=shader_vertex_0(ctx,v.position,v.uv.x).displacement;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface{return s;}"#;
+    bridge
+        .shaders
+        .register_or_reload_surface_shader(
+            &mut bridge.scene,
+            &bridge.device.queue,
+            shader,
+            "sea",
+            source,
+        )
+        .unwrap();
+    let held = |b: &RenderBridge| {
+        let report = b.device.instance.generate_report().unwrap();
+        let h = report.hub_report();
+        [
+            h.buffers.num_allocated,
+            h.textures.num_allocated,
+            h.texture_views.num_allocated,
+            h.bind_groups.num_allocated,
+        ]
+    };
+    let mut warm = None;
+    for frame in 0..12 {
+        world
+            .insert_component(
+                entity,
+                Ocean3d {
+                    shader,
+                    seconds: frame as f32 / 60.,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Measure extraction separately from wgpu encoding and offscreen pixel readback.
+        let allocs = count_allocations(|| {
+            bridge
+                .sync_water(&world, sgl_3d::settings::OceanQuality::Low, 1. / 60.)
+                .unwrap()
+        });
+        bridge.render_offscreen_rgba8(&world, 32, 32, 1.).unwrap();
+        if frame >= 8 {
+            assert_eq!(allocs, 0, "water extraction allocated on frame {frame}");
+            let now = held(&bridge);
+            assert_eq!(
+                now,
+                *warm.get_or_insert(now),
+                "GPU resource count changed on frame {frame}"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
+#[test]
+fn warmed_particle_fog_and_ray_extraction_reuses_storage() {
+    use mycelium_api::{
+        ChunkVisualMesh, FogField3d, GraphicsSettings3d, ParticleBurst3d, ParticlePool3d,
+        RayEmission3d,
+    };
+    use mycelium_render::{PbrMaterialDef, RenderBridge};
+    let mut b = RenderBridge::new_headless(32, 32, 32.).unwrap();
+    let mut world = World::new(1, 60, SimRole::Standalone);
+    world.set_tuner(GraphicsSettings3d::low());
+    let entity = world.reserve_entity();
+    world.queue_spawn(entity, None, EntityFlags::DEFAULT_ACTOR, SymbolId::EMPTY);
+    world.flush_commands();
+    world
+        .insert_component(entity, WorldTransform3d::default())
+        .unwrap();
+    world
+        .insert_component(entity, ParticlePool3d::default())
+        .unwrap();
+    let key = b.assets.register_path("materials/board.ron");
+    b.materials.register_def(key, PbrMaterialDef::default());
+    b.materials
+        .resolve_for_chunk_mesh(
+            &mut b.assets,
+            &mut b.scene,
+            &b.device.device,
+            &b.device.queue,
+            &ChunkVisualMesh {
+                material_key: key,
+                ..Default::default()
+            },
+            b.chunks.default_material(),
+        )
+        .unwrap();
+    let mut warm = None;
+    for frame in 0..12 {
+        let phase = (frame / 2) as f32 * 0.1 + (frame % 2) as f32 * 0.005;
+        world
+            .insert_component(
+                entity,
+                ParticleBurst3d {
+                    serial: frame,
+                    count: 8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(
+                entity,
+                FogField3d {
+                    phase,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .insert_component(
+                entity,
+                RayEmission3d {
+                    target_asset: key,
+                    phase,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Upload on even frames. Inside one phase interval the serial still changes,
+        // but no wgpu staging allocation or redundant texture upload is permitted.
+        if frame >= 8 && frame % 2 == 1 {
+            let allocs = count_allocations(|| b.sync_scene_fx(&world, 1. / 60.).unwrap());
+            assert_eq!(allocs, 0, "effect extraction allocated on frame {frame}");
+        }
+        b.render_offscreen_rgba8(&world, 32, 32, 1.).unwrap();
+        if frame >= 8 {
+            let report = b.device.instance.generate_report().unwrap();
+            let h = report.hub_report();
+            let held = [
+                h.buffers.num_allocated,
+                h.textures.num_allocated,
+                h.texture_views.num_allocated,
+                h.bind_groups.num_allocated,
+            ];
+            assert_eq!(
+                held,
+                *warm.get_or_insert(held),
+                "GPU resource count changed"
+            );
+        }
+    }
+}

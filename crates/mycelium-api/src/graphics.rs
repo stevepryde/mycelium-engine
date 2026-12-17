@@ -2,6 +2,7 @@
 //!
 //! Pure `#[repr(C)]` data types and `#[repr(u32)]` enums with zero GPU or `sgl-3d` dependencies (`ARCH-2`).
 
+pub use crate::water::*;
 use glam::{Vec2, Vec3, Vec4};
 use mycelium_macros::{Component, Tune};
 use mycelium_schema::AssetId;
@@ -324,6 +325,15 @@ pub struct HdrEffect3d {
     pub enabled: bool,
 }
 
+graphics_enum! {
+    pub enum OceanQuality3d { Off = 0, Low = 1, Medium = 2, High = 3 }
+    default = Off;
+}
+graphics_enum! {
+    pub enum CausticsQuality3d { Off = 0, Low = 1, High = 2 }
+    default = Off;
+}
+
 /// Complete `sgl_3d::settings::Settings` runtime quality and feature configuration (`REN-8`).
 ///
 /// Local presentation state (not replicated across multiplayer peers). Tunable live via Director HUD or MCP.
@@ -332,6 +342,11 @@ pub struct HdrEffect3d {
 #[tune_resource(slug = "graphics_settings3d")]
 #[repr(C)]
 pub struct GraphicsSettings3d {
+    #[tune(min = 0.0, max = 3.0, step = 1.0)]
+    pub ocean: u32,
+    #[tune(min = 0.0, max = 2.0, step = 1.0)]
+    pub water_caustics: u32,
+    pub fog_fields: bool,
     #[tune(min = 0.0, max = 1.0, step = 1.0)]
     pub preset: u32,
     #[tune(min = 0.0, max = 5.0, step = 1.0)]
@@ -416,6 +431,9 @@ impl GraphicsSettings3d {
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
             contact_shadows: ContactShadows3d::Medium as u32,
             fog_quality: FogQuality3d::High as u32,
+            ocean: OceanQuality3d::High as u32,
+            water_caustics: CausticsQuality3d::High as u32,
+            fog_fields: true,
             dynamic_gi: DynamicGiQuality3d::Ultra as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,
@@ -454,6 +472,9 @@ impl GraphicsSettings3d {
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
             contact_shadows: ContactShadows3d::Off as u32,
             fog_quality: FogQuality3d::High as u32,
+            ocean: OceanQuality3d::Medium as u32,
+            water_caustics: CausticsQuality3d::Low as u32,
+            fog_fields: true,
             dynamic_gi: DynamicGiQuality3d::High as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,
@@ -492,6 +513,9 @@ impl GraphicsSettings3d {
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
             contact_shadows: ContactShadows3d::Off as u32,
             fog_quality: FogQuality3d::Low as u32,
+            ocean: OceanQuality3d::Low as u32,
+            water_caustics: CausticsQuality3d::Low as u32,
+            fog_fields: true,
             dynamic_gi: DynamicGiQuality3d::Low as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,
@@ -530,6 +554,9 @@ impl GraphicsSettings3d {
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
             contact_shadows: ContactShadows3d::Off as u32,
             fog_quality: FogQuality3d::Low as u32,
+            ocean: OceanQuality3d::Off as u32,
+            water_caustics: CausticsQuality3d::Off as u32,
+            fog_fields: false,
             dynamic_gi: DynamicGiQuality3d::Off as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,

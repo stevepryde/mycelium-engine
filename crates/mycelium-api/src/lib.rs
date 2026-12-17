@@ -4,11 +4,13 @@
 extern crate self as mycelium_api;
 
 pub mod builtins;
+mod fx;
 pub mod graphics;
 pub mod input;
 pub mod module;
 pub mod spatial;
 pub mod values;
+mod water;
 
 pub use bytemuck;
 pub use glam;
@@ -25,6 +27,7 @@ pub use builtins::{
     Sprite2d, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, Text2d, Transform2d,
     Transform3d, WorldTransform3d,
 };
+pub use fx::*;
 pub use graphics::*;
 pub use input::{MAX_AIM_PITCH_RAD, PlayerAim};
 pub use module::{
@@ -49,6 +52,7 @@ pub use values::SchemaValueType;
 pub mod prelude {
     pub use glam::{IVec2, IVec3, Mat4, Quat, Vec2, Vec3, Vec4};
 
+    pub use crate::fx::*;
     pub use crate::graphics::*;
     pub use crate::{
         AnimationClipLayer3d, AnimationState3d, AssetId, AudioEmitter3d, AudioSettings,
@@ -172,6 +176,67 @@ mod tests {
 
         let rel = t.relative_to_chunk(ChunkCoord::new(10_000, 0, -10_000), 32.0);
         assert!((rel - Vec3::new(35.5, -2.0, 10.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn scene_effect_components_fit_and_preserve_authored_fields() {
+        fn check<T: Component + PartialEq + core::fmt::Debug>(value: T) {
+            assert!(core::mem::size_of::<T>() <= 512);
+            let mut bytes = [0u8; 512];
+            value.write_component_bytes(&mut bytes[..T::SCHEMA.size]);
+            assert_eq!(T::read_component_bytes(&bytes[..T::SCHEMA.size]), value);
+        }
+        check(ParticlePool3d {
+            color: Vec4::new(16., 4., 2., 0.7),
+            reset_revision: 19,
+            ..Default::default()
+        });
+        check(ParticleBurst3d {
+            velocity: Vec3::X,
+            count: 70,
+            serial: 92,
+            ..Default::default()
+        });
+        check(FogField3d {
+            pattern: FogFieldPattern3d::Fireball as u32,
+            seed: 44,
+            phase: 2.5,
+            ..Default::default()
+        });
+        check(RayEmission3d {
+            target_asset: AssetId(27),
+            color_b: Vec3::Y,
+            phase: 9.,
+            ..Default::default()
+        });
+        check(PlanarReflector3d {
+            target_shader: AssetId(3),
+            ..Default::default()
+        });
+        check(WaterField3d {
+            impulses: [glam::Vec4::new(2., 3., 1., -0.4); 8],
+            impulse_count: 8,
+            impulse_serial: 123,
+            ..Default::default()
+        });
+        check(WaterObstacle3d {
+            half_extents: glam::Vec3::new(1., 2., 3.),
+            active: true,
+        });
+        check(WaterCaustics3d {
+            target_material: AssetId(4),
+            ..Default::default()
+        });
+        check(WaterMedium3d {
+            surface_asset: AssetId(5),
+            use_water_field: true,
+            ..Default::default()
+        });
+        check(Ocean3d {
+            seconds: 42.,
+            shader: AssetId(6),
+            ..Default::default()
+        });
     }
 
     #[test]

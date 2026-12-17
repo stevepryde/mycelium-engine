@@ -623,7 +623,7 @@ impl RenderBridge {
     ) -> Result<CompileStats, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let mut input = self.prepare_3d_frame(world, w, h, 1.0, 1.0, false)?;
+        let mut input = self.prepare_3d_frame_inner(world, w, h, 1.0, 1.0, false, false)?;
         input.hdr_effect = self.shaders.frame_effect(world, &self.scene, true);
         let needs_alloc = self
             .offscreen
@@ -919,7 +919,7 @@ impl RenderBridge {
                 timing.submitted(&self.device.queue);
             }
             self.renderer_3d.finish_frame(&mut self.scene);
-            self.post_finish_frame_3d(&input);
+            self.post_finish_frame_3d(&input)?;
 
             let target = self.offscreen.as_ref().expect("allocated above");
             map_read_buffer(&self.device.device, &target.readback_buf).await?;
@@ -1196,7 +1196,14 @@ impl RenderBridge {
             models(&mut |path, meshes| {
                 let asset = self.assets.register_path(path);
                 active_assets.push(asset);
-                if let Err(err) = self.upload_procedural_model(asset, meshes) {
+                if let Err(err) = self.extractor.upload_procedural_model(
+                    &mut self.scene,
+                    &self.device,
+                    &mut self.assets,
+                    &mut self.materials,
+                    asset,
+                    meshes,
+                ) {
                     log::error!("procedural model {path}: {err}");
                 }
             });
@@ -1214,53 +1221,30 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    fn upload_procedural_model(
+    pub fn set_instance_ray_positions(
         &mut self,
-        asset: AssetId,
-        meshes: &[(String, mycelium_api::ChunkVisualMesh)],
+        entity: EntityId,
+        positions: Option<Arc<[[f32; 3]]>>,
     ) -> Result<(), String> {
-        use crate::chunk_gpu::prepare_chunk_visual_meshes;
-        use sgl_3d::PreparedModelOptions;
+        let id = self
+            .extractor
+            .instance_for_entity(entity)
+            .ok_or_else(|| format!("no rendered instance for {entity:?}"))?;
+        self.scene
+            .set_instance_ray_positions(id, positions)
+            .map_err(|e| e.to_string())
+    }
 
-        let default_material = self.extractor.primitives().default_material;
-        let device = &self.device.device;
-        let queue = &self.device.queue;
-        let mut submeshes = Vec::with_capacity(meshes.len());
-        for (material_path, mesh) in meshes {
-            let mut mesh = mesh.clone();
-            mesh.material_key = self.assets.register_path(material_path);
-            let material = self.materials.resolve_for_chunk_mesh(
-                &mut self.assets,
-                &mut self.scene,
-                device,
-                queue,
-                &mesh,
-                default_material,
-            )?;
-            submeshes.push((mesh, material));
-        }
-        let model = prepare_chunk_visual_meshes(
-            ChunkCoord::ZERO,
-            0,
-            &submeshes,
-            PreparedModelOptions {
-                ray_data: self.scene.ray_data(),
-            },
-        )?
-        .prepared_model
-        .ok_or_else(|| "no renderable submeshes".to_string())?;
-        if let Some(id) = self.extractor.registered_asset_model(asset) {
-            self.scene
-                .set_model(device, queue, id, model)
-                .map_err(|err| err.to_string())?;
-        } else {
-            let id = self
-                .scene
-                .add_model(device, queue, model)
-                .map_err(|err| err.to_string())?;
-            self.extractor.register_asset_model(asset, id);
-        }
-        Ok(())
+    #[cfg(feature = "render-3d")]
+    pub fn instance_ray_displacement(
+        &self,
+        entity: EntityId,
+    ) -> Result<sgl_3d::RayDisplacement, String> {
+        let id = self
+            .extractor
+            .instance_for_entity(entity)
+            .ok_or_else(|| format!("no rendered instance for {entity:?}"))?;
+        self.scene.ray_displacement(id).map_err(|e| e.to_string())
     }
 
     pub fn sync_assets_and_dirty(&mut self, world: &World) {
@@ -1343,6 +1327,21 @@ impl RenderBridge {
         alpha: f32,
         interactive: bool,
     ) -> Result<sgl_3d::FrameInput, String> {
+        self.prepare_3d_frame_inner(world, width, height, device_scale, alpha, interactive, true)
+    }
+
+    #[cfg(feature = "render-3d")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_3d_frame_inner(
+        &mut self,
+        world: &World,
+        width: u32,
+        height: u32,
+        device_scale: f32,
+        alpha: f32,
+        interactive: bool,
+        advance_sim: bool,
+    ) -> Result<sgl_3d::FrameInput, String> {
         self.sync_assets_and_dirty(world);
 
         self.sync_3d_world(world)?;
@@ -1401,12 +1400,23 @@ impl RenderBridge {
             camera_override,
             self.elapsed_seconds,
             self.frame_time_ms,
+            true,
         )?;
         self.glb_models.bind_pending_shaders(
             &mut self.shaders,
             &mut self.scene,
             &self.device.queue,
         )?;
+        let sim_dt = if advance_sim
+            && !self.presentation_paused
+            && !self.precompiler.is_loading_gate_active()
+        {
+            self.frame_time_ms * 0.001
+        } else {
+            0.0
+        };
+        self.sync_water_with_alpha(world, self.settings_3d.ocean, sim_dt, alpha)?;
+        self.sync_scene_fx(world, sim_dt)?;
         if self.director_camera_override.is_none() {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
         }
@@ -1415,7 +1425,105 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
-    pub(crate) fn post_finish_frame_3d(&mut self, input: &sgl_3d::FrameInput) {
+    /// Extract fields and emissions for custom views. Only primary frames supply elapsed time.
+    pub fn sync_scene_fx(&mut self, world: &World, sim_dt: f32) -> Result<(), String> {
+        let dt = if self.presentation_paused || self.precompiler.is_loading_gate_active() {
+            0.
+        } else {
+            sim_dt
+        };
+        self.extractor.sync_scene_fx(
+            world,
+            &self.origin,
+            &mut self.scene,
+            &self.device,
+            &self.glb_models,
+            &mut self.materials,
+            dt,
+        )
+    }
+
+    #[cfg(feature = "render-3d")]
+    /// Synchronize scene-wide water before drawing custom views. Pass zero seconds
+    /// for inspection. Repeated calls share the next primary frame's wave step.
+    pub fn sync_water(
+        &mut self,
+        world: &World,
+        quality: sgl_3d::settings::OceanQuality,
+        dt: f32,
+    ) -> Result<(), String> {
+        self.sync_water_with_alpha(world, quality, dt, 1.0)
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn sync_water_with_alpha(
+        &mut self,
+        world: &World,
+        quality: sgl_3d::settings::OceanQuality,
+        dt: f32,
+        alpha: f32,
+    ) -> Result<(), String> {
+        self.extractor
+            .water
+            .sync(
+                world,
+                &self.origin,
+                &self.interpolator,
+                alpha,
+                &mut self.scene,
+                &self.device,
+                &self.glb_models,
+                &mut self.materials,
+                &mut self.shaders,
+                quality,
+                dt,
+            )
+            .map_err(|e| format!("water extraction: {e}"))
+    }
+
+    #[cfg(feature = "render-3d")]
+    /// Finish a custom-view frame driven via [`Self::sync_water`] / [`Self::sync_scene_fx`]
+    /// so pending water/particle steps reset and detached GPU resources retire.
+    pub fn finish_custom_frame(&mut self) -> Result<(), String> {
+        self.renderer_3d.finish_frame(&mut self.scene);
+        self.extractor.particles.finish();
+        self.extractor
+            .emission
+            .retire_unused(&mut self.scene)
+            .map_err(|e| e.to_string())?;
+        self.extractor
+            .water
+            .finish(&mut self.scene)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[cfg(feature = "render-3d")]
+    /// Reclaim unused PBR material variants after chunk evictions, detaching any
+    /// obsolete ray-emission bindings so evicted variants are never pinned.
+    pub fn release_unused_materials(&mut self) {
+        let queue = &self.device.queue;
+        let emission = &mut self.extractor.emission;
+        self.materials
+            .release_unused_with(&mut self.scene, &self.chunks, |scene, id| {
+                emission.retiring_material(scene, queue, id);
+            });
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub(crate) fn post_finish_frame_3d(
+        &mut self,
+        input: &sgl_3d::FrameInput,
+    ) -> Result<(), String> {
+        self.extractor.particles.finish();
+        self.extractor
+            .emission
+            .retire_unused(&mut self.scene)
+            .map_err(|e| e.to_string())?;
+        self.extractor
+            .water
+            .finish(&mut self.scene)
+            .map_err(|e| e.to_string())?;
         self.extractor.mark_primary_frame_finished();
         self.decal_atlas.retire_bootstrap_and_stale(&mut self.scene);
         self.materials.collect_retired_if(&mut self.scene, |id| {
@@ -1436,6 +1544,7 @@ impl RenderBridge {
             &self.settings_3d,
             timing_ref,
         );
+        Ok(())
     }
 
     #[cfg(feature = "render-3d")]

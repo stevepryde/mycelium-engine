@@ -325,3 +325,37 @@ mod tests {
         reader.verify_hashes().expect("valid hashes");
     }
 }
+
+/// Optional RON header shared by the runtime and offline WGSL validator.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SurfaceOptions {
+    pub displacement_bound: f32,
+    pub reflective_blend: bool,
+    pub transmission: f32,
+    pub ior: f32,
+    pub resources: Vec<String>,
+}
+
+impl SurfaceOptions {
+    pub const PREFIX: &'static str = "// mycelium:";
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.displacement_bound.is_finite() || self.displacement_bound < 0. {
+            return Err("displacement_bound must be finite and nonnegative");
+        }
+        if !self.transmission.is_finite()
+            || !self.ior.is_finite()
+            || (self.ior != 0. && self.ior < 1.)
+        {
+            return Err("transmission must be finite and ior must be zero or at least one");
+        }
+        for (index, resource) in self.resources.iter().enumerate() {
+            if !matches!(resource.as_str(), "water_field" | "ocean")
+                || self.resources[..index].contains(resource)
+            {
+                return Err("resources may name water_field and ocean once each");
+            }
+        }
+        Ok(())
+    }
+}

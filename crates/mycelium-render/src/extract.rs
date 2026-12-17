@@ -132,6 +132,10 @@ pub struct SceneExtractor {
     tracked_lights: FxHashMap<EntityId, TrackedLight>,
     camera_poses: FxHashMap<EntityId, (WorldTransform3d, WorldTransform3d)>,
     effects: EffectsExtractorState,
+    pub(crate) particles: crate::extract_particles::Particles,
+    pub(crate) fog_fields: crate::extract_fog_fields::FogFields,
+    pub(crate) emission: crate::extract_ray_emission::RayEmission,
+    pub(crate) water: crate::extract_water::WaterExtractorState,
     stale_entities: Vec<EntityId>,
     pending_static_upgrades: Vec<DetachedStaticInstance>,
     comp_ids: CachedComponentIds,
@@ -165,6 +169,10 @@ impl SceneExtractor {
             tracked_lights: FxHashMap::default(),
             camera_poses: FxHashMap::default(),
             effects: EffectsExtractorState::default(),
+            particles: Default::default(),
+            fog_fields: Default::default(),
+            emission: Default::default(),
+            water: Default::default(),
             stale_entities: Vec::new(),
             pending_static_upgrades: Vec::new(),
             comp_ids: CachedComponentIds::default(),
@@ -226,6 +234,17 @@ impl SceneExtractor {
         self.deform_tracker.upload_count()
     }
 
+    pub(crate) fn in_history_preview(&self) -> bool {
+        self.history.is_some()
+    }
+
+    pub(crate) fn reset_capture_history(&mut self) {
+        self.pose_animators.clear();
+        self.last_elapsed_seconds = None;
+        self.camera_poses.clear();
+        self.pending_camera_cut = true;
+    }
+
     pub(crate) fn set_history_tick(&mut self, tick: Option<u64>, live_tick: u64, tick_hz: u32) {
         if let Some(tick) = tick {
             self.restoring_live_poses = false;
@@ -282,6 +301,10 @@ impl SceneExtractor {
         event: GlbReloadEvent,
     ) {
         match event {
+            GlbReloadEvent::RetiringMaterial(id) => {
+                self.emission.retiring_material(scene, queue, id);
+                self.water.retiring_material(scene, id);
+            }
             GlbReloadEvent::BeforeDeformingSetModel { model_id } => {
                 self.pending_static_upgrades.clear();
                 for (&entity, entry) in &self.tracked_instances {
@@ -471,6 +494,9 @@ impl SceneExtractor {
                 sb.reset();
             }
         }
+        self.water.shift(delta);
+        self.particles.shift(delta);
+        self.fog_fields.shift(delta);
         self.effects.last_glow_vertices.clear();
     }
 
@@ -567,6 +593,7 @@ impl SceneExtractor {
             None,
             elapsed_seconds,
             frame_time_ms,
+            true,
         )
     }
 
@@ -608,6 +635,7 @@ impl SceneExtractor {
             None,
             elapsed_seconds,
             frame_time_ms,
+            true,
         )
     }
 
@@ -629,6 +657,7 @@ impl SceneExtractor {
         camera_override: Option<Camera>,
         elapsed_seconds: f64,
         frame_time_ms: f32,
+        update_gi_placement: bool,
     ) -> Result<FrameInput, String> {
         let dt_sec = match self.last_elapsed_seconds {
             Some(prev) if elapsed_seconds > prev => (elapsed_seconds - prev) as f32,
@@ -682,16 +711,18 @@ impl SceneExtractor {
         )?;
 
         let env = extract_environment(world, self.comp_ids.environment);
-        sync_dynamic_gi_cascades(
-            scene,
-            device,
-            camera.eye,
-            origin,
-            &env,
-            settings,
-            &mut self.last_ddgi,
-        );
-
+        // SGL keeps the first shutter sample's probe placement throughout the exposure.
+        if update_gi_placement {
+            sync_dynamic_gi_cascades(
+                scene,
+                device,
+                camera.eye,
+                origin,
+                &env,
+                settings,
+                &mut self.last_ddgi,
+            );
+        }
         let env = self.resolve_sky_light(env);
         Ok(build_frame_input(
             world,

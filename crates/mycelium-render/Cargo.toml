@@ -14,9 +14,10 @@ all = { level = "warn", priority = -1 }
 
 [features]
 default = ["render-3d"]
-render-3d = ["dep:sgl-3d", "dep:sgl-post-fx"]
+render-3d = ["dep:half", "dep:sgl-3d", "dep:sgl-post-fx"]
 
 [dependencies]
+half = { version = "2.7", optional = true }
 bytemuck.workspace = true
 glam.workspace = true
 image.workspace = true
