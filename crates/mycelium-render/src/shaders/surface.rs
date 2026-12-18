@@ -9,6 +9,7 @@ use sgl_3d::{
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(crate) struct WaterInputs {
     pub field: Option<ShaderResourceId>,
+    pub shore: Option<ShaderResourceId>,
     pub ocean: Option<ShaderResourceId>,
 }
 
@@ -16,6 +17,7 @@ impl WaterInputs {
     fn get(self, slot: &str) -> Option<ShaderResourceId> {
         match slot {
             "water_field" => self.field,
+            "water_shore" => self.shore,
             "ocean" => self.ocean,
             _ => None,
         }
@@ -47,15 +49,16 @@ fn parse(wgsl: &str, label: &str) -> Result<Option<SurfaceOptions>, ShaderCompil
 // when an input vanishes while the model is still resident.
 pub(super) struct BoundMaterial {
     id: MaterialId,
-    authored: Option<(AlphaMode, f32, f32)>,
+    authored: Option<(AlphaMode, f32, f32, Option<f32>)>,
 }
 
 impl BoundMaterial {
     fn restore(&self, v: &mut sgl_3d::SurfaceMaterial) {
-        if let Some((alpha, transmission, ior)) = self.authored {
+        if let Some((alpha, transmission, ior, ray_alpha_cutoff)) = self.authored {
             v.alpha = alpha;
             v.transmission = transmission;
             v.ior = ior;
+            v.ray_alpha_cutoff = ray_alpha_cutoff;
         }
     }
 }
@@ -78,21 +81,40 @@ impl SurfaceShader {
     }
     fn register(&mut self, scene: &mut Scene, inputs: WaterInputs) -> Result<ShaderId, SceneError> {
         let mut ids = Vec::new();
+        let mut temp_masked_field: Option<ShaderResourceId> = None;
         for slot in self.options.iter().flat_map(|o| &o.resources) {
             let id = if let Some(id) = inputs.get(slot) {
                 id
-            } else {
-                let id = if slot == "ocean" {
-                    scene.add_ocean(Default::default())?
+            } else if slot == "ocean" {
+                let id = scene.add_ocean(Default::default())?;
+                self.temporary.push(id);
+                id
+            } else if slot == "water_shore" {
+                let field_id = if let Some(existing) = temp_masked_field {
+                    existing
                 } else {
-                    scene.add_water_field(
+                    let fid = scene.add_water_field(
                         sgl_3d::WaterField {
                             resolution: 2,
                             ..Default::default()
                         },
-                        &[],
-                    )?
+                        &[true, false, false, false],
+                    )?;
+                    self.temporary.push(fid);
+                    temp_masked_field = Some(fid);
+                    fid
                 };
+                scene
+                    .water_shore(field_id)?
+                    .expect("masked water field exposes shore distance")
+            } else {
+                let id = scene.add_water_field(
+                    sgl_3d::WaterField {
+                        resolution: 2,
+                        ..Default::default()
+                    },
+                    &[],
+                )?;
                 self.temporary.push(id);
                 id
             };
@@ -147,6 +169,9 @@ impl SurfaceShader {
             if o.ior > 0. {
                 v.ior = o.ior;
             }
+            if let Some(cutoff) = o.ray_alpha_cutoff {
+                v.ray_alpha_cutoff = Some(cutoff.clamp(0., 1.));
+            }
             if matches!(v.alpha, AlphaMode::Blend { .. })
                 || (o.reflective_blend && o.transmission > 0.)
             {
@@ -191,7 +216,7 @@ impl ShaderRegistry {
                 let v = scene.material(id).map_err(|e| e.to_string())?;
                 bound.push(BoundMaterial {
                     id,
-                    authored: Some((v.alpha, v.transmission, v.ior)),
+                    authored: Some((v.alpha, v.transmission, v.ior, v.ray_alpha_cutoff)),
                 });
                 bound.last().unwrap()
             };
@@ -220,9 +245,11 @@ impl ShaderRegistry {
         }
     }
     pub(crate) fn uses_field(&self, asset: AssetId) -> bool {
-        self.surface_shaders
-            .get(&asset)
-            .is_some_and(|s| s.slots().iter().any(|slot| slot == "water_field"))
+        self.surface_shaders.get(&asset).is_some_and(|s| {
+            s.slots()
+                .iter()
+                .any(|slot| slot == "water_field" || slot == "water_shore")
+        })
     }
 
     pub(crate) fn ocean_shader(&self, asset: AssetId) -> Option<MaterialShader> {

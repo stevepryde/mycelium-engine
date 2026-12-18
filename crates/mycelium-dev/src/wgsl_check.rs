@@ -68,11 +68,12 @@ fn shared_validation_gpu() -> Option<&'static Mutex<ValidationGpu>> {
     GPU.get_or_init(|| {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: sgl_3d::graphics_device::limits(&adapter),
-            required_features: sgl_3d::graphics_device::features(&adapter),
-            ..Default::default()
-        }))
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &sgl_3d::graphics_device::device_descriptor(
+                &adapter,
+                wgpu::ExperimentalFeatures::disabled(),
+            ),
+        ))
         .ok()?;
         Some(Mutex::new(ValidationGpu { device, queue }))
     })
@@ -100,9 +101,30 @@ fn validate_resource_shader(label: &str, src: &str, slots: &[String]) -> Result<
     let gpu = gpu_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut scene = sgl_3d::Scene::new(&gpu.device, &gpu.queue);
     let mut ids = Vec::with_capacity(slots.len());
+    let mut temp_masked_field = None;
     for slot in slots {
         let id = if slot == "ocean" {
             scene.add_ocean(Default::default())
+        } else if slot == "water_shore" {
+            let fid = if let Some(existing) = temp_masked_field {
+                existing
+            } else {
+                let fid = scene
+                    .add_water_field(
+                        sgl_3d::WaterField {
+                            resolution: 2,
+                            ..Default::default()
+                        },
+                        &[true, false, false, false],
+                    )
+                    .map_err(|e| format_scene_shader_error(label, e))?;
+                temp_masked_field = Some(fid);
+                fid
+            };
+            Ok(scene
+                .water_shore(fid)
+                .map_err(|e| format_scene_shader_error(label, e))?
+                .expect("masked water field exposes shore distance"))
         } else {
             scene.add_water_field(
                 sgl_3d::WaterField {
@@ -323,10 +345,14 @@ fn validate_module(label: &str, toks: &[Tok]) -> Result<(), String> {
         && fn_names.contains("material_vertex")
         && fn_names.contains("material_surface");
     let is_hdr = !has_entry && structs.contains("EffectParams") && fn_names.contains("hdr_effect");
+    let is_sky_layer =
+        !has_entry && structs.contains("SkyLayerParams") && fn_names.contains("sky_layer");
+    let is_ray_emission =
+        !has_entry && structs.contains("RayEmissionParams") && fn_names.contains("ray_emission");
     let is_postfx = fns.iter().any(|f| f.is_fragment && f.name == "fs_main");
-    if !is_surface && !is_hdr && !is_postfx {
+    if !is_surface && !is_hdr && !is_sky_layer && !is_ray_emission && !is_postfx {
         return Err(format!(
-            "{label}:{}:{}: shader must define surface contract (`ShaderParams`, `material_vertex`, `material_surface`), HDR effect contract (`EffectParams`, `hdr_effect`), or `@fragment fn fs_main`",
+            "{label}:{}:{}: shader must define surface (`ShaderParams`, `material_vertex`, `material_surface`), HDR effect (`EffectParams`, `hdr_effect`), sky layer (`SkyLayerParams`, `sky_layer`), ray emission (`RayEmissionParams`, `ray_emission`), or `@fragment fn fs_main`",
             toks[0].line, toks[0].col
         ));
     }
@@ -537,4 +563,33 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     validate_wgsl_source("sea.wgsl", src).unwrap();
     let wrong_slot = src.replace("shader_vertex_1", "shader_vertex_0");
     assert!(validate_wgsl_source("sea.wgsl", &wrong_slot).is_err());
+
+    let shore_src = r#"// mycelium: (resources:["water_field","water_shore"])
+struct ShaderParams { unused:vec4<f32>, }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+ var out=v;
+ out.position.y+=shader_vertex_0(ctx,0u).x;
+ return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+ let d = shader_input_1(vec2u(0u, 0u)).x;
+ var out = s;
+ out.roughness = clamp(d, 0.05, 1.0);
+ return out;
+}"#;
+    validate_wgsl_source("shore.wgsl", shore_src).unwrap();
+
+    let sky_src = r#"
+struct SkyLayerParams { strength: f32 }
+fn sky_layer(base_sky: vec3f, ctx: SkyLayerContext, params: SkyLayerParams) -> vec3f {
+    return base_sky + vec3f(params.strength);
+}"#;
+    validate_wgsl_source("sky.wgsl", sky_src).unwrap();
+
+    let ray_emit_src = r#"
+struct RayEmissionParams { color: vec4f }
+fn ray_emission(uv: vec2f, ctx: RayEmissionContext, p: RayEmissionParams) -> vec3f {
+    return p.color.rgb;
+}"#;
+    validate_wgsl_source("ray_emit.wgsl", ray_emit_src).unwrap();
 }

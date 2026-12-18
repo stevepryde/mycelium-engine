@@ -103,8 +103,8 @@ pub use input::{InputMapper, rescale_deadzone, rescale_radial_deadzone};
 pub use lighting::{build_frame_input, graphics_settings_to_sgl};
 #[cfg(feature = "render-3d")]
 pub use materials::{
-    MaterialVariantKey, PbrMaterialDef, PbrMaterialRegistry, ProceduralFallbackKind,
-    ResolvedMaterialInfo, validate_and_fix_normal_map,
+    DetailProjectionDef, MaterialVariantKey, MicroDetailDef, PbrMaterialDef, PbrMaterialRegistry,
+    ProceduralFallbackKind, ResolvedMaterialInfo, WetnessDef, validate_and_fix_normal_map,
 };
 pub use offline_audio::{
     AudioTelemetry, OfflineAudioBouncer, OfflineAudioMixer, SAMPLE_RATE_HZ, SilentStretch,

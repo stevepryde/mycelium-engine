@@ -472,6 +472,8 @@ impl RenderBridge {
         // Free detached water/ocean fields that no unfinished frame holds so
         // inspection-only sessions do not accumulate GPU memory.
         let _ = self.extractor.water.retire_unused(&mut self.scene);
+        self.shaders
+            .apply_sky_layer(world, &self.scene, &mut input, false);
         let av = self.agent_view.as_mut().expect("agent_view initialized");
         if include_hud {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
@@ -691,6 +693,9 @@ pub(crate) fn render_3d_multiview_pass(
     if interactive && bridge.precompiler.is_loading_gate_active() {
         let mut planning = primary_input;
         planning.hdr_effect = bridge.shaders.frame_effect(world, &bridge.scene, true);
+        bridge
+            .shaders
+            .apply_sky_layer(world, &bridge.scene, &mut planning, true);
         let ready = bridge.plan_with_glows(|bridge| {
             bridge.precompiler.step_loading_gate(
                 &mut bridge.renderer_3d,
@@ -770,6 +775,9 @@ pub(crate) fn render_3d_multiview_pass(
         if av.include_hud {
             input.hdr_effect = bridge.shaders.frame_effect(world, &bridge.scene, false);
         }
+        bridge
+            .shaders
+            .apply_sky_layer(world, &bridge.scene, &mut input, false);
         Some(input)
     } else {
         None

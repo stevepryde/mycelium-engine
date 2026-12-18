@@ -1,5 +1,5 @@
 //! Scene-wide water simulation and receivers. All spatial inputs are render-relative.
-use glam::Vec3;
+use glam::{Vec3, Vec3Swizzles};
 use mycelium_api::{
     Ocean3d, PlanarReflector3d, WaterCaustics3d, WaterField3d, WaterMedium3d, WaterObstacle3d,
     WorldTransform3d,
@@ -77,11 +77,14 @@ struct AuthoredMedium {
     wt: WorldTransform3d,
     surface: MaterialId,
     field: Option<ShaderResourceId>,
+    field_wt: Option<WorldTransform3d>,
+    ocean: Option<ShaderResourceId>,
 }
 
 struct Field {
     owner: EntityId,
     id: ShaderResourceId,
+    wt: WorldTransform3d,
     origin: Vec3,
     config: WaterField3d,
     advanced: bool,
@@ -93,12 +96,19 @@ struct Field {
 }
 
 impl Field {
-    fn new(owner: EntityId, id: ShaderResourceId, origin: Vec3, config: WaterField3d) -> Self {
+    fn new(
+        owner: EntityId,
+        id: ShaderResourceId,
+        wt: WorldTransform3d,
+        origin: Vec3,
+        config: WaterField3d,
+    ) -> Self {
         let spacing = config.extent / config.resolution.max(1) as f32;
         let step_dt = (0.5 * spacing / (9.81 * config.depth).sqrt()).min(0.01);
         Self {
             owner,
             id,
+            wt,
             origin,
             config,
             advanced: false,
@@ -230,6 +240,9 @@ impl WaterExtractorState {
         if let Some(m) = &mut self.medium_active {
             m.bounds[0] -= delta;
             m.bounds[1] -= delta;
+            if let Some(field_origin) = &mut m.field_origin {
+                *field_origin -= delta.xz();
+            }
         }
     }
 
@@ -310,20 +323,17 @@ impl WaterExtractorState {
         self.scratch.sort_unstable();
     }
 
-    fn create_field(
-        &mut self,
-        scene: &mut Scene,
+    fn build_obstacle_mask(
+        rects: &[[usize; 4]],
         gpu: &RenderDevice,
-        owner: EntityId,
-        c: WaterField3d,
-        min: Vec3,
-    ) -> Result<(), SceneError> {
-        let side = c.resolution as usize;
+        resolution: u32,
+    ) -> Result<Vec<bool>, SceneError> {
+        let side = resolution as usize;
         let mut blocked = Vec::new();
-        if !self.scratch.is_empty() {
+        if !rects.is_empty() {
             // Bound host allocation by the same storage limit as SGL's field.
             let limits = gpu.device.limits();
-            if u64::from(c.resolution).pow(2)
+            if u64::from(resolution).pow(2)
                 > limits
                     .max_storage_buffer_binding_size
                     .min(limits.max_buffer_size)
@@ -334,12 +344,25 @@ impl WaterExtractorState {
                 ));
             }
             blocked.resize(side * side, false);
-            for &[x, z, end_x, end_z] in &self.scratch {
+            for &[x, z, end_x, end_z] in rects {
                 for row in z..end_z {
                     blocked[row * side + x..row * side + end_x].fill(true);
                 }
             }
         }
+        Ok(blocked)
+    }
+
+    fn create_field(
+        &mut self,
+        scene: &mut Scene,
+        gpu: &RenderDevice,
+        owner: EntityId,
+        wt: WorldTransform3d,
+        c: WaterField3d,
+        min: Vec3,
+    ) -> Result<(), SceneError> {
+        let blocked = Self::build_obstacle_mask(&self.scratch, gpu, c.resolution)?;
         let id = scene.add_water_field(
             WaterField {
                 resolution: c.resolution,
@@ -351,7 +374,7 @@ impl WaterExtractorState {
             &blocked,
         )?;
         self.obstacles.clone_from(&self.scratch);
-        self.field = Some(Field::new(owner, id, min, c));
+        self.field = Some(Field::new(owner, id, wt, min, c));
         Ok(())
     }
 
@@ -393,7 +416,10 @@ impl WaterExtractorState {
                 (pose.position, pose.rotation)
             };
             let normal = (rot * c.normal).normalize_or_zero();
-            self.wanted.push((id, c, PlanarReflector::new(pos, normal)));
+            let mut reflector = PlanarReflector::new(pos, normal);
+            reflector.clip_margin =
+                (c.clip_margin.is_finite() && c.clip_margin >= 0.).then_some(c.clip_margin);
+            self.wanted.push((id, c, reflector));
         });
         if !self.plane_poses.is_empty() {
             self.plane_poses
@@ -457,6 +483,9 @@ impl WaterExtractorState {
     ) -> Result<(), SceneError> {
         let field_id = self.field.as_ref().map(|f| f.id);
         let field_extent = self.field.as_ref().map(|f| f.config.extent);
+        let field_wt = self.field.as_ref().map(|f| f.wt);
+        let field_origin_xz = self.field.as_ref().map(|f| f.origin.xz());
+        let sea_id = self.sea.as_ref().map(|s| s.id);
         let caustics =
             single(world, origin, true, |c: WaterCaustics3d| c.active).and_then(|(_, c, _, p)| {
                 if c.target_material.is_none() {
@@ -501,6 +530,7 @@ impl WaterExtractorState {
                 } else {
                     None
                 };
+                let ocean = if m.use_ocean { Some(sea_id?) } else { None };
                 Some((
                     AuthoredMedium {
                         owner,
@@ -508,6 +538,8 @@ impl WaterExtractorState {
                         wt,
                         surface,
                         field,
+                        field_wt: field.and(field_wt),
+                        ocean,
                     },
                     p,
                 ))
@@ -543,12 +575,21 @@ impl WaterExtractorState {
                         p.z - extent_xz.z * 0.5,
                     );
                     let max = min + extent_xz;
+                    let field_origin = authored.field.and(field_origin_xz).and_then(|fo| {
+                        let matches_basin_min = (fo - min.xz()).abs().max_element() <= 1e-4
+                            && field_extent.is_some_and(|fe| {
+                                (extent_xz.x - fe).abs() <= 1e-4 && (extent_xz.z - fe).abs() <= 1e-4
+                            });
+                        if matches_basin_min { None } else { Some(fo) }
+                    });
                     let active = WaterMedium {
                         surface: authored.surface,
                         bounds: [min, max],
                         extinction: authored.comp.extinction,
                         in_scattering: authored.comp.in_scattering,
                         field: authored.field,
+                        field_origin,
+                        ocean: authored.ocean,
                     };
                     self.medium_authored = Some(authored);
                     self.medium_active = Some(active);
@@ -584,16 +625,29 @@ impl WaterExtractorState {
         if let Some((_, c, wt, _)) = basin {
             self.collect_obstacles(world, origin.chunk_size, wt, c);
         }
-        let replace = self.field.as_ref().is_some_and(|f| {
-            basin.is_none_or(|(id, c, _, _)| {
-                f.owner != id
-                    || f.config.resolution != c.resolution
-                    || f.config.extent != c.extent
-                    || f.config.depth != c.depth
-                    || f.config.displacement_bound != c.displacement_bound
-                    || self.obstacles != self.scratch
+        let in_place_mask_update = self.field.as_ref().is_some_and(|f| {
+            basin.is_some_and(|(id, c, _, _)| {
+                f.owner == id
+                    && f.config.resolution == c.resolution
+                    && f.config.extent == c.extent
+                    && f.config.depth == c.depth
+                    && f.config.displacement_bound == c.displacement_bound
+                    && self.obstacles != self.scratch
+                    && !self.obstacles.is_empty()
+                    && !self.scratch.is_empty()
             })
         });
+        let replace = !in_place_mask_update
+            && self.field.as_ref().is_some_and(|f| {
+                basin.is_none_or(|(id, c, _, _)| {
+                    f.owner != id
+                        || f.config.resolution != c.resolution
+                        || f.config.extent != c.extent
+                        || f.config.depth != c.depth
+                        || f.config.displacement_bound != c.displacement_bound
+                        || self.obstacles != self.scratch
+                })
+            });
         let remove_sea = self
             .sea
             .as_ref()
@@ -623,12 +677,23 @@ impl WaterExtractorState {
                 self.sea = None;
             }
         }
-        if let Some((owner, c, _, p)) = basin {
+        if let Some((owner, c, wt, p)) = basin {
             let min = corner(p, c.extent);
-            if self.field.is_none() {
-                self.create_field(scene, gpu, owner, c, min)?;
+            if let Some(f) = self.field.as_mut() {
+                if in_place_mask_update {
+                    let blocked = Self::build_obstacle_mask(&self.scratch, gpu, c.resolution)?;
+                    scene.set_water_obstacles(f.id, &blocked)?;
+                    self.obstacles.clone_from(&self.scratch);
+                    f.advanced = false;
+                    f.remainder = 0.;
+                    f.sgl_deferred = 0;
+                    f.queued_len = 0;
+                }
+            } else {
+                self.create_field(scene, gpu, owner, wt, c, min)?;
             }
             let f = self.field.as_mut().unwrap();
+            f.wt = wt;
             f.origin = min;
             f.advance(scene, c, dt, &mut self.last_serial)?;
         } else {
@@ -639,8 +704,13 @@ impl WaterExtractorState {
         {
             self.sea = Some(Sea::new(scene, owner, o)?);
         }
+        let shore = match self.field.as_ref() {
+            Some(f) => scene.water_shore(f.id)?,
+            None => None,
+        };
         let inputs = WaterInputs {
             field: self.field.as_ref().map(|f| f.id),
+            shore,
             ocean: self.sea.as_ref().map(|s| s.id),
         };
         shaders.sync_inputs(scene, &gpu.queue, inputs)?;

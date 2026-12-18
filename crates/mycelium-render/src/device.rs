@@ -31,19 +31,13 @@ pub fn new_instance() -> wgpu::Instance {
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
     #[cfg(feature = "render-3d")]
     {
-        let optional = sgl_3d::graphics_device::texture_compression_features(adapter)
-            | (adapter.features() & wgpu::Features::TIMESTAMP_QUERY);
-        let required_features = sgl_3d::graphics_device::features(adapter)
-            | sgl_3d::graphics_device::fsr_features(adapter)
-            | optional;
-        wgpu::DeviceDescriptor {
-            label: Some("mycelium-render device"),
-            required_features,
-            required_limits: sgl_3d::graphics_device::limits(adapter),
-            experimental_features: wgpu::ExperimentalFeatures::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-        }
+        let mut desc = sgl_3d::graphics_device::device_descriptor(
+            adapter,
+            wgpu::ExperimentalFeatures::disabled(),
+        );
+        desc.label = Some("mycelium-render device");
+        desc.required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        desc
     }
     #[cfg(not(feature = "render-3d"))]
     {
@@ -61,7 +55,6 @@ pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'sta
 
 // Keep the copyable experimental token private to the device request.
 async fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let descriptor = device_descriptor(adapter);
     #[cfg(all(feature = "render-3d", not(target_arch = "wasm32")))]
     let descriptor = {
         let rays = sgl_3d::graphics_device::ray_tracing_features(adapter);
@@ -71,16 +64,16 @@ async fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::
             // this feature on native adapters where SGL finds it.
             #[allow(unsafe_code)]
             let opt_in = unsafe { wgpu::ExperimentalFeatures::enabled() };
-            wgpu::DeviceDescriptor {
-                required_features: descriptor.required_features
-                    | wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-                experimental_features: opt_in,
-                ..descriptor
-            }
+            let mut desc = sgl_3d::graphics_device::device_descriptor(adapter, opt_in);
+            desc.label = Some("mycelium-render device");
+            desc.required_features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+            desc
         } else {
-            descriptor
+            device_descriptor(adapter)
         }
     };
+    #[cfg(not(all(feature = "render-3d", not(target_arch = "wasm32"))))]
+    let descriptor = device_descriptor(adapter);
     adapter
         .request_device(&descriptor)
         .await

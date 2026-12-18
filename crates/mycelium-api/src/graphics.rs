@@ -47,6 +47,7 @@ graphics_enum! {
     pub enum RenderPreset3d {
         High = 0,
         Low = 1,
+        Medium = 2,
     }
     default = High;
 }
@@ -78,8 +79,9 @@ graphics_enum! {
         Low = 1,
         High = 2,
         Ultra = 3,
+        Preset = 4,
     }
-    default = High;
+    default = Preset;
 }
 
 graphics_enum! {
@@ -102,8 +104,9 @@ graphics_enum! {
         Balanced = 2,
         Performance = 3,
         UltraPerformance = 4,
+        Preset = 5,
     }
-    default = Quality;
+    default = Preset;
 }
 
 graphics_enum! {
@@ -157,8 +160,9 @@ graphics_enum! {
         X4 = 2,
         X8 = 3,
         X16 = 4,
+        Preset = 5,
     }
-    default = X8;
+    default = Preset;
 }
 
 graphics_enum! {
@@ -176,8 +180,9 @@ graphics_enum! {
     pub enum ShadowQuality3d {
         Low = 0,
         High = 1,
+        Preset = 2,
     }
-    default = High;
+    default = Preset;
 }
 
 graphics_enum! {
@@ -219,6 +224,7 @@ graphics_enum! {
         Medium = 2,
         High = 3,
         Ultra = 4,
+        Preset = 5,
     }
     default = Off;
 }
@@ -229,6 +235,7 @@ graphics_enum! {
         Off = 0,
         Half = 1,
         Full = 2,
+        Preset = 3,
     }
     default = Off;
 }
@@ -268,8 +275,9 @@ graphics_enum! {
     pub enum FogQuality3d {
         Low = 0,
         High = 1,
+        Preset = 2,
     }
-    default = High;
+    default = Preset;
 }
 
 graphics_enum! {
@@ -325,6 +333,18 @@ pub struct HdrEffect3d {
     pub enabled: bool,
 }
 
+/// Optional procedural WGSL sky layer for `FrameEnvironment::Sky` (`sgl_3d::Sky::layer`).
+/// Renders identically across primary views, planar reflections, WSR misses, and IBL probes.
+/// `params` holds up to 96 bytes (`SKY_LAYER_PARAMS_MAX_BYTES`), sliced to the shader's exact layout size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Component)]
+#[component(slug = "sky_layer3d")]
+#[repr(C)]
+pub struct SkyLayer3d {
+    pub shader: AssetId,
+    pub params: [Vec4; 6],
+    pub enabled: bool,
+}
+
 graphics_enum! {
     pub enum OceanQuality3d { Off = 0, Low = 1, Medium = 2, High = 3 }
     default = Off;
@@ -347,7 +367,7 @@ pub struct GraphicsSettings3d {
     #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub water_caustics: u32,
     pub fog_fields: bool,
-    #[tune(min = 0.0, max = 1.0, step = 1.0)]
+    #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub preset: u32,
     #[tune(min = 0.0, max = 5.0, step = 1.0)]
     pub scene_resolution: u32,
@@ -355,7 +375,7 @@ pub struct GraphicsSettings3d {
     pub upscaling: u32,
     #[tune(min = 0.0, max = 4.0, step = 1.0)]
     pub antialiasing: u32,
-    #[tune(min = 0.0, max = 4.0, step = 1.0)]
+    #[tune(min = 0.0, max = 5.0, step = 1.0)]
     pub fsr_quality: u32,
     #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub sharpening: u32,
@@ -363,19 +383,19 @@ pub struct GraphicsSettings3d {
     pub sharpness: f32,
     #[tune(min = 0.0, max = 3.0, step = 1.0)]
     pub smaa_quality: u32,
-    #[tune(min = 0.0, max = 4.0, step = 1.0)]
+    #[tune(min = 0.0, max = 5.0, step = 1.0)]
     pub anisotropic_filtering: u32,
     #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub bloom: u32,
     #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub tone_mapping: u32,
-    #[tune(min = 0.0, max = 1.0, step = 1.0)]
+    #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub shadow_quality: u32,
     #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub soft_shadows: u32,
-    #[tune(min = 0.0, max = 4.0, step = 1.0)]
+    #[tune(min = 0.0, max = 5.0, step = 1.0)]
     pub ambient_occlusion: u32,
-    #[tune(min = 0.0, max = 2.0, step = 1.0)]
+    #[tune(min = 0.0, max = 3.0, step = 1.0)]
     pub screen_space_reflections: u32,
     #[tune(min = 0.0, max = 1.0, step = 1.0)]
     pub reflection_method: u32,
@@ -387,9 +407,9 @@ pub struct GraphicsSettings3d {
     pub ray_traced_shadow_quality: u32,
     #[tune(min = 0.0, max = 3.0, step = 1.0)]
     pub contact_shadows: u32,
-    #[tune(min = 0.0, max = 1.0, step = 1.0)]
+    #[tune(min = 0.0, max = 2.0, step = 1.0)]
     pub fog_quality: u32,
-    #[tune(min = 0.0, max = 3.0, step = 1.0)]
+    #[tune(min = 0.0, max = 4.0, step = 1.0)]
     pub dynamic_gi: u32,
     #[tune(min = 0.0, max = 3.0, step = 1.0)]
     pub depth_of_field: u32,
@@ -492,31 +512,31 @@ impl GraphicsSettings3d {
     #[must_use]
     pub const fn medium() -> Self {
         Self {
-            preset: RenderPreset3d::High as u32,
-            scene_resolution: SceneResolution3d::FullHd as u32,
+            preset: RenderPreset3d::Medium as u32,
+            scene_resolution: SceneResolution3d::Preset as u32,
             upscaling: Upscaling3d::Off as u32,
             antialiasing: Antialiasing3d::Taa as u32,
-            fsr_quality: FsrQuality3d::Quality as u32,
+            fsr_quality: FsrQuality3d::Preset as u32,
             sharpening: Sharpening3d::Preset as u32,
             sharpness: 0.8,
             smaa_quality: SmaaQuality3d::Medium as u32,
-            anisotropic_filtering: AnisotropicFiltering3d::X4 as u32,
-            bloom: BloomMode3d::On as u32,
+            anisotropic_filtering: AnisotropicFiltering3d::Preset as u32,
+            bloom: BloomMode3d::Preset as u32,
             tone_mapping: ToneMapping3d::KhronosPbrNeutral as u32,
-            shadow_quality: ShadowQuality3d::High as u32,
-            soft_shadows: SoftShadows3d::Off as u32,
-            ambient_occlusion: AmbientOcclusionQuality3d::Medium as u32,
-            screen_space_reflections: ScreenSpaceReflections3d::Half as u32,
+            shadow_quality: ShadowQuality3d::Preset as u32,
+            soft_shadows: SoftShadows3d::Preset as u32,
+            ambient_occlusion: AmbientOcclusionQuality3d::Preset as u32,
+            screen_space_reflections: ScreenSpaceReflections3d::Preset as u32,
             reflection_method: ReflectionMethod3d::Velvet as u32,
             world_space_reflections: WorldSpaceReflections3d::Off as u32,
             planar_reflections: PlanarReflections3d::Quarter as u32,
             ray_traced_shadow_quality: RayTracedShadowQuality3d::Preset as u32,
             contact_shadows: ContactShadows3d::Off as u32,
-            fog_quality: FogQuality3d::Low as u32,
+            fog_quality: FogQuality3d::Preset as u32,
             ocean: OceanQuality3d::Low as u32,
             water_caustics: CausticsQuality3d::Low as u32,
             fog_fields: true,
-            dynamic_gi: DynamicGiQuality3d::Low as u32,
+            dynamic_gi: DynamicGiQuality3d::Preset as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,
             hardware_ray_tracing: true,

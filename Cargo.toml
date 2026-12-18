@@ -128,14 +128,14 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# Track latest SGL main during active 0.20 co-development (ARCH-11, D-26).
+# Track latest SGL main during active 0.21 co-development (ARCH-11, D-26).
 [patch.crates-io]
-sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
-sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "06941daad91a2402de23bb8df2a577905c314568" }
+sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }
+sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "e842a02c1a52885c3e0f504b216f9ef7d63c8359" }

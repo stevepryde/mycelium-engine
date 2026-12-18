@@ -1027,6 +1027,14 @@ impl EngineRuntime {
                         .shaders
                         .register_or_reload_hdr_effect(&mut bridge.scene, asset, &rel, &wgsl)
                         .map(|_| ())
+                } else if wgsl.contains("fn sky_layer") {
+                    bridge
+                        .shaders
+                        .register_or_reload_sky_layer(&mut bridge.scene, asset, &rel, &wgsl)
+                        .map(|_| ())
+                } else if wgsl.contains("fn ray_emission") {
+                    bridge.invalidate_ray_emission_shader(asset);
+                    Ok(())
                 } else {
                     bridge
                         .shaders
@@ -1110,6 +1118,14 @@ impl EngineRuntime {
                             .shaders
                             .register_or_reload_hdr_effect(&mut bridge.scene, asset, &rel, &wgsl)
                             .map(|_| ())
+                    } else if wgsl.contains("fn sky_layer") {
+                        bridge
+                            .shaders
+                            .register_or_reload_sky_layer(&mut bridge.scene, asset, &rel, &wgsl)
+                            .map(|_| ())
+                    } else if wgsl.contains("fn ray_emission") {
+                        bridge.invalidate_ray_emission_shader(asset);
+                        Ok(())
                     } else {
                         bridge
                             .shaders

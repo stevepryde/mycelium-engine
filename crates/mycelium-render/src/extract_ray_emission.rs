@@ -1,15 +1,15 @@
 //! Scene-linear procedural emission for reflection and GI hits.
 use crate::{
-    GlbModelRegistry, PbrMaterialRegistry, RenderDevice,
+    AssetSource, GlbModelRegistry, PbrMaterialRegistry, RenderDevice,
     extract_fx::{FieldTexture, entity_flags, matches, phase_tick},
     glb_loader::GlbKey,
 };
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use half::f16;
 use mycelium_api::{Component, RayEmission3d, RayEmissionPattern3d as Pattern, WorldHost};
 use mycelium_ecs::World;
-use mycelium_schema::{EntityFlags, EntityId};
-use sgl_3d::{MaterialId, Scene, SceneError, ShaderResourceId};
+use mycelium_schema::{AssetId, EntityFlags, EntityId};
+use sgl_3d::{MaterialId, RayEmissionId, Scene, SceneError, ShaderResourceId};
 
 const SIDE: u32 = 64;
 
@@ -104,25 +104,63 @@ impl Slot {
     }
 }
 
+struct ProceduralSlot {
+    owner: EntityId,
+    shader_asset: AssetId,
+    size: [u32; 2],
+    id: RayEmissionId,
+    param_size: usize,
+    last_params: [Vec4; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmissionBinding {
+    Texture(ShaderResourceId),
+    Procedural(RayEmissionId),
+}
+
 #[derive(Default)]
 pub(crate) struct RayEmission {
     wanted: Vec<(EntityId, RayEmission3d)>,
     keys: Vec<GlbKey>,
     kit_ids: Vec<MaterialId>,
     slots: Vec<Slot>,
+    procedural_slots: Vec<ProceduralSlot>,
+    failed_shaders: Vec<(EntityId, AssetId, [u32; 2])>,
     bytes: Vec<u8>,
-    bound: Vec<(MaterialId, ShaderResourceId)>,
-    next: Vec<(MaterialId, ShaderResourceId)>,
+    bound: Vec<(MaterialId, EmissionBinding)>,
+    next: Vec<(MaterialId, EmissionBinding)>,
     retired: Vec<ShaderResourceId>,
+    retired_procedural: Vec<RayEmissionId>,
 }
 
 impl RayEmission {
     pub fn retiring_material(&mut self, scene: &mut Scene, queue: &wgpu::Queue, id: MaterialId) {
         if let Some(i) = self.bound.iter().position(|pair| pair.0 == id) {
             if scene.material(id).is_ok() {
-                let _ = scene.set_ray_emission(queue, id, None);
+                match self.bound[i].1 {
+                    EmissionBinding::Texture(_) => {
+                        let _ = scene.set_ray_emission(queue, id, None);
+                    }
+                    EmissionBinding::Procedural(_) => {
+                        let _ = scene.set_procedural_ray_emission(queue, id, None);
+                    }
+                }
             }
             self.bound.swap_remove(i);
+        }
+    }
+
+    /// Invalidate any cached procedural ray emission shaders referencing `asset` so hot-reloads recompile them.
+    pub fn invalidate_shader(&mut self, asset: AssetId) {
+        if !self.failed_shaders.is_empty() {
+            self.failed_shaders.retain(|(_, a, _)| *a != asset);
+        }
+        // Force re-registration on next sync by resetting size to [0, 0].
+        for slot in &mut self.procedural_slots {
+            if slot.shader_asset == asset {
+                slot.size = [0, 0];
+            }
         }
     }
 
@@ -136,7 +174,84 @@ impl RayEmission {
                 Err(e) => return Err(e),
             }
         }
+        for i in (0..self.retired_procedural.len()).rev() {
+            match scene.remove_ray_emission_shader(self.retired_procedural[i]) {
+                Ok(()) | Err(SceneError::UnknownShaderResource) => {
+                    self.retired_procedural.swap_remove(i);
+                }
+                Err(SceneError::ShaderResourceInUse) => {}
+                Err(e) => return Err(e),
+            }
+        }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_procedural_slot(
+        procedural_slots: &mut Vec<ProceduralSlot>,
+        failed_shaders: &mut Vec<(EntityId, AssetId, [u32; 2])>,
+        retired_procedural: &mut Vec<RayEmissionId>,
+        scene: &mut Scene,
+        queue: &wgpu::Queue,
+        assets: &mut AssetSource,
+        owner: EntityId,
+        c: RayEmission3d,
+    ) -> Result<Option<RayEmissionId>, SceneError> {
+        let size = [
+            c.shader_width.clamp(1, 512),
+            c.shader_height.clamp(1, 512),
+        ];
+        if let Some(pos) = procedural_slots.iter().position(|s| s.owner == owner) {
+            let matches = procedural_slots[pos].shader_asset == c.shader
+                && procedural_slots[pos].size == size;
+            if matches {
+                let slot = &mut procedural_slots[pos];
+                if slot.last_params != c.shader_params && slot.param_size > 0 {
+                    let raw = bytemuck::bytes_of(&c.shader_params);
+                    let len = slot.param_size.min(raw.len());
+                    if len == slot.param_size {
+                        scene.set_ray_emission_parameters(queue, slot.id, &raw[..len])?;
+                        slot.last_params = c.shader_params;
+                    }
+                }
+                return Ok(Some(slot.id));
+            }
+            let old = procedural_slots.swap_remove(pos);
+            retired_procedural.push(old.id);
+        }
+        if failed_shaders
+            .iter()
+            .any(|&(o, a, s)| o == owner && a == c.shader && s == size)
+        {
+            return Ok(None);
+        }
+        let Ok(source) = assets.load_utf8(c.shader) else {
+            return Ok(None);
+        };
+        let id = match scene.add_ray_emission_shader(source, size) {
+            Ok(id) => id,
+            Err(SceneError::Shader(_) | SceneError::InvalidShaderResource(_)) => {
+                failed_shaders.push((owner, c.shader, size));
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let param_size = scene.ray_emission_parameters_layout(id)?.size as usize;
+        if param_size > 0 {
+            let raw = bytemuck::bytes_of(&c.shader_params);
+            if param_size <= raw.len() {
+                scene.set_ray_emission_parameters(queue, id, &raw[..param_size])?;
+            }
+        }
+        procedural_slots.push(ProceduralSlot {
+            owner,
+            shader_asset: c.shader,
+            size,
+            id,
+            param_size,
+            last_params: c.shader_params,
+        });
+        Ok(Some(id))
     }
 
     fn collect(&mut self, world: &World) {
@@ -169,8 +284,13 @@ impl RayEmission {
         gpu: &RenderDevice,
         glbs: &GlbModelRegistry,
         materials: &mut PbrMaterialRegistry,
+        assets: &mut AssetSource,
     ) -> Result<(), SceneError> {
         self.collect(world);
+        if !self.failed_shaders.is_empty() {
+            self.failed_shaders
+                .retain(|(o, a, _)| self.wanted.iter().any(|(wo, wc)| wo == o && wc.shader == *a));
+        }
         self.next.clear();
         materials.emission_receivers.clear();
         for &(owner, c) in &self.wanted {
@@ -189,40 +309,87 @@ impl RayEmission {
                 .iter()
                 .flat_map(|&k| glbs.get_variant(k).unwrap().materials.iter().copied())
                 .chain(self.kit_ids.iter().copied());
-            let mut selected = None;
+            let mut selected: Option<Option<EmissionBinding>> = None;
             for id in targets {
                 if self.next.iter().any(|pair| pair.0 == id) {
                     continue;
                 }
-                let resource = if let Some(res) = selected {
-                    res
-                } else {
-                    let res = Slot::sync(&mut self.slots, &mut self.bytes, scene, gpu, owner, c)?;
-                    selected = Some(res);
-                    res
+                let binding = match selected {
+                    Some(b) => b,
+                    None => {
+                        let b = if !c.shader.is_none() {
+                            Self::sync_procedural_slot(
+                                &mut self.procedural_slots,
+                                &mut self.failed_shaders,
+                                &mut self.retired_procedural,
+                                scene,
+                                &gpu.queue,
+                                assets,
+                                owner,
+                                c,
+                            )?
+                            .map(EmissionBinding::Procedural)
+                        } else {
+                            let res =
+                                Slot::sync(&mut self.slots, &mut self.bytes, scene, gpu, owner, c)?;
+                            Some(EmissionBinding::Texture(res))
+                        };
+                        selected = Some(b);
+                        b
+                    }
+                };
+                let Some(binding) = binding else {
+                    continue;
                 };
                 if self.kit_ids.contains(&id) {
                     materials.emission_receivers.push(id);
                 }
-                self.next.push((id, resource));
+                self.next.push((id, binding));
             }
         }
-        for &(id, _) in &self.bound {
+        for &(id, old_binding) in &self.bound {
             if !self.next.iter().any(|pair| pair.0 == id) {
-                scene.set_ray_emission(&gpu.queue, id, None)?;
+                match old_binding {
+                    EmissionBinding::Texture(_) => scene.set_ray_emission(&gpu.queue, id, None)?,
+                    EmissionBinding::Procedural(_) => {
+                        scene.set_procedural_ray_emission(&gpu.queue, id, None)?
+                    }
+                }
             }
         }
-        for &(id, res) in &self.next {
-            if !self.bound.contains(&(id, res)) {
-                scene.set_ray_emission(&gpu.queue, id, Some(res))?;
+        for &(id, binding) in &self.next {
+            if !self.bound.contains(&(id, binding)) {
+                match binding {
+                    EmissionBinding::Texture(res) => {
+                        scene.set_ray_emission(&gpu.queue, id, Some(res))?;
+                    }
+                    EmissionBinding::Procedural(bake) => {
+                        scene.set_procedural_ray_emission(&gpu.queue, id, Some(bake))?;
+                    }
+                }
             }
         }
         std::mem::swap(&mut self.bound, &mut self.next);
         self.slots.retain(|slot| {
-            if self.bound.iter().any(|pair| pair.1 == slot.texture.id) {
+            if self
+                .bound
+                .iter()
+                .any(|pair| pair.1 == EmissionBinding::Texture(slot.texture.id))
+            {
                 return true;
             }
             self.retired.push(slot.texture.id);
+            false
+        });
+        self.procedural_slots.retain(|slot| {
+            if self
+                .bound
+                .iter()
+                .any(|pair| pair.1 == EmissionBinding::Procedural(slot.id))
+            {
+                return true;
+            }
+            self.retired_procedural.push(slot.id);
             false
         });
         Ok(())
@@ -266,7 +433,9 @@ mod tests {
         };
         w.insert_component(id, c).unwrap();
         b.render_offscreen_rgba8(&w, 32, 32, 1.).unwrap();
-        let res = b.extractor.emission.bound[0].1;
+        let EmissionBinding::Texture(res) = b.extractor.emission.bound[0].1 else {
+            panic!("expected texture ray emission binding");
+        };
         assert!(matches!(
             b.scene.remove_shader_resource(res),
             Err(SceneError::ShaderResourceInUse)
@@ -288,7 +457,9 @@ mod tests {
         ));
         w.set_entity_flags(id, EntityFlags::DEFAULT_ACTOR);
         b.render_offscreen_rgba8(&w, 32, 32, 1.).unwrap();
-        let res = b.extractor.emission.bound[0].1;
+        let EmissionBinding::Texture(res) = b.extractor.emission.bound[0].1 else {
+            panic!("expected texture ray emission binding");
+        };
         b.materials.register_def(key, PbrMaterialDef::default());
         b.render_offscreen_rgba8(&w, 32, 32, 1.).unwrap();
         assert!(b.scene.material(mat).is_err());

@@ -5,7 +5,7 @@ use crate::{
     ShaderRegistry, chunk_gpu::prepare_chunk_visual_meshes, extract_fx::{entity_flags, visit},
     glb_loader::GlbKey,
 };
-use mycelium_api::{ChunkVisualMesh, Component, Mesh3d, Ocean3d, WorldHost};
+use mycelium_api::{ChunkVisualMesh, Component, Mesh3d, Ocean3d, SkyLayer3d, WorldHost};
 use mycelium_ecs::World;
 use mycelium_schema::{AssetId, ChunkCoord, EntityFlags};
 use sgl_3d::{
@@ -175,6 +175,76 @@ impl<'a> CinematicCapturer<'a> {
             .evict_chunk(self.session.scene(), coord)
     }
 
+    /// Settle dynamic GI and persistent GPU simulations at a preview resolution before capturing.
+    /// Wraps `sgl_3d::CaptureSession::warmup` (`f0d34df0`).
+    pub async fn warmup_async<'w>(
+        &mut self,
+        times: &[f64],
+        preview_size: [u32; 2],
+        mut world_at: impl FnMut(f64) -> Result<&'w World, String>,
+    ) -> Result<(), String> {
+        if times.is_empty() {
+            return Ok(());
+        }
+        let mut worlds = Vec::with_capacity(times.len());
+        for &t in times {
+            worlds.push(world_at(t)?);
+        }
+        let state = &mut self.state;
+        state.prepare(self.session.scene(), &worlds).await?;
+        let mut step_index = 0usize;
+        let mut prev_time: Option<f64> = None;
+        let result = self
+            .session
+            .warmup(times, preview_size, |scene, sample| -> Result<FrameInput, String> {
+                let world = worlds[step_index.min(worlds.len() - 1)];
+                step_index += 1;
+                let dt = prev_time
+                    .map(|p| (sample.seconds - p).max(0.) as f32)
+                    .unwrap_or(0.);
+                prev_time = Some(sample.seconds);
+                let sim_dt = if sample.is_first() && dt.is_finite() && dt > 0. {
+                    dt
+                } else {
+                    0.
+                };
+                state.extract(
+                    scene,
+                    world,
+                    preview_size,
+                    sample.seconds,
+                    sample.is_first(),
+                    sim_dt,
+                )
+            })
+            .await;
+        result.map_err(|e| e.to_string())?;
+        let scene = self.session.scene();
+        state.extractor.particles.finish();
+        state
+            .extractor
+            .water
+            .finish(scene)
+            .map_err(|e| e.to_string())?;
+        state
+            .extractor
+            .emission
+            .retire_unused(scene)
+            .map_err(|e| e.to_string())?;
+        state.last_seconds = times.last().copied();
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn warmup<'w>(
+        &mut self,
+        times: &[f64],
+        preview_size: [u32; 2],
+        world_at: impl FnMut(f64) -> Result<&'w World, String>,
+    ) -> Result<(), String> {
+        pollster::block_on(self.warmup_async(times, preview_size, world_at))
+    }
+
     /// A fixed world, including when the lens or material clock is sampled over a shutter.
     pub async fn capture_still_async(
         &mut self,
@@ -269,7 +339,6 @@ impl<'a> CinematicCapturer<'a> {
         let state = &mut self.state;
         state.prepare(self.session.scene(), &worlds).await?;
         let mut first = None;
-        let last_sample_idx = u32::from(c.samples.saturating_sub(1));
         let capture_result = self
             .session
             .capture(
@@ -277,8 +346,9 @@ impl<'a> CinematicCapturer<'a> {
                 &self.output,
                 None,
                 |scene, sample| -> Result<FrameInput, String> {
-                    let is_last = sample.index == last_sample_idx;
-                    let sim_dt = if is_last && frame_dt.is_finite() && frame_dt > 0. {
+                    // Per SGL CaptureSample contract: step per-frame simulations once on `is_first()`,
+                    // while SGL commits persistent GPU state after `is_last()`.
+                    let sim_dt = if sample.is_first() && frame_dt.is_finite() && frame_dt > 0. {
                         frame_dt
                     } else {
                         0.
@@ -286,10 +356,6 @@ impl<'a> CinematicCapturer<'a> {
                     if request.shutter.is_none()
                         && let Some(input) = first
                     {
-                        if sim_dt > 0. {
-                            let world = worlds[0];
-                            state.sync_fx(scene, world, sim_dt)?;
-                        }
                         return Ok(input);
                     }
                     let world = worlds[sample.index as usize];
@@ -298,7 +364,7 @@ impl<'a> CinematicCapturer<'a> {
                         world,
                         [c.width, c.height],
                         sample.seconds,
-                        sample.index == 0,
+                        sample.is_first(),
                         sim_dt,
                     )?;
                     let projection = input.camera.projection;
@@ -424,21 +490,33 @@ impl CaptureState<'_> {
                     shaders.push(o.shader);
                 }
             });
+            if let Some(cid) = world.component_id_by_slug(SkyLayer3d::SCHEMA.slug) {
+                world.for_each_read_pages(&[cid], &[], &mut |entities, cols| {
+                    let sz = SkyLayer3d::SCHEMA.size;
+                    for i in 0..entities.len() {
+                        let sl = SkyLayer3d::read_component_bytes(&cols[0][i * sz..(i + 1) * sz]);
+                        if sl.enabled && !sl.shader.is_none() {
+                            shaders.push(sl.shader);
+                        }
+                    }
+                });
+            }
         }
         for id in shaders {
             if id.is_none() || self.loaded_shaders.contains(&id) {
                 continue;
             }
             let source = self.assets.load_utf8(id).map_err(|e| e.to_string())?;
-            self.shaders
-                .register_or_reload_surface_shader(
-                    scene,
-                    &self.gpu.queue,
-                    id,
-                    self.assets.resolve_path(id).unwrap_or("capture"),
-                    &source,
-                )
-                .map_err(|e| e.to_string())?;
+            let label = self.assets.resolve_path(id).unwrap_or("capture");
+            if source.contains("fn sky_layer") {
+                self.shaders
+                    .register_or_reload_sky_layer(scene, id, label, &source)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.shaders
+                    .register_or_reload_surface_shader(scene, &self.gpu.queue, id, label, &source)
+                    .map_err(|e| e.to_string())?;
+            }
             self.loaded_shaders.push(id);
         }
         for key in keys {
@@ -489,6 +567,7 @@ impl CaptureState<'_> {
             self.gpu,
             &self.glbs,
             &mut self.materials,
+            &mut self.assets,
             sim_dt,
         )
     }
@@ -503,7 +582,7 @@ impl CaptureState<'_> {
         sim_dt: f32,
     ) -> Result<FrameInput, String> {
         let interp = PoseInterpolator::default();
-        let input = self.extractor.extract_primary_frame(
+        let mut input = self.extractor.extract_primary_frame(
             world,
             scene,
             &self.gpu.device,
@@ -522,6 +601,7 @@ impl CaptureState<'_> {
             first_sample,
         )?;
         self.sync_fx(scene, world, sim_dt)?;
+        self.shaders.apply_sky_layer(world, scene, &mut input, false);
         Ok(input)
     }
 }

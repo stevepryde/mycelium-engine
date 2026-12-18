@@ -629,6 +629,8 @@ impl RenderBridge {
         let mut input =
             self.prepare_3d_frame_inner(world, w, h, 1.0, 1.0, false, false, true, true)?;
         input.hdr_effect = self.shaders.frame_effect(world, &self.scene, true);
+        self.shaders
+            .apply_sky_layer(world, &self.scene, &mut input, true);
         let needs_alloc = self
             .offscreen
             .as_ref()
@@ -1242,6 +1244,34 @@ impl RenderBridge {
     }
 
     #[cfg(feature = "render-3d")]
+    pub fn use_material_ray_displacement(&mut self, entity: EntityId) -> Result<(), String> {
+        let id = self
+            .extractor
+            .instance_for_entity(entity)
+            .ok_or_else(|| format!("no rendered instance for {entity:?}"))?;
+        self.scene
+            .use_material_ray_displacement(id)
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(feature = "render-3d")]
+    #[must_use]
+    pub fn particle_pool_id(&self, entity: EntityId) -> Option<sgl_3d::ParticlePoolId> {
+        self.extractor.particles.pool_id_for_entity(entity)
+    }
+
+    #[cfg(feature = "render-3d")]
+    #[must_use]
+    pub fn first_particle_pool_id(&self) -> Option<sgl_3d::ParticlePoolId> {
+        self.extractor.particles.first_pool_id()
+    }
+
+    #[cfg(feature = "render-3d")]
+    pub fn invalidate_ray_emission_shader(&mut self, asset: AssetId) {
+        self.extractor.emission.invalidate_shader(asset);
+    }
+
+    #[cfg(feature = "render-3d")]
     pub fn instance_ray_displacement(
         &self,
         entity: EntityId,
@@ -1460,6 +1490,8 @@ impl RenderBridge {
         if self.director_camera_override.is_none() {
             input.hdr_effect = self.shaders.frame_effect(world, &self.scene, false);
         }
+        self.shaders
+            .apply_sky_layer(world, &self.scene, &mut input, false);
         input.outline = self.prepare_director_outline();
         Ok(input)
     }
@@ -1479,6 +1511,7 @@ impl RenderBridge {
             &self.device,
             &self.glb_models,
             &mut self.materials,
+            &mut self.assets,
             dt,
         )
     }

@@ -58,6 +58,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
     Settings {
         preset: match RenderPreset3d::from_u32(gs.preset) {
             RenderPreset3d::High => RenderPreset::High,
+            RenderPreset3d::Medium => RenderPreset::Medium,
             RenderPreset3d::Low => RenderPreset::Low,
         },
         scene_resolution: match SceneResolution3d::from_u32(gs.scene_resolution) {
@@ -86,6 +87,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             OceanQuality3d::High => OceanQuality::High,
         },
         fsr_quality: match FsrQuality3d::from_u32(gs.fsr_quality) {
+            FsrQuality3d::Preset => FsrQuality::Preset,
             FsrQuality3d::NativeAa => FsrQuality::NativeAa,
             FsrQuality3d::Quality => FsrQuality::Quality,
             FsrQuality3d::Balanced => FsrQuality::Balanced,
@@ -109,6 +111,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             SmaaQuality3d::Ultra => SmaaQuality::Ultra,
         },
         anisotropic_filtering: match AnisotropicFiltering3d::from_u32(gs.anisotropic_filtering) {
+            AnisotropicFiltering3d::Preset => AnisotropicFiltering::Preset,
             AnisotropicFiltering3d::Off => AnisotropicFiltering::Off,
             AnisotropicFiltering3d::X2 => AnisotropicFiltering::X2,
             AnisotropicFiltering3d::X4 => AnisotropicFiltering::X4,
@@ -126,6 +129,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             ToneMapping3d::Agx => ToneMapping::Agx,
         },
         shadow_quality: match ShadowQuality3d::from_u32(gs.shadow_quality) {
+            ShadowQuality3d::Preset => ShadowQuality::Preset,
             ShadowQuality3d::Low => ShadowQuality::Low,
             ShadowQuality3d::High => ShadowQuality::High,
         },
@@ -135,6 +139,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             SoftShadows3d::On => SoftShadows::On,
         },
         ambient_occlusion: match AmbientOcclusionQuality3d::from_u32(gs.ambient_occlusion) {
+            AmbientOcclusionQuality3d::Preset => AmbientOcclusionQuality::Preset,
             AmbientOcclusionQuality3d::Off => AmbientOcclusionQuality::Off,
             AmbientOcclusionQuality3d::Low => AmbientOcclusionQuality::Low,
             AmbientOcclusionQuality3d::Medium => AmbientOcclusionQuality::Medium,
@@ -144,6 +149,7 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
         screen_space_reflections: match ScreenSpaceReflections3d::from_u32(
             gs.screen_space_reflections,
         ) {
+            ScreenSpaceReflections3d::Preset => ScreenSpaceReflections::Preset,
             ScreenSpaceReflections3d::Off => ScreenSpaceReflections::Off,
             ScreenSpaceReflections3d::Half => ScreenSpaceReflections::Half,
             ScreenSpaceReflections3d::Full => ScreenSpaceReflections::Full,
@@ -187,11 +193,13 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
         occlusion_culling: gs.occlusion_culling,
         atmosphere: gs.atmosphere,
         fog_quality: match FogQuality3d::from_u32(gs.fog_quality) {
+            FogQuality3d::Preset => FogQuality::Preset,
             FogQuality3d::Low => FogQuality::Low,
             FogQuality3d::High => FogQuality::High,
         },
         fog_fields: gs.fog_fields,
         dynamic_gi: match DynamicGiQuality3d::from_u32(gs.dynamic_gi) {
+            DynamicGiQuality3d::Preset => DynamicGiQuality::Preset,
             DynamicGiQuality3d::Off => DynamicGiQuality::Off,
             DynamicGiQuality3d::Low => DynamicGiQuality::Low,
             DynamicGiQuality3d::High => DynamicGiQuality::High,
@@ -928,6 +936,31 @@ mod tests {
             };
             assert!(!sizing_changed(&s, &disabled));
         }
+    }
+
+    #[test]
+    fn three_tier_presets_and_preset_quality_variants_map_to_sgl() {
+        assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::low()).preset,
+            RenderPreset::Low
+        );
+        let med = graphics_settings_to_sgl(&GraphicsSettings3d::medium());
+        assert_eq!(med.preset, RenderPreset::Medium);
+        assert_eq!(med.fsr_quality, FsrQuality::Preset);
+        assert_eq!(med.anisotropic_filtering, AnisotropicFiltering::Preset);
+        assert_eq!(med.shadow_quality, ShadowQuality::Preset);
+        assert_eq!(med.ambient_occlusion, AmbientOcclusionQuality::Preset);
+        assert_eq!(med.screen_space_reflections, ScreenSpaceReflections::Preset);
+        assert_eq!(med.fog_quality, FogQuality::Preset);
+        assert_eq!(med.dynamic_gi, DynamicGiQuality::Preset);
+        assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::high()).preset,
+            RenderPreset::High
+        );
+        assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::ultra()).preset,
+            RenderPreset::High
+        );
     }
 
     #[test]

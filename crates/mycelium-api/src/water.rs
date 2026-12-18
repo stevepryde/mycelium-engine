@@ -3,6 +3,8 @@ use mycelium_macros::Component;
 use mycelium_schema::AssetId;
 
 /// Plane through the transform, with a local normal. Set one or both selectors.
+/// `clip_margin < 0.0` (default `-1.0`) lets SGL retreat automatically by the largest
+/// visible displacement on transmitting receivers; nonnegative values specify metres explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 #[component(slug = "planar_reflector3d")]
 #[repr(C)]
@@ -10,6 +12,7 @@ pub struct PlanarReflector3d {
     pub normal: Vec3,
     pub target_asset: AssetId,
     pub target_shader: AssetId,
+    pub clip_margin: f32,
     pub active: bool,
 }
 impl Default for PlanarReflector3d {
@@ -18,6 +21,7 @@ impl Default for PlanarReflector3d {
             normal: Vec3::Y,
             target_asset: Default::default(),
             target_shader: Default::default(),
+            clip_margin: -1.,
             active: true,
         }
     }
@@ -116,6 +120,7 @@ pub struct WaterMedium3d {
     pub extinction: Vec3,
     pub in_scattering: Vec3,
     pub use_water_field: bool,
+    pub use_ocean: bool,
     pub active: bool,
 }
 impl Default for WaterMedium3d {
@@ -128,6 +133,7 @@ impl Default for WaterMedium3d {
             extinction: Vec3::new(0.4, 0.15, 0.08),
             in_scattering: Vec3::new(0.01, 0.06, 0.08),
             use_water_field: Default::default(),
+            use_ocean: Default::default(),
             active: true,
         }
     }

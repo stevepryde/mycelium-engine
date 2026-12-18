@@ -334,6 +334,7 @@ pub struct SurfaceOptions {
     pub reflective_blend: bool,
     pub transmission: f32,
     pub ior: f32,
+    pub ray_alpha_cutoff: Option<f32>,
     pub resources: Vec<String>,
 }
 
@@ -349,11 +350,16 @@ impl SurfaceOptions {
         {
             return Err("transmission must be finite and ior must be zero or at least one");
         }
+        if let Some(cutoff) = self.ray_alpha_cutoff
+            && (!cutoff.is_finite() || !(0.0..=1.0).contains(&cutoff))
+        {
+            return Err("ray_alpha_cutoff must be finite and in 0..=1");
+        }
         for (index, resource) in self.resources.iter().enumerate() {
-            if !matches!(resource.as_str(), "water_field" | "ocean")
+            if !matches!(resource.as_str(), "water_field" | "water_shore" | "ocean")
                 || self.resources[..index].contains(resource)
             {
-                return Err("resources may name water_field and ocean once each");
+                return Err("resources may name water_field, water_shore, and ocean once each");
             }
         }
         Ok(())

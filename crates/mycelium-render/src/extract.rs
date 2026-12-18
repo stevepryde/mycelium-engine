@@ -1085,6 +1085,9 @@ impl SceneExtractor {
                             *out_err = Some(format!("set_instance_shader_data failed: {err}"));
                             return;
                         }
+                        if mesh.gpu_ray_displacement {
+                            let _ = scene.use_material_ray_displacement(new_id);
+                        }
                         entry.instance_id = new_id;
                         entry.mobility = new_mobility;
                         entry.is_deforming = model_deforms;
@@ -1098,6 +1101,8 @@ impl SceneExtractor {
                         instance_to_entity.insert(new_id, (entity, lineage));
                         (new_id, pose)
                     } else {
+                        let prev_gpu_disp = entry.last_mesh.gpu_ray_displacement;
+                        let prev_shader = entry.last_mesh.shader;
                         if entry.mobility == Mobility::Static {
                             if entry.last_raw_wt != wt
                                 || entry.last_model != model_id
@@ -1185,6 +1190,11 @@ impl SceneExtractor {
                             }
                             entry.last_shader_data = shader_data;
                         }
+                        if mesh.gpu_ray_displacement && (!prev_gpu_disp || prev_shader != mesh.shader) {
+                            let _ = scene.use_material_ray_displacement(entry.instance_id);
+                        } else if !mesh.gpu_ray_displacement && prev_gpu_disp {
+                            let _ = scene.set_instance_ray_positions(entry.instance_id, None);
+                        }
                         (entry.instance_id, entry.last_submitted_pose)
                     }
                 } else {
@@ -1223,6 +1233,9 @@ impl SceneExtractor {
                     {
                         *out_err = Some(format!("set_instance_shader_data failed: {err}"));
                         return;
+                    }
+                    if mesh.gpu_ray_displacement {
+                        let _ = scene.use_material_ray_displacement(instance_id);
                     }
                     tracked.insert(
                         entity,

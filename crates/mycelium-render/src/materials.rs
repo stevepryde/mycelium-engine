@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sgl_3d::asset::{
     Image as SglImage, Material as SglMaterial, MaterialTexture, Sampler, UvSet, UvTransform,
 };
-use sgl_3d::{AlphaMode, MaterialId, Scene};
+use sgl_3d::{AlphaMode, DetailProjection, MaterialId, MicroDetail, Scene, Wetness};
 
 use crate::asset_source::{AssetOrigin, AssetSource};
 
@@ -79,6 +79,33 @@ pub enum ProceduralFallbackKind {
     None,
 }
 
+/// Projection mode for [`MicroDetailDef`] (mirrors `sgl_3d::DetailProjection`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailProjectionDef {
+    #[default]
+    Uv,
+    Triplanar,
+}
+
+/// Optional micro-detail normal configuration in `.mat.ron` (mirrors `sgl_3d::MicroDetail`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MicroDetailDef {
+    #[serde(default)]
+    pub projection: DetailProjectionDef,
+    pub scale: f32,
+    pub strength: f32,
+    pub fade_start: f32,
+    pub fade_end: f32,
+}
+
+/// Optional physical wetness configuration in `.mat.ron` (mirrors `sgl_3d::Wetness`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WetnessDef {
+    pub level: f32,
+    pub porosity: f32,
+}
+
 /// Authored PBR material kit descriptor loaded from `assets/materials/*.mat.ron` or registered
 /// programmatically (`PG-1`, `REN-4`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +117,10 @@ pub struct PbrMaterialDef {
     /// Packed ORM map: `R = Ambient Occlusion`, `G = Roughness`, `B = Metallic`.
     pub orm_texture: Option<String>,
     pub emissive_texture: Option<String>,
+    /// Optional repeating linear normal map used by [`Self::micro_detail`].
+    pub detail_normal_texture: Option<String>,
+    pub micro_detail: Option<MicroDetailDef>,
+    pub wetness: Option<WetnessDef>,
     pub base_color: [f32; 4],
     pub roughness_factor: f32,
     pub metallic_factor: f32,
@@ -103,6 +134,7 @@ pub struct PbrMaterialDef {
     pub double_sided: bool,
     pub alpha_masked: bool,
     pub alpha_cutoff: f32,
+    pub ray_alpha_cutoff: Option<f32>,
     pub emits_into_gi: bool,
     pub flip_normal_green: bool,
     pub procedural_fallback: ProceduralFallbackKind,
@@ -116,6 +148,9 @@ impl Default for PbrMaterialDef {
             normal_texture: None,
             orm_texture: None,
             emissive_texture: None,
+            detail_normal_texture: None,
+            micro_detail: None,
+            wetness: None,
             base_color: [1.0, 1.0, 1.0, 1.0],
             roughness_factor: 0.8,
             metallic_factor: 0.0,
@@ -129,6 +164,7 @@ impl Default for PbrMaterialDef {
             double_sided: false,
             alpha_masked: false,
             alpha_cutoff: 0.5,
+            ray_alpha_cutoff: None,
             emits_into_gi: true,
             flip_normal_green: false,
             procedural_fallback: ProceduralFallbackKind::Checkerboard,
@@ -146,6 +182,9 @@ struct RawPbrMaterialDef {
     normal_texture: Option<String>,
     orm_texture: Option<String>,
     emissive_texture: Option<String>,
+    detail_normal_texture: Option<String>,
+    micro_detail: Option<MicroDetailDef>,
+    wetness: Option<WetnessDef>,
     base_color: [f32; 4],
     #[serde(default, deserialize_with = "deserialize_some_f32")]
     roughness_factor: Option<f32>,
@@ -161,6 +200,7 @@ struct RawPbrMaterialDef {
     double_sided: bool,
     alpha_masked: bool,
     alpha_cutoff: f32,
+    ray_alpha_cutoff: Option<f32>,
     emits_into_gi: bool,
     flip_normal_green: bool,
     procedural_fallback: ProceduralFallbackKind,
@@ -182,6 +222,9 @@ impl Default for RawPbrMaterialDef {
             normal_texture: d.normal_texture,
             orm_texture: d.orm_texture,
             emissive_texture: d.emissive_texture,
+            detail_normal_texture: d.detail_normal_texture,
+            micro_detail: d.micro_detail,
+            wetness: d.wetness,
             base_color: d.base_color,
             roughness_factor: None,
             metallic_factor: None,
@@ -195,6 +238,7 @@ impl Default for RawPbrMaterialDef {
             double_sided: d.double_sided,
             alpha_masked: d.alpha_masked,
             alpha_cutoff: d.alpha_cutoff,
+            ray_alpha_cutoff: d.ray_alpha_cutoff,
             emits_into_gi: d.emits_into_gi,
             flip_normal_green: d.flip_normal_green,
             procedural_fallback: d.procedural_fallback,
@@ -211,6 +255,9 @@ impl From<RawPbrMaterialDef> for PbrMaterialDef {
             normal_texture: raw.normal_texture,
             orm_texture: raw.orm_texture,
             emissive_texture: raw.emissive_texture,
+            detail_normal_texture: raw.detail_normal_texture,
+            micro_detail: raw.micro_detail,
+            wetness: raw.wetness,
             base_color: raw.base_color,
             roughness_factor: raw
                 .roughness_factor
@@ -228,6 +275,7 @@ impl From<RawPbrMaterialDef> for PbrMaterialDef {
             double_sided: raw.double_sided,
             alpha_masked: raw.alpha_masked,
             alpha_cutoff: raw.alpha_cutoff,
+            ray_alpha_cutoff: raw.ray_alpha_cutoff,
             emits_into_gi: raw.emits_into_gi,
             flip_normal_green: raw.flip_normal_green,
             procedural_fallback: raw.procedural_fallback,
@@ -530,6 +578,7 @@ impl PbrMaterialRegistry {
         let mut mr_texture: Option<MaterialTexture> = None;
         let mut occlusion_texture: Option<MaterialTexture> = None;
         let mut emissive_texture: Option<MaterialTexture> = None;
+        let mut detail_image: Option<usize> = None;
         let mut normal_green_flipped = false;
 
         let make_tex = |idx: usize| MaterialTexture {
@@ -638,6 +687,34 @@ impl PbrMaterialRegistry {
             }
         }
 
+        if let Some(ref rel) = def.detail_normal_texture {
+            let norm = normalize_asset_path(rel).into_owned();
+            let id = assets.register_path(&norm);
+            dep_paths.push(norm.clone());
+            dep_ids.push(id);
+            match assets.load_sgl3d_image_with_origin(id) {
+                Ok((mut img, origin, is_ktx2)) => {
+                    validate_and_fix_normal_map(
+                        &mut img,
+                        &norm,
+                        origin,
+                        is_ktx2,
+                        def.flip_normal_green,
+                        &mut self.diagnostics,
+                    );
+                    let idx = images.len();
+                    images.push(img);
+                    detail_image = Some(idx);
+                }
+                Err(err) => {
+                    self.push_diagnostic(format!(
+                        "material `{}` missing detail normal texture `{norm}`: {err}",
+                        kit_label(&def, mesh.material_key)
+                    ));
+                }
+            }
+        }
+
         let effective_rough = explicit_submesh_roughness(mesh)
             .unwrap_or_else(|| sanitize_finite(def.roughness_factor, 0.8).clamp(0.0, 1.0));
         let effective_metal = explicit_submesh_metallic(mesh)
@@ -711,6 +788,29 @@ impl PbrMaterialRegistry {
             (effective_rough, effective_metal)
         };
 
+        let micro_detail = def.micro_detail.filter(|_| detail_image.is_some()).map(|d| {
+            let fade_start = sanitize_finite(d.fade_start, 8.0).max(0.0);
+            let fade_end = sanitize_finite(d.fade_end, 18.0).max(fade_start + 1e-3);
+            MicroDetail {
+                projection: match d.projection {
+                    DetailProjectionDef::Uv => DetailProjection::Uv,
+                    DetailProjectionDef::Triplanar => DetailProjection::Triplanar,
+                },
+                scale: sanitize_nonzero_finite(d.scale, 4.0).abs(),
+                strength: sanitize_finite(d.strength, 0.5).max(0.0),
+                fade_start,
+                fade_end,
+            }
+        });
+        let wetness = def.wetness.map(|w| Wetness {
+            level: sanitize_finite(w.level, 0.0).clamp(0.0, 1.0),
+            porosity: sanitize_finite(w.porosity, 0.0).clamp(0.0, 1.0),
+        });
+        let ray_alpha_cutoff = def
+            .ray_alpha_cutoff
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+
         let sgl_mat = SglMaterial {
             name: kit_label(&def, mesh.material_key),
             base,
@@ -724,6 +824,9 @@ impl PbrMaterialRegistry {
             emissive_texture,
             normal_texture,
             normal_scale: sanitize_finite(def.normal_scale, 1.0),
+            detail_image,
+            micro_detail,
+            wetness,
             double_sided,
             emits_into_gi,
             alpha,
@@ -741,6 +844,12 @@ impl PbrMaterialRegistry {
                 )
             })?;
         let mat_id = ids[0];
+        if let Some(cutoff) = ray_alpha_cutoff
+            && let Ok(mut surf) = scene.material(mat_id)
+        {
+            surf.ray_alpha_cutoff = Some(cutoff);
+            let _ = scene.set_material(queue, mat_id, surf);
+        }
 
         self.variants.insert(variant_key, mat_id);
         self.info_by_id.insert(

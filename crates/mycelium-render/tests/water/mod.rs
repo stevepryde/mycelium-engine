@@ -289,3 +289,85 @@ fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->Materi
     render(&mut bridge, &world);
     assert!(bridge.shaders.surface_shader_id(shader).is_none());
 }
+
+#[test]
+fn water_shore_in_place_obstacles_and_planar_clip_margin() {
+    let mut bridge = RenderBridge::new_headless(64, 64, 32.).unwrap();
+    let mut world = World::new(12, 60, SimRole::Standalone);
+    spawn_lit_scene_with_camera(&mut world, ChunkCoord::ZERO, Vec3::new(0., 2., 4.));
+    world.set_tuner(GraphicsSettings3d::medium());
+    let shader = AssetId::from_path("shaders/shore_basin.wgsl");
+    let source = r#"// mycelium: (displacement_bound: 0.5, reflective_blend: true, transmission: 0.9, ior: 1.33, resources:["water_field","water_shore"])
+struct ShaderParams { unused:vec4f }
+fn material_vertex(v:MaterialVertex,ctx:VertexContext,p:ShaderParams)->MaterialVertex {
+    var out = v;
+    out.position.y += shader_vertex_0(ctx, 0u).x;
+    return out;
+}
+fn material_surface(s:MaterialSurface,ctx:SurfaceContext,p:ShaderParams)->MaterialSurface {
+    let shore = shader_input_1(vec2u(0u, 0u)).x;
+    var out = s;
+    out.roughness = clamp(0.1 + shore * 0.01, 0.05, 1.0);
+    return out;
+}"#;
+    bridge
+        .shaders
+        .register_or_reload_surface_shader(
+            &mut bridge.scene,
+            &bridge.device.queue,
+            shader,
+            "shore_basin",
+            source,
+        )
+        .unwrap();
+    let basin = spawn(&mut world, Vec3::ZERO);
+    world
+        .insert_component(
+            basin,
+            WaterField3d {
+                resolution: 16,
+                extent: 16.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert_component(
+            basin,
+            PlanarReflector3d {
+                target_shader: shader,
+                clip_margin: 0.25,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let obs = spawn(&mut world, Vec3::new(-4., 0., -4.));
+    world
+        .insert_component(
+            obs,
+            mycelium_api::WaterObstacle3d {
+                half_extents: Vec3::new(2., 2., 2.),
+                active: true,
+            },
+        )
+        .unwrap();
+    render(&mut bridge, &world);
+    let active_shader = bridge.shaders.surface_shader_id(shader).unwrap();
+
+    // Moving the obstacle updates the mask in-place via `set_water_obstacles`, preserving the active shader!
+    world
+        .insert_component(
+            obs,
+            WorldTransform3d {
+                local_position: Vec3::new(4., 0., 4.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    render(&mut bridge, &world);
+    assert_eq!(
+        bridge.shaders.surface_shader_id(shader),
+        Some(active_shader),
+        "in-place obstacle update should keep the water_field and water_shore handles alive"
+    );
+}

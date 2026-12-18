@@ -7,14 +7,14 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::JoinHandle;
 
-use mycelium_api::{Component, HdrEffect3d, WorldHost};
+use mycelium_api::{Component, HdrEffect3d, SkyLayer3d, WorldHost};
 use mycelium_ecs::World;
 use mycelium_schema::AssetId;
 use rustc_hash::FxHashMap;
 use sgl_3d::settings::Settings;
 use sgl_3d::{
     CompileError, CompileJob, FrameInput, HdrEffectId, Renderer, Scene, SceneError, ShaderId,
-    ShaderSource, View, ViewFrame, ViewOutput, shader::ShaderError,
+    ShaderSource, SkyLayer, SkyLayerId, View, ViewFrame, ViewOutput, shader::ShaderError,
 };
 
 /// Structured WGSL validation / compile diagnostic surfaced to `mycelium-dev` MCP tools (`REN-9`).
@@ -111,7 +111,7 @@ mod surface;
 pub(crate) use surface::WaterInputs;
 use surface::{BoundMaterial, SurfaceShader};
 
-/// Manages validated WGSL surface shaders and HDR full-screen effects (`REN-9`).
+/// Manages validated WGSL surface shaders, sky layers, and HDR full-screen effects (`REN-9`).
 /// Failing edits leave the previously active shader intact and return [`ShaderCompileDiagnostic`].
 #[derive(Default)]
 pub struct ShaderRegistry {
@@ -119,6 +119,7 @@ pub struct ShaderRegistry {
     surface_shaders: FxHashMap<AssetId, SurfaceShader>,
     bound_materials: FxHashMap<AssetId, Vec<BoundMaterial>>,
     hdr_effects: FxHashMap<AssetId, HdrEffectId>,
+    sky_layers: FxHashMap<AssetId, SkyLayerId>,
 }
 
 impl ShaderRegistry {
@@ -137,6 +138,72 @@ impl ShaderRegistry {
     #[must_use]
     pub fn hdr_effect_id(&self, asset: AssetId) -> Option<HdrEffectId> {
         self.hdr_effects.get(&asset).copied()
+    }
+
+    #[must_use]
+    pub fn sky_layer_id(&self, asset: AssetId) -> Option<SkyLayerId> {
+        self.sky_layers.get(&asset).copied()
+    }
+
+    /// Resolve the active sky layer if `SkyLayer3d` is present and enabled (or during planning).
+    pub(crate) fn frame_sky_layer(
+        &self,
+        world: &World,
+        scene: &Scene,
+        planning: bool,
+    ) -> Option<SkyLayer> {
+        if self.sky_layers.is_empty() {
+            return None;
+        }
+        let cid = world.component_id_by_slug(SkyLayer3d::SCHEMA.slug)?;
+        let mut selected = None;
+        world.for_each_read_pages(&[cid], &[], &mut |entities, cols| {
+            if selected.is_none() && !entities.is_empty() {
+                selected = Some(SkyLayer3d::read_component_bytes(
+                    &cols[0][..SkyLayer3d::SCHEMA.size],
+                ));
+            }
+        });
+        let layer = selected.filter(|l| l.enabled || planning)?;
+        let id = self.sky_layer_id(layer.shader)?;
+        let expected = scene.sky_layer_parameters_layout(id).ok()?.size as usize;
+        let raw = bytemuck::bytes_of(&layer.params);
+        if expected > raw.len() {
+            return None;
+        }
+        scene.sky_layer(id, &raw[..expected]).ok()
+    }
+
+    /// Apply any active [`SkyLayer3d`] onto `input.environment` when using `FrameEnvironment::Sky`.
+    pub(crate) fn apply_sky_layer(
+        &self,
+        world: &World,
+        scene: &Scene,
+        input: &mut FrameInput,
+        planning: bool,
+    ) {
+        if let sgl_3d::FrameEnvironment::Sky(sky) = &mut input.environment {
+            sky.layer = self.frame_sky_layer(world, scene, planning);
+        }
+    }
+
+    /// Validate, register, or hot-swap a procedural sky layer shader (`Scene::add_sky_layer`).
+    /// On error, the previous sky layer stays active.
+    pub fn register_or_reload_sky_layer(
+        &mut self,
+        scene: &mut Scene,
+        asset: AssetId,
+        label: impl Into<String>,
+        wgsl: &str,
+    ) -> Result<SkyLayerId, ShaderCompileDiagnostic> {
+        let label = label.into();
+        let new_id = scene
+            .add_sky_layer(wgsl)
+            .map_err(|err| ShaderCompileDiagnostic::from_scene_error(label.clone(), err))?;
+        if let Some(old_id) = self.sky_layers.insert(asset, new_id) {
+            let _ = scene.remove_sky_layer(old_id);
+        }
+        Ok(new_id)
     }
 
     /// Resolve the active generation here. World snapshots hold only the asset

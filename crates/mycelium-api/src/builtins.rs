@@ -457,6 +457,9 @@ pub struct Mesh3d {
     /// casting shadows and appearing in GI/probe ray data when `casts_shadow` is `true`
     /// (`InstanceState::capture_visible = true`).
     pub shadow_only: bool,
+    /// Opt into GPU-driven ray geometry displacement (`Scene::use_material_ray_displacement`)
+    /// for rigid single-mesh models with a resource-free material shader and positive `displacement_bound`.
+    pub gpu_ray_displacement: bool,
 }
 
 impl Default for Mesh3d {
@@ -473,6 +476,7 @@ impl Default for Mesh3d {
             outlined: false,
             visible: true,
             shadow_only: false,
+            gpu_ray_displacement: false,
         }
     }
 }

@@ -144,17 +144,18 @@ impl crate::SceneExtractor {
         gpu: &RenderDevice,
         glbs: &crate::GlbModelRegistry,
         materials: &mut crate::PbrMaterialRegistry,
+        assets: &mut crate::AssetSource,
         dt: f32,
     ) -> Result<(), String> {
         self.fog_fields
             .sync(world, origin, scene, gpu)
             .map_err(|e| format!("fog fields: {e}"))?;
         self.emission
-            .sync(world, scene, gpu, glbs, materials)
+            .sync(world, scene, gpu, glbs, materials, assets)
             .map_err(|e| format!("ray emission: {e}"))?;
         let in_history = self.in_history_preview();
         self.particles
-            .sync(world, origin, scene, dt, in_history)
+            .sync(world, origin, scene, gpu, assets, dt, in_history)
             .map_err(|e| format!("particles: {e}"))
     }
 }
