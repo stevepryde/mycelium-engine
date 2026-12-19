@@ -27,6 +27,7 @@ Never assume a person writes Rust/RON/WGSL by hand or performs authoring steps i
 | Work on `mycelium-dev` MCP server, Director Mode (`@pin`/`@zone`, rewind, `#[tune]`), `audit_region`, or bots/tapes | [Director and Agent Loop](specs/director-and-agent.md) |
 | Work on `standalone`/`server`/`client` netcode, `Predictor`, or chunk-AOI replication | [Multiplayer](specs/multiplayer.md) |
 | Work on `myce` CLI, game template, automated GLB/KTX2/LOD asset daemon, `game.bundle`, or exports | [Projects and Export](specs/projects-and-export.md) |
+| Update game-agent reference documentation when public APIs, CLI flags, schemas, or MCP tools change | [Game Agent Reference](docs/README.md) |
 
 ## Workflow & Engineering Discipline
 

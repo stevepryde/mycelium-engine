@@ -1,6 +1,6 @@
 # Mycelium Engine Specifications
 
-Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.16+`). AI coding agents author all gameplay Rust, procedural generators, WGSL shaders, and RON data while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second rewind, and `#[tune]` feel sliders).
+Mycelium Engine is an AI-first Rust game engine built on [SGL](https://github.com/stevepryde/sgl) (`0.20+`). AI coding agents author all gameplay Rust, procedural generators, WGSL shaders, and RON data while the game runs; the human steers from inside the live game window via Director Mode (`@pin` / `@zone` spatial deixis, 60-second rewind, and `#[tune]` feel sliders).
 
 Every boundary has one owning contract below. Keep requirement and decision identifiers stable when amending specs.
 

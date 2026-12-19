@@ -1,13 +1,13 @@
 ## Mycelium game sessions
 
-- **Start the game** — read `world.annotations.json`, run `myce dev` in the current T3 game thread and confirm game and agent connections with `myce status`. Busy includes the current turn. Reuse the session and leave it running. Use `myce dev --web` for a browser or `myce dev --host-only` for MCP alone.
-- **Inspect what I'm looking at** — use `get_director_focus` and the selected object's lineage. Use `pick_pixel` in the Director view for a screen location.
-- **Playtest this level** — history is read-only. Run simulation experiments on a temporary `fork_world` target. Always call `dispose_fork`, including on failure.
-- **Process my Director queue** — the host delivers one explicit human submission per turn. Handle the current request and post progress and replies with `update_annotation`. Let the host deliver the next request. Never start work solely because an entry exists on disk.
-- **Finish the session** — check `myce status` and let outstanding requests finish before stopping. Save lasting decisions, review and test the session changes, and commit them with related changes to `world.annotations.json`. Leave unrelated edits alone. Run `myce stop` and confirm with `myce status`. Push only when explicitly requested.
+- **Start the game** — read `world.annotations.json`, run `myce dev` (from the game's T3 thread if using T3 Code for Director delivery), and confirm status with `myce status`. Reuse the session and leave it running. Use `myce dev --web` for browser WebGPU or `myce dev --host-only` for MCP alone.
+- **Inspect what the player sees** — call `get_director_focus` and inspect selected entities and their source lineage. Use `pick_pixel` with `view: "director"` for a screen coordinate, and `observe_view` for extra angles without moving the player's camera.
+- **Playtest safely** — Director history is read-only. Run experiments on a `fork_world` target (`run_sequence`, `step_sim`, `run_probe`) and always call `dispose_fork`, including on failure.
+- **Handle Director requests** — update active instructions via `update_annotation` (`working` → `ready` or `needs_input`) and let the host deliver the next queued request rather than draining `world.annotations.json` manually.
+- **Finish the session** — check `myce status`, save lasting rules/notes via `add_annotation`, run checks/tests, commit game changes with related `world.annotations.json` updates (keep `.mycelium/` untracked), and stop with `myce stop`. Push only when asked.
 
-Read applicable world, area and object rules before changing the game. Consult notes as reference material. Use `list_annotations` and save lasting decisions on their targets with `add_annotation`. Keep development captures in `.mycelium/` untracked.
+Apply active world, area, and object `rule` entries from `list_annotations` before modifying world content; treat `note` entries as reference material.
 
-Use `myce check`, `myce test [filter]` and `myce audit [--region <slug>]` as appropriate. Use `myce export <native|macos-app|web|server>` for release builds. Gameplay logic belongs in `crates/game-logic` and hot reloads via `game-logic-dylib`. See `engine.ron` for multiplayer roles and the MCP port.
+Gameplay logic belongs in `crates/game-logic` (`#![forbid(unsafe_code)]`, hot-reloaded via `game-logic-dylib`). Use `myce check`, `myce test [filter]`, `myce audit [--region <slug>]`, and `myce export <native|macos-app|web|server>`. See `engine.ron` for multiplayer roles and the MCP port.
 
-For local multiplayer, start the server with `--listen 127.0.0.1:8801` and the client with `--connect 127.0.0.1:8801`. For a browser client, add `connect=127.0.0.1:8801` to the launch URL's query parameters. Use the game's configured address when it differs.
+For local multiplayer, start the server with `--listen 127.0.0.1:8801` (WebSocket defaults to UDP port `+ 1`, override with `--ws-listen`), connect native clients with `--connect 127.0.0.1:8801`, and append `?connect=127.0.0.1:8802` for browser clients.

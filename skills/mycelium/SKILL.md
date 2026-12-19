@@ -5,33 +5,35 @@ description: Create or initialize Mycelium Engine games, run a development sessi
 
 # Mycelium games
 
-Locate the nearest game root containing `engine.ron`. Read its agent guide and relevant `world.annotations.json` entries before changing the game. Apply world, area and object rules. Notes are reference material.
+Locate the nearest game root containing `engine.ron`. Read its `AGENTS.md` and relevant `world.annotations.json` entries before changing the game. Apply world, area, and object rules; treat notes as reference material.
+
+For full API, RON schema, CLI, and MCP tool details, read `docs/README.md` in the Mycelium Engine checkout (`skills/mycelium` lives inside that checkout).
 
 ## Bootstrap
 
-- Use the installed `myce`. If missing, locate the engine checkout (the source of this skill is `skills/mycelium` in that checkout). Run `cargo run --manifest-path <engine>/bins/myce/Cargo.toml -- <args>` from the intended game folder, or install with `cargo install --locked --path <engine>/bins/myce` when authorized.
-- Use `myce new <folder>` for a new game or `myce new .` in an empty folder. Use `myce init` in a populated repository or to refresh an existing game's agent setup. Keep an unrelated Cargo workspace intact by creating the game in a separate subfolder. Respect the requested project location.
-- For a new workspace, use `--2d` for a 2D game, `--engine <path>` to select a local checkout, and `--port <n>` if another game owns the default port. Existing games keep their own dependencies and port.
-- Read the resulting guide. When asked to build a game, implement the requested playable behavior in `crates/game-logic` and the world content, then run it. A scaffold alone is only setup.
+- Use the installed `myce`. If missing, locate the engine checkout (the source of this skill is `skills/mycelium` in that checkout) and run `cargo run --manifest-path <engine>/bins/myce/Cargo.toml -- <args>`, or install with `cargo install --path <engine>/bins/myce --locked` when authorized.
+- Use `myce new <folder>` (or `myce new .` in an empty folder) for a new game, and `myce init` in a populated repo or to refresh an existing game's agent/MCP files. Keep unrelated Cargo workspaces intact by using a separate subfolder.
+- Pass `--2d` for 2D, `--engine <path>` for a local engine checkout, and `--port <n>` if another game owns port `7801`.
+- Read the generated `AGENTS.md`. When asked to build a game, implement playable behavior in `crates/game-logic` and `world/`, then launch and verify it — scaffolding alone is only setup.
 
 ## Start the game
 
-Run `myce dev` in the game's T3 thread. Use `--web` for WebGPU or `--host-only` for MCP alone. Reuse the session. Confirm the process and agent with `myce status`. Busy can mean this very turn. A waiting browser still needs a tab. If offline, check the thread's checkout and agent availability before claiming delivery works. Leave the game running for the player.
+Run `myce dev` (or `myce dev --web` for WebGPU, `myce dev --host-only` for MCP alone). Reuse an existing session and confirm process/agent status with `myce status`. Leave the game running for the player. In T3 Code, run `myce dev` from the game's thread to connect Director delivery; if a browser tab is still waiting, open the printed URL.
 
-## Inspect what I'm looking at
+## Inspect what the player sees
 
-Use Mycelium MCP `list_processes` to select the intended game and `get_director_focus` for its camera, inspected tick, pins, zones and clips. Resolve a selection with `inspect_entity` and its source lineage. For a screen location use `pick_pixel` with `view` set to `director` and the actual viewport dimensions. Use `observe_view` for additional angles without moving the human's camera. If live tools are unavailable, distinguish saved context from the current view.
+Use `list_processes` to pick the game and `get_director_focus` for its camera, inspected tick, pins, zones, and clips. Resolve targets with `inspect_entity` and their source lineage. For a screen coordinate, call `pick_pixel` with `view: "director"` and actual viewport dimensions. Use `observe_view` for extra angles without moving the human's camera.
 
-## Playtest this level
+## Playtest a level
 
-Choose a concrete outcome and starting state. Use `fork_world` from `director` for the inspected moment, `tick:<n>` for recorded history, or `live` for the current game. Pass the returned fork ID as `target` to every simulation action, including `run_sequence` and `step_sim`. Compare the observed result against the intended behavior. Always call `dispose_fork` on completion or error. Never rewind, advance or write a fork back to the player's game. Use `myce test [filter]` or `myce audit --region <slug>` for applicable offline checks.
+Pick a concrete outcome and starting state. Call `fork_world` (`from: "director"`, `"tick:<n>"`, or `"live"`), pass the returned `fork_id` as `target` on every simulation call (`run_sequence`, `step_sim`, `run_probe`, `observe_view`), and always call `dispose_fork` on completion or error. Never mutate or rewind the player's live world for experiments. Use `myce test [filter]` or `myce audit --region <slug>` for offline checks.
 
-## Process my Director queue
+## Process the Director queue
 
-- Check `myce status` and `list_annotations`. The host schedules explicit submissions one at a time. For a delivered instruction, work on its ID and latest human reply. Set `working` via `update_annotation`, integrate and verify any delegated work, then post a reply with `ready` or `needs_input`. Leave acceptance to the human.
-- When the host is waiting for this thread to become idle, end the turn so it can deliver the next request. Never drain the saved file as a task list. After a host restart or uncertain send, check the thread for prior delivery before an explicit retry in Director. Keep answers on the matching annotation.
-- Save lasting decisions as notes or rules using `add_annotation` on the relevant object, area or world. Preserve human text and check revisions before editing.
+- Check `myce status` and `list_annotations`. For an active human instruction, set `status: "working"` via `update_annotation`, verify the change, and reply with `status: "ready"` or `"needs_input"`. Leave acceptance/resolution to the human.
+- When the host is waiting for the current thread to go idle before delivering the next queued instruction, end the turn instead of draining `world.annotations.json` manually.
+- Save lasting decisions as `note` or `rule` entries via `add_annotation`. Preserve human text and pass `revision` before editing.
 
 ## Finish the session
 
-Check pending work before stopping. Leave an active queue running until the submissions are handled or the user explicitly asks to stop. Save decisions, review and test the session changes, and commit them with the related annotations according to the game's guide. Exclude unrelated changes and local captures. Run `myce stop` and confirm with `myce status`. Push only when requested.
+Check `myce status` and finish outstanding Director requests before stopping unless asked otherwise. Save decisions, run appropriate checks (`myce check` / `myce test`), commit session edits together with related `world.annotations.json` changes (excluding `.mycelium/` captures and unrelated edits), run `myce stop`, and confirm with `myce status`. Push only when requested.

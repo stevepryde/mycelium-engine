@@ -354,7 +354,7 @@ fn macos_app_packaging_and_notices_generation() {
     .unwrap();
 
     let cfg = EngineConfig {
-        title: "Lantern & Post".to_string(),
+        title: "Spore & Trail".to_string(),
         ..EngineConfig::default()
     };
     let notices = generate_third_party_notices(root, &cfg);
@@ -372,10 +372,10 @@ fn macos_app_packaging_and_notices_generation() {
     let app_dir = package_macos_app(
         &staging,
         &MacosAppSpec {
-            app_name: "Lantern Post",
+            app_name: "Spore Trail",
             display_name: &cfg.title,
             exe_name: "client",
-            bundle_id: "dev.mycelium.lantern-post",
+            bundle_id: "dev.mycelium.spore-trail",
             exe_src: &exe,
             bundle_bytes: &bundle_bytes,
             notices_text: &notices,

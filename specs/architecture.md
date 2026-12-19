@@ -1,6 +1,6 @@
 # Architecture
 
-Mycelium Engine is a Rust game engine library and out-of-process MCP development supervisor built on [SGL](https://github.com/stevepryde/sgl) (`0.16+`). AI coding agents build and verify large 3D and 2D games in typed Rust, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
+Mycelium Engine is a Rust game engine library and out-of-process MCP development supervisor built on [SGL](https://github.com/stevepryde/sgl) (`0.20+`). AI coding agents build and verify large 3D and 2D games in typed Rust, RON data, and WGSL shaders while the game runs (`D-1`, `D-3`), and export standalone native, browser (`wasm32` + WebGPU), and headless server executables (`D-25`, `D-27`).
 
 ## Crate DAG
 

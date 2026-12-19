@@ -95,8 +95,8 @@ fn pack_bundle_includes_engine_ron_and_server_only_strips_media() {
 
 #[test]
 fn web_html_template_fetches_relative_bundle_and_reads_connect_query() {
-    let html = render_web_html("Lantern & Post");
-    assert!(html.contains("<title>Lantern &amp; Post</title>"));
+    let html = render_web_html("Spore & Trail");
+    assert!(html.contains("<title>Spore &amp; Trail</title>"));
     assert!(html.contains("import init from \"./game.js\";"));
     assert!(html.contains("globalThis.__MYCELIUM_BUNDLE_PROMISE = fetch(\"./game.bundle\")"));
     assert!(html.contains("globalThis.__MYCELIUM_CONNECT"));
