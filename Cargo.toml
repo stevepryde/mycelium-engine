@@ -29,16 +29,16 @@ mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-test-alloc = { path = "crates/mycelium-test-alloc" }
 
-# Published SGL 0.20.0 workspace dependencies (D-26, ARCH-11)
-sgl-core = "0.20.0"
-sgl-physics = "0.20.0"
-sgl-net = "0.20.0"
-sgl-input = "0.20.0"
-sgl-2d = "0.20.0"
-sgl-audio = "0.20.0"
-sgl-3d = "0.20.0"
-sgl-post-fx = "0.20.0"
-sgl-webgpu = "0.20.0"
+# SGL 0.22.0 workspace dependencies (D-26, ARCH-11)
+sgl-core = "0.22.0"
+sgl-physics = "0.22.0"
+sgl-net = "0.22.0"
+sgl-input = "0.22.0"
+sgl-2d = "0.22.0"
+sgl-audio = "0.22.0"
+sgl-3d = "0.22.0"
+sgl-post-fx = "0.22.0"
+sgl-webgpu = "0.22.0"
 
 # Shared third-party dependencies aligned with SGL
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
@@ -128,14 +128,14 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# Track latest SGL main during active 0.21 co-development (ARCH-11, D-26).
+# Track latest SGL main during active 0.22 co-development (ARCH-11, D-26).
 [patch.crates-io]
-sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
-sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "29bc6e4d3b073959e1ff8d47a4648149e00d59c3" }
+sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-audio = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-core = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-input = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-net = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-physics = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-post-fx = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }
+sgl-webgpu = { git = "https://github.com/stevepryde/sgl.git", rev = "e2916ad082c59a642c01a16ce413411dbaa62d94" }

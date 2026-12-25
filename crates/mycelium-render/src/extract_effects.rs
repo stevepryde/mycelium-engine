@@ -9,7 +9,7 @@ use mycelium_api::{
 use mycelium_ecs::World;
 use mycelium_schema::{ComponentId, EntityFlags, EntityId};
 use rustc_hash::FxHashMap;
-use sgl_3d::effects::{Glow, GlowKind, GlowProfile};
+use sgl_3d::effects::{Glow, GlowBatch, GlowKind, GlowProfile};
 use sgl_3d::settings::Settings;
 use sgl_3d::timing::GpuTiming;
 use sgl_3d::{
@@ -570,6 +570,7 @@ pub fn append_glow_vertices(
             let mk = |position| Glow {
                 position,
                 color,
+                uv: [0.0; 2],
                 kind: GlowKind::Uniform,
                 soft_distance,
             };
@@ -604,7 +605,8 @@ pub fn append_glow_vertices(
                 let mk = |position, uv| Glow {
                     position,
                     color,
-                    kind: GlowKind::Tapered { uv, profile },
+                    uv,
+                    kind: GlowKind::Tapered { profile },
                     soft_distance,
                 };
                 out.push(mk(b0, [0.0, 0.0]));
@@ -626,6 +628,7 @@ pub fn append_glow_vertices(
             let mk = |position, other, offset| Glow {
                 position,
                 color,
+                uv: [0.0; 2],
                 kind: GlowKind::Line { other, offset },
                 soft_distance: 0.0,
             };
@@ -730,7 +733,7 @@ pub(crate) fn sync_glows(
     let changed = state.glow_vertices != state.last_glow_vertices;
     if changed && (!state.glow_vertices.is_empty() || state.had_active_glows) {
         scene
-            .update_effects(device, queue, &state.glow_vertices)
+            .update_effects(device, queue, &[GlowBatch::new(&state.glow_vertices)])
             .map_err(|err| format!("Scene::update_effects failed: {err}"))?;
         state.last_glow_vertices.clear();
         state

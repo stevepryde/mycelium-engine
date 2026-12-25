@@ -11,7 +11,7 @@ use mycelium_schema::{
     AssetId, ChunkCoord, ComponentId, EntityFlags, EntityId, LineageId, SymbolId, fnv1a_64,
 };
 use rustc_hash::FxHashMap;
-use sgl_3d::settings::Settings;
+use sgl_3d::settings::{DynamicGiQuality, Settings};
 use sgl_3d::timing::GpuTiming;
 use sgl_3d::{
     Camera, FrameInput, InstanceId, InstanceState, MaterialOverride, Mobility, ModelId, Renderer,
@@ -26,9 +26,8 @@ use crate::extract_effects::{
 };
 use crate::glb_loader::{GlbKey, GlbModelRegistry, GlbReloadEvent, LoadedGlbModel};
 use crate::lighting::{
-    CachedDdgiConfig, TrackedLight, build_frame_input, extract_environment,
-    extract_graphics_settings, extract_primary_camera, material_override_for, primary_camera,
-    sync_dynamic_gi_cascades, sync_point_spot_lights,
+    TrackedLight, build_frame_input, extract_environment, extract_graphics_settings,
+    extract_primary_camera, material_override_for, primary_camera, sync_point_spot_lights,
 };
 use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
 use crate::primitives::BuiltinPrimitiveModels;
@@ -144,7 +143,7 @@ pub struct SceneExtractor {
     last_elapsed_seconds: Option<f64>,
     last_camera_pos: Option<Vec3>,
     pending_camera_cut: bool,
-    last_ddgi: CachedDdgiConfig,
+    last_gi_active: bool,
 }
 
 impl SceneExtractor {
@@ -181,7 +180,7 @@ impl SceneExtractor {
             last_elapsed_seconds: None,
             last_camera_pos: None,
             pending_camera_cut: false,
-            last_ddgi: CachedDdgiConfig::default(),
+            last_gi_active: false,
         })
     }
 
@@ -475,7 +474,7 @@ impl SceneExtractor {
         self.pending_camera_cut = true;
     }
 
-    /// Adjust tracked render-relative camera, instance poses, and DDGI origins after
+    /// Adjust tracked render-relative camera and instance poses after
     /// `Scene::move_origin(delta)` so chunk crossings never trigger false `camera_cut` resets or
     /// stale socket attachment transforms (`REN-2`).
     pub fn on_origin_moved(&mut self, delta: Vec3) {
@@ -485,9 +484,6 @@ impl SceneExtractor {
         let shift = Vec4::new(delta.x, delta.y, delta.z, 0.0);
         for entry in self.tracked_instances.values_mut() {
             entry.last_submitted_pose.w_axis -= shift;
-        }
-        for i in 0..self.last_ddgi.count {
-            self.last_ddgi.cascades[i].origin -= delta;
         }
         for anim in self.pose_animators.values_mut() {
             if let Some(sb) = &mut anim.spring_bones {
@@ -521,6 +517,12 @@ impl SceneExtractor {
     pub fn read_graphics_settings(&mut self, world: &World) -> Option<GraphicsSettings3d> {
         self.resolve_component_ids(world);
         extract_graphics_settings(world, self.comp_ids.graphics_settings)
+    }
+
+    /// Extract authored [`Environment3d`] from `world` (or its default when unset).
+    pub fn read_environment(&mut self, world: &World) -> Environment3d {
+        self.resolve_component_ids(world);
+        extract_environment(world, self.comp_ids.environment)
     }
 
     /// Advance at most one live specular probe refresh strictly after `Renderer::finish_frame` (`REN-7`).
@@ -711,17 +713,10 @@ impl SceneExtractor {
         )?;
 
         let env = extract_environment(world, self.comp_ids.environment);
-        // SGL keeps the first shutter sample's probe placement throughout the exposure.
         if update_gi_placement {
-            sync_dynamic_gi_cascades(
-                scene,
-                device,
-                camera.eye,
-                origin,
-                &env,
-                settings,
-                &mut self.last_ddgi,
-            );
+            self.last_gi_active = env.dynamic_gi
+                && scene.ray_data() != sgl_3d::RayData::Disabled
+                && settings.dynamic_gi != DynamicGiQuality::Off;
         }
         let env = self.resolve_sky_light(env);
         Ok(build_frame_input(
@@ -786,22 +781,11 @@ impl SceneExtractor {
             self.comp_ids.world_transform,
             &mut self.effects,
         )?;
-        let eye = director_eye.unwrap_or_else(|| {
-            primary_camera(world, self.comp_ids.camera, self.comp_ids.world_transform)
-                .map_or(Vec3::new(0., 2., 6.), |(_, _, wt)| {
-                    origin.relative_transform(&wt)
-                })
-        });
+        let _ = director_eye;
         let env = extract_environment(world, self.comp_ids.environment);
-        sync_dynamic_gi_cascades(
-            scene,
-            device,
-            eye,
-            origin,
-            &env,
-            settings,
-            &mut self.last_ddgi,
-        );
+        self.last_gi_active = env.dynamic_gi
+            && scene.ray_data() != sgl_3d::RayData::Disabled
+            && settings.dynamic_gi != DynamicGiQuality::Off;
         Ok(self.secondary_frame_input(world, origin, camera, elapsed_seconds, frame_time_ms, env))
     }
 
@@ -848,7 +832,7 @@ impl SceneExtractor {
 
     // Primary and secondary cameras share the scene's actual GI availability.
     fn resolve_sky_light(&self, mut env: Environment3d) -> Environment3d {
-        if env.sky_requires_gi && self.last_ddgi.count == 0 {
+        if env.sky_requires_gi && !self.last_gi_active {
             env.diffuse_env_intensity = 0.;
             env.reflection_env_intensity = 0.;
         }
@@ -1023,10 +1007,24 @@ impl SceneExtractor {
                     entry.seen_mark = mark;
                     entry.curr_wt = wt;
 
-                    // SGL3D forbids `Mobility::Static` on deforming models AND rejects
+                    // SGL3D forbids `Mobility::Static` on deforming models, forbids
+                    // `Mobility::MovingStructure` on deforming models, and rejects
                     // `Scene::set_instance` model swaps whenever either the old or new model
                     // deforms (`SceneError::DeformingModel`). Recreate the instance cleanly.
-                    let needs_recreate = (entry.mobility == Mobility::Static && model_deforms)
+                    let desired_mobility = if model_deforms {
+                        Mobility::Moving
+                    } else if is_static {
+                        if entry.mobility == Mobility::Static {
+                            Mobility::Static
+                        } else {
+                            entry.mobility
+                        }
+                    } else if mesh.moving_structure {
+                        Mobility::MovingStructure
+                    } else {
+                        Mobility::Moving
+                    };
+                    let needs_recreate = (entry.mobility != desired_mobility)
                         || (entry.last_model != model_id && (entry.is_deforming || model_deforms));
                     if needs_recreate {
                         let old_id = entry.instance_id;
@@ -1036,12 +1034,8 @@ impl SceneExtractor {
                             pose_animators.remove(&entity);
                         }
                         let _ = scene.remove_instance(old_id);
-                        let new_mobility = if model_deforms || entry.mobility == Mobility::Moving {
-                            Mobility::Moving
-                        } else {
-                            Mobility::Static
-                        };
-                        let pose = if new_mobility == Mobility::Moving {
+                        let new_mobility = desired_mobility;
+                        let pose = if new_mobility != Mobility::Static {
                             interpolator
                                 .interpolate(
                                     &entry.prev_wt,
@@ -1200,6 +1194,8 @@ impl SceneExtractor {
                 } else {
                     let mobility = if is_static && !model_deforms {
                         Mobility::Static
+                    } else if mesh.moving_structure && !model_deforms {
+                        Mobility::MovingStructure
                     } else {
                         Mobility::Moving
                     };

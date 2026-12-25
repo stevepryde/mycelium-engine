@@ -310,7 +310,7 @@ fn graphics_settings_presets_extended_environment_and_render_status() {
         .insert_component(sun, DirectionalLight3d::default())
         .unwrap();
 
-    let mut env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 6.0], 8, 6);
+    let mut env = Environment3d::indoor();
     env.auto_exposure = true;
     env.local_exposure_highlight_contrast = 0.75;
     env.local_exposure_shadow_contrast = 0.8;
@@ -360,7 +360,11 @@ fn graphics_settings_presets_extended_environment_and_render_status() {
             secondary.backdrop,
             sgl_3d::Backdrop::Environment { .. }
         ));
-        if bridge.scene.dynamic_gi_volumes().next().is_none() {
+        if bridge
+            .renderer_3d
+            .dynamic_gi_in_effect(&bridge.settings_3d, &bridge.scene)
+            == sgl_3d::settings::DynamicGiQuality::Off
+        {
             assert_eq!(secondary.diffuse_environment.intensity, 0.);
             assert_eq!(secondary.reflection_environment.intensity, 0.);
         } else {
@@ -1055,9 +1059,6 @@ fn sealed_room_blocks_sky_and_a_door_changes_the_reflection_without_ssr() {
         diffuse_env_intensity: 10.,
         reflection_env_intensity: 10.,
         sky_requires_gi: true,
-        ddgi_cascade_count: 1,
-        ddgi_probes_xz: 5,
-        ddgi_probes_y: 5,
         ..Environment3d::default()
     };
     world.set_tuner(env);
@@ -1075,8 +1076,7 @@ fn sealed_room_blocks_sky_and_a_door_changes_the_reflection_without_ssr() {
         .insert_component(sun, DirectionalLight3d::default())
         .unwrap();
 
-    // An inspection before any primary frame must use current GI settings,
-    // without anchoring the lattice to the inspection camera.
+    // An inspection before any primary frame must use current GI settings.
     let inspect = |bridge: &mut RenderBridge, world: &World| {
         bridge
             .observe_view(
@@ -1093,21 +1093,36 @@ fn sealed_room_blocks_sky_and_a_door_changes_the_reflection_without_ssr() {
     };
     world.set_tuner(GraphicsSettings3d::high());
     inspect(&mut bridge, &world);
+    let secondary_high = bridge.extractor.build_secondary_frame_input(
+        &world,
+        &bridge.origin,
+        AgentCameraPose::default().to_sgl_camera(
+            bridge.origin.render_origin_chunk,
+            bridge.origin.chunk_size,
+            1.,
+        ),
+        0.,
+        16.,
+    );
     if bridge.scene.ray_data() != sgl_3d::RayData::Disabled {
-        let volume = bridge
-            .scene
-            .dynamic_gi_volumes()
-            .next()
-            .expect("first inspection needs the primary cascade");
-        let center = volume.origin + volume.spacing * 2.;
-        assert!(
-            center.length() < 0.01,
-            "inspection moved the primary cascade to {center:?}"
-        );
+        assert!(secondary_high.diffuse_environment.intensity > 0.);
+        assert!(secondary_high.reflection_environment.intensity > 0.);
     }
     world.set_tuner(GraphicsSettings3d::low());
     inspect(&mut bridge, &world);
-    assert!(bridge.scene.dynamic_gi_volumes().next().is_none());
+    let secondary_low = bridge.extractor.build_secondary_frame_input(
+        &world,
+        &bridge.origin,
+        AgentCameraPose::default().to_sgl_camera(
+            bridge.origin.render_origin_chunk,
+            bridge.origin.chunk_size,
+            1.,
+        ),
+        0.,
+        16.,
+    );
+    assert_eq!(secondary_low.diffuse_environment.intensity, 0.);
+    assert_eq!(secondary_low.reflection_environment.intensity, 0.);
     let frame = |bridge: &mut RenderBridge, world: &World| {
         let px = bridge.render_offscreen_rgba8(world, 64, 64, 1.).unwrap();
         mean_rgb_in_rect(&px, 64, 29, 29, 35, 35)
@@ -1278,7 +1293,7 @@ fn pipeline_precompiler_blocking_compiles_full_scene_cleanly() {
     );
 
     let mut world = World::new(23, 60, SimRole::Standalone);
-    world.set_tuner(Environment3d::indoor_tight([0.5, 1.5, 4.0, 12.0], 6, 5));
+    world.set_tuner(Environment3d::indoor());
 
     let cam = world
         .spawn_immediate(
@@ -1747,4 +1762,91 @@ fn headless_2d_offscreen_renders_sprite() {
         .expect("2d render_offscreen_rgba8");
     assert_eq!(pixels.len(), 64 * 64 * 4);
     assert!(pixels.as_chunks::<4>().0.iter().any(|px| px[1] > 150));
+}
+
+#[cfg(feature = "render-3d")]
+#[test]
+fn moving_structure_mesh_uses_moving_structure_mobility() {
+    use glam::Vec3;
+    use mycelium_api::{
+        Camera3d, Environment3d, Mesh3d, SimRole, WorldTransform3d,
+    };
+    use mycelium_ecs::World;
+    use mycelium_render::RenderBridge;
+    use mycelium_schema::{EntityFlags, LineageId};
+
+    let Ok(mut bridge) = RenderBridge::new_headless(64, 64, 32.0) else {
+        eprintln!("skipping moving_structure_mesh test: no wgpu adapter");
+        return;
+    };
+    let mut world = World::new(71, 60, SimRole::Standalone);
+    world.set_tuner(Environment3d {
+        dynamic_gi: false,
+        ..Environment3d::default()
+    });
+    let cam = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("cam"), LineageId::DYNAMIC)
+        .unwrap();
+    world.insert_component(cam, Camera3d::default()).unwrap();
+    world
+        .insert_component(
+            cam,
+            WorldTransform3d {
+                local_position: Vec3::new(0.0, 1.5, 5.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let door = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("door"), LineageId::DYNAMIC)
+        .unwrap();
+    world
+        .insert_component(door, WorldTransform3d::default())
+        .unwrap();
+    world
+        .insert_component(
+            door,
+            Mesh3d {
+                moving_structure: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let actor = world
+        .spawn_immediate(None, EntityFlags::DEFAULT_ACTOR, Some("actor"), LineageId::DYNAMIC)
+        .unwrap();
+    world
+        .insert_component(
+            actor,
+            WorldTransform3d {
+                local_position: Vec3::new(2.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    world.insert_component(actor, Mesh3d::default()).unwrap();
+
+    bridge
+        .render_offscreen_rgba8(&world, 64, 64, 1.0)
+        .expect("render with moving structure");
+    assert_eq!(
+        bridge.extractor.tracked_instance_mobility(door),
+        Some(sgl_3d::Mobility::MovingStructure)
+    );
+    assert_eq!(
+        bridge.extractor.tracked_instance_mobility(actor),
+        Some(sgl_3d::Mobility::Moving)
+    );
+
+    // Toggling moving_structure off recreates the instance as Mobility::Moving.
+    world.insert_component(door, Mesh3d::default()).unwrap();
+    bridge
+        .render_offscreen_rgba8(&world, 64, 64, 1.0)
+        .expect("render after mobility downgrade");
+    assert_eq!(
+        bridge.extractor.tracked_instance_mobility(door),
+        Some(sgl_3d::Mobility::Moving)
+    );
 }

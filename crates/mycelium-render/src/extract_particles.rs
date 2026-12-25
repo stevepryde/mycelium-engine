@@ -50,13 +50,10 @@ fn to_sgl_pool(
     image: Option<SpriteImageId>,
 ) -> ParticlePool {
     ParticlePool {
-        capacity: c.capacity,
-        bounds,
         lifetime: c.lifetime,
         seed: c.seed,
         gravity: c.gravity,
         drag: c.drag,
-        velocity_field: None,
         size: c.size,
         image,
         blend: match ParticleBlend3d::from_u32(c.blend) {
@@ -70,6 +67,7 @@ fn to_sgl_pool(
         brightness_jitter: c.brightness_jitter,
         color: c.color.to_array(),
         soft_distance: c.soft_distance,
+        ..ParticlePool::new(c.capacity, bounds)
     }
 }
 

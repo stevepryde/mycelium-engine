@@ -1,4 +1,4 @@
-//! Lighting, primary camera, environment, `GraphicsSettings3d`, and cascaded DDGI helpers (`REN-7`, `REN-8`, `REN-10`).
+//! Lighting, primary camera, environment, `GraphicsSettings3d`, and voxel GI helpers (`REN-7`, `REN-8`, `REN-10`).
 
 use glam::{Vec3, camera};
 use mycelium_api::{
@@ -23,34 +23,14 @@ use sgl_3d::settings::{
 };
 use sgl_3d::{
     AgxLook, AutoExposure, Backdrop, BloomParameters, Camera, ColorGrading, ColorGradingGlobal,
-    ColorGradingSection, DecalImageId, DirectionalLight, DirectionalShadow, DynamicGiVolume,
-    EnvironmentLight, Exposure, Fog, FrameEnvironment, FrameInput, HemisphereLight, Light,
-    LightCookie, LightId, LightShape, LocalExposure, Mist, Scene, Sky, ToneMapping, perspective,
+    ColorGradingSection, DecalImageId, DirectionalLight, DirectionalShadow, EnvironmentLight,
+    Exposure, Fog, FrameEnvironment, FrameInput, HemisphereLight, Light, LightCookie, LightId,
+    LightShape, LocalExposure, Mist, Scene, Sky, ToneMapping, perspective,
 };
 
 use crate::asset_source::AssetSource;
 use crate::decal_atlas::DecalAtlasRegistry;
 use crate::origin::{FloatingOriginTracker, PoseInterpolator, normalize_quat_or_identity};
-
-/// Cached cascaded DDGI configuration used to skip redundant GPU uploads (`ARCH-4`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct CachedDdgiConfig {
-    pub count: usize,
-    pub cascades: [DynamicGiVolume; 4],
-}
-
-impl Default for CachedDdgiConfig {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            cascades: [DynamicGiVolume {
-                origin: Vec3::ZERO,
-                spacing: Vec3::ONE,
-                probes: [2, 2, 2],
-            }; 4],
-        }
-    }
-}
 
 /// Convert Mycelium's portable [`GraphicsSettings3d`] into `sgl_3d::settings::Settings` on the stack (`ARCH-4`).
 #[must_use]
@@ -202,8 +182,8 @@ pub fn graphics_settings_to_sgl(gs: &GraphicsSettings3d) -> Settings {
             DynamicGiQuality3d::Preset => DynamicGiQuality::Preset,
             DynamicGiQuality3d::Off => DynamicGiQuality::Off,
             DynamicGiQuality3d::Low => DynamicGiQuality::Low,
+            DynamicGiQuality3d::Medium => DynamicGiQuality::Medium,
             DynamicGiQuality3d::High => DynamicGiQuality::High,
-            DynamicGiQuality3d::Ultra => DynamicGiQuality::Ultra,
         },
         fog_filter: gs.fog_filter,
         volume_paths: gs.volume_paths,
@@ -462,155 +442,6 @@ pub(crate) fn extract_graphics_settings(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sync_dynamic_gi_cascades(
-    scene: &mut Scene,
-    device: &wgpu::Device,
-    eye: Vec3,
-    origin: &FloatingOriginTracker,
-    env: &Environment3d,
-    settings: &Settings,
-    last: &mut CachedDdgiConfig,
-) {
-    let enabled = env.dynamic_gi
-        && scene.ray_data() != sgl_3d::RayData::Disabled
-        && env.ddgi_cascade_count > 0
-        && settings.dynamic_gi != DynamicGiQuality::Off;
-    if !enabled {
-        if last.count > 0 {
-            let _ = scene.set_dynamic_gi_volumes(device, &[]);
-            *last = CachedDdgiConfig::default();
-        }
-        return;
-    }
-
-    let requested_count = (env.ddgi_cascade_count as usize).min(4);
-    let render_origin_world_offset =
-        origin.render_origin_chunk.to_ivec3().as_vec3() * origin.chunk_size;
-    let anchor = if env.ddgi_follow_camera {
-        eye
-    } else {
-        env.ddgi_fixed_center - render_origin_world_offset
-    };
-
-    let coarse_bounds = if env.ddgi_coarse_fixed
-        && env.ddgi_coarse_min.is_finite()
-        && env.ddgi_coarse_max.is_finite()
-        && (env.ddgi_coarse_max - env.ddgi_coarse_min).min_element() > 0.5
-    {
-        const TARGET_COARSE_SPACING: f32 = 1.75;
-        let raw_extent = env.ddgi_coarse_max - env.ddgi_coarse_min;
-        let inset = Vec3::splat(0.35).min(raw_extent * 0.2);
-        let c_origin = (env.ddgi_coarse_min + inset) - render_origin_world_offset;
-        let c_extent = (raw_extent - 2.0 * inset).max(Vec3::splat(0.5));
-        let max_p = env.ddgi_coarse_probes.map(|n| n.clamp(2, 64));
-        let mut c_probes = [2u32; 3];
-        let mut c_spacing = Vec3::ONE;
-        for axis in 0..3 {
-            c_probes[axis] =
-                ((c_extent[axis] / TARGET_COARSE_SPACING).ceil() as u32 + 1).clamp(2, max_p[axis]);
-            c_spacing[axis] = c_extent[axis] / ((c_probes[axis] - 1) as f32);
-        }
-        Some(DynamicGiVolume {
-            origin: c_origin,
-            spacing: c_spacing,
-            probes: c_probes,
-        })
-    } else {
-        None
-    };
-
-    let inner_slots = if coarse_bounds.is_some() {
-        requested_count.saturating_sub(1)
-    } else {
-        requested_count
-    };
-    let min_p = if requested_count > 1 { 5 } else { 2 };
-    let probes = [
-        env.ddgi_probes_xz.clamp(min_p, 64),
-        env.ddgi_probes_y.clamp(min_p, 64),
-        env.ddgi_probes_xz.clamp(min_p, 64),
-    ];
-
-    let mut cascades = [DynamicGiVolume {
-        origin: Vec3::ZERO,
-        spacing: Vec3::ONE,
-        probes,
-    }; 4];
-    let mut out_count = 0usize;
-    let mut prev_longest = 0.05f32;
-    let coarse_longest = coarse_bounds.map_or(f32::INFINITY, |c| c.spacing.max_element());
-
-    for i in 0..inner_slots {
-        let raw_xz = env.ddgi_spacings[i];
-        let mut sxz = if raw_xz.is_finite() {
-            raw_xz.max(0.05)
-        } else {
-            prev_longest
-        };
-        let raw_y = env.ddgi_spacings_y[i];
-        let mut sy = if raw_y.is_finite() && raw_y > 0.0 {
-            raw_y.max(0.05)
-        } else {
-            sxz
-        };
-        if sxz.max(sy) < prev_longest {
-            if sxz >= sy {
-                sxz = prev_longest;
-            } else {
-                sy = prev_longest;
-            }
-        }
-        let spacing = Vec3::new(sxz, sy, sxz);
-        let longest = spacing.max_element();
-        if longest >= coarse_longest {
-            continue;
-        }
-        prev_longest = longest;
-        let half_extent = spacing * Vec3::from_array(probes.map(|n| (n - 1) as f32)) * 0.5;
-        // Pass origins unsnapped so SGL snaps probes to its lattice while keeping
-        // continuous `InstalledVolume::fade` across cascade handovers.
-        cascades[out_count] = DynamicGiVolume {
-            origin: anchor - half_extent,
-            spacing,
-            probes,
-        };
-        out_count += 1;
-    }
-
-    if let Some(coarse) = coarse_bounds
-        && out_count < 4
-    {
-        cascades[out_count] = coarse;
-        out_count += 1;
-    }
-
-    let stationary = last.count == out_count
-        && cascades[..out_count]
-            .iter()
-            .zip(&last.cascades[..out_count])
-            .all(|(a, b)| {
-                a.probes == b.probes
-                    && a.spacing == b.spacing
-                    && (a.origin - b.origin).abs().cmple(Vec3::splat(1e-4)).all()
-            });
-    if stationary {
-        return;
-    }
-
-    let new_cfg = CachedDdgiConfig {
-        count: out_count,
-        cascades,
-    };
-
-    if scene
-        .set_dynamic_gi_volumes(device, &cascades[..out_count])
-        .is_ok()
-    {
-        *last = new_cfg;
-    }
-}
-
 pub(crate) fn to_sgl_light(
     comp: &PointSpotLight3d,
     wt: &WorldTransform3d,
@@ -665,6 +496,7 @@ pub(crate) fn to_sgl_light(
         casts_shadow: comp.casts_shadow,
         shadow_opacity: comp.shadow_opacity.clamp(0.0, 1.0),
         cookie,
+        emits_into_gi: comp.emits_into_gi,
     }
 }
 
@@ -911,7 +743,6 @@ pub(crate) fn material_override_for(mesh: &mycelium_api::Mesh3d) -> sgl_3d::Mate
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RenderBridge;
 
     #[test]
     fn water_profiles_resolve_without_view_resize() {
@@ -954,12 +785,32 @@ mod tests {
         assert_eq!(med.fog_quality, FogQuality::Preset);
         assert_eq!(med.dynamic_gi, DynamicGiQuality::Preset);
         assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::low()).dynamic_gi,
+            DynamicGiQuality::Off
+        );
+        assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d {
+                dynamic_gi: DynamicGiQuality3d::Medium as u32,
+                ..GraphicsSettings3d::medium()
+            })
+            .dynamic_gi,
+            DynamicGiQuality::Medium
+        );
+        assert_eq!(
             graphics_settings_to_sgl(&GraphicsSettings3d::high()).preset,
             RenderPreset::High
         );
         assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::high()).dynamic_gi,
+            DynamicGiQuality::High
+        );
+        assert_eq!(
             graphics_settings_to_sgl(&GraphicsSettings3d::ultra()).preset,
             RenderPreset::High
+        );
+        assert_eq!(
+            graphics_settings_to_sgl(&GraphicsSettings3d::ultra()).dynamic_gi,
+            DynamicGiQuality::High
         );
     }
 
@@ -998,173 +849,5 @@ mod tests {
         let corner = (width_axis * width + direction.cross(width_axis) * height) * 0.5;
         assert!(direction.distance(Vec3::NEG_Y) < 1e-5);
         assert!(corner.distance(Vec3::new(0.25, 0., -2.)) < 1e-5);
-    }
-
-    #[test]
-    fn ddgi_cascades_pass_unsnapped_origins_across_sub_spacing_camera_motion() {
-        let Ok(mut bridge) = RenderBridge::new_headless(64, 64, 32.0) else {
-            eprintln!("skipping unsnapped DDGI origin test: no GPU adapter");
-            return;
-        };
-
-        let mut env = Environment3d::indoor_tight([1.0, 2.0, 4.0, 8.0], 5, 5);
-        env.ddgi_cascade_count = 2;
-        env.ddgi_follow_camera = true;
-        let settings = Settings {
-            dynamic_gi: DynamicGiQuality::High,
-            ..Settings::default()
-        };
-        let origin = FloatingOriginTracker::new(mycelium_api::ChunkCoord::ZERO, 32.0);
-        let mut last = CachedDdgiConfig::default();
-
-        let base_eye = Vec3::new(0.0, 1.0, 0.0);
-        sync_dynamic_gi_cascades(
-            &mut bridge.scene,
-            &bridge.device.device,
-            base_eye,
-            &origin,
-            &env,
-            &settings,
-            &mut last,
-        );
-        let initial: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
-        assert_eq!(initial.len(), 2);
-        assert!((initial[0].origin - Vec3::new(-2.0, -1.0, -2.0)).length() <= 1e-5);
-        assert!((initial[1].origin - Vec3::new(-4.0, -3.0, -4.0)).length() <= 1e-5);
-
-        // Move the camera by a sub-spacing fraction (< 0.5 spacing on every axis).
-        // Pre-rounding would keep both cascade origins unchanged; passing them
-        // unsnapped lets SGL preserve continuous cascade handover fades.
-        let delta = Vec3::new(0.37, 0.19, -0.23);
-        let moved_eye = base_eye + delta;
-        sync_dynamic_gi_cascades(
-            &mut bridge.scene,
-            &bridge.device.device,
-            moved_eye,
-            &origin,
-            &env,
-            &settings,
-            &mut last,
-        );
-        let moved: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
-        assert_eq!(moved.len(), 2);
-        assert!(
-            (moved[0].origin - (Vec3::new(-2.0, -1.0, -2.0) + delta)).length() <= 1e-5,
-            "cascade 0 origin was snapped: got {}, expected {}",
-            moved[0].origin,
-            Vec3::new(-2.0, -1.0, -2.0) + delta
-        );
-        assert!(
-            (moved[1].origin - (Vec3::new(-4.0, -3.0, -4.0) + delta)).length() <= 1e-5,
-            "cascade 1 origin was snapped: got {}, expected {}",
-            moved[1].origin,
-            Vec3::new(-4.0, -3.0, -4.0) + delta
-        );
-
-        // Sub-threshold stationary jitter (< 1e-4) skips redundant uploads.
-        let saved_origin = last.cascades[0].origin;
-        sync_dynamic_gi_cascades(
-            &mut bridge.scene,
-            &bridge.device.device,
-            moved_eye + Vec3::splat(1e-5),
-            &origin,
-            &env,
-            &settings,
-            &mut last,
-        );
-        assert_eq!(last.cascades[0].origin, saved_origin);
-
-        // Cumulative slow creep across frames unlatches as soon as total drift
-        // from the last applied origin exceeds 1e-4 m (no unbounded drift).
-        for step in 1..=2 {
-            sync_dynamic_gi_cascades(
-                &mut bridge.scene,
-                &bridge.device.device,
-                moved_eye + Vec3::splat(8e-5 * step as f32),
-                &origin,
-                &env,
-                &settings,
-                &mut last,
-            );
-        }
-        let crept: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
-        assert!(
-            (crept[0].origin - (saved_origin + Vec3::splat(1.6e-4))).length() <= 1e-6,
-            "cumulative slow creep stayed latched: got {}, expected {}",
-            crept[0].origin,
-            saved_origin + Vec3::splat(1.6e-4)
-        );
-    }
-
-    #[test]
-    fn ddgi_cascades_support_anisotropic_vertical_spacing_and_level_fitted_coarse_bounds() {
-        let Ok(mut bridge) = RenderBridge::new_headless(64, 64, 32.0) else {
-            eprintln!("skipping anisotropic DDGI test: no GPU adapter");
-            return;
-        };
-
-        let env = Environment3d::indoor_tight([0.40, 0.85, 1.90, 5.0], 12, 8)
-            .with_ddgi_spacings_y([0.40, 0.65, 1.00, 1.35])
-            .with_coarse_bounds(
-                Vec3::new(976.36, -4.49, -40.97),
-                Vec3::new(1095.79, 8.49, 32.64),
-                [16, 10, 16],
-            );
-        let settings = Settings {
-            dynamic_gi: DynamicGiQuality::High,
-            ..Settings::default()
-        };
-        let mut origin = FloatingOriginTracker::new(mycelium_api::ChunkCoord::new(32, 0, 0), 32.0);
-        let mut last = CachedDdgiConfig::default();
-
-        let eye0 = Vec3::new(12.0, 1.6, -8.0);
-        sync_dynamic_gi_cascades(
-            &mut bridge.scene,
-            &bridge.device.device,
-            eye0,
-            &origin,
-            &env,
-            &settings,
-            &mut last,
-        );
-        let v0: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
-        assert_eq!(v0.len(), 4);
-        assert_eq!(v0[1].spacing, Vec3::new(0.85, 0.65, 0.85));
-        assert_eq!(v0[2].spacing, Vec3::new(1.90, 1.00, 1.90));
-        assert_eq!(v0[3].probes, [16, 9, 16]);
-        assert!(
-            v0[3].spacing.y < 1.6 && v0[3].spacing.x > 7.5,
-            "coarse volume should fit level Y tightly while spanning level XZ: {:?}",
-            v0[3]
-        );
-        let coarse_world_origin =
-            v0[3].origin + origin.render_origin_chunk.to_ivec3().as_vec3() * 32.0;
-
-        // Shift floating render origin by +2 chunks (64 m) and move camera: inner cascades
-        // follow the camera while the level-wide coarse cascade stays anchored in world space.
-        let delta = origin
-            .update(mycelium_api::ChunkCoord::new(34, 0, 0))
-            .expect("2-chunk shift triggers floating origin move");
-        bridge.move_origin(delta).unwrap();
-        let eye1 = Vec3::new(4.5, 1.8, -10.25);
-        sync_dynamic_gi_cascades(
-            &mut bridge.scene,
-            &bridge.device.device,
-            eye1,
-            &origin,
-            &env,
-            &settings,
-            &mut last,
-        );
-        let v1: Vec<_> = bridge.scene.dynamic_gi_volumes().collect();
-        assert_eq!(v1.len(), 4);
-        let moved_coarse_world =
-            v1[3].origin + origin.render_origin_chunk.to_ivec3().as_vec3() * 32.0;
-        assert!(
-            (moved_coarse_world - coarse_world_origin).length() <= 1e-4,
-            "coarse volume drifted across floating-origin shift: {moved_coarse_world} vs {coarse_world_origin}"
-        );
-        let expected_fine_center = v1[0].origin + v1[0].spacing * Vec3::new(5.5, 3.5, 5.5);
-        assert!((expected_fine_center - eye1).length() <= 1e-5);
     }
 }

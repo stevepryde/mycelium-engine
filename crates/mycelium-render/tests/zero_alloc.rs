@@ -255,7 +255,7 @@ fn steady_state_asset_sync_graphics_frame_input_and_glow_builder_allocate_zero_b
     assets.sync_arena_symbols(world.arena());
 
     let gs = GraphicsSettings3d::ultra();
-    let mut env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 6.0], 10, 6);
+    let mut env = Environment3d::indoor();
     env.auto_exposure = true;
     env.local_exposure_highlight_contrast = 0.7;
     env.local_exposure_shadow_contrast = 0.8;

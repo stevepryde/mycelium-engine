@@ -361,7 +361,7 @@ mod tests {
 
         // Reading lazy built-in tuners does not mutate the registry or alter empty-world digest.
         let env_json = w2.tuner_json("environment3d").expect("lazy env tuner json");
-        assert_eq!(env_json["ddgi_cascade_count"], json!(4));
+        assert_eq!(env_json["dynamic_gi"], json!(true));
         let gs_json = w2
             .tuner_json("graphics_settings3d")
             .expect("lazy graphics settings json");
@@ -387,7 +387,7 @@ mod tests {
                 &json!({
                     "exposure_stops": 1.25,
                     "auto_exposure": true,
-                    "ddgi_spacings": [0.4, 0.95, 2.2, 6.0],
+                    "sky_requires_gi": true,
                     "cg_agx_look": 1
                 }),
             )
@@ -396,7 +396,7 @@ mod tests {
         let env = w2.get_tuner::<Environment3d>();
         assert!((env.exposure_stops - 1.25).abs() < 1e-5);
         assert!(env.auto_exposure);
-        assert!((env.ddgi_spacings[0] - 0.4).abs() < 1e-5);
+        assert!(env.sky_requires_gi);
         assert_eq!(env.cg_agx_look, 1);
     }
 

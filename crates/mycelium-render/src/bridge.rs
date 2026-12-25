@@ -103,6 +103,8 @@ pub struct RenderBridge {
     #[cfg(feature = "render-3d")]
     pub settings_3d: sgl_3d::settings::Settings,
     #[cfg(feature = "render-3d")]
+    pub(crate) base_dynamic_gi: sgl_3d::settings::DynamicGiQuality,
+    #[cfg(feature = "render-3d")]
     pub chunk_budget: ChunkUploadBudget,
     #[cfg(feature = "render-3d")]
     pub chunks: ChunkSceneTable,
@@ -277,6 +279,7 @@ impl RenderBridge {
             let settings_3d = sgl_3d::settings::Settings {
                 antialiasing: sgl_3d::settings::Antialiasing::Smaa,
                 hardware_ray_tracing: true,
+                dynamic_gi: sgl_3d::settings::DynamicGiQuality::Preset,
                 ..Default::default()
             };
 
@@ -327,6 +330,7 @@ impl RenderBridge {
                 renderer_3d,
                 primary_view,
                 settings_3d,
+                base_dynamic_gi: settings_3d.dynamic_gi,
                 chunk_budget: ChunkUploadBudget::default(),
                 chunks,
                 materials: PbrMaterialRegistry::new(),
@@ -606,7 +610,9 @@ impl RenderBridge {
             .update_effects(
                 &self.device.device,
                 &self.device.queue,
-                &[sgl_3d::effects::Glow::default(); 6],
+                &[sgl_3d::effects::GlowBatch::new(
+                    &[sgl_3d::effects::Glow::default(); 6],
+                )],
             )
             .map_err(|e| format!("preparing glow pipeline: {e}"))?;
         let result = plan(self);
@@ -1400,21 +1406,31 @@ impl RenderBridge {
 
         let mut need_resize = self.last_primary_size != [width, height]
             || (self.last_primary_scale - device_scale).abs() > 1e-4;
-        if let Some(gs) = self.extractor.read_graphics_settings(world) {
-            let new_settings = graphics_settings_to_sgl(&gs);
-            if new_settings != self.settings_3d {
-                if sizing_changed(&self.settings_3d, &new_settings) {
-                    need_resize = true;
-                }
-                self.settings_3d = new_settings;
-                if interactive {
-                    let mode = if self.gate_on_compile {
-                        PrecompileMode::LoadingGate
-                    } else {
-                        PrecompileMode::BackgroundWarm
-                    };
-                    self.precompiler.request(mode);
-                }
+        let env_dynamic_gi = self.extractor.read_environment(world).dynamic_gi;
+        let mut new_settings = if let Some(gs) = self.extractor.read_graphics_settings(world) {
+            let s = graphics_settings_to_sgl(&gs);
+            self.base_dynamic_gi = s.dynamic_gi;
+            s
+        } else {
+            let mut s = self.settings_3d;
+            s.dynamic_gi = self.base_dynamic_gi;
+            s
+        };
+        if !env_dynamic_gi {
+            new_settings.dynamic_gi = sgl_3d::settings::DynamicGiQuality::Off;
+        }
+        if new_settings != self.settings_3d {
+            if sizing_changed(&self.settings_3d, &new_settings) {
+                need_resize = true;
+            }
+            self.settings_3d = new_settings;
+            if interactive {
+                let mode = if self.gate_on_compile {
+                    PrecompileMode::LoadingGate
+                } else {
+                    PrecompileMode::BackgroundWarm
+                };
+                self.precompiler.request(mode);
             }
         }
         if need_resize {
@@ -1779,7 +1795,7 @@ mod tests {
         };
 
         let mut world = World::new(99, 60, SimRole::Standalone);
-        world.set_tuner(Environment3d::indoor_tight([0.4, 1.0, 2.0, 8.0], 5, 5));
+        world.set_tuner(Environment3d::indoor());
         let player_eye = Vec3::new(2.0, 2.0, 2.0);
         let director_eye = Vec3::new(24.0, 2.0, 2.0);
         let cam_e = world.reserve_entity();
@@ -1798,21 +1814,16 @@ mod tests {
 
         let mut observe = |pose, eye: Vec3| {
             bridge.director_camera_override = pose;
-            bridge
+            let input = bridge
                 .prepare_3d_frame(&world, 64, 64, 1.0, 1.0, false)
                 .unwrap();
-            let fine = bridge
-                .scene
-                .dynamic_gi_volumes()
-                .next()
-                .expect("fine DDGI volume");
-            let max =
-                fine.origin + fine.spacing * Vec3::from_array(fine.probes.map(|n| (n - 1) as f32));
-            assert!(
-                eye.cmpge(fine.origin).all() && eye.cmple(max).all(),
-                "the rendered eye {eye} lies outside the nearby probes at {} to {max}",
-                fine.origin
-            );
+            assert!((input.camera.eye - eye).length() < 1e-4);
+            let gi = bridge
+                .renderer_3d
+                .dynamic_gi_in_effect(&bridge.settings_3d, &bridge.scene);
+            if bridge.scene.ray_data() != sgl_3d::RayData::Disabled {
+                assert_ne!(gi, sgl_3d::settings::DynamicGiQuality::Off);
+            }
         };
         observe(None, player_eye);
         observe(

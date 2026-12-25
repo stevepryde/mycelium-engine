@@ -259,19 +259,20 @@ mod tests {
         assert_eq!(GraphicsSettings3d::low().preset, RenderPreset3d::Low as u32);
         assert_eq!(
             GraphicsSettings3d::ultra().dynamic_gi,
-            DynamicGiQuality3d::Ultra as u32
+            DynamicGiQuality3d::High as u32
         );
-        // Verify Environment3d indoor_tight helper and Tune round-trip.
-        let env = Environment3d::indoor_tight([0.40, 0.95, 2.20, 8.0], 10, 6);
+        // Verify Environment3d indoor helper and Tune round-trip.
+        let env = Environment3d::indoor();
         let mut env_bytes = vec![0u8; <Environment3d as Tune>::SCHEMA.size];
         env.write_tune_bytes(&mut env_bytes);
         assert_eq!(Environment3d::read_tune_bytes(&env_bytes), env);
 
-        // Verify Mesh3d::shadow_only, PointSpotLight3d, Decal3d, LiveSpecularProbe3d, Glow3d.
+        // Verify Mesh3d::shadow_only, moving_structure, PointSpotLight3d, Decal3d, LiveSpecularProbe3d, Glow3d.
         let mesh = Mesh3d {
             visible: false,
             shadow_only: true,
             casts_shadow: true,
+            moving_structure: true,
             ..Default::default()
         };
         let mut mesh_bytes = vec![0u8; Mesh3d::SCHEMA.size];

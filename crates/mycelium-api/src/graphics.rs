@@ -73,12 +73,12 @@ graphics_enum! {
 }
 
 graphics_enum! {
-    /// Cascaded DDGI ray budget quality (mirrors `sgl_3d::settings::DynamicGiQuality`).
+    /// Automatic clipmapped voxel GI quality (mirrors `sgl_3d::settings::DynamicGiQuality`).
     pub enum DynamicGiQuality3d {
         Off = 0,
         Low = 1,
-        High = 2,
-        Ultra = 3,
+        Medium = 2,
+        High = 3,
         Preset = 4,
     }
     default = Preset;
@@ -454,7 +454,7 @@ impl GraphicsSettings3d {
             ocean: OceanQuality3d::High as u32,
             water_caustics: CausticsQuality3d::High as u32,
             fog_fields: true,
-            dynamic_gi: DynamicGiQuality3d::Ultra as u32,
+            dynamic_gi: DynamicGiQuality3d::High as u32,
             depth_of_field: DepthOfFieldQuality3d::Off as u32,
             motion_blur: MotionBlurQuality3d::Off as u32,
             hardware_ray_tracing: true,

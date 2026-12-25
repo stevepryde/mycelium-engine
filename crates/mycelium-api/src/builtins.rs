@@ -460,6 +460,10 @@ pub struct Mesh3d {
     /// Opt into GPU-driven ray geometry displacement (`Scene::use_material_ray_displacement`)
     /// for rigid single-mesh models with a resource-free material shader and positive `displacement_bound`.
     pub gpu_ray_displacement: bool,
+    /// When `true` on a non-static rigid mesh, register as `sgl_3d::Mobility::MovingStructure`
+    /// so moving blockers and emitters (doors, lifts, moving walls) update voxel GI transport.
+    /// Regular moving meshes (`false`) use `Mobility::Moving` and only receive dynamic GI.
+    pub moving_structure: bool,
 }
 
 impl Default for Mesh3d {
@@ -477,6 +481,7 @@ impl Default for Mesh3d {
             visible: true,
             shadow_only: false,
             gpu_ray_displacement: false,
+            moving_structure: false,
         }
     }
 }
@@ -567,6 +572,9 @@ pub struct PointSpotLight3d {
     pub shape: u32,
     pub casts_shadow: bool,
     pub visible: bool,
+    /// When `false`, opt this local light out of SGL3D's dynamic voxel GI injection
+    /// so fast-moving or decorative transient lights avoid invalidating the GI cache.
+    pub emits_into_gi: bool,
 }
 
 impl Default for PointSpotLight3d {
@@ -586,6 +594,7 @@ impl Default for PointSpotLight3d {
             shape: 0,
             casts_shadow: false,
             visible: true,
+            emits_into_gi: true,
         }
     }
 }
@@ -613,7 +622,7 @@ impl Default for ColorGradingSection3d {
     }
 }
 
-/// Global sky, hemisphere, exposure, fog, mist, color grading, and cascaded DDGI environment resource/component (`REN-7`).
+/// Global sky, hemisphere, exposure, fog, mist, color grading, and voxel GI environment resource/component (`REN-7`).
 #[derive(Clone, Copy, Debug, PartialEq, Component, Tune)]
 #[component(slug = "environment3d", replicated, tuneable)]
 #[tune_resource(slug = "environment3d")]
@@ -703,72 +712,27 @@ pub struct Environment3d {
     pub cg_midtones: ColorGradingSection3d,
     pub cg_highlights: ColorGradingSection3d,
 
-    // Configurable Cascaded DDGI (`sgl_3d::DynamicGiVolume`, up to 4 cascades)
-    #[tune(min = 0.0, max = 4.0, step = 1.0)]
-    pub ddgi_cascade_count: u32,
-    pub ddgi_spacings: [f32; 4],
-    /// Optional per-cascade vertical (`Y`) probe spacing in metres (`<= 0.0` falls back to `ddgi_spacings[i]`).
-    pub ddgi_spacings_y: [f32; 4],
-    pub ddgi_probes_xz: u32,
-    pub ddgi_probes_y: u32,
-    pub ddgi_fixed_center: Vec3,
-    /// World-space minimum corner of an optional level-fitted coarsest DDGI cascade (`ddgi_coarse_fixed`).
-    pub ddgi_coarse_min: Vec3,
-    /// World-space maximum corner of an optional level-fitted coarsest DDGI cascade (`ddgi_coarse_fixed`).
-    pub ddgi_coarse_max: Vec3,
-    /// Maximum probe counts `[nx, ny, nz]` for the level-fitted coarsest DDGI cascade.
-    pub ddgi_coarse_probes: [u32; 3],
-
     // Toggles
     pub procedural_sky: bool,
     pub atmosphere: bool,
+    /// Enable SGL3D's automatic camera-centred clipmapped voxel GI for this environment.
     pub dynamic_gi: bool,
     /// Suppress unoccluded sky diffuse and specular when GI cannot supply
     /// visibility. The backdrop, directional light and hemisphere stay authored.
     pub sky_requires_gi: bool,
-    pub ddgi_follow_camera: bool,
-    /// Pin the coarsest DDGI cascade to `[ddgi_coarse_min, ddgi_coarse_max]` while finer cascades follow the camera.
-    pub ddgi_coarse_fixed: bool,
     pub auto_exposure: bool,
 }
 
 impl Environment3d {
-    /// Construct an indoor-tuned `Environment3d` with tight DDGI probe cascade spacings
-    /// (e.g. `[0.40, 0.95, 2.20, 8.0]`).
+    /// Construct an indoor-tuned `Environment3d` with automatic voxel GI enabled and
+    /// sky diffuse/specular gated on active GI (`sky_requires_gi = true`).
     #[must_use]
-    pub fn indoor_tight(spacings: [f32; 4], probes_xz: u32, probes_y: u32) -> Self {
+    pub fn indoor() -> Self {
         Self {
-            ddgi_cascade_count: 4,
-            ddgi_spacings: spacings,
-            ddgi_probes_xz: probes_xz.max(5),
-            ddgi_probes_y: probes_y.max(5),
             dynamic_gi: true,
             sky_requires_gi: true,
-            ddgi_follow_camera: true,
             ..Self::default()
         }
-    }
-
-    /// Override per-cascade vertical (`Y`) probe spacings so flat multi-room levels keep probe planes inside low rooms.
-    #[must_use]
-    pub const fn with_ddgi_spacings_y(mut self, spacings_y: [f32; 4]) -> Self {
-        self.ddgi_spacings_y = spacings_y;
-        self
-    }
-
-    /// Fit the coarsest DDGI cascade across world-space `[min, max]` (up to `max_probes`, e.g. `[16, 10, 16]`)
-    /// while finer camera-following cascades nest inside it (`REN-7`).
-    #[must_use]
-    pub fn with_coarse_bounds(mut self, min: Vec3, max: Vec3, max_probes: [u32; 3]) -> Self {
-        self.ddgi_coarse_min = min;
-        self.ddgi_coarse_max = max;
-        self.ddgi_coarse_probes = [
-            max_probes[0].clamp(2, 64),
-            max_probes[1].clamp(2, 64),
-            max_probes[2].clamp(2, 64),
-        ];
-        self.ddgi_coarse_fixed = true;
-        self
     }
 }
 
@@ -818,21 +782,10 @@ impl Default for Environment3d {
             cg_shadows: ColorGradingSection3d::default(),
             cg_midtones: ColorGradingSection3d::default(),
             cg_highlights: ColorGradingSection3d::default(),
-            ddgi_cascade_count: 4,
-            ddgi_spacings: [1.5, 4.5, 13.5, 40.5],
-            ddgi_spacings_y: [0.0; 4],
-            ddgi_probes_xz: 12,
-            ddgi_probes_y: 8,
-            ddgi_fixed_center: Vec3::ZERO,
-            ddgi_coarse_min: Vec3::ZERO,
-            ddgi_coarse_max: Vec3::ZERO,
-            ddgi_coarse_probes: [16, 10, 16],
             procedural_sky: true,
             atmosphere: false,
             dynamic_gi: true,
             sky_requires_gi: false,
-            ddgi_follow_camera: true,
-            ddgi_coarse_fixed: false,
             auto_exposure: false,
         }
     }

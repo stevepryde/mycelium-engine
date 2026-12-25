@@ -3169,8 +3169,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-2d"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3193,8 +3193,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-3d"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3212,6 +3212,7 @@ dependencies = [
  "serde_json",
  "sgl-post-fx",
  "sgl-webgpu",
+ "sgl-wgsl",
  "sp-fidelity",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -3222,8 +3223,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-audio"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "glam",
  "js-sys",
@@ -3235,8 +3236,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-core"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3245,8 +3246,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-input"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -3259,8 +3260,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-net"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -3273,16 +3274,16 @@ dependencies = [
 
 [[package]]
 name = "sgl-physics"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "sgl-core",
 ]
 
 [[package]]
 name = "sgl-post-fx"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3290,8 +3291,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-webgpu"
-version = "0.20.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=29bc6e4d3b073959e1ff8d47a4648149e00d59c3#29bc6e4d3b073959e1ff8d47a4648149e00d59c3"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
 dependencies = [
  "js-sys",
  "log",
@@ -3300,6 +3301,14 @@ dependencies = [
  "web-sys",
  "wgpu",
  "wgpu-types",
+]
+
+[[package]]
+name = "sgl-wgsl"
+version = "0.22.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=e2916ad082c59a642c01a16ce413411dbaa62d94#e2916ad082c59a642c01a16ce413411dbaa62d94"
+dependencies = [
+ "naga",
 ]
 
 [[package]]

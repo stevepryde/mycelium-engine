@@ -431,12 +431,18 @@ impl RenderBridge {
                 .relative_to(self.origin.render_origin_chunk, self.origin.chunk_size)
         });
         let av = self.agent_view.as_mut().expect("agent_view initialized");
-        let settings = self
-            .extractor
-            .read_graphics_settings(world)
-            .map_or(self.settings_3d, |gs| {
-                crate::lighting::graphics_settings_to_sgl(&gs)
-            });
+        let env_dynamic_gi = self.extractor.read_environment(world).dynamic_gi;
+        let mut settings = self.extractor.read_graphics_settings(world).map_or_else(
+            || {
+                let mut s = self.settings_3d;
+                s.dynamic_gi = self.base_dynamic_gi;
+                s
+            },
+            |gs| crate::lighting::graphics_settings_to_sgl(&gs),
+        );
+        if !env_dynamic_gi {
+            settings.dynamic_gi = sgl_3d::settings::DynamicGiQuality::Off;
+        }
         av.settings.dynamic_gi = settings.dynamic_gi;
         av.settings.ocean = settings.ocean;
         av.settings.water_caustics = settings.water_caustics;
