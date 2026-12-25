@@ -3169,9 +3169,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-2d"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e36d2749cde6976240d9379e01260e3c4136991ccc98c2e21fc82056b0b68735"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "bytemuck",
  "fontdue",
@@ -3194,9 +3193,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-3d"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49b41d89de67d63970570e7711b6b6526c81acba105d626b019d3ddcf0869890"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "bcdec_rs",
  "bevy_mikktspace",
@@ -3214,6 +3212,7 @@ dependencies = [
  "serde_json",
  "sgl-post-fx",
  "sgl-webgpu",
+ "sgl-wgsl",
  "sp-fidelity",
  "sp-fidelity-wgpu",
  "wasm-bindgen",
@@ -3224,9 +3223,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-audio"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1be3348a8d38a069ef5dab2a670e4367a583ac7f6d6b109c6d6840f236e7a6e"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "glam",
  "js-sys",
@@ -3238,9 +3236,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-core"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb5a7471919640179a0f3efa3a4fb58a1c8da04af9026f56cc097da7d7e9806d"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "blake3",
  "fastrand",
@@ -3249,9 +3246,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-input"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c54481dc25e7cd036eb4c85a0e9ec783815a68865ecb11209bb1b534c881538e"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "block2 0.6.2",
  "gilrs",
@@ -3264,9 +3260,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-net"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba0c0ebf752e5eb0bbcefedb2e5c89a909797ddf940554e8adf2501df38195c3"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "blake3",
  "getrandom 0.4.4",
@@ -3279,18 +3274,16 @@ dependencies = [
 
 [[package]]
 name = "sgl-physics"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cba141d77d1c0800d936bb96400188c3f2279b538cfb3daa3dcaa49607b3667d"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "sgl-core",
 ]
 
 [[package]]
 name = "sgl-post-fx"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "568edaaf8c0c1a0c4fa9f2f660507c1a184eceea97c9ae1676ff6c2491927e10"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "bytemuck",
  "wgpu",
@@ -3298,9 +3291,8 @@ dependencies = [
 
 [[package]]
 name = "sgl-webgpu"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f500dfc6895bfa1a953ed5af7dd6c0d330ccc99fa37647d62d0d4acd5d00d48f"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
 dependencies = [
  "js-sys",
  "log",
@@ -3309,6 +3301,14 @@ dependencies = [
  "web-sys",
  "wgpu",
  "wgpu-types",
+]
+
+[[package]]
+name = "sgl-wgsl"
+version = "0.23.0"
+source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
+dependencies = [
+ "naga",
 ]
 
 [[package]]
@@ -4876,48 +4876,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-
-[[patch.unused]]
-name = "sgl-2d"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-3d"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-audio"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-core"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-input"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-net"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-physics"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-post-fx"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"
-
-[[patch.unused]]
-name = "sgl-webgpu"
-version = "0.23.0"
-source = "git+https://github.com/stevepryde/sgl.git?rev=ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd#ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd"

@@ -29,16 +29,16 @@ mycelium-engine = { path = "crates/mycelium-engine" }
 mycelium-dev = { path = "crates/mycelium-dev" }
 mycelium-test-alloc = { path = "crates/mycelium-test-alloc" }
 
-# SGL 0.22.0 workspace dependencies (D-26, ARCH-11)
-sgl-core = "0.22.0"
-sgl-physics = "0.22.0"
-sgl-net = "0.22.0"
-sgl-input = "0.22.0"
-sgl-2d = "0.22.0"
-sgl-audio = "0.22.0"
-sgl-3d = "0.22.0"
-sgl-post-fx = "0.22.0"
-sgl-webgpu = "0.22.0"
+# SGL 0.23.0 workspace dependencies (D-26, ARCH-11)
+sgl-core = "0.23.0"
+sgl-physics = "0.23.0"
+sgl-net = "0.23.0"
+sgl-input = "0.23.0"
+sgl-2d = "0.23.0"
+sgl-audio = "0.23.0"
+sgl-3d = "0.23.0"
+sgl-post-fx = "0.23.0"
+sgl-webgpu = "0.23.0"
 
 # Shared third-party dependencies aligned with SGL
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
@@ -128,7 +128,7 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# Track latest SGL main during active 0.22 co-development (ARCH-11, D-26).
+# Track latest SGL main during active 0.23 co-development (ARCH-11, D-26).
 [patch.crates-io]
 sgl-2d = { git = "https://github.com/stevepryde/sgl.git", rev = "ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd" }
 sgl-3d = { git = "https://github.com/stevepryde/sgl.git", rev = "ab6e5aecebecfc7b2d9a6eb06fae3bfd9250f0bd" }
